@@ -248,9 +248,11 @@ def _key_image(key: Any) -> Any:
     return _NAN_KEY if isinstance(key, float) and key != key else key
 
 
-def _checked_map(pairs: list[tuple[Any, Any]]) -> dict[Any, Any]:
+def _checked_map(pairs: Iterable[tuple[Any, Any]]) -> dict[Any, Any]:
     """The read hook of every MessagePack map: the keys the C# reference's object reader accepts (str, int, float,
-    bool, timestamp) and no duplicate."""
+    bool, timestamp) and no duplicate. msgpack's C extension passes a list and its pure-Python fallback a generator,
+    so the pairs are taken once."""
+    pairs = list(pairs)
     for key, _ in pairs:
         if not isinstance(key, _KEY_TYPES):
             raise PayloadCodecFault("map_key_kind", _node_kind(key))

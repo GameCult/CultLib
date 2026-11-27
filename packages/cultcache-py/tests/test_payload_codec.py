@@ -1061,5 +1061,32 @@ class ConvertTests(unittest.TestCase):
         self.assertTrue(destination.exists())
 
 
+PURE_PYTHON_PROBE = """
+import msgpack, msgpack.fallback
+assert msgpack.Unpacker is msgpack.fallback.Unpacker, "msgpack is not on its pure-Python fallback"
+from cultcache_py import MESSAGEPACK_PAYLOAD_CODEC, PayloadCodecFault
+value = {"name": "hull", "parts": [{"id": 1, "mass": 2.5}, {"id": 2, "tags": {"a": True}}]}
+assert MESSAGEPACK_PAYLOAD_CODEC.decode(msgpack.packb(value)) == value
+try:
+    MESSAGEPACK_PAYLOAD_CODEC.decode(bytes.fromhex("82 a1 61 01 a1 61 02"))
+except PayloadCodecFault as fault:
+    assert fault.code == "duplicate_map_key", fault.code
+else:
+    raise AssertionError("a duplicate key was read")
+"""
+
+
+class PurePythonMsgpackTests(unittest.TestCase):
+    def test_maps_decode_and_refuse_duplicates_on_the_pure_python_fallback(self) -> None:
+        # msgpack's C extension hands object_pairs_hook a list, its fallback a generator; the map hook takes either.
+        import subprocess
+        import sys
+
+        source = str(Path(__file__).resolve().parents[1] / "src")
+        env = dict(os.environ, MSGPACK_PUREPYTHON="1", PYTHONPATH=os.pathsep.join(filter(None, [source, os.environ.get("PYTHONPATH")])))
+        run = subprocess.run([sys.executable, "-c", PURE_PYTHON_PROBE], env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
