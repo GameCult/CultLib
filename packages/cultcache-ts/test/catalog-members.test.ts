@@ -45,3 +45,21 @@ test("the Rust written store publishes members [] for tests.catalog_members and 
   assert.equal(envelopes[0].catalogEntry?.schemaName, "tests.catalog_members");
   assert.deepEqual(envelopes[0].catalogEntry?.members ?? [], []);
 });
+
+test("the Rust written store with member rows publishes every row of the shared table and one record m:1", () => {
+  const { envelopes } = readSingleFileStore(join(vectors, "rust-members-store.cc"));
+  assert.deepEqual(envelopes.map((envelope) => envelope.key), ["m:1"]);
+  const entry = envelopes[0].catalogEntry;
+  assert.equal(entry?.schemaName, "tests.catalog_members");
+  const rows = (entry?.members ?? []).map((member) => [
+    member.slot,
+    member.memberName,
+    member.typeName,
+    member.isReference ?? false,
+    member.isMany ?? false,
+    member.targetSchemaName ?? null,
+    member.isName ?? false,
+    member.indexAlias ?? null,
+  ]);
+  assert.deepEqual(rows, table);
+});

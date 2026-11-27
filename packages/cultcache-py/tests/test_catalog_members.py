@@ -46,6 +46,17 @@ class CatalogMembersVectorTests(unittest.TestCase):
         self.assertEqual(envelopes[0].catalog_entry.schema_name, "tests.catalog_members")
         self.assertEqual(tuple(envelopes[0].catalog_entry.members), ())
 
+    def test_the_rust_written_store_with_member_rows_publishes_every_row_of_the_shared_table(self) -> None:
+        envelopes = pull("rust-members-store.cc")
+        self.assertEqual([envelope.key for envelope in envelopes], ["m:1"])
+        entry = envelopes[0].catalog_entry
+        self.assertEqual(entry.schema_name, "tests.catalog_members")
+        rows = [
+            [m.slot, m.member_name, m.type_name, m.is_reference, m.is_many, m.target_schema_name, m.is_name, m.index_alias]
+            for m in entry.members
+        ]
+        self.assertEqual(rows, TABLE)
+
 
 if __name__ == "__main__":
     unittest.main()

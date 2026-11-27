@@ -16,7 +16,7 @@ const INTEROP_SCHEMA_VERSION: &str = "cultcache.interop_note.v1";
 struct CultCacheInteropNote {
     #[cultcache(key = 0)]
     schema_version: String,
-    #[cultcache(key = 1)]
+    #[cultcache(key = 1, name)]
     document_id: String,
     #[cultcache(key = 2)]
     author_runtime_id: String,
@@ -24,7 +24,7 @@ struct CultCacheInteropNote {
     title: String,
     #[cultcache(key = 4)]
     body: String,
-    #[cultcache(key = 5, default)]
+    #[cultcache(key = 5, default, type_name = "System.String[]")]
     tags: Vec<String>,
 }
 
@@ -35,14 +35,15 @@ struct CultCacheInteropMark(String, String);
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
 #[cultcache(type = "cultcache.interop-deck", schema = "CultCacheInteropDeck")]
 struct CultCacheInteropDeck {
-    #[cultcache(key = 0)]
+    #[cultcache(key = 0, name)]
     document_id: String,
-    #[cultcache(key = 1, default)]
+    #[cultcache(key = 1, default, type_name = "System.Collections.Generic.List<CultCacheInteropMark>")]
     marks: Vec<CultCacheInteropMark>,
 }
 
 // A union field and nested bytes: the shapes a Bifrost-style store holds beyond plain strings.
 #[derive(Clone, Debug, PartialEq, Eq, CultUnion)]
+#[cultcache(type_name = "InteropArm")]
 enum InteropArm {
     #[cultcache(key = 0)]
     Text(InteropTextArm),
@@ -67,7 +68,7 @@ struct InteropPackArm {
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
 #[cultcache(type = "cultcache.interop-shape", schema = "CultCacheInteropShape")]
 struct CultCacheInteropShape {
-    #[cultcache(key = 0)]
+    #[cultcache(key = 0, name)]
     document_id: String,
     #[cultcache(key = 1)]
     arm: InteropArm,

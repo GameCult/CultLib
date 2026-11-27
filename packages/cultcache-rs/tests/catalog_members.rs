@@ -1,14 +1,16 @@
-//! `tests/vectors/catalog-members`: a record that holds a value in every member shape, in the two stores the vector folder
+//! `tests/vectors/catalog-members`: a record that holds a value in every member shape, in the three stores the vector folder
 //! holds. `csharp-members-store.cc` is written by the C# reference and publishes one catalog row per member;
-//! `rust-members-empty-store.cc` is written by this runtime as it stood at e503edf2, whose catalog entry holds `members []`.
-//! Rust writes the second only under `CULTCACHE_WRITE_VECTORS=1` and it is never regenerated: it pins the bytes old Rust
-//! wrote, so a runtime that reads a store with no member rows keeps reading one. Both stores must read back the same record.
+//! `rust-members-empty-store.cc` was written by this runtime as it stood at e503edf2, whose catalog entry holds `members []`: it
+//! is never regenerated, so a runtime that reads a store with no member rows keeps reading one. `rust-members-store.cc` is
+//! written by this runtime under `CULTCACHE_WRITE_VECTORS=1` and compared (catalog entry bytes, not record stamps) on every other
+//! run. All three must read back the same record.
 
 use std::path::PathBuf;
 
 use cultcache_rs::{CultCache, CultSlots, CultUnion, DatabaseEntry, SingleFileMessagePackBackingStore};
 
 #[derive(Clone, Debug, PartialEq, CultSlots)]
+#[cultcache(type_name = "GameCult.Caching.Tests.CatalogMemberMark")]
 struct CatalogMemberMark {
     #[cultcache(key = 0)]
     label: String,
@@ -35,6 +37,7 @@ struct CatalogMemberCountArm {
 }
 
 #[derive(Clone, Debug, PartialEq, CultUnion)]
+#[cultcache(type_name = "GameCult.Caching.Tests.CatalogMemberArm")]
 enum CatalogMemberArm {
     #[cultcache(key = 0)]
     Text(CatalogMemberTextArm),
@@ -72,7 +75,7 @@ impl<'de> serde::Deserialize<'de> for Timestamp {
     }
 }
 
-/// A field type that names no C# type: no `type_name` attribute, so the row the library cut writes for it is `System.Object`.
+/// A field type that names no C# type: no `type_name` attribute, so its row is `System.Object`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 struct Opaque(String);
@@ -100,7 +103,7 @@ struct CatalogMembers {
     note: Option<String>,
     #[cultcache(key = 9)]
     tags: Vec<String>,
-    #[cultcache(key = 10)]
+    #[cultcache(key = 10, type_name = "System.String[]")]
     labels: Vec<String>,
     #[cultcache(key = 11, bytes)]
     raw: Vec<u8>,
@@ -116,7 +119,7 @@ struct CatalogMembers {
     late: i64,
     #[cultcache(key = 18)]
     items: Vec<CatalogMemberMark>,
-    #[cultcache(key = 19)]
+    #[cultcache(key = 19, type_name = "GameCult.Caching.Tests.CatalogMemberMark[]")]
     marks: Vec<CatalogMemberMark>,
     #[cultcache(key = 20)]
     by_label: std::collections::BTreeMap<String, CatalogMemberMark>,
@@ -128,13 +131,13 @@ struct CatalogMembers {
     grid: Vec<Vec<i32>>,
     #[cultcache(key = 24)]
     by_number: std::collections::BTreeMap<i32, String>,
-    #[cultcache(key = 25)]
+    #[cultcache(key = 25, type_name = "GameCult.Caching.Tests.CatalogMemberKind")]
     kind: i32,
-    #[cultcache(key = 26)]
+    #[cultcache(key = 26, type_name = "System.Guid")]
     ident: String,
-    #[cultcache(key = 27)]
+    #[cultcache(key = 27, type_name = "System.DateTime")]
     when: Timestamp,
-    #[cultcache(key = 28)]
+    #[cultcache(key = 28, type_name = "System.Decimal")]
     price: String,
     #[cultcache(key = 29)]
     opaque: Opaque,
@@ -200,16 +203,6 @@ fn read_from(path: &std::path::Path) -> CatalogMembers {
 #[test]
 fn the_members_empty_store_vector() {
     let path = vectors().join("rust-members-empty-store.cc");
-    if std::env::var("CULTCACHE_WRITE_VECTORS").as_deref() == Ok("1") {
-        std::fs::create_dir_all(vectors()).unwrap();
-        let _ = std::fs::remove_file(&path);
-        let mut cache = CultCache::new();
-        cache.register_entry_type::<CatalogMembers>().unwrap();
-        cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path)).unwrap();
-        cache.pull_all_backing_stores().unwrap();
-        cache.put("m:1", &expected()).unwrap();
-        return;
-    }
     assert_eq!(read_from(&path), expected());
 }
 
@@ -245,4 +238,63 @@ fn the_csharp_catalog_holds_every_row_of_the_shared_table() {
 #[test]
 fn the_rust_written_catalog_holds_no_rows() {
     assert!(catalog_rows("rust-members-empty-store.cc").is_empty());
+}
+
+/// The store this runtime writes for `expected()`: under `CULTCACHE_WRITE_VECTORS=1` it is the vector; otherwise a copy in a
+/// temporary folder, so the test compares what this runtime writes now.
+fn write_rust_store(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+    let mut cache = CultCache::new();
+    cache.register_entry_type::<CatalogMembers>().unwrap();
+    cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(path)).unwrap();
+    cache.pull_all_backing_stores().unwrap();
+    cache.put("m:1", &expected()).unwrap();
+}
+
+fn catalog_entries(path: &std::path::Path) -> Vec<Entry> {
+    let bytes = std::fs::read(path).unwrap();
+    let (_header, catalog, _records): (String, Vec<Entry>, serde::de::IgnoredAny) = rmp_serde::from_slice(&bytes).unwrap();
+    catalog
+}
+
+#[test]
+fn the_rust_written_store_vector() {
+    let vector = vectors().join("rust-members-store.cc");
+    if std::env::var("CULTCACHE_WRITE_VECTORS").as_deref() == Ok("1") {
+        write_rust_store(&vector);
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let written = dir.path().join("store.cc");
+    write_rust_store(&written);
+    assert_eq!(catalog_entries(&written), catalog_entries(&vector), "the catalog entry this runtime writes is the vector's");
+    assert_eq!(read_from(&vector), expected());
+}
+
+#[test]
+fn rust_rows_equal_csharp_rows() {
+    let csharp = catalog_rows("csharp-members-store.cc");
+    let rust = catalog_rows("rust-members-store.cc");
+    assert_eq!(rust.len(), 29);
+    for (index, (row, expected)) in rust.iter().zip(&csharp).enumerate() {
+        assert_eq!(row, expected, "row {index}");
+    }
+    assert_eq!(rust.len(), csharp.len());
+}
+
+#[test]
+fn a_rust_cache_reports_the_rows_it_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.cc");
+    write_rust_store(&path);
+    let rows: Vec<cultcache_rs::SchemaCatalogMember> = SingleFileMessagePackBackingStore::new(&path)
+        .pull_schema_catalog()
+        .unwrap()
+        .remove(0)
+        .members;
+    assert_eq!(rows.len(), 29);
+    assert_eq!(rows[0].member_name, "Title");
+    assert!(rows[0].is_name);
+    assert_eq!(rows[1].index_alias.as_deref(), Some("sku"));
+    assert_eq!(rows[28].type_name, "System.Object");
 }

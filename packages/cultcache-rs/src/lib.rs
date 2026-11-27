@@ -173,6 +173,11 @@ pub trait DatabaseEntry: Serialize + DeserializeOwned + Clone + Send + 'static {
     /// The `#[cultcache(index)]` members, the one declaration: each is an alias with the reader of its value. Each is
     /// unique: within one type no two records hold one non-blank value of it, and `get_by_index` finds the record by it.
     const UNIQUE_INDEXES: &'static [CultIndexMember<Self>] = &[];
+    /// The catalog rows this type publishes, one per member in slot order. The derive writes every member; a hand impl
+    /// publishes none.
+    fn schema_members() -> Vec<SchemaCatalogMember> {
+        Vec::new()
+    }
 }
 
 /// An index alias and how to read its value from a record; `None` is no value.
@@ -214,6 +219,107 @@ macro_rules! lookup_value_by_display {
 }
 
 lookup_value_by_display!(char, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
+
+/// The C# type name a member's catalog row carries (`CultSchemaTypeNames.FromType`). The std types below name themselves; a
+/// derived type names itself with `#[cultcache(type_name = "...")]`, and a field whose type names nothing is written
+/// `System.Object`. A field's own `#[cultcache(type_name = "...")]` replaces what its type says.
+pub trait CultTypeName {
+    fn cult_type_name() -> String;
+    /// A C# value type: an `Option` of it is `System.Nullable<..>`, an `Option` of anything else is the type itself.
+    const VALUE_TYPE: bool = false;
+}
+
+macro_rules! type_name_value {
+    ($($ty:ty => $name:literal),* $(,)?) => {$(
+        impl CultTypeName for $ty {
+            fn cult_type_name() -> String {
+                $name.to_string()
+            }
+            const VALUE_TYPE: bool = true;
+        }
+    )*};
+}
+
+type_name_value!(
+    bool => "System.Boolean", char => "System.Char", i8 => "System.SByte", u8 => "System.Byte", i16 => "System.Int16",
+    u16 => "System.UInt16", i32 => "System.Int32", u32 => "System.UInt32", i64 => "System.Int64", u64 => "System.UInt64",
+    f32 => "System.Single", f64 => "System.Double",
+);
+
+impl CultTypeName for String {
+    fn cult_type_name() -> String {
+        "System.String".to_string()
+    }
+}
+
+impl CultTypeName for serde_bytes::ByteBuf {
+    fn cult_type_name() -> String {
+        "System.Byte[]".to_string()
+    }
+}
+
+impl<T: CultTypeName> CultTypeName for Vec<T> {
+    fn cult_type_name() -> String {
+        format!("System.Collections.Generic.List<{}>", T::cult_type_name())
+    }
+}
+
+impl<T: CultTypeName> CultTypeName for Option<T> {
+    fn cult_type_name() -> String {
+        if T::VALUE_TYPE { format!("System.Nullable<{}>", T::cult_type_name()) } else { T::cult_type_name() }
+    }
+}
+
+impl<T: CultTypeName> CultTypeName for Box<T> {
+    fn cult_type_name() -> String {
+        T::cult_type_name()
+    }
+    const VALUE_TYPE: bool = T::VALUE_TYPE;
+}
+
+impl<K: CultTypeName, V: CultTypeName> CultTypeName for BTreeMap<K, V> {
+    fn cult_type_name() -> String {
+        format!("System.Collections.Generic.Dictionary<{}, {}>", K::cult_type_name(), V::cult_type_name())
+    }
+}
+
+impl<K: CultTypeName, V: CultTypeName, S> CultTypeName for std::collections::HashMap<K, V, S> {
+    fn cult_type_name() -> String {
+        format!("System.Collections.Generic.Dictionary<{}, {}>", K::cult_type_name(), V::cult_type_name())
+    }
+}
+
+/// The derive's probe: autoref specialization of "this field type names itself, else `System.Object`".
+#[doc(hidden)]
+pub struct __TypeNameProbe<T>(std::marker::PhantomData<T>);
+
+impl<T> __TypeNameProbe<T> {
+    pub fn new() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+
+#[doc(hidden)]
+pub trait __NamedType {
+    fn __cult_type_name(&self) -> String;
+}
+
+impl<T: CultTypeName> __NamedType for &__TypeNameProbe<T> {
+    fn __cult_type_name(&self) -> String {
+        T::cult_type_name()
+    }
+}
+
+#[doc(hidden)]
+pub trait __UnnamedType {
+    fn __cult_type_name(&self) -> String;
+}
+
+impl<T> __UnnamedType for __TypeNameProbe<T> {
+    fn __cult_type_name(&self) -> String {
+        "System.Object".to_string()
+    }
+}
 
 /// A global type already holds a record under another key; a second would leave `get_global` with two answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -477,12 +583,12 @@ struct PersistedSchemaCatalogEntry(
     String,
     String,
     Vec<String>,
-    Vec<PersistedSchemaCatalogMember>,
+    Vec<SchemaCatalogMember>,
 );
 
-/// One entry of a store file's schema catalog, read-only: the scalar fields every runtime publishes for a schema id. The members and
-/// the canonical schema JSON the file also carries are not exposed. `schema_version` is the version string the writer published
-/// (C# `CultSchemaCatalogEntry.SchemaVersion`).
+/// One entry of a store file's schema catalog, read-only: the fields every runtime publishes for a schema id. The canonical schema
+/// JSON the file also carries is not exposed. `schema_version` is the version string the writer published (C#
+/// `CultSchemaCatalogEntry.SchemaVersion`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaCatalogEntry {
     pub schema_id: String,
@@ -490,6 +596,9 @@ pub struct SchemaCatalogEntry {
     pub schema_version: String,
     pub content_hash: String,
     pub compatible_schema_ids: Vec<String>,
+    /// The rows the writer published, in slot order; `[]` from a writer that published none (old Rust, synthesized TypeScript or
+    /// Python entries).
+    pub members: Vec<SchemaCatalogMember>,
 }
 
 impl From<&PersistedSchemaCatalogEntry> for SchemaCatalogEntry {
@@ -500,6 +609,7 @@ impl From<&PersistedSchemaCatalogEntry> for SchemaCatalogEntry {
             schema_version: entry.2.clone(),
             content_hash: entry.3.clone(),
             compatible_schema_ids: entry.5.clone(),
+            members: entry.6.clone(),
         }
     }
 }
@@ -513,17 +623,19 @@ pub fn resolve_schema_entry<'a>(catalog: &'a [SchemaCatalogEntry], schema_id: &s
         .or_else(|| catalog.iter().find(|entry| entry.compatible_schema_ids.iter().any(|id| id == schema_id)))
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct PersistedSchemaCatalogMember(
-    u32,
-    String,
-    String,
-    bool,
-    bool,
-    Option<String>,
-    bool,
-    Option<String>,
-);
+/// One member row of a catalog entry, the 8-array C# reads: `slot`, the member's name and C# type name, whether it is a reference
+/// (`is_many`: to many) to `target_schema_name`, whether it is the name member, and its unique-index alias.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SchemaCatalogMember {
+    pub slot: u32,
+    pub member_name: String,
+    pub type_name: String,
+    pub is_reference: bool,
+    pub is_many: bool,
+    pub target_schema_name: Option<String>,
+    pub is_name: bool,
+    pub index_alias: Option<String>,
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 struct PersistedRecord(
@@ -999,6 +1111,7 @@ enum HeldFinding {
 struct Definition {
     schema_name: &'static str,
     unread_slots: fn(&[u8]) -> Result<Option<UnreadSlots>>,
+    members: fn() -> Vec<SchemaCatalogMember>,
 }
 
 /// The payload check for an envelope admitted without a typed decode, the one [`decode_payload`]
@@ -1413,6 +1526,10 @@ pub enum TryCompareExchangeSnapshotOutcome {
 
 pub trait CacheBackingStore: Send {
     fn pull_all(&self) -> Result<Vec<CultCacheEnvelope>>;
+    /// The member rows a catalog-writing store publishes for the schema id that type owns. A cache hands it the rows of every
+    /// type registered with it, whichever of the type and the store it learned of first; the default (redb stores, custom
+    /// stores) publishes none.
+    fn describe(&mut self, _entry_type: &str, _members: &[SchemaCatalogMember]) {}
     /// Writes `entry` and returns the `stored_at` the store wrote: a store that restamps a replacing write reports the stamp it
     /// minted, and the cache holds that one.
     fn push(&mut self, entry: &CultCacheEnvelope) -> Result<String>;
@@ -1482,11 +1599,13 @@ pub trait CacheBackingStore: Send {
 pub struct SingleFileMessagePackBackingStore {
     path: PathBuf,
     last_read: LastRead,
+    /// What a cache told this store about the types it registered: cache-only, never consulted when reading.
+    described: BTreeMap<String, Vec<SchemaCatalogMember>>,
 }
 
 impl SingleFileMessagePackBackingStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), last_read: LastRead::default() }
+        Self { path: path.into(), last_read: LastRead::default(), described: BTreeMap::new() }
     }
 
     pub fn path(&self) -> &Path {
@@ -1886,7 +2005,7 @@ impl SingleFileMessagePackBackingStore {
         // and never overwritten.
         let disk = self.read_store_unlocked()?;
         let entries = settle_one_record_per_key(entries, &disk)?;
-        let bytes = encode_store_snapshot(&entries, &disk)
+        let bytes = encode_store_snapshot(&entries, &disk, &self.described)
             .and_then(|snapshot| rmp_serde::to_vec(&snapshot).context("failed to encode MessagePack"))
             .map_err(|error| error.context(failed(CultCacheStoreWriteFailedKind::Rejected)))?;
         self.replace_unlocked(&bytes)
@@ -2154,6 +2273,10 @@ fn unique_batch_ids(
 }
 
 impl CacheBackingStore for SingleFileMessagePackBackingStore {
+    fn describe(&mut self, entry_type: &str, members: &[SchemaCatalogMember]) {
+        self.described.insert(entry_type.to_string(), members.to_vec());
+    }
+
     fn pull_all(&self) -> Result<Vec<CultCacheEnvelope>> {
         if is_absent(&self.path)? && is_absent(&self.lock_path())? {
             self.last_read.set_all(&[]);
@@ -3528,7 +3651,16 @@ impl CultCache {
                 }
             }
         }
-        self.definitions.insert(T::TYPE.to_string(), Definition { schema_name: T::SCHEMA_NAME, unread_slots: unread_slots_of::<T> });
+        self.definitions.insert(T::TYPE.to_string(), Definition {
+                schema_name: T::SCHEMA_NAME,
+                unread_slots: unread_slots_of::<T>,
+                members: T::schema_members,
+            },
+        );
+        let members = T::schema_members();
+        for registration in &mut self.stores {
+            registration.store.describe(T::TYPE, &members);
+        }
         self.schema_name_definitions
             .insert(T::SCHEMA_NAME.to_string(), T::TYPE.to_string());
         Ok(())
@@ -3570,10 +3702,11 @@ impl CultCache {
                 claimed
             ));
         }
-        self.stores.push(CultCacheStoreRegistration {
-            store: Box::new(store),
-            types,
-        });
+        let mut store: Box<dyn CacheBackingStore> = Box::new(store);
+        for (entry_type, definition) in &self.definitions {
+            store.describe(entry_type, &(definition.members)());
+        }
+        self.stores.push(CultCacheStoreRegistration { store, types });
         let loaded_before = self.load.clone();
         if self.load == LoadState::Pulled {
             self.load = LoadState::Unpulled;
@@ -4706,7 +4839,11 @@ fn now_utc_second() -> String {
 /// one the caller supplies is registered. Records of one tier under one id are one type. Across tiers a write may not
 /// retype what the file holds, unless the registered type owns the id (a registered type's id is its entry type): that is
 /// a rename under a stable id, and the registered type names the id.
-fn encode_store_snapshot(entries: &[CultCacheEnvelope], disk: &DiskStore) -> Result<PersistedStoreSnapshot> {
+fn encode_store_snapshot(
+    entries: &[CultCacheEnvelope],
+    disk: &DiskStore,
+    described_types: &BTreeMap<String, Vec<SchemaCatalogMember>>,
+) -> Result<PersistedStoreSnapshot> {
     let arrived: BTreeMap<(String, String), &CultCacheEnvelope> = disk.envelopes.iter().map(|entry| (entry_id(entry), entry)).collect();
     // Per schema id and tier: the type its records carry, and the key of the record that named it.
     let mut schema_types = BTreeMap::<(String, bool), (String, String)>::new();
@@ -4744,9 +4881,10 @@ fn encode_store_snapshot(entries: &[CultCacheEnvelope], disk: &DiskStore) -> Res
             }));
         }
     }
-    // An entry the file holds for an id is written back as the file holds it: this runtime keeps no description of another
-    // runtime's schema, so it never replaces one. It describes an id itself only when the file has no entry for it, or when a
-    // registered type owns the id under another name (a rename, where the registered type names the id).
+    // An id a registered type owns and describes (a hand impl describes no rows) is described from that type at every write, whatever the file holds. An entry the file holds for
+    // any other id is written back as the file holds it: this runtime keeps no description of another runtime's schema, so it
+    // never replaces one. It describes such an id itself only when the file has no entry for it, or when a registered type owns
+    // the id under another name (a rename, where the registered type names the id).
     let owned: BTreeSet<&str> = entries
         .iter()
         .filter(|entry| entry.schema_id.as_deref().is_none_or(|schema_id| schema_id == entry.r#type))
@@ -4754,6 +4892,13 @@ fn encode_store_snapshot(entries: &[CultCacheEnvelope], disk: &DiskStore) -> Res
         .collect();
     let mut catalog = BTreeMap::<String, PersistedSchemaCatalogEntry>::new();
     for (schema_id, document_type) in named {
+        if schema_id == document_type
+            && let Some(members) = described_types.get(&schema_id).filter(|members| !members.is_empty())
+        {
+            let entry = described(&schema_id, document_type, members);
+            catalog.entry(entry.0.clone()).or_insert(entry);
+            continue;
+        }
         let held = disk
             .catalog
             .iter()
@@ -4762,7 +4907,7 @@ fn encode_store_snapshot(entries: &[CultCacheEnvelope], disk: &DiskStore) -> Res
             .filter(|entry| !owned.contains(schema_id.as_str()) || entry.1 == document_type);
         let entry = match held {
             Some(entry) => entry.clone(),
-            None => described(&schema_id, document_type),
+            None => described(&schema_id, document_type, &[]),
         };
         catalog.entry(entry.0.clone()).or_insert(entry);
     }
@@ -4788,20 +4933,43 @@ fn encode_store_snapshot(entries: &[CultCacheEnvelope], disk: &DiskStore) -> Res
     ))
 }
 
-/// The entry this runtime writes for a schema id it describes itself: its entry type is the id and the schema's name.
-fn described(schema_id: &str, document_type: String) -> PersistedSchemaCatalogEntry {
+/// The entry this runtime writes for a schema id it describes itself: its entry type is the id and the schema's name, and its
+/// rows are the ones a registered type published (none for a type no registration describes). The canonical JSON spells them in
+/// C#'s grammar and key order.
+fn described(schema_id: &str, document_type: String, members: &[SchemaCatalogMember]) -> PersistedSchemaCatalogEntry {
+    let member_json = members
+        .iter()
+        .map(|member| {
+            let optional = |value: &Option<String>| match value {
+                Some(text) => format!("\"{}\"", escape_json_string(text)),
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"slot\":{},\"name\":\"{}\",\"type\":\"{}\",\"isReference\":{},\"many\":{},\"targetSchemaName\":{},\"indexAlias\":{},\"isName\":{}}}",
+                member.slot,
+                escape_json_string(&member.member_name),
+                escape_json_string(&member.type_name),
+                member.is_reference,
+                member.is_many,
+                optional(&member.target_schema_name),
+                optional(&member.index_alias),
+                member.is_name,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     PersistedSchemaCatalogEntry(
         schema_id.to_string(),
         document_type,
         format!("{schema_id}.v1"),
         schema_id.to_string(),
         format!(
-            "{{\"schemaName\":\"{}\",\"schemaVersion\":\"{}.v1\",\"members\":[]}}",
+            "{{\"schemaName\":\"{}\",\"schemaVersion\":\"{}.v1\",\"members\":[{member_json}]}}",
             escape_json_string(schema_id),
             escape_json_string(schema_id)
         ),
         vec![schema_id.to_string()],
-        Vec::new(),
+        members.to_vec(),
     )
 }
 
@@ -8131,7 +8299,7 @@ mod tests {
             "sha256:content".into(),
             "{\"schemaName\":\"tests.note\"}".into(),
             vec!["sha256:csharp".into()],
-            vec![PersistedSchemaCatalogMember(0, "Title".into(), "System.String".into(), false, false, None, true, Some("title".into()))],
+            vec![SchemaCatalogMember { slot: 0, member_name: "Title".into(), type_name: "System.String".into(), is_reference: false, is_many: false, target_schema_name: None, is_name: true, index_alias: Some("title".into()) }],
         );
         let own = CultCacheEnvelope {
             key: "b".into(),
@@ -8177,6 +8345,163 @@ mod tests {
             assert!(written.1.iter().any(|entry| entry.0 == "tests.other"), "its own id is described");
         }
         Ok(())
+    }
+
+    // Member rows: a registered type owns its id and describes it from the type at every write.
+    fn note_rows() -> Vec<SchemaCatalogMember> {
+        let row = |slot: u32, name: &str| SchemaCatalogMember {
+            slot,
+            member_name: name.into(),
+            type_name: "System.String".into(),
+            is_reference: false,
+            is_many: false,
+            target_schema_name: None,
+            is_name: false,
+            index_alias: None,
+        };
+        vec![row(0, "Title"), row(1, "Body")]
+    }
+
+    fn written_catalog(path: &Path) -> Result<Vec<PersistedSchemaCatalogEntry>> {
+        Ok(decode_store_snapshot(&std::fs::read(path)?)?.1)
+    }
+
+    #[test]
+    fn the_derive_writes_a_row_for_every_member() {
+        assert_eq!(Note::schema_members(), note_rows());
+    }
+
+    #[test]
+    fn an_owned_id_is_described_from_its_registered_type_over_what_the_file_holds() -> Result<()> {
+        let stale_alias = SchemaCatalogMember { index_alias: Some("stale".into()), ..note_rows().remove(0) };
+        for held_members in [Vec::new(), vec![stale_alias]] {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("store.cc");
+            let held = PersistedSchemaCatalogEntry(
+                "note".into(), "note".into(), "note.v1".into(), "note".into(), "{}".into(), vec!["note".into()], held_members,
+            );
+            let record = PersistedRecord("carried".into(), "note".into(), "2026-09-30T00:00:00Z".into(), rmp_serde::to_vec(&note_one())?);
+            std::fs::write(&path, rmp_serde::to_vec(&PersistedStoreSnapshot("cultcache.store.v1".into(), vec![held], vec![record]))?)?;
+            let mut cache = CultCache::new();
+            cache.register_entry_type::<Note>()?;
+            cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))?;
+            cache.pull_all_backing_stores()?;
+            cache.put("another", &note_one())?;
+            let catalog = written_catalog(&path)?;
+            assert_eq!(catalog.len(), 1);
+            assert_eq!(catalog[0].6, note_rows());
+            assert_eq!(SchemaCatalogEntry::from(&catalog[0]).members, note_rows());
+            assert!(catalog[0].4.contains("\"members\":[{\"slot\":0,\"name\":\"Title\",\"type\":\"System.String\""), "{}", catalog[0].4);
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, serde::Serialize, serde::Deserialize)]
+    struct HandWritten {
+        a: String,
+    }
+
+    impl DatabaseEntry for HandWritten {
+        const TYPE: &'static str = "handnote";
+    }
+
+    #[test]
+    fn a_hand_impl_that_describes_no_rows_keeps_the_rows_the_file_holds() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("store.cc");
+        let row = note_rows().remove(0);
+        let held = PersistedSchemaCatalogEntry(
+            "handnote".into(), "handnote".into(), "handnote.v1".into(), "handnote".into(), "{}".into(), vec!["handnote".into()], vec![row.clone()],
+        );
+        let record = PersistedRecord("carried".into(), "handnote".into(), "2026-09-30T00:00:00Z".into(), rmp_serde::to_vec(&HandWritten { a: "x".into() })?);
+        std::fs::write(&path, rmp_serde::to_vec(&PersistedStoreSnapshot("cultcache.store.v1".into(), vec![held], vec![record]))?)?;
+        let mut cache = CultCache::new();
+        cache.register_entry_type::<HandWritten>()?;
+        cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))?;
+        cache.pull_all_backing_stores()?;
+        cache.put("another", &HandWritten { a: "y".into() })?;
+        let catalog = written_catalog(&path)?;
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].6, vec![row], "one row before, one row after");
+        Ok(())
+    }
+
+    #[test]
+    fn a_type_no_registration_describes_gets_members_empty() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("store.cc");
+        let mut store = SingleFileMessagePackBackingStore::new(&path);
+        store.describe("note", &note_rows());
+        store.push(&CultCacheEnvelope {
+            key: "a".into(),
+            r#type: "tests.other".into(),
+            payload: b"x".to_vec(),
+            stored_at: "2026-09-30T00:00:00Z".into(),
+            schema_id: Some("tests.other".into()),
+        })?;
+        let catalog = written_catalog(&path)?;
+        assert_eq!(catalog.len(), 1);
+        assert!(catalog[0].6.is_empty());
+        assert!(catalog[0].4.ends_with("\"members\":[]}"), "{}", catalog[0].4);
+        Ok(())
+    }
+
+    #[test]
+    fn describe_reaches_the_store_whichever_of_the_type_and_the_store_comes_first() -> Result<()> {
+        for type_first in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("store.cc");
+            let mut cache = CultCache::new();
+            if type_first {
+                cache.register_entry_type::<Note>()?;
+            }
+            cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))?;
+            if !type_first {
+                cache.register_entry_type::<Note>()?;
+            }
+            cache.pull_all_backing_stores()?;
+            cache.put("a", &note_one())?;
+            assert_eq!(written_catalog(&path)?[0].6, note_rows(), "type first: {type_first}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn described_canonical_json_members_are_the_ones_csharp_writes() -> Result<()> {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/vectors/catalog-members/csharp-members-store.cc"))?;
+        let csharp = decode_store_snapshot(&bytes)?.1.remove(0);
+        assert_eq!(csharp.6.len(), 29);
+        let ours = described("tests.catalog_members", "tests.catalog_members".into(), &csharp.6);
+        let members_of = |json: &str| json[json.find("\"members\":").expect("members")..].to_string();
+        assert_eq!(members_of(&ours.4), members_of(&csharp.4));
+        assert_eq!(ours.6, csharp.6);
+        Ok(())
+    }
+
+    #[test]
+    fn type_names_follow_the_csharp_grammar() {
+        assert_eq!(<Option<i32>>::cult_type_name(), "System.Nullable<System.Int32>");
+        assert_eq!(<Option<String>>::cult_type_name(), "System.String");
+        assert_eq!(<Option<Option<i32>>>::cult_type_name(), "System.Nullable<System.Int32>");
+        assert_eq!(<Vec<Vec<u8>>>::cult_type_name(), "System.Collections.Generic.List<System.Collections.Generic.List<System.Byte>>");
+        assert_eq!(<Box<u64>>::cult_type_name(), "System.UInt64");
+        assert_eq!(<Option<Box<bool>>>::cult_type_name(), "System.Nullable<System.Boolean>");
+        assert_eq!(
+            <std::collections::HashMap<String, Vec<f32>>>::cult_type_name(),
+            "System.Collections.Generic.Dictionary<System.String, System.Collections.Generic.List<System.Single>>"
+        );
+        for (name, expected) in [
+            (char::cult_type_name(), "System.Char"), (i8::cult_type_name(), "System.SByte"), (u8::cult_type_name(), "System.Byte"),
+            (i16::cult_type_name(), "System.Int16"), (u16::cult_type_name(), "System.UInt16"), (u32::cult_type_name(), "System.UInt32"),
+            (i64::cult_type_name(), "System.Int64"), (f64::cult_type_name(), "System.Double"),
+            (serde_bytes::ByteBuf::cult_type_name(), "System.Byte[]"),
+        ] {
+            assert_eq!(name, expected);
+        }
+        use crate::{__NamedType as _, __UnnamedType as _};
+        struct Nameless;
+        assert_eq!((&&__TypeNameProbe::<Vec<Nameless>>::new()).__cult_type_name(), "System.Object");
+        assert_eq!((&&__TypeNameProbe::<Vec<i16>>::new()).__cult_type_name(), "System.Collections.Generic.List<System.Int16>");
     }
 
     // Store read and write faults: what a consumer can tell apart, and what a failed

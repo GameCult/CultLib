@@ -353,6 +353,15 @@ marked `default` use `Default::default()` when older payloads are read. Deleted
 field slots should stay reserved until an explicit store migration rewrites the
 data.
 
+A store this cache writes carries a catalog row for every member of a type the cache has registered: the slot, the member name (the
+field's name in PascalCase, as C#, TypeScript and Python spell it) and a C# type name. `CultTypeName` supplies the type name of the
+std types (`i32` is `System.Int32`, `Vec<T>` is `System.Collections.Generic.List<T>`, an `Option` of a value type is
+`System.Nullable<T>`, a map is `System.Collections.Generic.Dictionary<K, V>`, `serde_bytes::ByteBuf` and a `bytes` field are
+`System.Byte[]`). Name your own type with `#[cultcache(type_name = "Ns.Type")]` on a `DatabaseEntry`, `CultSlots` or `CultUnion`, and
+override one member with `#[cultcache(key = N, type_name = "System.Guid")]` on a `DatabaseEntry` field. A field type that names
+nothing is written `System.Object`. `pull_schema_catalog` returns the rows as `SchemaCatalogEntry::members`. A C# reader refuses a
+store whose row differs from its own declaration in type name, name flag or index alias, so annotate the types a C# peer also reads.
+
 The single-file MessagePack store rewrites an atomic snapshot. That is a sane
 starting point for small typed state surfaces, settings, Epiphany agent memory,
 heartbeat state, and other compact control-plane data. Large corpora should use

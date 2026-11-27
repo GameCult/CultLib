@@ -264,5 +264,23 @@ namespace GameCult.Caching.Tests
                 ["defaulted_missing_slot"] = 29,
             }));
         }
+
+        [Test]
+        public void RustWrittenStoreReadsWithItsRows()
+        {
+            // A Rust-written store with member rows loads typed with no refusal. Only the two id/hash drifts remain (the Rust entry's id and
+            // content hash are the schema name); the members-[] store adds defaulted_missing_slot x29, which the rows remove.
+            AssertEqualToExpected(ReadM1("rust-members-store.cc", out var reports));
+            var warnings = reports.SelectMany(report => report.Warnings).GroupBy(warning => warning.Code).ToDictionary(group => group.Key, group => group.Count());
+            Assert.That(warnings, Is.EquivalentTo(new Dictionary<string, int>
+            {
+                ["compatible_schema_id_drift"] = 1,
+                ["content_hash_drift"] = 1,
+            }));
+            var expected = ExpectedRows();
+            var actual = CatalogRows("rust-members-store.cc");
+            Assert.That(actual, Has.Count.EqualTo(expected.Count));
+            for (var i = 0; i < expected.Count; i++) Assert.That(actual[i], Is.EqualTo(expected[i]), "row " + i);
+        }
     }
 }

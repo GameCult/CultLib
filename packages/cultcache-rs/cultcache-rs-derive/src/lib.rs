@@ -23,6 +23,7 @@ fn database_entry_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStr
     let mut entry_type: Option<LitStr> = None;
     let mut schema_name: Option<LitStr> = None;
     let mut global = false;
+    let mut type_name: Option<LitStr> = None;
 
     for attribute in input
         .attrs
@@ -37,6 +38,9 @@ fn database_entry_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStr
             } else if meta.path.is_ident("schema") {
                 once(&schema_name, &meta, "schema")?;
                 schema_name = Some(meta.value()?.parse()?);
+                Ok(())
+            } else if meta.path.is_ident("type_name") {
+                type_name = Some(parse_type_name(&meta, &type_name)?);
                 Ok(())
             } else if meta.path.is_ident("global") {
                 if global {
@@ -61,6 +65,8 @@ fn database_entry_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStr
 
     let slots = named_slots(input.data, &ident, "DatabaseEntry")?;
     let codec = slot_codec(&ident, &slots);
+    let type_name_impl = type_name_impl(&ident, type_name.as_ref());
+    let member_rows = slots.iter().map(member_row);
     let name_member = slots.iter().find(|slot| slot.name).map(|slot| &slot.ident);
     let name_fn = name_member.map(|member| {
         quote! {
@@ -88,7 +94,13 @@ fn database_entry_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStr
             const GLOBAL: bool = #global;
             #unique_indexes
             #name_fn
+
+            fn schema_members() -> ::std::vec::Vec<::cultcache_rs::SchemaCatalogMember> {
+                ::std::vec![#(#member_rows),*]
+            }
         }
+
+        #type_name_impl
 
         #codec
     })
@@ -111,8 +123,11 @@ fn cult_slots_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
     if !input.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(ident, "CultSlots derive does not support generics"));
     }
+    let type_name = type_level_type_name(&input.attrs)?;
     let slots = named_slots(input.data, &ident, "CultSlots")?;
-    Ok(slot_codec(&ident, &slots))
+    let type_name_impl = type_name_impl(&ident, type_name.as_ref());
+    let codec = slot_codec(&ident, &slots);
+    Ok(quote! { #type_name_impl #codec })
 }
 
 /// An enum written as `[key, armSlots]`. Every variant carries `#[cultcache(key = N)]`
@@ -164,6 +179,7 @@ fn named_slots(data: Data, ident: &syn::Ident, owner: &str) -> syn::Result<Vec<C
         let mut bytes = false;
         let mut name = false;
         let mut index: Option<String> = None;
+        let mut type_name: Option<LitStr> = None;
         for attribute in field
             .attrs
             .iter()
@@ -193,6 +209,9 @@ fn named_slots(data: Data, ident: &syn::Ident, owner: &str) -> syn::Result<Vec<C
                         return Err(meta.error("repeated `name`: #[cultcache(name)] is given once"));
                     }
                     name = true;
+                    Ok(())
+                } else if owner == "DatabaseEntry" && meta.path.is_ident("type_name") {
+                    type_name = Some(parse_type_name(&meta, &type_name)?);
                     Ok(())
                 } else if owner == "DatabaseEntry" && meta.path.is_ident("index") {
                     once(&index, &meta, "index")?;
@@ -229,6 +248,7 @@ fn named_slots(data: Data, ident: &syn::Ident, owner: &str) -> syn::Result<Vec<C
             bytes,
             name,
             index,
+            type_name: type_name.map(|literal| literal.value()),
         });
     }
     if let Some(second) = slots.iter().filter(|slot| slot.name).nth(1) {
@@ -413,6 +433,96 @@ fn slot_codec(ident: &syn::Ident, slots: &[CultCacheSlot]) -> proc_macro2::Token
 }
 
 /// An attribute names each thing once; a second `key = N` would silently win otherwise.
+/// `type_name = "..."`, once and not blank: the C# type name a catalog row carries.
+fn parse_type_name<T>(meta: &syn::meta::ParseNestedMeta, seen: &Option<T>) -> syn::Result<LitStr> {
+    once(seen, meta, "type_name")?;
+    let literal: LitStr = meta.value()?.parse()?;
+    if literal.value().trim().is_empty() {
+        return Err(syn::Error::new_spanned(&literal, "#[cultcache(type_name = ...)] is not blank: it names a C# type"));
+    }
+    Ok(literal)
+}
+
+/// The type-level attributes of a CultSlots struct or CultUnion enum: `type_name` only.
+fn type_level_type_name(attrs: &[syn::Attribute]) -> syn::Result<Option<LitStr>> {
+    let mut type_name: Option<LitStr> = None;
+    for attribute in attrs.iter().filter(|attr| attr.path().is_ident("cultcache")) {
+        attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("type_name") {
+                type_name = Some(parse_type_name(&meta, &type_name)?);
+                Ok(())
+            } else {
+                Err(meta.error("unsupported cultcache attribute"))
+            }
+        })?;
+    }
+    Ok(type_name)
+}
+
+/// `impl CultTypeName` for a type that was given `type_name`; nothing otherwise.
+fn type_name_impl(ident: &syn::Ident, type_name: Option<&LitStr>) -> proc_macro2::TokenStream {
+    match type_name {
+        Some(name) => quote! {
+            impl ::cultcache_rs::CultTypeName for #ident {
+                fn cult_type_name() -> ::std::string::String {
+                    ::std::string::String::from(#name)
+                }
+            }
+        },
+        None => proc_macro2::TokenStream::new(),
+    }
+}
+
+/// The member name C# declares for a Rust field: the ident without `r#`, each `_` part's first letter upper-cased.
+fn member_name(ident: &syn::Ident) -> String {
+    let raw = ident.to_string();
+    let raw = raw.strip_prefix("r#").unwrap_or(&raw);
+    raw.split('_')
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+/// One catalog row for a slot: the explicit `type_name`, `System.Byte[]` for `bytes`, else what the field type names.
+fn member_row(slot: &CultCacheSlot) -> proc_macro2::TokenStream {
+    let key = slot.key as u32;
+    let name = member_name(&slot.ident);
+    let ty = &slot.ty;
+    let type_name = if let Some(explicit) = &slot.type_name {
+        quote! { ::std::string::String::from(#explicit) }
+    } else if slot.bytes {
+        quote! { ::std::string::String::from("System.Byte[]") }
+    } else {
+        quote! {{
+            use ::cultcache_rs::__NamedType as _;
+            use ::cultcache_rs::__UnnamedType as _;
+            (&&::cultcache_rs::__TypeNameProbe::<#ty>::new()).__cult_type_name()
+        }}
+    };
+    let is_name = slot.name;
+    let alias = match &slot.index {
+        Some(alias) => quote! { ::std::option::Option::Some(::std::string::String::from(#alias)) },
+        None => quote! { ::std::option::Option::None },
+    };
+    quote! {
+        ::cultcache_rs::SchemaCatalogMember {
+            slot: #key,
+            member_name: ::std::string::String::from(#name),
+            type_name: #type_name,
+            is_reference: false,
+            is_many: false,
+            target_schema_name: ::std::option::Option::None,
+            is_name: #is_name,
+            index_alias: #alias,
+        }
+    }
+}
+
 fn once<T>(seen: &Option<T>, meta: &syn::meta::ParseNestedMeta, name: &str) -> syn::Result<()> {
     if seen.is_some() {
         return Err(meta.error(format!("repeated `{name}`: #[cultcache({name} = ...)] is given once")));
@@ -448,6 +558,8 @@ struct CultCacheSlot {
     /// `#[cultcache(index)]` or `#[cultcache(index = "alias")]`: a unique lookup. Within one type no two records hold one
     /// non-blank value of the alias; `get_by_index` finds the record by it.
     index: Option<String>,
+    /// `#[cultcache(type_name = "...")]`: the C# type name this member's catalog row carries.
+    type_name: Option<String>,
 }
 
 fn union_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
@@ -458,6 +570,8 @@ fn union_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             "CultUnion derive does not support generics",
         ));
     }
+    let type_name = type_level_type_name(&input.attrs)?;
+    let type_name_impl = type_name_impl(&ident, type_name.as_ref());
     let Data::Enum(data) = input.data else {
         return Err(syn::Error::new_spanned(ident, "CultUnion derive requires an enum"));
     };
@@ -598,6 +712,8 @@ fn union_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     });
 
     Ok(quote! {
+        #type_name_impl
+
         const _: () = ::core::assert!(
             ::core::mem::size_of::<#ident>() <= ::cultcache_rs::MAX_RECORD_INLINE_BYTES,
             "a CultCache record is at most cultcache_rs::MAX_RECORD_INLINE_BYTES bytes inline; box its largest slot"
@@ -1011,4 +1127,71 @@ mod tests {
         assert!(message.contains("unsupported field cultcache attribute"), "{message}");
     }
 
+
+    #[test]
+    fn type_name_is_given_once_and_not_blank() {
+        for source in [
+            r#"#[cultcache(type = "t", type_name = "")] struct S { #[cultcache(key = 0)] a: String }"#,
+            r#"#[cultcache(type = "t", type_name = " ")] struct S { #[cultcache(key = 0)] a: String }"#,
+            r#"#[cultcache(type = "t")] struct S { #[cultcache(key = 0, type_name = "")] a: String }"#,
+        ] {
+            let message = entry_error(source);
+            assert!(message.contains("not blank"), "{source}: {message}");
+        }
+        let message = entry_error(r#"#[cultcache(type = "t", type_name = "A", type_name = "B")] struct S { #[cultcache(key = 0)] a: String }"#);
+        assert!(message.contains("repeated `type_name`"), "{message}");
+        let message = entry_error(r#"#[cultcache(type = "t")] struct S { #[cultcache(key = 0, type_name = "A", type_name = "B")] a: String }"#);
+        assert!(message.contains("repeated `type_name`"), "{message}");
+    }
+
+    #[test]
+    fn a_field_type_name_is_refused_on_a_slots_record() {
+        let message = slots_error(r#"struct S { #[cultcache(key = 0, type_name = "System.Guid")] a: String }"#);
+        assert!(message.contains("unsupported field cultcache attribute"), "{message}");
+    }
+
+    #[test]
+    fn a_type_level_type_name_emits_the_impl_on_every_derive() {
+        let input: DeriveInput = syn::parse_str(r#"#[cultcache(type_name = "Ns.S")] struct S { #[cultcache(key = 0)] a: String }"#).unwrap();
+        let tokens = cult_slots_codec(input).unwrap().to_string().replace(' ', "");
+        assert!(tokens.contains("CultTypeNameforS") && tokens.contains("\"Ns.S\""), "{tokens}");
+        let input: DeriveInput = syn::parse_str(r#"#[cultcache(type_name = "Ns.U")] enum U { #[cultcache(key = 0)] A }"#).unwrap();
+        let tokens = union_codec(input).unwrap().to_string().replace(' ', "");
+        assert!(tokens.contains("CultTypeNameforU") && tokens.contains("\"Ns.U\""), "{tokens}");
+        let tokens = entry_tokens(r#"#[cultcache(type = "t")] struct S { #[cultcache(key = 0)] a: String }"#);
+        assert!(!tokens.contains("CultTypeNamefor"), "{tokens}");
+    }
+
+    #[test]
+    fn member_rows_are_pascal_cased_and_follow_the_attributes() {
+        let tokens = entry_tokens(
+            r#"#[cultcache(type = "t")] struct S {
+                #[cultcache(key = 0, name)] r#type_label: String,
+                #[cultcache(key = 2, bytes)] raw_bytes: Vec<u8>,
+                #[cultcache(key = 1, index = "sku", type_name = "System.Guid")] ident: String,
+            }"#,
+        );
+        assert!(tokens.contains("\"TypeLabel\"") && tokens.contains("\"RawBytes\"") && tokens.contains("\"Ident\""), "{tokens}");
+        assert!(tokens.contains("\"System.Byte[]\"") && tokens.contains("\"System.Guid\""), "{tokens}");
+        assert!(tokens.find("\"TypeLabel\"").unwrap() < tokens.find("\"Ident\"").unwrap(), "key order: {tokens}");
+        assert!(tokens.find("\"Ident\"").unwrap() < tokens.find("\"RawBytes\"").unwrap(), "key order: {tokens}");
+    }
+
+
+    #[test]
+    fn a_type_level_attribute_other_than_type_name_is_refused_on_slots_and_unions() {
+        let message = slots_result(r#"#[cultcache(type = "t")] struct S { #[cultcache(key = 0)] a: String }"#).unwrap_err().to_string();
+        assert!(message.contains("unsupported cultcache attribute"), "{message}");
+        let input: DeriveInput = syn::parse_str(r#"#[cultcache(global)] enum U { #[cultcache(key = 0)] A }"#).unwrap();
+        let message = union_codec(input).unwrap_err().to_string();
+        assert!(message.contains("unsupported cultcache attribute"), "{message}");
+    }
+
+    #[test]
+    fn an_explicit_type_name_wins_over_bytes_and_bytes_names_a_byte_array() {
+        let tokens = entry_tokens(r#"#[cultcache(type = "t")] struct S { #[cultcache(key = 0, bytes, type_name = "Ns.Blob")] a: Vec<u8> }"#);
+        assert!(tokens.contains("\"Ns.Blob\"") && !tokens.contains("\"System.Byte[]\""), "{tokens}");
+        let tokens = entry_tokens(r#"#[cultcache(type = "t")] struct S { #[cultcache(key = 0, bytes)] a: Vec<u8> }"#);
+        assert!(tokens.contains("\"System.Byte[]\""), "{tokens}");
+    }
 }
