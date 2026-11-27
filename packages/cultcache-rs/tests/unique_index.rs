@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use cultcache_rs::{
-    CultCache, CultCacheEnvelope, CultCacheLoadRefused, CultCacheSoaTable, DatabaseEntry, SingleFileMessagePackBackingStore,
+    CultCache, CultCacheEnvelope, CultCacheLoadRefused, CultCacheSoaTable, CultCacheWriteConflict, CultUpdateOutcome,
+    DatabaseEntry, OwnedRedbMessagePackBackingStore, RedbMessagePackBackingStore, SingleFileMessagePackBackingStore,
 };
 use serde::Deserialize;
 
@@ -352,6 +353,217 @@ fn every_write_path_refuses_and_changes_nothing() {
     assert!(reopened.put("m:x", &multi(None, Some("b9"))).is_err());
     assert!(reopened.put("m:x", &multi(Some("a6"), None)).is_err());
     assert!(reopened.put("m:x", &multi(Some("zz"), Some("yy"))).is_ok());
+}
+
+/// Which store a stale-writer scenario runs on. `Owned` hands every cache a clone of one pinned handle (each clone is another
+/// reader).
+enum Kind {
+    Single,
+    Redb,
+    Owned(OwnedRedbMessagePackBackingStore),
+}
+
+fn kinds(dir: &Path) -> Vec<(&'static str, Kind)> {
+    vec![
+        ("single", Kind::Single),
+        ("redb", Kind::Redb),
+        ("owned", Kind::Owned(OwnedRedbMessagePackBackingStore::new(dir.join("owned.db")).unwrap())),
+    ]
+}
+
+/// A cache over the kind's store that has pulled it, so its image is what the store holds now.
+fn reader(kind: &Kind, dir: &Path) -> CultCache {
+    let mut cache = CultCache::new();
+    cache.register_entry_type::<Unique>().unwrap();
+    cache.register_entry_type::<Plain>().unwrap();
+    match kind {
+        Kind::Single => cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(dir.join("s.cc"))),
+        Kind::Redb => cache.add_generic_backing_store(RedbMessagePackBackingStore::new(dir.join("r.db")).unwrap()),
+        Kind::Owned(owned) => cache.add_generic_backing_store(owned.clone()),
+    }
+    .unwrap();
+    cache.pull_all_backing_stores().unwrap();
+    cache
+}
+
+const CANARY: &str = "canary-value-no-refusal-may-echo";
+
+fn conflict_of(error: &anyhow::Error) -> &CultCacheWriteConflict {
+    error.downcast_ref::<CultCacheWriteConflict>().unwrap_or_else(|| panic!("not a write conflict: {error:#}"))
+}
+
+#[test]
+fn a_write_onto_a_moved_store_is_a_conflict_and_the_retry_is_refused() {
+    for kind in ["single", "redb", "owned"] {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = kinds(dir.path()).into_iter().find(|(name, _)| *name == kind).unwrap().1;
+        let mut seed = reader(&kind, dir.path());
+        seed.put("a", &unique("base")).unwrap();
+        let mut second = reader(&kind, dir.path());
+        reader(&kind, dir.path()).put("b", &unique(CANARY)).unwrap();
+
+        let error = second.put("c", &unique(CANARY)).unwrap_err();
+        let conflict = conflict_of(&error);
+        assert_eq!(conflict.record_keys, ["c"]);
+        assert_eq!(conflict.changed_keys, ["b"]);
+        assert!(!conflict.reload_failed());
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            "The backing store changed since this cache last read it, and it holds a record with a unique index, which resolve against other records; nothing was written. Records this write would have written: 'c'; records that changed: 'b'. The cache reloaded them; retry the write against what the store holds now."
+        );
+        assert!(text.contains("unique index") && text.contains("'b'") && text.contains("'c'"), "{text}");
+        assert!(!text.contains(CANARY), "the conflict names keys, never values");
+        assert!(second.get::<Unique>("b").unwrap().is_some(), "the moved record is loaded");
+
+        let retry = error_text(second.put("c", &unique(CANARY)));
+        assert!(retry.contains('b') && retry.contains('c') && !retry.contains(CANARY), "{retry}");
+        let fresh = reader(&kind, dir.path());
+        assert!(fresh.get::<Unique>("b").unwrap().is_some());
+        assert!(fresh.get::<Unique>("c").unwrap().is_none(), "the store never holds the pair");
+    }
+}
+
+#[test]
+fn a_moved_store_refuses_even_without_a_collision() {
+    for kind in ["single", "redb", "owned"] {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = kinds(dir.path()).into_iter().find(|(name, _)| *name == kind).unwrap().1;
+        let mut seed = reader(&kind, dir.path());
+        seed.put("a", &unique("base")).unwrap();
+        let mut second = reader(&kind, dir.path());
+        reader(&kind, dir.path()).put("z", &Plain { value: "elsewhere".into() }).unwrap();
+
+        let error = second.put("c", &unique("fresh")).unwrap_err();
+        assert_eq!(conflict_of(&error).changed_keys, ["z"]);
+        assert!(second.get::<Plain>("z").unwrap().is_some());
+        second.put("c", &unique("fresh")).unwrap();
+        assert!(reader(&kind, dir.path()).get::<Unique>("c").unwrap().is_some());
+    }
+}
+
+#[test]
+fn every_gated_door_takes_the_gate() {
+    for kind in ["single", "redb", "owned"] {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = kinds(dir.path()).into_iter().find(|(name, _)| *name == kind).unwrap().1;
+        let mut second = reader(&kind, dir.path());
+        let mut other = reader(&kind, dir.path());
+        let mut moves = 0;
+        let mut move_store = |other: &mut CultCache| {
+            moves += 1;
+            other.put(&format!("moved{moves}"), &Plain { value: "m".into() }).unwrap();
+        };
+
+        move_store(&mut other);
+        conflict_of(&second.put("d1", &unique("S1")).unwrap_err());
+        second.put("d1", &unique("S1")).unwrap();
+
+        move_store(&mut other);
+        let envelope = second.prepare_entry("d2", &unique("S2")).unwrap().0;
+        conflict_of(&second.put_envelope::<Unique>(envelope.clone()).unwrap_err());
+        second.put_envelope::<Unique>(envelope).unwrap();
+
+        move_store(&mut other);
+        let envelope = second.prepare_entry("d3", &unique("S3")).unwrap().0;
+        conflict_of(&second.put_raw_envelope(envelope.clone()).unwrap_err());
+        second.put_raw_envelope(envelope).unwrap();
+
+        move_store(&mut other);
+        let rows = staged(&second, &[("d4", unique("S4"))]);
+        conflict_of(&second.put_prepared_batch(rows.clone()).unwrap_err());
+        second.put_prepared_batch(rows).unwrap();
+
+        // A batch with one indexed entry among plain ones is gated whole.
+        move_store(&mut other);
+        let plain = second.prepare_entry("batch-plain", &Plain { value: "p".into() }).unwrap().0;
+        let indexed = second.prepare_entry("batch-indexed", &unique("S5")).unwrap().0;
+        conflict_of(&second.put_prepared_batch(vec![plain.clone(), indexed.clone()]).unwrap_err());
+        assert!(reader(&kind, dir.path()).get::<Plain>("batch-plain").unwrap().is_none(), "nothing of the batch landed");
+        second.put_prepared_batch(vec![plain, indexed]).unwrap();
+        assert!(reader(&kind, dir.path()).get::<Plain>("batch-plain").unwrap().is_some());
+    }
+}
+
+#[test]
+fn an_ungated_write_onto_a_moved_store_still_merges() {
+    for kind in ["single", "redb", "owned"] {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = kinds(dir.path()).into_iter().find(|(name, _)| *name == kind).unwrap().1;
+        let mut second = reader(&kind, dir.path());
+        reader(&kind, dir.path()).put("one", &Plain { value: "1".into() }).unwrap();
+        second.put("two", &Plain { value: "2".into() }).unwrap();
+        let fresh = reader(&kind, dir.path());
+        assert!(fresh.get::<Plain>("one").unwrap().is_some() && fresh.get::<Plain>("two").unwrap().is_some());
+    }
+}
+
+#[test]
+fn update_retries_after_a_moved_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("update.cc");
+    for (attempts, expected, applied) in [(5, CultUpdateOutcome::Updated, 2), (1, CultUpdateOutcome::LostRace, 1)] {
+        let _ = std::fs::remove_file(&path);
+        let mut second = cache_at(&path);
+        cache_at(&path).put("b", &unique("elsewhere")).unwrap();
+        let mut calls = 0;
+        let result = second
+            .update_with_attempts::<Unique, _>("c", attempts, |_| {
+                calls += 1;
+                Some(unique("fresh"))
+            })
+            .unwrap();
+        assert_eq!((result.outcome, calls), (expected, applied), "max attempts {attempts}");
+        assert_eq!(cache_at(&path).get::<Unique>("c").unwrap().is_some(), expected == CultUpdateOutcome::Updated);
+    }
+}
+
+#[test]
+fn a_failed_reload_leaves_the_cache_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reload.cc");
+    let mut second = cache_at(&path);
+    // The other writer holds one value twice through the index-free twin type, so the store no longer loads.
+    let mut twin = twin_cache_at(&path);
+    twin.put("item:b", &Twin { sku: "S".into(), category: "c".into() }).unwrap();
+    twin.put("item:a", &Twin { sku: "S".into(), category: "c".into() }).unwrap();
+
+    let error = second.put("c", &unique("fresh")).unwrap_err();
+    assert!(conflict_of(&error).reload_failed());
+    assert!(error.to_string().contains("Reloading them failed"));
+    assert!(format!("{error:#}").contains("both hold unique index"), "the reload error is the source: {error:#}");
+    let next = second.put("d", &unique("other")).unwrap_err();
+    assert!(next.downcast_ref::<CultCacheLoadRefused>().is_some(), "{next:#}");
+}
+
+#[test]
+fn last_read_follows_this_handles_own_writes() {
+    for kind in ["single", "redb", "owned"] {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = kinds(dir.path()).into_iter().find(|(name, _)| *name == kind).unwrap().1;
+        let mut cache = reader(&kind, dir.path());
+        cache.put("a", &unique("A")).unwrap();
+        cache.put("p", &Plain { value: "1".into() }).unwrap();
+        cache.put("b", &unique("B")).unwrap();
+        let mut rows = staged(&cache, &[("p", Plain { value: "2".into() })]);
+        rows.extend(staged(&cache, &[("c", unique("C"))]));
+        cache.put_prepared_batch(rows).unwrap();
+        assert!(cache.delete::<Plain>("p").unwrap());
+        // An ungated batch is a landing the store records too.
+        cache.put_prepared_batch(staged(&cache, &[("q", Plain { value: "q".into() })])).unwrap();
+        cache.put("d", &unique("D")).unwrap();
+        cache.put("a", &unique("A2")).unwrap();
+        assert!(cache.delete::<Unique>("c").unwrap());
+        cache.put("e", &unique("C")).unwrap();
+        assert_eq!(reader(&kind, dir.path()).get_all_with_keys::<Unique>().unwrap().len(), 4);
+    }
+    // update on the single-file store keeps it current too.
+    let dir = tempfile::tempdir().unwrap();
+    let mut cache = cache_at(&dir.path().join("own-update.cc"));
+    cache.put("a", &unique("A")).unwrap();
+    cache.update::<Unique, _>("a", |_| Some(unique("A2"))).unwrap();
+    cache.update::<Unique, _>("b", |_| Some(unique("B"))).unwrap();
+    cache.put("c", &unique("C")).unwrap();
 }
 
 #[test]
@@ -820,4 +1032,79 @@ fn registering_without_the_index_releases_the_holders() {
     assert_eq!(cache.get_by_index::<Unique>("Sku", "S").unwrap(), None, "no declaration, no holders");
     cache.put("b", &Twin { sku: "S".into(), category: "x".into() }).unwrap();
     assert!(cache.register_entry_type::<Unique>().is_err(), "the duplicate now written is a held violation");
+}
+
+#[test]
+fn a_record_another_writer_removed_or_added_moves_the_store_and_the_keys_come_back_in_utf16_order() {
+    for kind in ["single", "redb", "owned"] {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = kinds(dir.path()).into_iter().find(|(name, _)| *name == kind).unwrap().1;
+        let mut seed = reader(&kind, dir.path());
+        seed.put("a", &Plain { value: "gone soon".into() }).unwrap();
+        let mut second = reader(&kind, dir.path());
+        let mut other = reader(&kind, dir.path());
+
+        // A removal alone moves the store.
+        assert!(other.delete::<Plain>("a").unwrap());
+        assert_eq!(conflict_of(&second.put("c", &unique("fresh")).unwrap_err()).changed_keys, ["a"]);
+        assert!(second.get::<Plain>("a").unwrap().is_none(), "the removal is loaded");
+
+        // Keys sort by UTF-16 code unit: b, then the astral U+10400 (D801 DC00), then U+FF21.
+        for key in ["\u{ff21}", "\u{10400}", "b"] {
+            other.put(key, &Plain { value: "x".into() }).unwrap();
+        }
+        assert_eq!(conflict_of(&second.put("c", &unique("fresh")).unwrap_err()).changed_keys, ["b", "\u{10400}", "\u{ff21}"]);
+    }
+}
+
+#[test]
+fn a_mover_that_took_the_same_key_with_another_type_is_a_conflict_not_a_retype_refusal() {
+    for kind in ["single", "redb", "owned"] {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = kinds(dir.path()).into_iter().find(|(name, _)| *name == kind).unwrap().1;
+        let mut second = reader(&kind, dir.path());
+        reader(&kind, dir.path()).put("k", &Plain { value: "first".into() }).unwrap();
+
+        let error = second.put("k", &unique("S")).unwrap_err();
+        assert_eq!(conflict_of(&error).changed_keys, ["k"]);
+        assert!(second.get::<Plain>("k").unwrap().is_some(), "the cache reloaded the mover's record");
+        let retry = second.put("k", &unique("S")).unwrap_err();
+        assert!(retry.downcast_ref::<CultCacheWriteConflict>().is_none(), "the retry meets the retype rule: {retry:#}");
+    }
+}
+
+/// Two caches that both hold the current image race one value onto two keys through the gate: the store's exclusion lets
+/// exactly one in, and the other is a conflict that reloaded.
+#[test]
+fn two_caches_racing_one_value_through_the_gate_leave_one_holder() {
+    for kind in ["single", "redb", "owned"] {
+        let dir = tempfile::tempdir().unwrap();
+        let kind = kinds(dir.path()).into_iter().find(|(name, _)| *name == kind).unwrap().1;
+        let mut left = reader(&kind, dir.path());
+        let mut right = reader(&kind, dir.path());
+        for round in 0..25 {
+            let value = format!("V{round}");
+            let gate = std::sync::Barrier::new(2);
+            let (won_left, won_right) = std::thread::scope(|scope| {
+                let (gate, value) = (&gate, &value);
+                let attempt = move |cache: &mut CultCache, key: String| {
+                    gate.wait();
+                    match cache.put(&key, &unique(value)) {
+                        Ok(_) => true,
+                        Err(error) => {
+                            conflict_of(&error);
+                            false
+                        }
+                    }
+                };
+                let (left, right) = (&mut left, &mut right);
+                let l = scope.spawn(move || attempt(left, format!("l{round}")));
+                let r = scope.spawn(move || attempt(right, format!("r{round}")));
+                (l.join().unwrap(), r.join().unwrap())
+            });
+            assert!(won_left ^ won_right, "{round}: exactly one writer lands (left {won_left}, right {won_right})");
+            let held = reader(&kind, dir.path()).get_all_with_keys::<Unique>().unwrap();
+            assert_eq!(held.iter().filter(|(_, row)| row.sku == value).count(), 1, "round {round}");
+        }
+    }
 }

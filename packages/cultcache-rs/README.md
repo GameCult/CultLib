@@ -444,6 +444,11 @@ A store whose elements hold an id is marked `cultcache.store.v3` by the C# runti
    - `cache.get_by_index::<T>("callsign", "Lucent-7")`: `#[cultcache(index)]` is unique. Within one type no two
      records hold one non-blank value of the alias; a put, batch or load that would make two is refused, naming both
      keys and the alias, and writes nothing. A grouping (faction, kind, status) is not an index: filter `get_all`.
+     A cache whose store changed since it last read it (another writer added, replaced or removed any record) cannot
+     check uniqueness against what it has not seen: its write of an indexed type returns `CultCacheWriteConflict`
+     (`error.downcast_ref`), writes nothing and reloads the changed records; retry the write against them. `update`
+     retries on its own. Writes of types without an index merge as before. A custom `CacheBackingStore` needs
+     `push_all_unchanged` for indexed writes, else they are refused.
    - generated extractors instead of reflection strings
 
 4. **Schema/version metadata**
