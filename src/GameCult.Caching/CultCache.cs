@@ -2389,16 +2389,16 @@ namespace GameCult.Caching
             }
         }
 
-        public IEnumerable<CultStoredDocument> AllStoredDocuments
+        public IEnumerable<CultStoredDocument> AllStoredDocuments => AllStoredDocumentsWithSequence().Documents;
+
+        // Every change whose Sequence is at or below the returned one is reflected in the returned documents.
+        public (IReadOnlyList<CultStoredDocument> Documents, long Sequence) AllStoredDocumentsWithSequence()
         {
-            get
-            {
-                lock (Gate())
-                    return _entries.Values
-                        .OrderBy(entry => entry.Descriptor.SchemaName, StringComparer.Ordinal)
-                        .ThenBy(entry => entry.Key.Value, StringComparer.Ordinal)
-                        .ToArray();
-            }
+            lock (Gate())
+                return (_entries.Values
+                    .OrderBy(entry => entry.Descriptor.SchemaName, StringComparer.Ordinal)
+                    .ThenBy(entry => entry.Key.Value, StringComparer.Ordinal)
+                    .ToArray(), _sequence);
         }
 
         public Observable<CultCacheDocumentChange<T>> Watch<T>() where T : class

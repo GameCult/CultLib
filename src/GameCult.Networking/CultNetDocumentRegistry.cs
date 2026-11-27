@@ -525,11 +525,24 @@ namespace GameCult.Networking
             Func<string, CultRecordKey, long> ordinalOf,
             ulong asOf,
             CultNetDocumentMessageOptions? options,
-            Func<CultDocumentDescriptor, CultRecordKey, bool>? rowFilter = null)
+            Func<CultDocumentDescriptor, CultRecordKey, bool>? rowFilter = null) =>
+            SelectAll(cache, selection, ordinalOf, asOf, options, rowFilter, out _);
+
+        /// <summary>As above; <paramref name="cacheSequence"/> is the cache Sequence the evaluated rows reflect.</summary>
+        internal CultNetSelectionPage SelectAll(
+            CultCache cache,
+            CultNetSelection selection,
+            Func<string, CultRecordKey, long> ordinalOf,
+            ulong asOf,
+            CultNetDocumentMessageOptions? options,
+            Func<CultDocumentDescriptor, CultRecordKey, bool>? rowFilter,
+            out long cacheSequence)
         {
             selection = ExpandSchemaBindingAliases(selection);
 
-            var stored = cache.AllStoredDocuments;
+            var (documents, sequence) = cache.AllStoredDocumentsWithSequence();
+            cacheSequence = sequence;
+            IEnumerable<CultStoredDocument> stored = documents;
             if (rowFilter != null)
                 stored = stored.Where(entry => rowFilter(entry.Descriptor, entry.Key));
             var entries = stored.ToArray();

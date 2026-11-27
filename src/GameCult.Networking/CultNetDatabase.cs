@@ -321,13 +321,20 @@ namespace GameCult.Networking
     /// </summary>
     public sealed class CultNetDatabaseCommit
     {
-        public CultNetDatabaseCommit(string id, IReadOnlyList<object> changes)
+        public CultNetDatabaseCommit(string id, long sequence, IReadOnlyList<object> changes)
         {
             Id = id;
+            Sequence = sequence;
             Changes = changes;
         }
 
         public string Id { get; }
+
+        /// <summary>
+        /// The cache Sequence of the commit's last change: every change of the commit is at or below it, and no change of another
+        /// commit lies between its first and its last. A snapshot read at a cache Sequence at or above this already reflects the commit.
+        /// </summary>
+        public long Sequence { get; }
         public IReadOnlyList<object> Changes { get; }
     }
 
@@ -1329,6 +1336,7 @@ namespace GameCult.Networking
                 {
                     _stash[change.Sequence] = new Publication(documentType, kind, change.Key, descriptor.SchemaId, shard, change.Document, change.PreviousDocument, commit);
                     commit.Unpublished++;
+                    commit.Sequence = change.Sequence;
                 }
             }
 
@@ -1379,7 +1387,7 @@ namespace GameCult.Networking
                 if (change != null)
                     commit.Published.Add(change);
                 if (--commit.Unpublished == 0 && commit.Published.Count > 0)
-                    finished = new CultNetDatabaseCommit(commit.Id, commit.Published.ToArray());
+                    finished = new CultNetDatabaseCommit(commit.Id, commit.Sequence, commit.Published.ToArray());
             }
 
             if (finished != null)
@@ -1551,6 +1559,7 @@ namespace GameCult.Networking
             public CommitGroup(string id) => Id = id;
             public string Id { get; }
             public int Unpublished { get; set; }
+            public long Sequence { get; set; }
             public List<object> Published { get; } = new();
         }
 

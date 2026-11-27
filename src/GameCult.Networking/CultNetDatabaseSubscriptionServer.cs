@@ -75,22 +75,15 @@ namespace GameCult.Networking
         {
             lock (_lifecycleGate)
             {
-                if (_disposed) return;
-                foreach (var entry in _requests.ToArray())
+                // A snapshot Reconcile takes can reflect commits Watch has not seen yet; the projection's AsOfSequence makes Watch
+                // drop them. Its diff is held and sent as one commit of its own, as Watch's is, for the replica to judge whole,
+                // and a Reconcile that arrives inside another forward waits until that one is sent.
+                Forward(() =>
                 {
-                    // Reconcile can run after the cache has admitted a commit and before Watch has seen it, so its diff can carry
-                    // changed values; it is held and sent as one commit of its own, as Watch's is, for the replica to judge whole.
-                    var outbox = _outbox = new CommitOutbox(Guid.NewGuid().ToString("N"));
-                    try
-                    {
-                        Reconcile(entry.Key, entry.Value);
-                    }
-                    finally
-                    {
-                        _outbox = null;
-                        outbox.Send(entry.Key.Peer);
-                    }
-                }
+                    if (_disposed) return;
+                    foreach (var entry in _requests.ToArray())
+                        InOutbox(Guid.NewGuid().ToString("N"), entry.Key.Peer, () => Reconcile(entry.Key, entry.Value));
+                });
             }
         }
 
@@ -194,6 +187,7 @@ namespace GameCult.Networking
                         var snapshot = CreateProjectedSnapshot(request, peer);
                         foreach (var entry in snapshot.BySourceRecordKey)
                             projection.DeliveredBySourceRecordKey[entry.Key] = entry.Value;
+                        projection.AsOfSequence = snapshot.Sequence;
                         SendSnapshot(peer, request, snapshot);
                     }
                     else
@@ -317,20 +311,18 @@ namespace GameCult.Networking
             {
                 lock (_lifecycleGate)
                 {
-                    if (_disposed || !_requests.ContainsKey(key) || !_projections.TryGetValue(key, out var projection))
-                        return;
-                    // What this subscription sends for the commit is held and sent together, tagged with the commit, so the replica
-                    // applies it as one commit and judges the result.
-                    var outbox = _outbox = new CommitOutbox(commit.Id);
-                    try
+                    Forward(() =>
                     {
-                        ForwardCommit(commit, request, key, projection, legacyRequest, peer, subscriptionId);
-                    }
-                    finally
-                    {
-                        _outbox = null;
-                        outbox.Send(peer);
-                    }
+                        if (_disposed || !_requests.ContainsKey(key) || !_projections.TryGetValue(key, out var projection))
+                            return;
+                        // The snapshot this subscription holds already reflects the commit.
+                        if (commit.Sequence <= projection.AsOfSequence)
+                            return;
+                        // What this subscription sends for the commit is held and sent together, tagged with the commit, so the replica
+                        // applies it as one commit and judges the result.
+                        InOutbox(commit.Id, peer, () =>
+                            ForwardCommit(commit, request, key, projection, legacyRequest, peer, subscriptionId));
+                    });
                 }
             });
         }
@@ -430,6 +422,7 @@ namespace GameCult.Networking
             projection.DeliveredBySourceRecordKey.Clear();
             foreach (var current in next.BySourceRecordKey)
                 projection.DeliveredBySourceRecordKey[current.Key] = current.Value;
+            projection.AsOfSequence = Math.Max(projection.AsOfSequence, next.Sequence);
 
             if (projection.DemandActive != authorized)
             {
@@ -461,7 +454,8 @@ namespace GameCult.Networking
                 ordinalOf: (schemaId, key) => _database.LastWriteSequence(schemaId, key) ?? 0,
                 asOf: _database.CurrentAsOf(),
                 options: null,
-                rowFilter: _database.Owns);
+                rowFilter: _database.Owns,
+                out var cacheSequence);
             // The snapshot is one row per record key by construction, so the duplicate-key throw this
             // used to guard can no longer fire (docs/cultnet-selection-cut.md, S2-2); deleted rather
             // than tested around.
@@ -473,7 +467,7 @@ namespace GameCult.Networking
                     continue;
                 bySourceRecordKey[sourceRecordKey] = source;
             }
-            return new ProjectedSnapshot(bySourceRecordKey, page.Edges ?? Array.Empty<CultNetEdge>());
+            return new ProjectedSnapshot(bySourceRecordKey, page.Edges ?? Array.Empty<CultNetEdge>(), cacheSequence);
         }
 
         private void ApplyProjectedChange(
@@ -527,7 +521,64 @@ namespace GameCult.Networking
             string.Equals(left.SourceRole, right.SourceRole, StringComparison.Ordinal);
 
         // The commit being forwarded, under _lifecycleGate: the change messages it produces are held here, not sent one by one.
+        // Set only by InOutbox; at most one is open.
         private CommitOutbox? _outbox;
+
+        // One forward runs at a time. A forward that arrives while another is running (a DemandChanged handler, an authorizer, a
+        // cache write or a replica handler re-entering on this thread, while the outbox is open or being sent) waits in _deferred
+        // and runs, in arrival order, after the running one, so its older held changes are never overtaken.
+        private readonly Queue<Action> _deferred = new();
+        private bool _forwarding;
+
+        // Under _lifecycleGate: runs work now, or after the running forward. A forward that throws does not strand the deferred
+        // ones: all of them run, and the first exception is rethrown afterwards.
+        private void Forward(Action work)
+        {
+            if (_forwarding)
+            {
+                _deferred.Enqueue(work);
+                return;
+            }
+            _forwarding = true;
+            Exception? first = null;
+            try
+            {
+                var next = work;
+                while (true)
+                {
+                    try
+                    {
+                        next();
+                    }
+                    catch (Exception exception)
+                    {
+                        first ??= exception;
+                    }
+                    if (_deferred.Count == 0) break;
+                    next = _deferred.Dequeue();
+                }
+            }
+            finally
+            {
+                _forwarding = false;
+            }
+            if (first != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
+        }
+
+        private void InOutbox(string commitId, ICultNetSchemaServerPeer peer, Action produce)
+        {
+            var outbox = _outbox = new CommitOutbox(commitId);
+            try
+            {
+                produce();
+            }
+            finally
+            {
+                _outbox = null;
+                outbox.Send(peer);
+            }
+        }
 
         private void SendUpsert(
             ICultNetSchemaServerPeer peer,
@@ -707,12 +758,15 @@ namespace GameCult.Networking
             public Dictionary<string, CultNetRawDocumentRecord> DeliveredBySourceRecordKey { get; } =
                 new(StringComparer.Ordinal);
             public bool DemandActive { get; set; }
+            // The cache Sequence of the newest snapshot this subscription holds; Watch drops commits at or below it.
+            public long AsOfSequence { get; set; }
         }
 
         private sealed class ProjectedSnapshot
         {
-            public ProjectedSnapshot(Dictionary<string, CultNetRawDocumentRecord> bySourceRecordKey, CultNetEdge[]? edges = null)
+            public ProjectedSnapshot(Dictionary<string, CultNetRawDocumentRecord> bySourceRecordKey, CultNetEdge[]? edges = null, long sequence = 0)
             {
+                Sequence = sequence;
                 BySourceRecordKey = bySourceRecordKey;
                 Documents = bySourceRecordKey.Values.ToArray();
                 Edges = edges ?? Array.Empty<CultNetEdge>();
@@ -723,6 +777,7 @@ namespace GameCult.Networking
             public Dictionary<string, CultNetRawDocumentRecord> BySourceRecordKey { get; }
             public CultNetEdge[] Edges { get; }
             public CultNetRawDocumentRecord[] Documents { get; }
+            public long Sequence { get; }
         }
 
         private sealed class SubscriptionKey

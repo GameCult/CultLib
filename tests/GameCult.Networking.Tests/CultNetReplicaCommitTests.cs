@@ -107,23 +107,27 @@ namespace GameCult.Networking.Tests
             public CultNetDatabase Database { get; }
             private readonly CultNetDatabaseSubscriptionServer _server;
             public void Reconcile() => _server.Reconcile();
+            public CultNetDatabaseSubscriptionServer Server => _server;
+            public Task Subscribe(string id) =>
+                Client.SubscribeAsync(id, schemaIds: new[] { Source.Registry.GetRequired<ReplicaItem>().SchemaId });
             public object Gate => typeof(CultNetDatabaseSubscriptionServer)
                 .GetField("_lifecycleGate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(_server)!;
 
             public Replication(Action<CultCache>? seedSource = null, Action<CultCache>? seedReplica = null,
-                Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, string, string, bool>? authorizeRecord = null)
+                Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, string, string, bool>? authorizeRecord = null,
+                Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, bool>? authorizeRequest = null,
+                bool subscribe = true)
             {
                 seedSource?.Invoke(Source);
                 seedReplica?.Invoke(Replica);
                 Database = new CultNetDatabase(Source);
                 var wire = new LoopbackServer();
-                _server = new CultNetDatabaseSubscriptionServer(wire, Database, authorizeRecord: authorizeRecord);
+                _server = new CultNetDatabaseSubscriptionServer(wire, Database, authorizeRecord: authorizeRecord, authorizeRequest: authorizeRequest);
                 var documents = new CultNetDocumentRegistry(Replica.Registry)
                     .Register(CultNetDocumentBinding.ForDocument<ReplicaItem>(Replica.Registry));
                 Client = new CultNetDatabaseSubscriptionClient(new Client(wire, Peer), Replica, documents);
                 Client.Faulted += Faults.Add;
-                Client.SubscribeAsync("items", schemaIds: new[] { Source.Registry.GetRequired<ReplicaItem>().SchemaId })
-                    .GetAwaiter().GetResult();
+                if (subscribe) Subscribe("items").GetAwaiter().GetResult();
             }
 
             public ReplicaItem? ReplicaItem(string key) => Replica.Get<ReplicaItem>(new CultRecordKey(key));
@@ -741,23 +745,235 @@ namespace GameCult.Networking.Tests
             Assert.That(run.Peer.Changes.Select(change => change.CommitCount), Is.All.EqualTo(2));
         }
 
-        [Test]
-        public async Task ReconcilingAfterAPolicyChangeThatFollowsASwapLeavesTheReplicaIntact()
+        // Two commits the cache admitted and Watch has not seen (a gate holds the publishers; the test waits for the source to
+        // hold both, so the interleaving is forced, not hoped for). C1 sets a=s2, C2 sets a=s3
+        // and b=s2, valid only after C1. A snapshot taken now reflects both; Watch must not replay C1 over it.
+        private static (Task First, Task Second) AdmitTwoCommitsBehindTheGate(Replication run)
         {
-            var hidden = new HashSet<string>();
+            var first = Task.Run(() => Stage(run.Source, ("a", "s2")));
+            Assert.That(SpinWait.SpinUntil(() => run.Source.Get<ReplicaItem>(new CultRecordKey("a"))!.Sku == "s2", 10_000),
+                "the source did not take the first commit");
+            var second = Task.Run(() => Stage(run.Source, ("a", "s3"), ("b", "s2")));
+            Assert.That(SpinWait.SpinUntil(() => run.Source.Get<ReplicaItem>(new CultRecordKey("a"))!.Sku == "s3", 10_000),
+                "the source did not take the second commit");
+            return (first, second);
+        }
+
+        [Test]
+        public async Task AReconcileAheadOfTwoCommitsLeavesTheReplicaIntact()
+        {
+            using var run = new Replication(source => Stage(source, ("a", "s1"), ("b", "s9")));
+            (Task First, Task Second) writes;
+
+            lock (run.Gate)
+            {
+                writes = AdmitTwoCommitsBehindTheGate(run);
+                run.Reconcile();
+            }
+            await Task.WhenAll(writes.First, writes.Second);
+            await Until(() => run.ReplicaItem("a")!.Sku == "s3" && run.ReplicaItem("b")!.Sku == "s2");
+            await Task.Delay(100);
+
+            Assert.That(run.ReplicaItem("a")!.Sku, Is.EqualTo("s3"));
+            Assert.That(run.ReplicaItem("b")!.Sku, Is.EqualTo("s2"));
+            Assert.That(run.Client.Fault, Is.Null);
+        }
+
+        // Subscribe registers Watch under the gate and then reads its snapshot; a commit the cache admitted before that read and
+        // that has not reached the journal yet is delivered to Watch afterwards. A cache observer registered ahead of the database's
+        // holds both writers between admission and publication, so the subscription is made inside that window.
+        [Test]
+        public async Task ASubscribeSnapshotAheadOfAPendingCommitIsNotReplayed()
+        {
+            using var release = new ManualResetEventSlim();
+            var hold = true;
+            using var run = new Replication(
+                source =>
+                {
+                    Stage(source, ("a", "s1"), ("b", "s9"));
+                    source.Watch<ReplicaItem>().Subscribe(_ => { if (Volatile.Read(ref hold)) release.Wait(10_000); });
+                },
+                subscribe: false);
+            (Task First, Task Second) writes;
+
+            writes = AdmitTwoCommitsBehindTheGate(run);
+            run.Subscribe("late").GetAwaiter().GetResult();
+            Volatile.Write(ref hold, false);
+            release.Set();
+            await Task.WhenAll(writes.First, writes.Second);
+            await Until(() => run.ReplicaItem("a")?.Sku == "s3" && run.ReplicaItem("b")?.Sku == "s2");
+            await Task.Delay(100);
+
+            Assert.That(run.ReplicaItem("a")!.Sku, Is.EqualTo("s3"));
+            Assert.That(run.ReplicaItem("b")!.Sku, Is.EqualTo("s2"));
+            Assert.That(run.Client.Fault, Is.Null);
+        }
+
+        // A DemandChanged handler writes while Reconcile's diff is still held. The write publishes on this thread and re-enters
+        // Watch; its commit is newer than the diff, so it must reach the replica after the diff, not before it.
+        [Test]
+        public async Task AWriteFromADemandHandlerReachesTheReplicaAfterTheReconcileThatRaisedIt()
+        {
+            var allowed = true;
+            var armed = false;
             using var run = new Replication(source => Stage(source, ("a", "one"), ("b", "two")),
-                authorizeRecord: (_, _, key, _) => !hidden.Contains(key));
-            hidden.Add("b");
+                authorizeRequest: (_, _) => allowed);
+            run.Server.DemandChanged += demand =>
+            {
+                if (armed && demand.Active) Stage(run.Source, ("a", "three"));
+            };
 
-            Stage(run.Source, ("a", "two"), ("b", "one"));
-            await Until(() => run.ReplicaItem("b") == null && run.ReplicaItem("a")!.Sku == "two");
-
-            hidden.Remove("b");
-            hidden.Add("a");
+            allowed = false;
             run.Reconcile();
-            await Until(() => run.ReplicaItem("b") != null && run.ReplicaItem("a") == null);
+            await Until(() => run.ReplicaItem("a") == null && run.ReplicaItem("b") == null);
 
-            Assert.That(run.ReplicaItem("b")!.Sku, Is.EqualTo("one"));
+            armed = true;
+            allowed = true;
+            run.Reconcile();
+            await Until(() => run.ReplicaItem("a")?.Sku == "three");
+            await Task.Delay(100);
+
+            Assert.That(run.ReplicaItem("a")!.Sku, Is.EqualTo("three"));
+            Assert.That(run.ReplicaItem("b")!.Sku, Is.EqualTo("two"));
+            Assert.That(run.Client.Fault, Is.Null);
+        }
+
+        // A commit exactly at the snapshot's sequence is reflected by it and sends nothing; one above it is news.
+        [Test]
+        public async Task ACommitAtTheSnapshotSequenceIsDroppedAndOneAboveIsApplied()
+        {
+            using var run = new Replication(source => Stage(source, ("a", "s1"), ("b", "s9")));
+            Task write;
+            int sentAtRelease;
+
+            lock (run.Gate)
+            {
+                write = Task.Run(() => Stage(run.Source, ("a", "s2")));
+                Assert.That(SpinWait.SpinUntil(() => run.Source.Get<ReplicaItem>(new CultRecordKey("a"))!.Sku == "s2", 10_000));
+                run.Reconcile();
+                sentAtRelease = run.Peer.Sent.Count;
+            }
+            await write;
+            await Task.Delay(200);
+            Assert.That(run.Peer.Sent.Count, Is.EqualTo(sentAtRelease), "the commit the snapshot reflects was sent again");
+
+            Stage(run.Source, ("a", "s4"));
+            await Until(() => run.ReplicaItem("a")!.Sku == "s4");
+            Assert.That(run.Client.Fault, Is.Null);
+        }
+
+        // An unauthorized Reconcile takes the empty snapshot; it must not lower the fence the last real snapshot set.
+        [Test]
+        public async Task AnUnauthorizedReconcileDoesNotLowerTheFence()
+        {
+            var allowed = true;
+            using var run = new Replication(source => Stage(source, ("a", "s1"), ("b", "s9")),
+                authorizeRequest: (_, _) => allowed);
+            Task write;
+            int sentAtRelease;
+
+            lock (run.Gate)
+            {
+                write = Task.Run(() => Stage(run.Source, ("a", "s2")));
+                Assert.That(SpinWait.SpinUntil(() => run.Source.Get<ReplicaItem>(new CultRecordKey("a"))!.Sku == "s2", 10_000));
+                run.Reconcile();
+                allowed = false;
+                run.Reconcile();
+                allowed = true;
+                sentAtRelease = run.Peer.Sent.Count;
+            }
+            await write;
+            await Task.Delay(200);
+
+            Assert.That(run.Peer.Sent.Count, Is.EqualTo(sentAtRelease), "a commit the fence covered was replayed");
+        }
+
+        // Two writes from one handler are two commits deferred behind the open diff; they reach the replica in the order written.
+        [Test]
+        public async Task DeferredCommitsReachTheReplicaInArrivalOrder()
+        {
+            var armed = false;
+            var allowed = true;
+            using var run = new Replication(source => Stage(source, ("a", "one"), ("b", "two")),
+                authorizeRequest: (_, _) => allowed);
+            run.Server.DemandChanged += demand =>
+            {
+                if (!armed || !demand.Active) return;
+                Stage(run.Source, ("a", "three"));
+                Stage(run.Source, ("a", "four"));
+            };
+            allowed = false;
+            run.Reconcile();
+            await Until(() => run.ReplicaItem("a") == null);
+
+            armed = true;
+            allowed = true;
+            run.Reconcile();
+            await Until(() => run.ReplicaItem("a")?.Sku == "four");
+            await Task.Delay(100);
+
+            Assert.That(run.ReplicaItem("a")!.Sku, Is.EqualTo("four"));
+            Assert.That(run.Client.Fault, Is.Null);
+        }
+
+        // A Reconcile called from inside a forward is a forward of its own: it runs after the open diff, on state that includes
+        // the handler's write, and does not send the older held diff over it.
+        [Test]
+        public async Task AReconcileNestedInsideAForwardRunsAfterIt()
+        {
+            var armed = false;
+            var allowed = true;
+            using var run = new Replication(source => Stage(source, ("a", "one"), ("b", "two")),
+                authorizeRequest: (_, _) => allowed);
+            run.Server.DemandChanged += demand =>
+            {
+                if (!armed || !demand.Active) return;
+                armed = false;
+                Stage(run.Source, ("a", "three"));
+                run.Reconcile();
+            };
+            allowed = false;
+            run.Reconcile();
+            await Until(() => run.ReplicaItem("a") == null);
+
+            armed = true;
+            allowed = true;
+            run.Reconcile();
+            await Until(() => run.ReplicaItem("a")?.Sku == "three");
+            await Task.Delay(100);
+
+            Assert.That(run.ReplicaItem("a")!.Sku, Is.EqualTo("three"));
+            Assert.That(run.ReplicaItem("b")!.Sku, Is.EqualTo("two"));
+            Assert.That(run.Client.Fault, Is.Null);
+        }
+
+        // A second DemandChanged handler throws after the first wrote. The write's commit was deferred; the throw must not strand
+        // it, and the replica ends equal to the source.
+        [Test]
+        public async Task AThrowFromTheOpenForwardDoesNotStrandADeferredCommit()
+        {
+            var armed = false;
+            var allowed = true;
+            using var run = new Replication(source => Stage(source, ("a", "one"), ("b", "two")),
+                authorizeRequest: (_, _) => allowed);
+            run.Server.DemandChanged += demand =>
+            {
+                if (armed && demand.Active) Stage(run.Source, ("a", "three"));
+            };
+            run.Server.DemandChanged += demand =>
+            {
+                if (armed && demand.Active) throw new InvalidOperationException("second handler");
+            };
+            allowed = false;
+            run.Reconcile();
+            await Until(() => run.ReplicaItem("a") == null);
+
+            armed = true;
+            allowed = true;
+            Assert.Throws<InvalidOperationException>(() => run.Reconcile());
+            await Until(() => run.ReplicaItem("a")?.Sku == "three");
+
+            Assert.That(run.ReplicaItem("b")!.Sku, Is.EqualTo("two"));
             Assert.That(run.Client.Fault, Is.Null);
         }
 
