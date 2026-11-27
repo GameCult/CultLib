@@ -222,16 +222,19 @@ public static partial class math
     public static float2 normalize(float2 value) => value * (1.0f / MathF.Sqrt(dot(value, value)));
     public static float3 normalize(float3 value) => value * (1.0f / MathF.Sqrt(dot(value, value)));
     public static float4 normalize(float4 value) => value * (1.0f / MathF.Sqrt(dot(value, value)));
+    // Scaled by the largest component, as inverse(quaternion) is, so neither the squared sum underflows nor
+    // overflows: any nonzero finite quaternion keeps its direction. Zero returns identity.
     public static quaternion normalize(quaternion value)
     {
-        var length = MathF.Sqrt(value.x * value.x + value.y * value.y + value.z * value.z + value.w * value.w);
-        if (length <= 1.0e-20f)
+        var m = max(max(abs(value.x), abs(value.y)), max(abs(value.z), abs(value.w)));
+        if (m <= 0.0f)
         {
             return quaternion.identity;
         }
 
-        var invLength = 1.0f / length;
-        return new quaternion(value.x * invLength, value.y * invLength, value.z * invLength, value.w * invLength);
+        var s = new float4(value.x, value.y, value.z, value.w) / m;
+        var invLength = 1.0f / MathF.Sqrt(dot(s, s));
+        return new quaternion(s.x * invLength, s.y * invLength, s.z * invLength, s.w * invLength);
     }
 
     public static float2 reflect(float2 incident, float2 normal) => incident - 2.0f * dot(normal, incident) * normal;
@@ -514,6 +517,12 @@ public static partial class math
 
     // HLSL mul: mul(m, v) treats v as a column vector, mul(v, m) as a row vector.
     public static float mul(float left, float right) => left * right;
+
+    // mul(v, v) is the inner product, as in HLSL. It also keeps mul(float4, float4) from binding to the
+    // quaternion product through float4's implicit conversion to quaternion.
+    public static float mul(float2 left, float2 right) => dot(left, right);
+    public static float mul(float3 left, float3 right) => dot(left, right);
+    public static float mul(float4 left, float4 right) => dot(left, right);
 
     public static float2 mul(float2x2 m, float2 v) =>
         new(m._m00 * v.x + m._m01 * v.y, m._m10 * v.x + m._m11 * v.y);
