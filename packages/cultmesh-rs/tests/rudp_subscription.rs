@@ -22,7 +22,23 @@ enum PeerCommand {
     Disconnect,
     /// Reads nothing and answers nothing (no pong, no ack) until `Disconnect`: a peer that died without a goodbye.
     Stall,
+    /// Between sessions, reads and answers no Connect, but reports each one it sees, until `Disconnect`: a peer that
+    /// is unreachable while a client tries to reconnect.
+    Refuse,
     Stop,
+}
+
+/// What the peer's thread says about itself, so a test waits for a fact and not for a sleep.
+#[derive(Debug, PartialEq, Eq)]
+enum PeerEvent {
+    /// `Stall` has taken effect: the peer reads nothing from now on.
+    Stalled,
+    /// `Refuse` has taken effect: no Connect sent from now on is answered.
+    Refusing,
+    /// A Connect arrived while refusing.
+    ConnectSeen,
+    /// The client ended the session and said why.
+    Goodbye(Vec<u8>),
 }
 
 /// A peer that accepts RUDP connects on a loopback socket and reports every schema message it receives.
@@ -30,6 +46,7 @@ struct Peer {
     addr: SocketAddr,
     commands: Sender<PeerCommand>,
     received: Receiver<CultNetMessage>,
+    events: Receiver<PeerEvent>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -39,8 +56,9 @@ impl Peer {
         let addr = socket.local_addr().unwrap();
         let (commands, command_rx) = mpsc::channel();
         let (received_tx, received) = mpsc::channel();
-        let thread = thread::spawn(move || serve(socket, command_rx, received_tx));
-        Self { addr, commands, received, thread: Some(thread) }
+        let (event_tx, events) = mpsc::channel();
+        let thread = thread::spawn(move || serve(socket, command_rx, received_tx, event_tx));
+        Self { addr, commands, received, events, thread: Some(thread) }
     }
 
     fn send(&self, message: &CultNetMessage) {
@@ -52,8 +70,22 @@ impl Peer {
         self.commands.send(PeerCommand::Send(payload)).unwrap();
     }
 
+    /// Returns once the peer's thread has entered the stall, so what the test does next meets a peer that is
+    /// silent, not one that has not yet read the command.
     fn stall(&self) {
         self.commands.send(PeerCommand::Stall).unwrap();
+        self.expect(PeerEvent::Stalled);
+    }
+
+    fn expect(&self, expected: PeerEvent) {
+        let event = self.events.recv_timeout(Duration::from_secs(5)).expect("the peer reported an event");
+        assert_eq!(event, expected);
+    }
+
+    /// Returns once the peer is refusing Connects, so none sent after it returns is answered.
+    fn refuse_connects(&self) {
+        self.commands.send(PeerCommand::Refuse).unwrap();
+        self.expect(PeerEvent::Refusing);
     }
 
     fn disconnect(&self) {
@@ -84,7 +116,12 @@ impl Drop for Peer {
     }
 }
 
-fn serve(socket: UdpSocket, commands: Receiver<PeerCommand>, received: Sender<CultNetMessage>) {
+fn serve(
+    socket: UdpSocket,
+    commands: Receiver<PeerCommand>,
+    received: Sender<CultNetMessage>,
+    events: Sender<PeerEvent>,
+) {
     socket.set_read_timeout(Some(Duration::from_millis(2))).unwrap();
     'sessions: loop {
         // The client's connection id is its own epoch: read it from the Connect before the session exists.
@@ -92,6 +129,23 @@ fn serve(socket: UdpSocket, commands: Receiver<PeerCommand>, received: Sender<Cu
         let (length, _) = loop {
             match commands.try_recv() {
                 Ok(PeerCommand::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
+                Ok(PeerCommand::Refuse) => {
+                    let _ = events.send(PeerEvent::Refusing);
+                    loop {
+                        match commands.try_recv() {
+                            Ok(PeerCommand::Stop) | Err(mpsc::TryRecvError::Disconnected) => return,
+                            Ok(PeerCommand::Disconnect) => continue 'sessions,
+                            _ => {}
+                        }
+                        if let Ok((length, _)) = socket.recv_from(&mut wire) {
+                            if decode_rudp_packet(&wire[..length])
+                                .is_ok_and(|packet| packet.packet_type == cultnet_rs::CultNetRudpPacketType::Connect)
+                            {
+                                let _ = events.send(PeerEvent::ConnectSeen);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             if let Ok(found) = socket.peek_from(&mut wire) {
@@ -123,6 +177,7 @@ fn serve(socket: UdpSocket, commands: Receiver<PeerCommand>, received: Sender<Cu
             reconnect_policy: None,
         })
         .unwrap();
+        let mut said_goodbye = false;
         loop {
             while let Ok(command) = commands.try_recv() {
                 match command {
@@ -133,13 +188,17 @@ fn serve(socket: UdpSocket, commands: Receiver<PeerCommand>, received: Sender<Cu
                         session.disconnect(b"scripted-goodbye".to_vec()).unwrap();
                         continue 'sessions;
                     }
-                    PeerCommand::Stall => loop {
-                        match commands.recv() {
-                            Ok(PeerCommand::Disconnect) => continue 'sessions,
-                            Ok(PeerCommand::Stop) | Err(_) => return,
-                            Ok(_) => {}
+                    PeerCommand::Stall => {
+                        let _ = events.send(PeerEvent::Stalled);
+                        loop {
+                            match commands.recv() {
+                                Ok(PeerCommand::Disconnect) => continue 'sessions,
+                                Ok(PeerCommand::Stop) | Err(_) => return,
+                                Ok(_) => {}
+                            }
                         }
-                    },
+                    }
+                    PeerCommand::Refuse => {}
                     PeerCommand::Stop => return,
                 }
             }
@@ -149,6 +208,10 @@ fn serve(socket: UdpSocket, commands: Receiver<PeerCommand>, received: Sender<Cu
                         let _ = received.send(message);
                     }
                 }
+            }
+            if let Some(reason) = session.disconnect_reason().filter(|_| !said_goodbye) {
+                said_goodbye = true;
+                let _ = events.send(PeerEvent::Goodbye(reason.to_vec()));
             }
             session.poll_resends().unwrap();
         }
@@ -575,9 +638,9 @@ fn dropping_the_client_unsubscribes_each_live_id_and_stops_its_thread() {
     let started = Instant::now();
     assert!(client.close(), "a live peer acknowledges the unsubscribe");
     assert!(started.elapsed() < Duration::from_secs(2), "close returns promptly");
+    assert!(pump.upgrade().is_none(), "close has joined the pump thread when it returns");
     assert!(matches!(peer.next(), CultNetMessage::DatabaseUnsubscribe { subscription_id, .. } if subscription_id == "one"));
     assert!(peer.received.recv_timeout(Duration::from_millis(300)).is_err(), "nothing else is sent");
-    assert!(pump.upgrade().is_none(), "the pump thread is gone with its handle");
 }
 
 #[test]
@@ -1120,8 +1183,7 @@ fn close_waits_for_the_acknowledgement_and_says_when_it_does_not_come() {
     let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
     client.subscribe("sub-1", vector_selection()).unwrap();
     peer.subscribe_id();
-    peer.stall(); // reads nothing, acknowledges nothing
-    thread::sleep(Duration::from_millis(100)); // the peer thread has taken the stall before the client closes
+    peer.stall(); // returns once the peer reads nothing and acknowledges nothing
     let started = Instant::now();
     assert!(!client.close(), "no acknowledgement came");
     let waited = started.elapsed();
@@ -1136,10 +1198,130 @@ fn drop_does_not_wait_for_a_peer_that_acknowledges_nothing() {
     client.subscribe("sub-1", vector_selection()).unwrap();
     peer.subscribe_id();
     peer.stall();
-    thread::sleep(Duration::from_millis(100));
     let pump = client.pump_liveness();
     let started = Instant::now();
     drop(client);
     assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
     assert!(pump.upgrade().is_none(), "the thread still stops");
+}
+
+/// A client whose session ended and whose `resubscribe_all` is inside its reconnect to a peer that answers nothing,
+/// proven so: the peer has seen the client's Connect, and the client would wait out `connect_timeout` (3 s) for an
+/// answer that never comes.
+fn reconnecting_to_a_silent_peer() -> (Peer, CultMeshRudpSubscriptionClient) {
+    let peer = Peer::start();
+    let mut options = options_ending_sessions(&peer);
+    options.connect_timeout = Duration::from_secs(3);
+    let client = CultMeshRudpSubscriptionClient::connect(options).unwrap();
+    subscribed(&peer, &client);
+    peer.disconnect();
+    drain_events(&client, 1);
+    peer.refuse_connects();
+    client.resubscribe_all().unwrap();
+    peer.expect(PeerEvent::ConnectSeen);
+    (peer, client)
+}
+
+#[test]
+fn close_stays_within_its_bound_while_the_pump_reconnects_to_a_silent_peer() {
+    let (_peer, client) = reconnecting_to_a_silent_peer();
+    let started = Instant::now();
+    assert!(!client.close(), "there is no session whose unsubscribes could have been acknowledged");
+    assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
+}
+
+#[test]
+fn drop_does_not_wait_for_a_reconnect_to_a_silent_peer() {
+    let (_peer, client) = reconnecting_to_a_silent_peer();
+    let pump = client.pump_liveness();
+    let started = Instant::now();
+    drop(client);
+    assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
+    assert!(pump.upgrade().is_none(), "the thread still stops");
+}
+
+#[test]
+fn drop_sends_an_unsubscribe_for_each_live_id() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
+    client.subscribe("one", vector_selection()).unwrap();
+    client.subscribe("two", vector_selection()).unwrap();
+    client.subscribe("gone", vector_selection()).unwrap();
+    client.unsubscribe("gone").unwrap();
+    for _ in 0..3 {
+        peer.subscribe_id();
+    }
+    assert!(matches!(peer.next(), CultNetMessage::DatabaseUnsubscribe { subscription_id, .. } if subscription_id == "gone"));
+    drop(client);
+    let mut unsubscribed: Vec<String> = (0..2)
+        .map(|_| match peer.next() {
+            CultNetMessage::DatabaseUnsubscribe { subscription_id, .. } => subscription_id,
+            other => panic!("expected an unsubscribe, got {other:?}"),
+        })
+        .collect();
+    unsubscribed.sort();
+    assert_eq!(unsubscribed, ["one", "two"]);
+    peer.expect(PeerEvent::Goodbye(b"subscription-closed".to_vec()));
+    assert!(peer.received.recv_timeout(Duration::from_millis(300)).is_err(), "nothing else is sent");
+}
+
+#[test]
+fn close_returns_when_the_acknowledgement_arrives_and_says_goodbye() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    peer.subscribe_id();
+    let started = Instant::now();
+    assert!(client.close());
+    assert!(started.elapsed() < Duration::from_millis(450), "it does not wait out its 500 ms: {:?}", started.elapsed());
+    assert!(matches!(peer.next(), CultNetMessage::DatabaseUnsubscribe { subscription_id, .. } if subscription_id == "sub-1"));
+    peer.expect(PeerEvent::Goodbye(b"subscription-closed".to_vec()));
+}
+
+#[test]
+fn close_reports_false_once_the_session_has_ended() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options_ending_sessions(&peer)).unwrap();
+    subscribed(&peer, &client);
+    peer.disconnect();
+    drain_events(&client, 1);
+    let started = Instant::now();
+    assert!(!client.close(), "no peer holds a session whose unsubscribes could be acknowledged");
+    assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
+}
+
+#[test]
+fn draining_releases_the_weight_of_every_document_in_an_event() {
+    let peer = Peer::start();
+    let mut options = options(&peer);
+    options.max_undrained = 3;
+    let client = CultMeshRudpSubscriptionClient::connect(options).unwrap();
+    subscribed(&peer, &client);
+    // A two-change commit weighs two. If draining released one per event, each round would leave one more
+    // counted and the third would pass the bound of three.
+    for round in 0..4 {
+        peer.send(&change_part(&format!("a{round}"), "sub-1", &format!("c{round}")));
+        peer.send(&change_part(&format!("b{round}"), "sub-1", &format!("c{round}")));
+        assert_eq!(keys(&drain_events(&client, 1)[0]), ["k", "k"], "round {round}");
+    }
+}
+
+#[test]
+fn a_refused_subscribe_is_a_fault_while_a_catalog_request_is_in_flight() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    client.subscribe("sub-2", vector_selection()).unwrap();
+    let mut ids = [peer.subscribe_id(), peer.subscribe_id()];
+    ids.sort_by(|a, b| a.1.cmp(&b.1));
+    peer.send(&snapshot_answering(&ids[0].0));
+    let (request_id, _) = catalog_request(&peer); // in flight, not yet answered
+    peer.send(&CultNetMessage::ErrorV1 { error: "x".into(), code: None, details: None, message_id: Some(ids[1].0.clone()) });
+    // The fault queues behind the snapshot that waits for its rows.
+    quiet(&client);
+    let (schema_id, hash) = vector_schema();
+    answer_catalog(&peer, &request_id, vec![descriptor(&schema_id, &hash, Some(vector_members()))]);
+    let events = drain_events(&client, 2);
+    assert!(matches!(&events[0], CultMeshSubscriptionEvent::Snapshot { subscription_id, .. } if subscription_id == "sub-1"), "{events:?}");
+    assert_eq!(faulted(&events[1]), "CultNet subscription 'sub-2' was refused by the peer.");
 }

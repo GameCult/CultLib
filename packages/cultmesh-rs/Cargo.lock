@@ -235,6 +235,7 @@ dependencies = [
  "anyhow",
  "base64",
  "cultcache-rs",
+ "cultmesh-rs",
  "cultnet-rs",
  "p256",
  "pretty_assertions",

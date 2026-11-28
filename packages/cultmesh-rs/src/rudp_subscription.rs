@@ -4,8 +4,11 @@
 //! only queues commands and drains events. RUDP acknowledgements and resends keep their cadence while the caller is
 //! idle, which is why this is a thread and not a method the caller must tick.
 //!
-//! Lifetime: dropping the client unsubscribes each live id, disconnects and joins the thread, so no thread outlives
-//! its handle. A closed or failed session is an event ([`CultMeshSubscriptionEvent::Disconnected`]), never a hang;
+//! Lifetime: [`close`](CultMeshRudpSubscriptionClient::close) unsubscribes each live id, waits up to 500 ms for the
+//! peer to acknowledge, disconnects, joins the thread and returns whether the acknowledgement arrived. Dropping the
+//! client does the same without the wait: best effort, the unsubscribes are sent and the peer's answer is not
+//! awaited. Either way no thread outlives its handle, and a reconnect in progress is abandoned at its next poll
+//! instead of waiting out `connect_timeout`. A closed or failed session is an event ([`CultMeshSubscriptionEvent::Disconnected`]), never a hang;
 //! after it the thread reads nothing and waits for `resubscribe_all` or the drop.
 //!
 //! Bounds: the assembler bounds what it holds of incomplete commits and faults the connection past that. What the
@@ -36,9 +39,9 @@ use cultnet_rs::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -211,18 +214,21 @@ enum Command {
     Subscribe(String, Selection),
     Unsubscribe(String),
     Resubscribe,
-    /// Ends the session. With a `reply`, waits (bounded) for the unsubscribes to be acknowledged and says whether
-    /// they were; without one, sends them and goes.
-    Close { reply: Option<Sender<bool>> },
+    /// Ends the session. With `wait`, first waits (bounded) for the unsubscribes to be acknowledged; without it,
+    /// sends them and goes. The pump thread's result says whether they were acknowledged.
+    Close { wait: bool },
 }
 
-/// A live subscription connection. Methods never block on the network.
+/// A live subscription connection. Methods return without waiting on the peer, except `connect`, which waits up to
+/// `connect_timeout`, and `close`, which waits up to 500 ms for the unsubscribes to be acknowledged.
 pub struct CultMeshRudpSubscriptionClient {
     commands: Sender<Command>,
     events: Mutex<Receiver<(CultMeshSubscriptionEvent, usize)>>,
     undrained: Arc<AtomicUsize>,
-    pump_alive: Weak<()>,
-    pump: Option<JoinHandle<()>>,
+    #[cfg(feature = "test-hooks")]
+    pump_alive: std::sync::Weak<()>,
+    closing: Arc<AtomicBool>,
+    pump: Option<JoinHandle<bool>>,
 }
 
 impl CultMeshRudpSubscriptionClient {
@@ -231,13 +237,17 @@ impl CultMeshRudpSubscriptionClient {
         if options.runtime_id.trim().is_empty() {
             return Err(anyhow!("runtime_id must be non-empty"));
         }
-        let session = open(&options)?;
+        let session = open(&options, &|| false)?;
+        let closing = Arc::new(AtomicBool::new(false));
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let undrained = Arc::new(AtomicUsize::new(0));
+        #[cfg(feature = "test-hooks")]
         let alive = Arc::new(());
+        #[cfg(feature = "test-hooks")]
         let pump_alive = Arc::downgrade(&alive);
         let pump = Pump {
+            closing: closing.clone(),
             options,
             session: Some(session),
             assembler: SubscriptionAssembler::new(),
@@ -246,7 +256,8 @@ impl CultMeshRudpSubscriptionClient {
             pending_weight: 0,
             awaiting: Vec::new(),
             backoff: BTreeMap::new(),
-            alive,
+            #[cfg(feature = "test-hooks")]
+            _alive: alive,
             subscriptions: BTreeMap::new(),
             receipts: Vec::new(),
             epoch: super::fresh_rudp_connection_epoch(),
@@ -259,12 +270,22 @@ impl CultMeshRudpSubscriptionClient {
         let pump = thread::Builder::new()
             .name("cultmesh-rudp-subscription".into())
             .spawn(move || pump.run())?;
-        Ok(Self { commands, events: Mutex::new(events), undrained, pump_alive, pump: Some(pump) })
+        Ok(Self {
+            commands,
+            events: Mutex::new(events),
+            undrained,
+            #[cfg(feature = "test-hooks")]
+            pump_alive,
+            closing,
+            pump: Some(pump),
+        })
     }
 
     /// A weak handle that upgrades while this client's own pump thread exists, and never after it has been joined.
-    /// Tests use it to prove that dropping the client ends its thread.
-    pub fn pump_liveness(&self) -> Weak<()> {
+    /// Only under the `test-hooks` feature, which this crate's own tests enable: not part of the API a consumer
+    /// builds against.
+    #[cfg(feature = "test-hooks")]
+    pub fn pump_liveness(&self) -> std::sync::Weak<()> {
         self.pump_alive.clone()
     }
 
@@ -303,15 +324,12 @@ impl CultMeshRudpSubscriptionClient {
 impl CultMeshRudpSubscriptionClient {
     /// The explicit shutdown: unsubscribes each live id, waits up to 500 ms for the peer to acknowledge, ends the
     /// session and joins the pump thread. Returns whether the acknowledgement arrived; `false` says the peer may
-    /// still hold the subscriptions until its own idle timeout.
+    /// still hold the subscriptions until its own idle timeout. A reconnect in progress is abandoned at once, and
+    /// then there is nothing to acknowledge.
     pub fn close(mut self) -> bool {
-        let (reply, answer) = mpsc::channel();
-        let sent = self.commands.send(Command::Close { reply: Some(reply) }).is_ok();
-        let acknowledged = sent && answer.recv_timeout(CLOSE_ACK_WAIT * 2).unwrap_or(false);
-        if let Some(pump) = self.pump.take() {
-            let _ = pump.join();
-        }
-        acknowledged
+        self.closing.store(true, Ordering::SeqCst);
+        let _ = self.commands.send(Command::Close { wait: true });
+        self.pump.take().is_some_and(|pump| pump.join().unwrap_or(false))
     }
 }
 
@@ -319,14 +337,15 @@ impl CultMeshRudpSubscriptionClient {
 /// [`close`](CultMeshRudpSubscriptionClient::close) to learn whether the peer acknowledged.
 impl Drop for CultMeshRudpSubscriptionClient {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Close { reply: None });
+        self.closing.store(true, Ordering::SeqCst);
+        let _ = self.commands.send(Command::Close { wait: false });
         if let Some(pump) = self.pump.take() {
             let _ = pump.join();
         }
     }
 }
 
-fn open(options: &CultMeshRudpSubscriptionOptions) -> Result<CultNetRudpSocketTransportConnection> {
+fn open(options: &CultMeshRudpSubscriptionOptions, cancelled: &dyn Fn() -> bool) -> Result<CultNetRudpSocketTransportConnection> {
     connect_rudp_client(
         options.target,
         &options.runtime_id,
@@ -335,6 +354,7 @@ fn open(options: &CultMeshRudpSubscriptionOptions) -> Result<CultNetRudpSocketTr
         options.resend_delay_ms,
         "cultmesh-rudp-subscription-client",
         options.connection_id,
+        cancelled,
     )
 }
 
@@ -346,6 +366,9 @@ const REASON_CHARS: usize = 200;
 const CLOSE_ACK_WAIT: Duration = Duration::from_millis(500);
 
 struct Pump {
+    /// Set by `close` and `Drop` before they send `Close`: a reconnect in progress gives up at its next poll
+    /// instead of waiting out `connect_timeout`.
+    closing: Arc<AtomicBool>,
     options: CultMeshRudpSubscriptionOptions,
     /// `None` after the session ended: the pump reads nothing and waits for a command.
     session: Option<CultNetRudpSocketTransportConnection>,
@@ -362,8 +385,8 @@ struct Pump {
     /// this passes asks afresh.
     backoff: BTreeMap<SchemaKey, Instant>,
     /// Held for as long as the pump thread runs; see `pump_liveness`.
-    #[allow(dead_code)]
-    alive: Arc<()>,
+    #[cfg(feature = "test-hooks")]
+    _alive: Arc<()>,
     /// What `resubscribe_all` resends. The assembler owns what is live; it holds no selections.
     subscriptions: BTreeMap<String, Selection>,
     receipts: Vec<CultNetRudpReliableSendReceipt>,
@@ -376,23 +399,24 @@ struct Pump {
 }
 
 impl Pump {
-    fn run(mut self) {
+    /// Returns whether `close` found every unsubscribe acknowledged; `false` when it was not asked to wait.
+    fn run(mut self) -> bool {
         loop {
             let command = if self.session.is_some() {
                 match self.commands.try_recv() {
                     Ok(command) => Some(command),
                     Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => Some(Command::Close { reply: None }),
+                    Err(TryRecvError::Disconnected) => Some(Command::Close { wait: false }),
                 }
             } else {
                 match self.commands.recv_timeout(Duration::from_secs(3600)) {
                     Ok(command) => Some(command),
                     Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => Some(Command::Close { reply: None }),
+                    Err(RecvTimeoutError::Disconnected) => Some(Command::Close { wait: false }),
                 }
             };
             match command {
-                Some(Command::Close { reply }) => return self.close(reply),
+                Some(Command::Close { wait }) => return self.close(wait),
                 Some(command) => self.apply(command),
                 None => self.service(),
             }
@@ -450,7 +474,7 @@ impl Pump {
             self.session = None;
         }
         if self.session.is_none() {
-            match open(&self.options) {
+            match open(&self.options, &|| self.closing.load(Ordering::SeqCst)) {
                 Ok(session) => {
                     self.session = Some(session);
                     self.last_ping = Instant::now();
@@ -754,29 +778,27 @@ impl Pump {
         }
     }
 
-    /// Unsubscribes every live id and ends the session. With `reply`, first waits up to `CLOSE_ACK_WAIT` for every
-    /// outstanding reliable send to be acknowledged (resending a lost one), since nothing resends after the goodbye,
-    /// and tells whether they all were.
-    fn close(&mut self, reply: Option<Sender<bool>>) {
+    /// Unsubscribes every live id and ends the session. With `wait`, first waits up to `CLOSE_ACK_WAIT` for every
+    /// outstanding reliable send to be acknowledged (resending a lost one), since nothing resends after the goodbye.
+    /// Says whether they all were; with no wait, `false`.
+    fn close(&mut self, wait: bool) -> bool {
         let ids: Vec<_> = self.subscriptions.keys().cloned().collect();
         for id in ids {
             let message = CultNetMessage::DatabaseUnsubscribe { message_id: self.next_message_id(), subscription_id: id };
             self.transmit(&message);
         }
-        if reply.is_some() {
+        if wait {
             let deadline = Instant::now() + CLOSE_ACK_WAIT;
             while self.session.is_some() && !self.receipts.is_empty() && Instant::now() < deadline {
                 self.service();
                 thread::sleep(self.options.poll_interval);
             }
         }
-        let acknowledged = self.session.is_some() && self.receipts.is_empty();
+        let acknowledged = wait && self.session.is_some() && self.receipts.is_empty();
         if let Some(session) = self.session.as_mut() {
             let _ = session.disconnect(b"subscription-closed".to_vec());
         }
-        if let Some(reply) = reply {
-            let _ = reply.send(acknowledged);
-        }
+        acknowledged
     }
 }
 

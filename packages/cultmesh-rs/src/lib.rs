@@ -819,6 +819,7 @@ pub fn request_raw_snapshot_from_rudp_catalog(
         options.resend_delay_ms,
         "cultmesh-rudp-snapshot-client",
         None,
+        &|| false,
     )?;
 
     let request = cultnet_rs::CultNetMessage::SnapshotRequest {
@@ -944,6 +945,7 @@ pub fn publish_cultnet_messages_to_rudp_catalog(
         options.resend_delay_ms,
         "cultmesh-rudp-document-publisher",
         None,
+        &|| false,
     )?;
 
     let mut receipts = Vec::with_capacity(messages.len());
@@ -1012,6 +1014,7 @@ fn connect_rudp_client(
     resend_delay_ms: u64,
     transport_id: &str,
     connection_id: Option<u32>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<CultNetRudpSocketTransportConnection> {
     let bind_addr = if target.is_ipv4() {
         SocketAddr::from(([0, 0, 0, 0], 0))
@@ -1040,6 +1043,9 @@ fn connect_rudp_client(
     client.connect(Vec::new())?;
     let connect_deadline = Instant::now() + connect_timeout;
     while !client.connected() && Instant::now() < connect_deadline {
+        if cancelled() {
+            anyhow::bail!("connecting CultMesh RUDP client {runtime_id} to {target} was cancelled");
+        }
         let _ = client.receive_once()?;
         client.poll_resends()?;
         thread::sleep(poll_interval);
