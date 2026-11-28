@@ -59,6 +59,48 @@ SHARED_CONTRACT_SCHEMA_VERSIONS = (
 
 
 @dataclass(frozen=True)
+class CultNetSchemaMember:
+    """One member row of a document-payload schema: the row every store catalog writes for a member."""
+
+    slot: int
+    name: str
+    type: str
+    is_reference: bool = False
+    is_many: bool = False
+    target_schema_name: str | None = None
+    is_name: bool = False
+    index_alias: str | None = None
+
+    @classmethod
+    def from_wire(cls, value: dict[str, Any]) -> "CultNetSchemaMember":
+        return cls(
+            slot=int(value["slot"]),
+            name=str(value["name"]),
+            type=str(value["type"]),
+            is_reference=value.get("isReference") is True,
+            is_many=value.get("isMany") is True,
+            target_schema_name=_optional_string(value.get("targetSchemaName")),
+            is_name=value.get("isName") is True,
+            index_alias=_optional_string(value.get("indexAlias")),
+        )
+
+    def to_wire(self) -> dict[str, Any]:
+        wire: dict[str, Any] = {
+            "slot": self.slot,
+            "name": self.name,
+            "type": self.type,
+            "isReference": self.is_reference,
+            "isMany": self.is_many,
+            "isName": self.is_name,
+        }
+        if self.target_schema_name is not None:
+            wire["targetSchemaName"] = self.target_schema_name
+        if self.index_alias is not None:
+            wire["indexAlias"] = self.index_alias
+        return wire
+
+
+@dataclass(frozen=True)
 class CultNetSchemaDescriptor:
     schema_id: str
     kind: str
@@ -68,6 +110,8 @@ class CultNetSchemaDescriptor:
     wire_contracts: tuple[str, ...] = ()
     content_hash: str | None = None
     schema_json: str | None = None
+    # The member rows, present only on a response to a request that set includeMembers; None leaves the key off the wire.
+    members: tuple[CultNetSchemaMember, ...] | None = None
 
     @classmethod
     def from_wire(cls, value: dict[str, Any]) -> "CultNetSchemaDescriptor":
@@ -86,9 +130,14 @@ class CultNetSchemaDescriptor:
             wire_contracts=tuple(str(contract) for contract in value.get("wireContracts") or []),
             content_hash=_optional_string(value.get("contentHash")),
             schema_json=_optional_string(value.get("schemaJson")),
+            members=(
+                tuple(CultNetSchemaMember.from_wire(row) for row in value["members"])
+                if isinstance(value.get("members"), list)
+                else None
+            ),
         )
 
-    def to_wire(self, *, include_schema_json: bool | None = None) -> dict[str, Any]:
+    def to_wire(self, *, include_schema_json: bool | None = None, include_members: bool = False) -> dict[str, Any]:
         wire: dict[str, Any] = {
             "schemaId": self.schema_id,
             "kind": self.kind,
@@ -104,6 +153,8 @@ class CultNetSchemaDescriptor:
             wire["contentHash"] = self.content_hash
         if self.schema_json is not None and include_schema_json is not False:
             wire["schemaJson"] = self.schema_json
+        if self.members is not None and include_members:
+            wire["members"] = [member.to_wire() for member in self.members]
         return wire
 
 
@@ -149,6 +200,7 @@ class CultNetSchemaCatalog:
         *,
         message_id: str = "",
         include_schema_json: bool = False,
+        include_members: bool = False,
         schema_ids: list[str] | None = None,
         kinds: list[str] | None = None,
     ) -> dict[str, Any]:
@@ -156,7 +208,7 @@ class CultNetSchemaCatalog:
             "schemaVersion": "cultnet.schema_catalog_response.v0",
             "messageId": message_id,
             "schemas": [
-                descriptor.to_wire(include_schema_json=include_schema_json)
+                descriptor.to_wire(include_schema_json=include_schema_json, include_members=include_members)
                 for descriptor in self.list(schema_ids=schema_ids, kinds=kinds)
             ],
         }

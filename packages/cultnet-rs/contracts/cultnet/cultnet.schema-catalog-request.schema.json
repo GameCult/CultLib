@@ -12,6 +12,7 @@
     "schemaVersion": { "const": "cultnet.schema_catalog_request.v0" },
     "messageId": { "type": "string", "minLength": 1 },
     "includeSchemaJson": { "type": "boolean" },
+    "includeMembers": { "type": "boolean" },
     "schemaIds": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 }

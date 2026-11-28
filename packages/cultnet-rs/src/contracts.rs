@@ -185,6 +185,26 @@ pub struct CultNetSchemaDescriptor {
     pub content_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_json: Option<String>,
+    /// The member rows of a document-payload schema, present only on a response to a request that set `includeMembers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<CultNetSchemaMember>>,
+}
+
+/// One member row of a document-payload schema: the row every store catalog writes for a member.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CultNetSchemaMember {
+    pub slot: u32,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub is_reference: bool,
+    pub is_many: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_schema_name: Option<String>,
+    pub is_name: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_alias: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,6 +514,9 @@ pub enum CultNetMessage {
         message_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         include_schema_json: Option<bool>,
+        /// Ask each document-payload descriptor to carry its member rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_members: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema_ids: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -877,6 +900,7 @@ fn validate_message(message: &CultNetMessage) -> Result<()> {
         CultNetMessage::SchemaCatalogRequest {
             message_id,
             include_schema_json: _,
+            include_members: _,
             schema_ids,
             kinds: _,
         } => {
@@ -1744,6 +1768,7 @@ fn parse_gamecult_networking_message(input: &rmpv::Value) -> Result<CultNetMessa
                 payload.get(1),
                 "SchemaCatalogRequestMessage.IncludeSchemaJson",
             )?),
+            include_members: None,
             schema_ids: require_legacy_optional_string_array(
                 payload.get(2),
                 "SchemaCatalogRequestMessage.SchemaIds",
@@ -1832,9 +1857,17 @@ fn encode_gamecult_networking_message(message: &CultNetMessage) -> Result<rmpv::
         CultNetMessage::SchemaCatalogRequest {
             message_id,
             include_schema_json,
+            include_members,
             schema_ids,
             kinds,
-        } => vec![
+        } => {
+            // The legacy union's request has no such field: a request that asks for members is refused, never sent without the ask.
+            if include_members.unwrap_or(false) {
+                return Err(anyhow!(
+                    "includeMembers is not part of gamecult.networking.v0; send cultnet.schema.v0"
+                ));
+            }
+            vec![
             rmpv::Value::from(7),
             rmpv::Value::Array(vec![
                 message_id.as_str().into(),
@@ -1842,7 +1875,8 @@ fn encode_gamecult_networking_message(message: &CultNetMessage) -> Result<rmpv::
                 legacy_optional_string_array(schema_ids.as_deref()),
                 legacy_optional_schema_kind_array(kinds.as_deref()),
             ]),
-        ],
+            ]
+        }
         CultNetMessage::SchemaCatalogResponse {
             message_id,
             schemas,
@@ -2010,6 +2044,7 @@ fn require_legacy_schema_descriptor(
         wire_contracts,
         content_hash,
         schema_json,
+        members: None,
     })
 }
 

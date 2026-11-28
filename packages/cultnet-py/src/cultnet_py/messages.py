@@ -350,16 +350,17 @@ def schema_catalog_request(
     include_schema_json: bool = False,
     schema_ids: list[str] | None = None,
     kinds: list[str] | None = None,
+    include_members: bool = False,
 ) -> CultNetMessage:
-    return CultNetMessage(
-        "cultnet.schema_catalog_request.v0",
-        {
-            "messageId": message_id,
-            "includeSchemaJson": include_schema_json,
-            "schemaIds": schema_ids or [],
-            "kinds": kinds or [],
-        },
-    )
+    body: dict[str, Any] = {
+        "messageId": message_id,
+        "includeSchemaJson": include_schema_json,
+        "schemaIds": schema_ids or [],
+        "kinds": kinds or [],
+    }
+    if include_members:
+        body["includeMembers"] = True
+    return CultNetMessage("cultnet.schema_catalog_request.v0", body)
 
 
 def database_subscribe(

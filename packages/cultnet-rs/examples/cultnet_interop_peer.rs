@@ -417,6 +417,7 @@ fn dial(config: DialConfig) -> Result<()> {
     transport.send_schema_message(&CultNetMessage::SchemaCatalogRequest {
         message_id: format!("{}-catalog", config.runtime_id),
         include_schema_json: Some(true),
+        include_members: None,
         schema_ids: None,
         kinds: None,
     })?;
@@ -692,6 +693,7 @@ fn rudp_dial_message_once(options: &BTreeMap<String, String>) -> Result<()> {
     let request = CultNetMessage::SchemaCatalogRequest {
         message_id: "rust-ts-schema-message".to_string(),
         include_schema_json: Some(false),
+        include_members: None,
         schema_ids: Some(vec![]),
         kinds: Some(vec![CultNetSchemaKind::WireMessage]),
     };

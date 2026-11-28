@@ -68,7 +68,7 @@ test("send a typed document over loopback and receive it into a second cache", a
 
 test("docs show the tested snippet", async () => {
   // Compiled to dist-test/test/first-call.test.js, so the package root is two levels up.
-  const source = await readFile(join(__dirname, "..", "..", "test", "first-call.test.ts"), "utf8");
+  const source = (await readFile(join(__dirname, "..", "..", "test", "first-call.test.ts"), "utf8")).replace(/\r\n/g, "\n");
   const snippet = source
     .split("// snippet:begin\n")[1]
     .split("// snippet:end\n")[0]

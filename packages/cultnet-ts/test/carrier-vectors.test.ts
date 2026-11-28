@@ -169,3 +169,33 @@ test("CultNetSelectionInvalidError carries the field and offending value", () =>
     (error: unknown) => error instanceof CultNetSelectionInvalidError && error.field === "keys" && error.value === "",
   );
 });
+
+// ---- schema catalog members ----
+
+const CATALOG_MEMBERS = join(__dirname, "..", "..", "..", "..", "contracts", "cultnet", "interop", "schema-catalog-members.cs-written.msgpack");
+
+test("the C#-written catalog response with members decodes, and its rows are the descriptor's typed members", () => {
+  const message = parseCultNetMessage(decode(new Uint8Array(readFileSync(CATALOG_MEMBERS))));
+  assert.equal(message.schemaVersion, "cultnet.schema_catalog_response.v0");
+  const [citer, leaf] = (message as { schemas: { schemaId: string; contentHash: string; members?: unknown[]; schemaJson?: string }[] }).schemas;
+  assert.equal(citer.schemaJson, undefined, "a nil schemaJson is absent after parse");
+  assert.deepEqual(citer.members, [
+    { slot: 0, name: "Id", type: "string", isReference: false, isMany: false, isName: true, indexAlias: "id" },
+    { slot: 1, name: "Targets", type: "ref[]", isReference: true, isMany: true, targetSchemaName: "tests.leaf", isName: false },
+    { slot: 7, name: "Mass", type: "double", isReference: false, isMany: false, isName: false },
+  ]);
+  assert.deepEqual(leaf.members, []);
+});
+
+test("a catalog request asks for members with includeMembers and an older request still parses", () => {
+  const asked = parseCultNetMessage({ schemaVersion: "cultnet.schema_catalog_request.v0", messageId: "m", includeMembers: true });
+  assert.equal((asked as { includeMembers?: boolean }).includeMembers, true);
+  const old = parseCultNetMessage({ schemaVersion: "cultnet.schema_catalog_request.v0", messageId: "m", includeSchemaJson: false, schemaIds: null, kinds: null });
+  assert.equal((old as { includeMembers?: boolean }).includeMembers, undefined);
+});
+
+test("the legacy gamecult.networking.v0 contract refuses a request for members instead of dropping the ask", () => {
+  const request = { schemaVersion: "cultnet.schema_catalog_request.v0", messageId: "m", includeMembers: true } as const;
+  assert.throws(() => encodeCultNetMessageForWire(request, "gamecult.networking.v0"), /includeMembers/);
+  assert.doesNotThrow(() => encodeCultNetMessageForWire({ ...request, includeMembers: undefined }, "gamecult.networking.v0"));
+});

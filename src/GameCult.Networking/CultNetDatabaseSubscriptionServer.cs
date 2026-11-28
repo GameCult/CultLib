@@ -24,6 +24,7 @@ namespace GameCult.Networking
         private readonly Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, Task> _subscribe;
         private readonly Func<CultNetDatabaseSubscribeV1Message, ICultNetSchemaServerPeer, Task> _subscribeV1;
         private readonly Func<CultNetDatabaseUnsubscribeMessage, ICultNetSchemaServerPeer, Task> _unsubscribe;
+        private readonly Func<CultNetSchemaCatalogRequestMessage, ICultNetSchemaServerPeer, Task> _catalog;
         private readonly Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, bool>? _authorizeRequest;
         private readonly Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, string, string, bool>? _authorizeRecord;
         private readonly ICultNetSchemaServerPeerLifecycle? _peerLifecycle;
@@ -50,9 +51,11 @@ namespace GameCult.Networking
             _subscribe = HandleSubscribeAsync;
             _subscribeV1 = HandleSubscribeV1Async;
             _unsubscribe = HandleUnsubscribeAsync;
+            _catalog = HandleCatalogAsync;
             _server.OnCultNet(_subscribe);
             _server.OnCultNet(_subscribeV1);
             _server.OnCultNet(_unsubscribe);
+            _server.OnCultNet(_catalog);
             _peerLifecycle = server as ICultNetSchemaServerPeerLifecycle;
             if (_peerLifecycle != null)
                 _peerLifecycle.PeerDisconnected += HandlePeerDisconnected;
@@ -97,6 +100,7 @@ namespace GameCult.Networking
                 _server.RemoveCultNetMessageListener<CultNetDatabaseSubscribeMessage>(_subscribe);
                 _server.RemoveCultNetMessageListener<CultNetDatabaseSubscribeV1Message>(_subscribeV1);
                 _server.RemoveCultNetMessageListener<CultNetDatabaseUnsubscribeMessage>(_unsubscribe);
+                _server.RemoveCultNetMessageListener<CultNetSchemaCatalogRequestMessage>(_catalog);
                 if (_peerLifecycle != null)
                     _peerLifecycle.PeerDisconnected -= HandlePeerDisconnected;
                 foreach (var entry in _subscriptions.ToArray())
@@ -115,6 +119,52 @@ namespace GameCult.Networking
                              SubscriptionKeyComparer.SamePeer(candidate.Peer, peer)).ToArray())
                     Withdraw(key, sendRemovals: false, forgetRequest: true);
             }
+        }
+
+        // Answers a catalog request with the document types this database's cache registers: kind document_payload, contentHash the
+        // schemaContentHash its records carry. The cache's descriptor owns the member rows and the hash; nothing is kept here, and
+        // schemaJson stays the contract-schema field, never filled with cache schema JSON. Members leave only for a request that asked.
+        // A type is listed only for a peer the subscribe authorization admits to subscribe to it (the same authorizeRequest, asked with
+        // that schema alone), and schemaIds match as a subscription's schemas do (id, name, version or alias; none listed: every type).
+        private Task HandleCatalogAsync(CultNetSchemaCatalogRequestMessage request, ICultNetSchemaServerPeer peer)
+        {
+            var kinds = request.Kinds != null ? new HashSet<string>(request.Kinds, StringComparer.Ordinal) : null;
+            var schemas = _database.Cache.Registry.AllDescriptors
+                .Where(descriptor =>
+                    (kinds == null || kinds.Contains("document_payload")) &&
+                    (request.SchemaIds == null || CultNetSchemaAliasMatching.MatchesAny(request.SchemaIds, descriptor)) &&
+                    (_authorizeRequest == null || _authorizeRequest(new CultNetDatabaseSubscribeMessage
+                    {
+                        MessageId = request.MessageId,
+                        SubscriptionId = request.MessageId,
+                        SchemaIds = new[] { descriptor.SchemaId }
+                    }, peer)))
+                .Select(descriptor => new CultNetSchemaDescriptor
+                {
+                    SchemaId = descriptor.SchemaId,
+                    Kind = "document_payload",
+                    SchemaVersion = descriptor.SchemaVersion,
+                    DocumentType = descriptor.SchemaName,
+                    Title = descriptor.SchemaName,
+                    WireContracts = new[] { CultNetWireContracts.SchemaV0 },
+                    ContentHash = descriptor.ContentHash,
+                    Members = request.IncludeMembers
+                        ? descriptor.ToCatalogEntry().Members.Select(member => new CultNetSchemaMember
+                        {
+                            Slot = member.Slot,
+                            Name = member.MemberName,
+                            Type = member.TypeName,
+                            IsReference = member.IsReference,
+                            IsMany = member.IsMany,
+                            TargetSchemaName = member.TargetSchemaName,
+                            IsName = member.IsName,
+                            IndexAlias = member.IndexAlias
+                        }).ToArray()
+                        : null
+                })
+                .ToArray();
+            peer.SendCultNet(new CultNetSchemaCatalogResponseMessage { MessageId = request.MessageId, Schemas = schemas });
+            return Task.CompletedTask;
         }
 
         private Task HandleSubscribeAsync(CultNetDatabaseSubscribeMessage request, ICultNetSchemaServerPeer peer)

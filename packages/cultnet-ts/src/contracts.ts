@@ -430,6 +430,18 @@ export interface CultNetDatabaseChangeRawMessage {
   commitCount?: number | null;
 }
 
+/** One member row of a document-payload schema: the row every store catalog writes for a member. */
+export interface CultNetSchemaMember {
+  slot: number;
+  name: string;
+  type: string;
+  isReference: boolean;
+  isMany: boolean;
+  targetSchemaName?: string;
+  isName: boolean;
+  indexAlias?: string;
+}
+
 export interface CultNetSchemaDescriptor {
   schemaId: string;
   kind: CultNetSchemaKind;
@@ -439,12 +451,16 @@ export interface CultNetSchemaDescriptor {
   wireContracts: CultNetWireContract[];
   contentHash: string;
   schemaJson?: string;
+  /** Present only on a response to a request that set includeMembers. */
+  members?: CultNetSchemaMember[];
 }
 
 export interface CultNetSchemaCatalogRequestMessage {
   schemaVersion: "cultnet.schema_catalog_request.v0";
   messageId: string;
   includeSchemaJson?: boolean;
+  /** Ask each document-payload descriptor to carry its member rows. */
+  includeMembers?: boolean;
   schemaIds?: string[];
   kinds?: CultNetSchemaKind[];
 }
@@ -1107,6 +1123,10 @@ function encodeGameCultNetworkingMessage(message: CultNetMessage): [number, unkn
     case "cultnet.sample.chat.v0":
       return [6, [message.text]];
     case "cultnet.schema_catalog_request.v0":
+      if (message.includeMembers) {
+        // The legacy union's request has no such field: refuse the ask rather than send the request without it.
+        throw new Error("includeMembers is not part of gamecult.networking.v0; send cultnet.schema.v0.");
+      }
       return [7, [
         message.messageId,
         message.includeSchemaJson ?? false,
@@ -1607,6 +1627,19 @@ function normalizeCultNetOptionalNulls(
       return;
     case "cultnet.schema_catalog_request.v0":
       stripNullProperties(candidate, ["schemaIds", "kinds"]);
+      return;
+    case "cultnet.schema_catalog_response.v0":
+      // The C# writer sets every key of a descriptor and of a member row, nil where unset.
+      for (const schema of Array.isArray(candidate.schemas) ? candidate.schemas : []) {
+        if (!schema || typeof schema !== "object") continue;
+        const descriptor = schema as Record<string, unknown>;
+        stripNullProperties(descriptor, ["schemaVersion", "documentType", "title", "schemaJson", "members"]);
+        for (const member of Array.isArray(descriptor.members) ? descriptor.members : []) {
+          if (member && typeof member === "object") {
+            stripNullProperties(member as Record<string, unknown>, ["targetSchemaName", "indexAlias"]);
+          }
+        }
+      }
       return;
     case "cultnet.shard_catalog_request.v0":
       stripNullProperties(candidate, ["schemaIds", "recordKeys"]);

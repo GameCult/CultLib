@@ -1631,6 +1631,33 @@ class CultNetTests(unittest.TestCase):
         self.assertEqual(put["shardId"], "interop")
         self.assertEqual(put["shardEpoch"], 1)
 
+    def test_schema_catalog_decodes_the_csharp_written_response_with_members(self) -> None:
+        # contracts/cultnet/interop/schema-catalog-members.cs-written.msgpack: the C# server's answer to includeMembers; its nil
+        # schemaJson/targetSchemaName/indexAlias are written as nil, and the members key is absent from a descriptor that has none.
+        vector = Path(__file__).resolve().parents[3] / "contracts" / "cultnet" / "interop" / "schema-catalog-members.cs-written.msgpack"
+        response = msgpack.unpackb(vector.read_bytes(), raw=False)
+        catalog = CultNetSchemaCatalog()
+        citer, leaf = catalog.apply_response(response)
+        self.assertIsNone(citer.schema_json)
+        self.assertEqual(
+            [(m.slot, m.name, m.type, m.is_reference, m.is_many, m.target_schema_name, m.is_name, m.index_alias) for m in citer.members],
+            [
+                (0, "Id", "string", False, False, None, True, "id"),
+                (1, "Targets", "ref[]", True, True, "tests.leaf", False, None),
+                (7, "Mass", "double", False, False, None, False, None),
+            ],
+        )
+        self.assertEqual(leaf.members, ())
+        # Members leave only for a request that asked; an older descriptor without them keeps its older wire shape.
+        self.assertNotIn("members", catalog.create_response(message_id="m")["schemas"][0])
+        self.assertEqual(
+            catalog.create_response(message_id="m", include_members=True)["schemas"][0]["members"][1],
+            {"slot": 1, "name": "Targets", "type": "ref[]", "isReference": True, "isMany": True, "isName": False, "targetSchemaName": "tests.leaf"},
+        )
+        self.assertNotIn("members", CultNetSchemaDescriptor.from_wire({"schemaId": "a", "kind": "wire_message"}).to_wire(include_members=True))
+        self.assertNotIn("includeMembers", schema_catalog_request(message_id="old").to_wire())
+        self.assertTrue(schema_catalog_request(message_id="new", include_members=True).to_wire()["includeMembers"])
+
     def test_cultnet_catalog_and_snapshot_helpers_accept_filters(self) -> None:
         catalog = schema_catalog_request(
             message_id="catalog-1",

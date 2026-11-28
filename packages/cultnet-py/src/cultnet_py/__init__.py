@@ -80,6 +80,7 @@ from .replication import (
 from .schema_catalog import (
     CultNetSchemaCatalog,
     CultNetSchemaDescriptor,
+    CultNetSchemaMember,
     INTEROP_WIRE_CONTRACT,
     wire_message_schema_descriptors,
     wire_message_schema_catalog,
@@ -195,6 +196,7 @@ __all__ = [
     "CultNetServerSecurityOptions",
     "CultNetSchemaCatalog",
     "CultNetSchemaDescriptor",
+    "CultNetSchemaMember",
     "CultNetShardCatalog",
     "CultNetShardDescriptor",
     "CultNetShardLogEntry",

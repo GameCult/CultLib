@@ -1842,6 +1842,7 @@ namespace GameCult.Networking
     /// Describes one schema exposed through the CultNet schema catalog.
     /// </summary>
     [MessagePackObject]
+    [MessagePackFormatter(typeof(CultNetSchemaDescriptorFormatter))]
     public class CultNetSchemaDescriptor
     {
         /// <summary>
@@ -1876,12 +1877,42 @@ namespace GameCult.Networking
         /// Gets or sets the schema json.
         /// </summary>
         [Key("schemaJson")] public string? SchemaJson { get; set; }
+        /// <summary>
+        /// Gets or sets the member rows a document-payload schema declares, sent only to a request that asked for them
+        /// (<see cref="CultNetSchemaCatalogRequestMessage.IncludeMembers"/>). A descriptor without rows leaves the key off the wire.
+        /// </summary>
+        [Key("members")] public CultNetSchemaMember[]? Members { get; set; }
+    }
+
+    /// <summary>
+    /// One member row of a document-payload schema: the row every store catalog writes for a member, in slot order.
+    /// </summary>
+    [MessagePackObject]
+    public class CultNetSchemaMember
+    {
+        /// <summary>Gets or sets the member's slot.</summary>
+        [Key("slot")] public int Slot { get; set; }
+        /// <summary>Gets or sets the member's name.</summary>
+        [Key("name")] public string Name { get; set; } = string.Empty;
+        /// <summary>Gets or sets the member's schema type name.</summary>
+        [Key("type")] public string Type { get; set; } = string.Empty;
+        /// <summary>Gets or sets whether the member is a reference to another record.</summary>
+        [Key("isReference")] public bool IsReference { get; set; }
+        /// <summary>Gets or sets whether the member holds many references.</summary>
+        [Key("isMany")] public bool IsMany { get; set; }
+        /// <summary>Gets or sets the schema name a reference targets.</summary>
+        [Key("targetSchemaName")] public string? TargetSchemaName { get; set; }
+        /// <summary>Gets or sets whether the member is the record's name.</summary>
+        [Key("isName")] public bool IsName { get; set; }
+        /// <summary>Gets or sets the member's unique-index alias.</summary>
+        [Key("indexAlias")] public string? IndexAlias { get; set; }
     }
 
     /// <summary>
     /// CultNet message requesting schema catalog entries.
     /// </summary>
     [MessagePackObject]
+    [MessagePackFormatter(typeof(CultNetSchemaCatalogRequestFormatter))]
     public class CultNetSchemaCatalogRequestMessage : ICultNetSchemaMessage
     {
         /// <summary>
@@ -1904,6 +1935,10 @@ namespace GameCult.Networking
         /// Gets or sets the kinds.
         /// </summary>
         [Key("kinds")] public string[]? Kinds { get; set; }
+        /// <summary>
+        /// Gets or sets whether document-payload descriptors carry their member rows. False leaves the key off the wire.
+        /// </summary>
+        [Key("includeMembers")] public bool IncludeMembers { get; set; }
     }
 
     /// <summary>

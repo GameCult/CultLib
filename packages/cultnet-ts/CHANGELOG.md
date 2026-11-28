@@ -3,6 +3,12 @@
 All notable changes to `@gamecult/cultnet-ts` are recorded here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- `CultNetSchemaCatalogRequestMessage.includeMembers` and `CultNetSchemaDescriptor.members` (`CultNetSchemaMember[]`), additive and optional: the C# subscription server answers a request that sets `includeMembers` with each document type's member rows. `parseCultNetMessage` accepts the C# writer's nil `schemaJson`, `targetSchemaName` and `indexAlias` in a catalog response.
+
 ## [0.4.0]
 
 ### Breaking

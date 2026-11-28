@@ -1552,6 +1552,7 @@ fn cultmesh_facade_connects_authorized_rudp_client_for_schema_messages() -> Resu
     client.send_schema_message(&CultNetMessage::SchemaCatalogRequest {
         message_id: "rust-cultmesh-rudp-schema-catalog".to_string(),
         include_schema_json: Some(true),
+        include_members: None,
         schema_ids: None,
         kinds: Some(vec![CultNetSchemaKind::DocumentPayload]),
     })?;
@@ -2372,6 +2373,7 @@ fn builtin_schema_registry_advertises_canonical_ghostlight_schema_without_inline
     let response = registry.create_catalog_response(&CultNetMessage::SchemaCatalogRequest {
         message_id: "catalog-1".to_string(),
         include_schema_json: None,
+        include_members: None,
         schema_ids: None,
         kinds: None,
     })?;
@@ -2416,6 +2418,7 @@ fn builtin_schema_registry_advertises_shard_catalog_wire_messages() -> Result<()
     let response = registry.create_catalog_response(&CultNetMessage::SchemaCatalogRequest {
         message_id: "catalog-shards".to_string(),
         include_schema_json: None,
+        include_members: None,
         schema_ids: None,
         kinds: Some(vec![CultNetSchemaKind::WireMessage]),
     })?;
@@ -2524,6 +2527,7 @@ fn schema_discovery_round_trips_over_legacy_gamecult_contract_when_inline_schema
     let response = registry.create_catalog_response(&CultNetMessage::SchemaCatalogRequest {
         message_id: "catalog-legacy".to_string(),
         include_schema_json: Some(true),
+        include_members: None,
         schema_ids: None,
         kinds: None,
     })?;

@@ -66,6 +66,7 @@ impl CultNetSchemaRegistry {
                 wire_contracts: registration.wire_contracts,
                 content_hash,
                 schema_json: registration.schema_json,
+                members: None,
             },
         );
 
@@ -119,6 +120,7 @@ impl CultNetSchemaRegistry {
             include_schema_json,
             schema_ids,
             kinds,
+            ..
         } = request
         else {
             return Err(anyhow!(
