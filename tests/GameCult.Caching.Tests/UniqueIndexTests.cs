@@ -51,8 +51,20 @@ namespace GameCult.Caching.Tests
 
         private string PathOf(string name) => Path.Combine(_directory, name);
 
-        private static CultCache Open(string path, CultDocumentRegistry? registry = null) =>
-            CultCacheMessagePack.Create(path, new CultCacheOpenOptions { Registry = registry ?? Registry });
+        private static CultCache Open(string path, CultDocumentRegistry? registry = null) => Open(path, StoreKind.SingleFile, registry);
+
+        // The same cache over either store kind at one path: the rule under test is the base store's, so both kinds answer to it.
+        public enum StoreKind { SingleFile, Directory }
+
+        private static CultCache Open(string path, StoreKind kind, CultDocumentRegistry? registry = null)
+        {
+            registry ??= Registry;
+            if (kind == StoreKind.SingleFile)
+                return CultCacheMessagePack.Create(path, new CultCacheOpenOptions { Registry = registry });
+            var cache = new CultCache(registry, CultCacheMessagePack.CreateCodec(registry));
+            cache.AddBackingStore(new DirectoryMessagePackBackingStore(path));
+            return cache;
+        }
 
         private static CultRecordKey Key(string name) => new(name);
 
@@ -239,13 +251,13 @@ namespace GameCult.Caching.Tests
         }
 
         [Test]
-        public void AWriteOntoAMovedFileIsAConflictAndTheRetryIsRefused()
+        public void AWriteOntoAMovedStoreIsAConflictAndTheRetryIsRefused([Values] StoreKind kind)
         {
             var path = PathOf("items.cc");
-            using var seed = Open(path);
+            using var seed = Open(path, kind);
             seed.Commit(batch => batch.Upsert(typeof(UqItem), Item("base"), Key("a")));
-            using var second = Open(path);
-            using (var first = Open(path))
+            using var second = Open(path, kind);
+            using (var first = Open(path, kind))
                 first.Commit(batch => batch.Upsert(typeof(UqItem), Item(Canary), Key("b")));
 
             var conflict = Assert.Throws<CultWriteConflictException>(
@@ -256,9 +268,139 @@ namespace GameCult.Caching.Tests
             var retry = Refused(() => second.Commit(batch => batch.Upsert(typeof(UqItem), Item(Canary), Key("c"))));
             Assert.That(retry.Message, Does.Contain("b").And.Contain("c").And.Not.Contain(Canary));
 
-            using var reopened = Open(path);
-            Assert.That(reopened.Get(Key("c")), Is.Null, "the file never holds the pair");
+            using var reopened = Open(path, kind);
+            Assert.That(reopened.Get(Key("c")), Is.Null, "the store never holds the pair");
             Assert.That(reopened.Get(Key("b")), Is.Not.Null);
+        }
+
+        // The flush path: a staged upsert is judged when it flushes, under the store's lock, against the store as it is then.
+        [Test]
+        public void AFlushOntoAMovedDirectoryStoreIsAConflict()
+        {
+            var path = PathOf("items.cc");
+            using var seed = Open(path, StoreKind.Directory);
+            seed.Commit(batch => batch.Upsert(typeof(UqItem), Item("base"), Key("a")));
+            using var second = Open(path, StoreKind.Directory);
+            using (var first = Open(path, StoreKind.Directory))
+                first.Commit(batch => batch.Upsert(typeof(UqItem), Item(Canary), Key("b")));
+
+            second.AddAsync(Item(Canary), new CultRecordHandle<UqItem>(Key("c"))).GetAwaiter().GetResult();
+            Assert.Throws<CultWriteConflictException>(() => second.FlushAllBackingStores());
+
+            using var reopened = Open(path, StoreKind.Directory);
+            Assert.That(reopened.Get(Key("c")), Is.Null, "the store never holds the pair");
+            Assert.That(reopened.Get(Key("b")), Is.Not.Null);
+        }
+
+        // Whole-store rule, as in the single-file store and the Rust one: another writer's change to a record of any type refuses an
+        // indexed write, because the write cannot know which of the records it did not read bear on its value.
+        [Test]
+        public void AnUnrelatedRecordMovedByAnotherWriterStillRefusesAnIndexedWrite([Values] StoreKind kind)
+        {
+            var path = PathOf("items.cc");
+            using var seed = Open(path, kind);
+            seed.Commit(batch => batch.Upsert(typeof(UqItem), Item("base"), Key("a")));
+            using var second = Open(path, kind);
+            using (var first = Open(path, kind))
+                first.Commit(batch => batch.Upsert(typeof(UqTagged), new UqTagged { Kind = "k" }, Key("tag")));
+
+            Assert.Throws<CultWriteConflictException>(
+                () => second.Commit(batch => batch.Upsert(typeof(UqItem), Item("fresh"), Key("c"))));
+            Assert.That(second.Get(Key("tag")), Is.Not.Null, "the moved record is loaded");
+            Assert.That(second.Commit(batch => batch.Upsert(typeof(UqItem), Item("fresh"), Key("c"))), Is.True, "the retry against what the store holds lands");
+        }
+
+        // A type without an index is never gated, and the writes it lands are recorded as this cache's own: its next indexed write
+        // is refused only for what another writer moved, never for what it wrote itself.
+        [Test]
+        public void AWriteOfATypeWithoutAnIndexOntoAMovedDirectoryStoreMerges()
+        {
+            var path = PathOf("items.cc");
+            using var seed = Open(path, StoreKind.Directory);
+            seed.Commit(batch => batch.Upsert(typeof(UqItem), Item("base"), Key("a")));
+            using var second = Open(path, StoreKind.Directory);
+            using (var first = Open(path, StoreKind.Directory))
+                first.Commit(batch => batch.Upsert(typeof(UqTagged), new UqTagged { Kind = "one" }, Key("t1")));
+
+            Assert.That(second.Commit(batch => batch.Upsert(typeof(UqTagged), new UqTagged { Kind = "two" }, Key("t2"))), Is.True);
+            using (var reopened = Open(path, StoreKind.Directory))
+            {
+                Assert.That(reopened.Get(Key("t1")), Is.Not.Null);
+                Assert.That(reopened.Get(Key("t2")), Is.Not.Null);
+            }
+
+            Assert.Throws<CultWriteConflictException>(
+                () => second.Commit(batch => batch.Upsert(typeof(UqItem), Item("x"), Key("c"))), "t1 was never read by this cache");
+            Assert.That(second.Commit(batch => batch.Upsert(typeof(UqTagged), new UqTagged { Kind = "three" }, Key("t3"))), Is.True);
+            Assert.That(second.Commit(batch => batch.Upsert(typeof(UqItem), Item("x"), Key("c"))), Is.True, "only this cache wrote since it last read");
+        }
+
+        // A record this cache removed is gone from what it last read: its next indexed write is judged against the store after the
+        // removal, not refused for a record it deleted itself.
+        [Test]
+        public void ADeleteIsRecordedSoTheNextIndexedWriteIsJudgedAgainstTheStoreAfterIt([Values] StoreKind kind)
+        {
+            var path = PathOf("items.cc");
+            using var seed = Open(path, kind);
+            seed.Commit(batch =>
+            {
+                batch.Upsert(typeof(UqItem), Item("one"), Key("a"));
+                batch.Upsert(typeof(UqItem), Item("two"), Key("b"));
+            });
+            using var cache = Open(path, kind);
+            Assert.That(cache.Commit(batch => batch.Remove(Key("b"))), Is.True);
+
+            Assert.That(cache.Commit(batch => batch.Upsert(typeof(UqItem), Item("three"), Key("c"))), Is.True,
+                "nothing but this cache's own delete moved the store");
+            using var reopened = Open(path, kind);
+            Assert.That(reopened.Get(Key("b")), Is.Null);
+            Assert.That(reopened.Get(Key("c")), Is.Not.Null);
+        }
+
+        // A record of a type this cache does not define is part of the store it last read: unchanged, it never refuses an indexed
+        // write; changed by another writer, it does.
+        [Test]
+        public void AForeignTypedRecordIsReadWithTheStoreAndRefusesAnIndexedWriteOnlyWhenItMoves([Values] StoreKind kind)
+        {
+            var path = PathOf("items.cc");
+            using var seed = Open(path, kind);
+            seed.Commit(batch =>
+            {
+                batch.Upsert(typeof(UqItem), Item("one"), Key("a"));
+                batch.Upsert(typeof(UqTagged), new UqTagged { Kind = "x" }, Key("tag"));
+            });
+            using var narrow = Open(path, kind, CultDocumentRegistry.ForTypes(new[] { typeof(UqItem) }));
+            Assert.That(narrow.Commit(batch => batch.Upsert(typeof(UqItem), Item("two"), Key("b"))), Is.True,
+                "the foreign record has not moved since this cache read the store");
+
+            seed.Commit(batch => batch.Upsert(typeof(UqTagged), new UqTagged { Kind = "y" }, Key("tag")));
+            Assert.Throws<CultWriteConflictException>(
+                () => narrow.Commit(batch => batch.Upsert(typeof(UqItem), Item("three"), Key("c"))));
+        }
+
+        // A conflict costs Update an attempt, not an error: it applies again to what the store holds and lands.
+        [Test]
+        public void AnUpdateOnAMovedDirectoryStoreRetriesAndLands()
+        {
+            var path = PathOf("items.cc");
+            using var seed = Open(path, StoreKind.Directory);
+            seed.Commit(batch => batch.Upsert(typeof(UqItem), Item("base"), Key("a")));
+            using var cache = Open(path, StoreKind.Directory);
+            using var rival = Open(path, StoreKind.Directory);
+            var calls = 0;
+
+            var result = cache.Update<UqItem>(Key("c"), item =>
+            {
+                if (++calls == 1)
+                    rival.Commit(batch => batch.Upsert(typeof(UqItem), Item("rival"), Key("b")));
+                return Item("mine");
+            });
+
+            Assert.That(result.Outcome, Is.EqualTo(CultUpdateOutcome.Updated));
+            Assert.That(calls, Is.EqualTo(2));
+            using var reopened = Open(path, StoreKind.Directory);
+            Assert.That(reopened.Get<UqItem>(Key("c"))!.Sku, Is.EqualTo("mine"));
+            Assert.That(reopened.Get<UqItem>(Key("b"))!.Sku, Is.EqualTo("rival"));
         }
 
         [Test]
@@ -357,13 +499,13 @@ namespace GameCult.Caching.Tests
         }
 
         [Test]
-        public void AMixedBatchOntoAMovedFileIsAConflictWhateverItsOrder()
+        public void AMixedBatchOntoAMovedStoreIsAConflictWhateverItsOrder([Values] StoreKind kind)
         {
             var path = PathOf("items.cc");
-            using var seed = Open(path);
+            using var seed = Open(path, kind);
             seed.Commit(batch => batch.Upsert(typeof(UqItem), Item("base"), Key("a")));
-            using var second = Open(path);
-            using (var first = Open(path))
+            using var second = Open(path, kind);
+            using (var first = Open(path, kind))
                 first.Commit(batch => batch.Upsert(typeof(UqItem), Item("moved"), Key("b")));
 
             Assert.Throws<CultWriteConflictException>(() => second.Commit(batch =>

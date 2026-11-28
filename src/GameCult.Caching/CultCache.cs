@@ -4563,6 +4563,97 @@ namespace GameCult.Caching
             throw refusal(null);
         }
 
+        // The version of every record the store held when this store last read it, as this store last wrote it for keys it wrote. A write
+        // that lands a variant or a record with a unique index lands only while the durable versions still equal these
+        // (RefuseWriteIntoMovedStore). Bookkeeping derived from reads and writes: it judges no value.
+        private readonly Dictionary<string, string> _lastRead = new(StringComparer.Ordinal);
+
+        // A whole-store read: the versions of every record the store held, replacing what was last read.
+        protected void ReadAllVersions(IEnumerable<KeyValuePair<string, string>> versions)
+        {
+            _lastRead.Clear();
+            foreach (var (key, version) in versions)
+                _lastRead[key] = version;
+        }
+
+        // This store wrote the record at a key, at this version.
+        protected void Wrote(string key, string version) => _lastRead[key] = version;
+
+        // This store removed the record at a key, or found the store holds none.
+        protected void Forgot(string key) => _lastRead.Remove(key);
+
+        // Whether any of the schema ids is a type that holds a unique index.
+        protected bool WritesUniqueIndex(IEnumerable<string> schemaIds) =>
+            AttachedRegistry is { } registry && schemaIds.Any(registry.HoldsUniqueIndex);
+
+        /// <summary>
+        /// The one refusal of a write into a store that moved since this store last read it, for every store kind, called under the
+        /// store's lock. A write that is <paramref name="gated"/> (it lands a variant or a record of a type with a unique index, which
+        /// resolve against other records and which a write cannot judge against records it did not read) lands only while every
+        /// record the store holds is at the version this store last read or wrote, whichever record it names; otherwise nothing is
+        /// written, what moved is reloaded through <see cref="Refuse"/>, and a <see cref="CultWriteConflictException"/> is thrown for
+        /// the cache's judge to retry against. Versions only: a write hashes other records' bytes, never decodes them.
+        /// </summary>
+        /// <param name="durableVersions">The version of every record the store holds, read under the lock; evaluated only when gated.</param>
+        /// <param name="gated">Whether the write lands a record this rule guards.</param>
+        /// <param name="writeKeys">Every key the write would write or remove, staged ones included.</param>
+        /// <param name="durableAt">See <see cref="Refuse"/>.</param>
+        /// <param name="foreignAt">See <see cref="Refuse"/>.</param>
+        /// <param name="unstage">See <see cref="Refuse"/>; the store's last-read version of the key is set from the durable one after it.</param>
+        protected void RefuseWriteIntoMovedStore(
+            Func<IReadOnlyDictionary<string, string>> durableVersions,
+            bool gated,
+            IEnumerable<string> writeKeys,
+            Func<string, CultStoredDocument?> durableAt,
+            Func<string, CultForeignRecord?> foreignAt,
+            Action<string> unstage)
+        {
+            if (!gated)
+                return;
+            var versions = durableVersions();
+            var changed = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (key, version) in versions)
+            {
+                if (!_lastRead.TryGetValue(key, out var read) || !SameStoredIdentity(read, version))
+                    changed.Add(key);
+            }
+
+            foreach (var key in _lastRead.Keys)
+            {
+                if (!versions.ContainsKey(key))
+                    changed.Add(key);
+            }
+
+            if (changed.Count == 0)
+                return;
+            var recordKeys = writeKeys.Distinct(StringComparer.Ordinal).OrderBy(key => key, StringComparer.Ordinal).ToArray();
+            var changedKeys = changed.OrderBy(key => key, StringComparer.Ordinal).ToArray();
+            Refuse(
+                recordKeys.Concat(changedKeys),
+                key => Cache == null ? null : durableAt(key),
+                foreignAt,
+                key =>
+                {
+                    unstage(key);
+                    if (versions.TryGetValue(key, out var version))
+                        _lastRead[key] = version;
+                    else
+                        _lastRead.Remove(key);
+                },
+                inner => new CultWriteConflictException(
+                    Cache == null
+                        ? $"{this} holds a variant or a unique index and was written by a writer with no CultCache, which cannot resolve variants; nothing was written. " +
+                          $"Records it would have written or removed: {string.Join(", ", recordKeys.Select(key => $"'{key}'"))}; records that differ from what the writer has read: {string.Join(", ", changedKeys.Select(key => $"'{key}'"))}."
+                        : $"{this} changed since this cache last read it, and it holds a variant or a record with a unique index, which resolve against other records; nothing was written. " +
+                          $"Records this write would have written or removed: {string.Join(", ", recordKeys.Select(key => $"'{key}'"))}; records that changed: {string.Join(", ", changedKeys.Select(key => $"'{key}'"))}. " +
+                          (inner == null
+                              ? "The cache reloaded them; retry the write against what the store holds now."
+                              : "Reloading them failed, so the cache is unchanged."),
+                    recordKeys,
+                    changedKeys,
+                    inner));
+        }
+
         // Two stored records are the same stored bytes when their versions are equal. The one place a pull's reload filter, the
         // staleness check and a refusal's reload decide it.
         protected static bool SameStoredIdentity(string? version, string? otherVersion) =>
@@ -4637,10 +4728,6 @@ namespace GameCult.Caching
         // Keys this cache has written or removed here since the store last wrote them: the only keys a foreign record can refuse.
         // A key is staged exactly while the store is dirty with it, and a pull runs only on a clean store.
         private readonly HashSet<string> _staged = new(StringComparer.Ordinal);
-
-        // The version of every record the store held when this store last read it, as this store last wrote it for keys it wrote.
-        // A write into a store holding a variant lands only while the durable versions still equal these.
-        private readonly Dictionary<string, string> _lastRead = new(StringComparer.Ordinal);
 
         /// <summary>
         /// A store file from its parts, each already encoded: a catalog entry or record this store carries forward is the bytes its
@@ -4735,7 +4822,7 @@ namespace GameCult.Caching
             var durable = ReadSnapshot();
             if (durable == null)
             {
-                _lastRead.Clear();
+                ReadAllVersions(Array.Empty<KeyValuePair<string, string>>());
                 SetLastSchemaMigrationReports(Array.Empty<CultSchemaMigrationReport>());
                 SetForeignRecords(Array.Empty<CultForeignRecord>());
                 return;
@@ -4772,9 +4859,7 @@ namespace GameCult.Caching
                 Entries.TryRemove(stored.Key.Value, out _);
             foreach (var stored in loaded)
                 Entries[stored.Key.Value] = stored;
-            _lastRead.Clear();
-            foreach (var (key, version) in versions)
-                _lastRead[key] = version;
+            ReadAllVersions(versions);
             SetLastSchemaMigrationReports(reports);
             SetForeignRecords(foreign);
         }
@@ -5008,7 +5093,7 @@ namespace GameCult.Caching
             RefuseUndeclaredOnDisk(durable, upserts, removals, checks);
             if (upserts.Count == 0 && removals.Count == 0 && (checks.Any() || StagedChecks.Count > 0))
                 return Array.Empty<(CultStagedRecord, string)>();
-            RefuseWriteIntoMovedStore(durable, upserts, removals);
+            RefuseWriteIntoMovedFile(durable, upserts, removals);
             var durableRecords = durable?.Snapshot.Records ?? Array.Empty<CultPersistedRecord>();
             // A record written over one the store holds is stored at a storedAt later than the one it replaces, whoever wrote that.
             var replaced = durableRecords.ToDictionary(record => record.Key, record => record.StoredAt, StringComparer.Ordinal);
@@ -5050,9 +5135,9 @@ namespace GameCult.Caching
             Directory.CreateDirectory(FileInfo.DirectoryName!);
             WriteSnapshotAtomically(FileInfo.FullName, SerializeStore(format, catalog, fileRecords));
             foreach (var key in removed)
-                _lastRead.Remove(key);
+                Forgot(key);
             foreach (var (staged, version) in versions)
-                _lastRead[staged.Record.Key] = version;
+                Wrote(staged.Record.Key, version);
             return versions;
         }
 
@@ -5093,58 +5178,21 @@ namespace GameCult.Caching
             return false;
         }
 
-        private void RefuseWriteIntoMovedStore(Durable? durable, IReadOnlyCollection<CultStagedRecord> upserts, IReadOnlyCollection<string> removals)
-        {
-            var records = durable?.Snapshot.Records ?? Array.Empty<CultPersistedRecord>();
-            if (records.All(record => record.Variant == null) && upserts.All(staged => staged.Record.Variant == null) &&
-                !upserts.Any(staged => AttachedRegistry?.HoldsUniqueIndex(staged.Entry.SchemaId) == true))
-                return;
-            var changed = new HashSet<string>(StringComparer.Ordinal);
-            var versions = records.ToDictionary(record => record.Key, record => durable!.Version(record.Key), StringComparer.Ordinal);
-            foreach (var (key, version) in versions)
-            {
-                if (!_lastRead.TryGetValue(key, out var read) || !SameStoredIdentity(read, version))
-                    changed.Add(key);
-            }
-
-            var durableKeys = records.Select(record => record.Key).ToHashSet(StringComparer.Ordinal);
-            foreach (var key in _lastRead.Keys)
-            {
-                if (!durableKeys.Contains(key))
-                    changed.Add(key);
-            }
-
-            if (changed.Count == 0)
-                return;
-            var recordKeys = _staged.Concat(upserts.Select(staged => staged.Record.Key)).Concat(removals)
-                .Distinct(StringComparer.Ordinal).OrderBy(key => key, StringComparer.Ordinal).ToArray();
-            var changedKeys = changed.OrderBy(key => key, StringComparer.Ordinal).ToArray();
-            Refuse(
-                recordKeys.Concat(changedKeys),
-                key => Cache == null ? null : DurableAt(durable, key),
+        private void RefuseWriteIntoMovedFile(Durable? durable, IReadOnlyCollection<CultStagedRecord> upserts, IReadOnlyCollection<string> removals) =>
+            RefuseWriteIntoMovedStore(
+                () => (durable?.Snapshot.Records ?? Array.Empty<CultPersistedRecord>())
+                    .ToDictionary(record => record.Key, record => durable!.Version(record.Key), StringComparer.Ordinal),
+                gated: (durable?.Snapshot.Records ?? Array.Empty<CultPersistedRecord>()).Any(record => record.Variant != null) ||
+                       upserts.Any(staged => staged.Record.Variant != null) ||
+                       WritesUniqueIndex(upserts.Select(staged => staged.Entry.SchemaId)),
+                _staged.Concat(upserts.Select(staged => staged.Record.Key)).Concat(removals),
+                key => DurableAt(durable, key),
                 key => ForeignAt(durable, key),
                 key =>
                 {
                     _staged.Remove(key);
                     IsDirty = _staged.Count > 0;
-                    if (versions.TryGetValue(key, out var version))
-                        _lastRead[key] = version;
-                    else
-                        _lastRead.Remove(key);
-                },
-                inner => new CultWriteConflictException(
-                    Cache == null
-                        ? $"{this} holds a variant or a unique index and was written by a writer with no CultCache, which cannot resolve variants; nothing was written. " +
-                          $"Records it would have written or removed: {string.Join(", ", recordKeys.Select(key => $"'{key}'"))}; records that differ from what the writer has read: {string.Join(", ", changedKeys.Select(key => $"'{key}'"))}."
-                        : $"{this} changed since this cache last read it, and it holds a variant or a record with a unique index, which resolve against other records; nothing was written. " +
-                          $"Records this write would have written or removed: {string.Join(", ", recordKeys.Select(key => $"'{key}'"))}; records that changed: {string.Join(", ", changedKeys.Select(key => $"'{key}'"))}. " +
-                          (inner == null
-                              ? "The cache reloaded them; retry the write against what the store holds now."
-                              : "Reloading them failed, so the cache is unchanged."),
-                    recordKeys,
-                    changedKeys,
-                    inner));
-        }
+                });
 
         // A writable store judges a removal of a key its cache does not hold at its next flush or commit, under the lock (StageChecks);
         // a read-only store has neither, so it answers from its view and never creates the lock file.
@@ -5204,7 +5252,7 @@ namespace GameCult.Caching
                 {
                     _staged.Remove(key);
                     IsDirty = _staged.Count > 0;
-                    _lastRead[key] = durable!.Version(key);
+                    Wrote(key, durable!.Version(key));
                 },
                 cacheless: Cache == null);
         }

@@ -64,7 +64,8 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
         var reports = new List<CultSchemaMigrationReport>();
         var loaded = new Dictionary<string, CultStoredDocument>(StringComparer.Ordinal);
         var foreign = new List<CultForeignRecord>();
-        LoadManifestPages(null, loaded, reports, foreign, Trace);
+        var versions = new Dictionary<string, string>(StringComparer.Ordinal);
+        LoadManifestPages(null, loaded, reports, foreign, Trace, versions);
 
         bool Staged(string key) => _dirtyKeys.ContainsKey(key) || _deletedKeys.ContainsKey(key);
         var arrived = loaded
@@ -88,6 +89,7 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             Entries[stored.Key.Value] = stored;
         foreach (var key in loaded.Keys)
             _hydratedKeys.Add(key);
+        ReadAllVersions(versions);
 
         SetLastSchemaMigrationReports(reports);
         SetForeignRecords(foreign);
@@ -96,19 +98,22 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
     }
 
     // The one load of manifest pages, for the whole store (key null) or one record: under the lease, with the moved-manifest retry.
-    // It reads only; adopting what it loaded is the caller's.
+    // It reads only; adopting what it loaded is the caller's. A whole-store load (key null) also fills versions with every manifest
+    // record's version, claimed and foreign: what the store held when it was read.
     private void LoadManifestPages(
         string? key,
         Dictionary<string, CultStoredDocument> loaded,
         List<CultSchemaMigrationReport> reports,
         List<CultForeignRecord> foreign,
-        Action<string> trace)
+        Action<string> trace,
+        Dictionary<string, string>? versions = null)
     {
         for (var attempt = 1; ; attempt++)
         {
             loaded.Clear();
             reports.Clear();
             foreign.Clear();
+            versions?.Clear();
             // Only pages named by the manifest read under the lease are loaded; orphaned pages are never loaded. With no
             // lock to lease (none created yet, or a store copied without it) a writer may commit mid-load, so an unleased
             // load stands only if its manifest is still current; if the manifest moved it reloads, under the lease the
@@ -117,6 +122,12 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             var manifestBytes = ReadManifestBytes();
             var (manifest, _) = ParseManifest(manifestBytes);
             trace($"manifest records={manifest.Records.Length}");
+            if (key == null)
+            {
+                foreach (var record in manifest.Records)
+                    versions?.TryAdd(record.Key, VersionOf(record.Payload));
+            }
+
             try
             {
                 if (lease == null)
@@ -221,6 +232,11 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
                 return CultCommitOutcome.Committed;
             }
 
+            RefuseWriteIntoMovedManifest(
+                manifest,
+                request.Upserts,
+                StagedKeys.Concat(request.Upserts.Select(entry => entry.Key.Value)).Concat(request.Deletes.Select(entry => entry.Key.Value)));
+
             var previousEntries = Entries.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
             var previousDirtyKeys = _dirtyKeys.Keys.ToArray();
             var previousDeletedKeys = _deletedKeys.Keys.ToArray();
@@ -278,7 +294,10 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
                 return;
             RefuseUndeclaredOnDisk(manifest, StagedKeys, Array.Empty<CultStoredDocument>(), Array.Empty<CultStoredDocument>(), Array.Empty<string>());
             if (IsDirty)
+            {
+                RefuseWriteIntoMovedManifest(manifest, Array.Empty<CultStoredDocument>(), StagedKeys);
                 WriteGeneration(manifest, catalogBytes);
+            }
             else
                 MarkFlushSucceeded();
         });
@@ -337,17 +356,50 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             HeldAt,
             WrittenAt,
             deletes.Select(entry => entry.Key.Value).Concat(checks),
-            key => HeldAt(key) is { } held && Foreign(held, currentManifest.SchemaCatalog, VersionOf(held.Payload)) == null
-                ? LoadPage(held, currentManifest.SchemaCatalog, out _, out _)
-                : null,
-            key => HeldAt(key) is { } held ? ForeignAt(held, currentManifest.SchemaCatalog) : null,
+            key => DurableAt(currentManifest, key),
+            key => ForeignAt(currentManifest, key),
             key =>
             {
-                _dirtyKeys.TryRemove(key, out _);
-                _deletedKeys.TryRemove(key, out _);
-                IsDirty = !_dirtyKeys.IsEmpty || !_deletedKeys.IsEmpty;
+                Unstage(key);
+                if (HeldAt(key) is { } held)
+                    Wrote(key, VersionOf(held.Payload));
+                else
+                    Forgot(key);
             });
     }
+
+    // The record at a key as the manifest holds it, decoded as a load would; null when none, or when no registered type claims it.
+    private CultStoredDocument? DurableAt(CultPersistedStoreSnapshot manifest, string key) =>
+        manifest.Records.FirstOrDefault(record => string.Equals(record.Key, key, StringComparison.Ordinal)) is { } held &&
+        Foreign(held, manifest.SchemaCatalog, VersionOf(held.Payload)) == null
+            ? LoadPage(held, manifest.SchemaCatalog, out _, out _)
+            : null;
+
+    private CultForeignRecord? ForeignAt(CultPersistedStoreSnapshot manifest, string key) =>
+        manifest.Records.FirstOrDefault(record => string.Equals(record.Key, key, StringComparison.Ordinal)) is { } held
+            ? ForeignAt(held, manifest.SchemaCatalog)
+            : null;
+
+    private void Unstage(string key)
+    {
+        _dirtyKeys.TryRemove(key, out _);
+        _deletedKeys.TryRemove(key, out _);
+        IsDirty = !_dirtyKeys.IsEmpty || !_deletedKeys.IsEmpty;
+    }
+
+    // A write that lands a record of a type with a unique index, in the batch or already staged, lands only while the manifest it
+    // read under the commit lease is the one this store last read or wrote, whichever record moved (the one rule every store
+    // shares, CacheBackingStore.RefuseWriteIntoMovedStore). Variants are refused earlier, so only the unique-index arm applies.
+    private void RefuseWriteIntoMovedManifest(CultPersistedStoreSnapshot manifest, IEnumerable<CultStoredDocument> upserts, IEnumerable<string> writeKeys) =>
+        RefuseWriteIntoMovedStore(
+            () => manifest.Records.ToDictionary(record => record.Key, record => VersionOf(record.Payload), StringComparer.Ordinal),
+            gated: WritesUniqueIndex(
+                upserts.Select(entry => entry.Descriptor.SchemaId)
+                    .Concat(_dirtyKeys.Keys.Select(key => Entries.TryGetValue(key, out var staged) ? staged.Descriptor.SchemaId : null).OfType<string>())),
+            writeKeys,
+            key => DurableAt(manifest, key),
+            key => ForeignAt(manifest, key),
+            Unstage);
 
     // Runs under the commit lease: pages first, then the manifest that names them.
     private void WriteGeneration(CultPersistedStoreSnapshot currentManifest, IReadOnlyDictionary<CultSchemaCatalogEntry, byte[]> catalogBytes)
@@ -416,6 +468,11 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
 
         DeleteUnreferencedRecordPages(currentIndex.Values);
 
+        // The manifest names what this store wrote now: that is what it last read of those keys.
+        foreach (var key in _deletedKeys.Keys)
+            Forgot(key);
+        foreach (var key in written)
+            Wrote(key, Entries[key].StoredVersion);
         _dirtyKeys.Clear();
         _deletedKeys.Clear();
         MarkFlushSucceeded();
