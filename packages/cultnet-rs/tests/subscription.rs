@@ -410,3 +410,36 @@ fn a_one_change_announcement_never_counts_against_a_full_buffer() {
     assert_eq!(keys(&events[0]), ["k1"], "a single change is not a buffered commit, so the full cap does not refuse it");
     assert!(assembler.fault().is_none());
 }
+
+#[test]
+fn an_error_answering_a_subscribe_faults_it_and_the_subscribe_is_no_longer_outstanding() {
+    let mut assembler = SubscriptionAssembler::new();
+    assembler.begin("sub", "m1").unwrap();
+    assembler.begin("other", "m2").unwrap();
+    assert!(assembler.refused(Some("unrelated"), ": nope").is_empty(), "an id that is no subscribe's is not ours");
+    assert!(assembler.fault().is_none());
+    let events = assembler.refused(Some("m1"), ": denied");
+    assert_eq!(faulted(&events), "CultNet subscription 'sub' was refused by the peer: denied.");
+    assert!(assembler.refused(Some("m2"), "").is_empty(), "one fault, said once");
+    assembler.reset();
+    assembler.begin("sub", "m1").unwrap();
+    assert!(
+        assembler.accept(snapshot("m1", &["r"])).iter().any(|e| matches!(e, SubscriptionEvent::Snapshot { .. })),
+        "a reset starts clean, so the refused id can be asked again"
+    );
+}
+
+#[test]
+fn an_error_without_a_request_id_faults_only_while_a_subscribe_is_outstanding() {
+    let mut assembler = SubscriptionAssembler::new();
+    assert!(assembler.refused(None, "").is_empty());
+    assembler.begin("sub", "m").unwrap();
+    assert_eq!(faulted(&assembler.refused(None, "")), "CultNet subscription was refused by the peer.");
+}
+
+#[test]
+fn an_answered_subscribe_is_not_refused_afterwards() {
+    let mut assembler = live("sub");
+    assert!(assembler.refused(Some("begin-sub"), "").is_empty(), "the snapshot already answered it");
+    assert!(assembler.fault().is_none());
+}

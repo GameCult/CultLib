@@ -89,8 +89,9 @@ impl SubscriptionAssembler {
         self.fault.as_deref()
     }
 
-    /// Feeds one decoded message. Messages that are not a snapshot response or a change (an error, a hello) are
-    /// not this assembler's and return nothing.
+    /// Feeds one decoded message. Messages that are not a snapshot response or a change (a hello; an error, which
+    /// the driver reports through [`refused`](Self::refused), because only the driver may quote its text) are not
+    /// this assembler's and return nothing.
     pub fn accept(&mut self, message: CultNetMessage) -> Vec<SubscriptionEvent> {
         if self.fault.is_some() {
             return Vec::new();
@@ -129,6 +130,27 @@ impl SubscriptionAssembler {
         }
     }
 
+    /// The peer answered a subscribe with an error. `answering` is the error's request id when it carries one
+    /// (`cultnet.error.v1`): an id that is not an outstanding subscribe is not this assembler's and returns nothing,
+    /// and an outstanding one stops being outstanding. An error with no request id (`cultnet.error.v0`) faults only
+    /// while some subscribe is outstanding, since a subscribe is the only request a subscription connection makes.
+    /// The fault is the connection's, like every other: the consumer resubscribes, or ends the subscription and
+    /// gives up. `detail` is the driver's quotable text for the refusal (empty, or `": text"`).
+    pub fn refused(&mut self, answering: Option<&str>, detail: &str) -> Vec<SubscriptionEvent> {
+        if self.fault.is_some() {
+            return Vec::new();
+        }
+        let named = match answering {
+            Some(message_id) => match self.outstanding.remove(message_id) {
+                Some(subscription_id) => format!(" '{subscription_id}'"),
+                None => return Vec::new(),
+            },
+            None if self.outstanding.is_empty() => return Vec::new(),
+            None => String::new(),
+        };
+        self.latch_fault(format!("CultNet subscription{named} was refused by the peer{detail}."))
+    }
+
     fn snapshot(&mut self, message_id: &str, documents: Vec<SelectionDocumentRecord>) -> Vec<SubscriptionEvent> {
         let Some(subscription_id) = self.outstanding.remove(message_id) else {
             return Vec::new();
@@ -163,7 +185,7 @@ impl SubscriptionAssembler {
                     Ok(Some(complete)) => complete,
                     Ok(None) => return Vec::new(),
                     Err(refusal) => {
-                        return self.fault_with(format!("CultNet subscription '{subscription_id}': {refusal}."));
+                        return self.latch_fault(format!("CultNet subscription '{subscription_id}': {refusal}."));
                     }
                 }
             }
@@ -227,8 +249,12 @@ impl SubscriptionAssembler {
         Ok(self.commits.remove(&held).map(|commit| commit.changes))
     }
 
-    /// The one fault path: drop what was waiting, latch, say so once.
-    fn fault_with(&mut self, reason: String) -> Vec<SubscriptionEvent> {
+    /// The one fault path: drop what was waiting, latch, say so once. A driver whose own bound is exceeded uses it
+    /// too, so that the replica a consumer holds and its source never silently differ.
+    pub fn latch_fault(&mut self, reason: String) -> Vec<SubscriptionEvent> {
+        if self.fault.is_some() {
+            return Vec::new();
+        }
         self.commits.clear();
         for subscription in self.subscriptions.values_mut() {
             subscription.waiting.clear();

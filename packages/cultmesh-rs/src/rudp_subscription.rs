@@ -1,0 +1,438 @@
+//! A live `cultnet.database_subscribe.v1` subscription over RUDP, for a caller that cannot block on the network.
+//!
+//! One background thread owns the RUDP session and the cultnet-rs [`SubscriptionAssembler`]; the caller's handle
+//! only queues commands and drains events. RUDP acknowledgements and resends keep their cadence while the caller is
+//! idle, which is why this is a thread and not a method the caller must tick.
+//!
+//! Lifetime: dropping the client unsubscribes each live id, disconnects and joins the thread, so no thread outlives
+//! its handle. A closed or failed session is an event ([`CultMeshSubscriptionEvent::Disconnected`]), never a hang;
+//! after it the thread reads nothing and waits for `resubscribe_all` or the drop.
+//!
+//! Bounds: the assembler bounds what it holds of incomplete commits and faults the connection past that. What the
+//! caller has not drained is bounded too, by [`CultMeshRudpSubscriptionOptions::max_undrained`], counted in
+//! documents and changes: a caller that stops draining past it gets a [`SubscriptionEvent::Faulted`], delivery
+//! stops, and [`resubscribe_all`](CultMeshRudpSubscriptionClient::resubscribe_all) starts over from fresh
+//! snapshots. Memory never grows without bound.
+
+use super::{connect_rudp_client, recognised_refusal};
+use anyhow::{Result, anyhow};
+use cultnet_rs::{
+    CultNetMessage, CultNetRudpReliableSendReceipt, CultNetRudpReliableSendStatus, CultNetRudpSocketTransportConnection,
+    CultNetWireContract, Selection, SubscriptionAssembler, SubscriptionEvent, decode_cultnet_message_from_slice,
+    encode_cultnet_message_to_vec,
+};
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// How a subscription client reaches its peer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CultMeshRudpSubscriptionOptions {
+    pub target: SocketAddr,
+    pub runtime_id: String,
+    /// How long `connect` (and a reconnecting `resubscribe_all`) waits for the peer to accept.
+    pub connect_timeout: Duration,
+    /// The pump's cadence: how long it waits on the socket, and so how soon it sees a command.
+    pub poll_interval: Duration,
+    pub resend_delay_ms: u64,
+    /// The RUDP connection id every packet carries. `None` picks a fresh one per connection, which a CultMesh
+    /// catalog adopts; a peer that serves one fixed id is reached only by naming it. The default C#
+    /// `RudpCultNetSchemaServer` serves `0x43554c54`, so against it `None` times out connecting (the error says so).
+    pub connection_id: Option<u32>,
+    /// A ping goes to the peer this often while the session is quiet, so a live peer's pong keeps the idle clock
+    /// reset. The C# transport offers `Ping` but never sends one itself; this client does.
+    pub keepalive_interval: Duration,
+    /// A session in which no packet arrives for this long ends as `Disconnected`, and `resubscribe_all` opens a
+    /// fresh one. The C# transport's `CheckTimeout(timeoutMs)` is the same rule, but its caller must drive it and
+    /// no default exists there; this one is stated here.
+    pub idle_timeout: Duration,
+    /// The most documents and changes that may sit undrained before the subscription faults. A single snapshot
+    /// larger than this always faults, however promptly it is drained.
+    pub max_undrained: usize,
+}
+
+impl CultMeshRudpSubscriptionOptions {
+    pub fn new(target: SocketAddr, runtime_id: impl Into<String>) -> Self {
+        Self {
+            target,
+            runtime_id: runtime_id.into(),
+            connect_timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(5),
+            keepalive_interval: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(10),
+            resend_delay_ms: 50,
+            connection_id: None,
+            max_undrained: 1_000_000,
+        }
+    }
+}
+
+/// What a subscription client delivers: the assembler's events, and the end of the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CultMeshSubscriptionEvent {
+    Subscription(SubscriptionEvent),
+    /// The session ended or failed. Delivered once; nothing follows until `resubscribe_all` reconnects.
+    Disconnected { reason: String },
+}
+
+impl CultMeshSubscriptionEvent {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Subscription(SubscriptionEvent::Snapshot { documents, .. }) => documents.len().max(1),
+            Self::Subscription(SubscriptionEvent::Commit { changes, .. }) => changes.len().max(1),
+            _ => 1,
+        }
+    }
+}
+
+enum Command {
+    Subscribe(String, Selection),
+    Unsubscribe(String),
+    Resubscribe,
+    Close,
+}
+
+/// A live subscription connection. Methods never block on the network.
+pub struct CultMeshRudpSubscriptionClient {
+    commands: Sender<Command>,
+    events: Mutex<Receiver<CultMeshSubscriptionEvent>>,
+    undrained: Arc<AtomicUsize>,
+    pump: Option<JoinHandle<()>>,
+}
+
+impl CultMeshRudpSubscriptionClient {
+    /// Connects (blocking up to `connect_timeout`) and starts the pump thread.
+    pub fn connect(options: CultMeshRudpSubscriptionOptions) -> Result<Self> {
+        if options.runtime_id.trim().is_empty() {
+            return Err(anyhow!("runtime_id must be non-empty"));
+        }
+        let session = open(&options)?;
+        let (commands, command_rx) = mpsc::channel();
+        let (event_tx, events) = mpsc::channel();
+        let undrained = Arc::new(AtomicUsize::new(0));
+        let pump = Pump {
+            options,
+            session: Some(session),
+            assembler: SubscriptionAssembler::new(),
+            subscriptions: BTreeMap::new(),
+            receipts: Vec::new(),
+            epoch: super::fresh_rudp_connection_epoch(),
+            last_ping: Instant::now(),
+            sent: 0,
+            commands: command_rx,
+            events: event_tx,
+            undrained: undrained.clone(),
+        };
+        let pump = thread::Builder::new()
+            .name("cultmesh-rudp-subscription".into())
+            .spawn(move || pump.run())?;
+        Ok(Self { commands, events: Mutex::new(events), undrained, pump: Some(pump) })
+    }
+
+    /// Queues a subscribe with a snapshot and returns; the snapshot arrives as an event. Subscribing an id that is
+    /// live replaces it. While the session is disconnected or faulted the subscription is kept and sent by
+    /// `resubscribe_all`.
+    pub fn subscribe(&self, subscription_id: impl Into<String>, selection: Selection) -> Result<()> {
+        self.send(Command::Subscribe(subscription_id.into(), selection))
+    }
+
+    /// Queues an unsubscribe and forgets the subscription, so `resubscribe_all` no longer resends it.
+    pub fn unsubscribe(&self, subscription_id: impl Into<String>) -> Result<()> {
+        self.send(Command::Unsubscribe(subscription_id.into()))
+    }
+
+    /// After a `Faulted` or `Disconnected` event: reconnects if the session ended, starts the assembler over, and
+    /// resends every subscription with a fresh message id. Each is answered by a new snapshot, which replaces what
+    /// the consumer held for that id.
+    pub fn resubscribe_all(&self) -> Result<()> {
+        self.send(Command::Resubscribe)
+    }
+
+    /// Everything delivered since the last call, in order. Never blocks.
+    pub fn try_drain(&self) -> Vec<CultMeshSubscriptionEvent> {
+        let events = self.events.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let drained: Vec<_> = events.try_iter().collect();
+        self.undrained.fetch_sub(drained.iter().map(CultMeshSubscriptionEvent::weight).sum(), Ordering::SeqCst);
+        drained
+    }
+
+    fn send(&self, command: Command) -> Result<()> {
+        self.commands.send(command).map_err(|_| anyhow!("the subscription pump has stopped"))
+    }
+}
+
+impl Drop for CultMeshRudpSubscriptionClient {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Close);
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+    }
+}
+
+fn open(options: &CultMeshRudpSubscriptionOptions) -> Result<CultNetRudpSocketTransportConnection> {
+    connect_rudp_client(
+        options.target,
+        &options.runtime_id,
+        options.connect_timeout,
+        options.poll_interval,
+        options.resend_delay_ms,
+        "cultmesh-rudp-subscription-client",
+        options.connection_id,
+    )
+}
+
+/// The most frames one pump pass reads before it looks at commands again.
+const FRAMES_PER_PASS: usize = 64;
+/// The longest peer-supplied goodbye text an event carries.
+const REASON_CHARS: usize = 200;
+
+struct Pump {
+    options: CultMeshRudpSubscriptionOptions,
+    /// `None` after the session ended: the pump reads nothing and waits for a command.
+    session: Option<CultNetRudpSocketTransportConnection>,
+    assembler: SubscriptionAssembler,
+    /// What `resubscribe_all` resends. The assembler owns what is live; it holds no selections.
+    subscriptions: BTreeMap<String, Selection>,
+    receipts: Vec<CultNetRudpReliableSendReceipt>,
+    epoch: u32,
+    last_ping: Instant,
+    sent: u64,
+    commands: Receiver<Command>,
+    events: Sender<CultMeshSubscriptionEvent>,
+    undrained: Arc<AtomicUsize>,
+}
+
+impl Pump {
+    fn run(mut self) {
+        loop {
+            let command = if self.session.is_some() {
+                match self.commands.try_recv() {
+                    Ok(command) => Some(command),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(Command::Close),
+                }
+            } else {
+                match self.commands.recv_timeout(Duration::from_secs(3600)) {
+                    Ok(command) => Some(command),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => Some(Command::Close),
+                }
+            };
+            match command {
+                Some(Command::Close) => return self.close(),
+                Some(command) => self.apply(command),
+                None => self.service(),
+            }
+        }
+    }
+
+    fn apply(&mut self, command: Command) {
+        match command {
+            Command::Subscribe(id, selection) => {
+                if self.subscriptions.insert(id.clone(), selection).is_some() {
+                    self.assembler.end(&id);
+                }
+                self.begin(&id);
+            }
+            Command::Unsubscribe(id) => {
+                self.subscriptions.remove(&id);
+                self.assembler.end(&id);
+                let message = CultNetMessage::DatabaseUnsubscribe { message_id: self.next_message_id(), subscription_id: id };
+                self.transmit(&message);
+            }
+            Command::Resubscribe => self.resubscribe(),
+            Command::Close => unreachable!("handled by the loop"),
+        }
+    }
+
+    /// The one subscribe path: the first subscribe and every resubscribe send through here, each with a fresh
+    /// message id. A faulted assembler refuses, and the subscription waits for `resubscribe_all`.
+    fn begin(&mut self, id: &str) {
+        let Some(selection) = self.subscriptions.get(id).cloned() else { return };
+        if self.session.is_none() {
+            return;
+        }
+        let message_id = self.next_message_id();
+        if self.assembler.begin(id, &message_id).is_err() {
+            return;
+        }
+        let message = CultNetMessage::DatabaseSubscribeV1 {
+            message_id,
+            subscription_id: id.to_owned(),
+            selection,
+            include_snapshot: true,
+            consumer_runtime_id: Some(self.options.runtime_id.clone()),
+            body_ids: None,
+            supported_body_transports: None,
+        };
+        self.transmit(&message);
+    }
+
+    fn resubscribe(&mut self) {
+        // A session that has been silent past the idle timeout is dead, though no goodbye said so: it is not
+        // reused for the resend.
+        if self.session.as_mut().is_some_and(|session| session.check_timeout(idle_ms(&self.options))) {
+            self.session = None;
+        }
+        if self.session.is_none() {
+            match open(&self.options) {
+                Ok(session) => {
+                    self.session = Some(session);
+                    self.last_ping = Instant::now();
+                }
+                Err(error) => {
+                    let reason = format!("reconnect failed: {error}");
+                    return self.push(CultMeshSubscriptionEvent::Disconnected { reason });
+                }
+            }
+        }
+        self.assembler.reset();
+        self.receipts.clear();
+        let ids: Vec<_> = self.subscriptions.keys().cloned().collect();
+        for id in ids {
+            self.begin(&id);
+        }
+    }
+
+    /// One pass over the session: resends, frames, receipts, goodbye.
+    fn service(&mut self) {
+        let Some(session) = self.session.as_mut() else { return };
+        let mut frames = Vec::new();
+        let mut failure = None;
+        if let Err(error) = session.poll_resends() {
+            failure = Some(error.to_string());
+        }
+        while failure.is_none() && frames.len() < FRAMES_PER_PASS {
+            match session.receive_once() {
+                Ok(Some(frame)) => frames.push(frame),
+                Ok(None) => break,
+                Err(error) => failure = Some(error.to_string()),
+            }
+        }
+        if failure.is_none() {
+            failure = session.disconnect_reason().map(goodbye_text);
+        }
+        if failure.is_none() && self.last_ping.elapsed() >= self.options.keepalive_interval {
+            self.last_ping = Instant::now();
+            if let Err(error) = session.ping(Vec::new()) {
+                failure = Some(error.to_string());
+            }
+        }
+        if failure.is_none() && session.check_timeout(idle_ms(&self.options)) {
+            failure = Some(format!("no packet from the peer for {:?}", self.options.idle_timeout));
+        }
+        for frame in frames {
+            if frame.channel_id == "schema" {
+                self.receive(&frame.payload);
+            }
+        }
+        if failure.is_none() {
+            failure = self.invalidated();
+        }
+        if let Some(reason) = failure {
+            self.disconnected(reason);
+        }
+    }
+
+    /// A frame that does not decode is the sender's business: dropped, as the transport drops a malformed datagram.
+    fn receive(&mut self, payload: &[u8]) {
+        let Ok(message) = decode_cultnet_message_from_slice(payload, CultNetWireContract::CultNetSchemaV0) else { return };
+        let events = match message {
+            CultNetMessage::Error { error, .. } => self.assembler.refused(None, &recognised_refusal(&error)),
+            CultNetMessage::ErrorV1 { error, message_id, .. } => {
+                self.assembler.refused(message_id.as_deref(), &recognised_refusal(&error))
+            }
+            other => self.assembler.accept(other),
+        };
+        for event in events {
+            self.deliver(event);
+        }
+    }
+
+    /// Past `max_undrained` the event is not queued: the connection faults instead, once, and the consumer
+    /// resubscribes for a snapshot.
+    fn deliver(&mut self, event: SubscriptionEvent) {
+        let event = CultMeshSubscriptionEvent::Subscription(event);
+        let queued = self.undrained.load(Ordering::SeqCst);
+        let fault = matches!(event, CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Faulted { .. }));
+        if !fault && queued.saturating_add(event.weight()) > self.options.max_undrained {
+            let reason = format!(
+                "the consumer left more than {} documents and changes undrained; drain, then resubscribe",
+                self.options.max_undrained
+            );
+            for fault in self.assembler.latch_fault(reason) {
+                self.push(CultMeshSubscriptionEvent::Subscription(fault));
+            }
+            return;
+        }
+        self.push(event);
+    }
+
+    fn push(&self, event: CultMeshSubscriptionEvent) {
+        self.undrained.fetch_add(event.weight(), Ordering::SeqCst);
+        let _ = self.events.send(event);
+    }
+
+    fn next_message_id(&mut self) -> String {
+        self.sent += 1;
+        format!("{}-{:08x}-{}", self.options.runtime_id, self.epoch, self.sent)
+    }
+
+    /// Sends one reliable frame; a failed send ends the session.
+    fn transmit(&mut self, message: &CultNetMessage) {
+        let Some(session) = self.session.as_mut() else { return };
+        let result = encode_cultnet_message_to_vec(message, CultNetWireContract::CultNetSchemaV0)
+            .and_then(|payload| session.send_reliable("schema", payload));
+        match result {
+            Ok(receipt) => self.receipts.push(receipt),
+            Err(error) => self.disconnected(format!("send failed: {error}")),
+        }
+    }
+
+    /// Forgets acknowledged sends; a send the session gave up on is a lost session.
+    fn invalidated(&mut self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let mut lost = false;
+        self.receipts.retain(|receipt| match session.reliable_send_status(receipt) {
+            CultNetRudpReliableSendStatus::Acknowledged => false,
+            CultNetRudpReliableSendStatus::Invalidated => {
+                lost = true;
+                false
+            }
+            CultNetRudpReliableSendStatus::Pending => true,
+        });
+        lost.then(|| "a reliable send was invalidated".to_owned())
+    }
+
+    fn disconnected(&mut self, reason: String) {
+        if self.session.take().is_some() {
+            self.receipts.clear();
+            self.push(CultMeshSubscriptionEvent::Disconnected { reason });
+        }
+    }
+
+    fn close(&mut self) {
+        let ids: Vec<_> = self.subscriptions.keys().cloned().collect();
+        for id in ids {
+            let message = CultNetMessage::DatabaseUnsubscribe { message_id: self.next_message_id(), subscription_id: id };
+            self.transmit(&message);
+        }
+        if let Some(session) = self.session.as_mut() {
+            let _ = session.disconnect(b"subscription-closed".to_vec());
+        }
+    }
+}
+
+fn idle_ms(options: &CultMeshRudpSubscriptionOptions) -> u64 {
+    options.idle_timeout.as_millis() as u64
+}
+
+fn goodbye_text(reason: &[u8]) -> String {
+    let text: String = String::from_utf8_lossy(reason).chars().take(REASON_CHARS).collect();
+    format!("the peer ended the session: {text}")
+}

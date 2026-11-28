@@ -25,9 +25,11 @@ use std::time::Duration;
 use std::time::Instant;
 
 mod rudp_document_server;
+mod rudp_subscription;
 pub mod authority;
 
 pub use rudp_document_server::*;
+pub use rudp_subscription::*;
 
 pub const CULTMESH_RUDP_DOCUMENT_CATALOG_CONNECTION_ID: u32 = 0x0d1d_0002;
 
@@ -816,6 +818,7 @@ pub fn request_raw_snapshot_from_rudp_catalog(
         options.poll_interval,
         options.resend_delay_ms,
         "cultmesh-rudp-snapshot-client",
+        None,
     )?;
 
     let request = cultnet_rs::CultNetMessage::SnapshotRequest {
@@ -940,6 +943,7 @@ pub fn publish_cultnet_messages_to_rudp_catalog(
         options.poll_interval,
         options.resend_delay_ms,
         "cultmesh-rudp-document-publisher",
+        None,
     )?;
 
     let mut receipts = Vec::with_capacity(messages.len());
@@ -1007,6 +1011,7 @@ fn connect_rudp_client(
     poll_interval: Duration,
     resend_delay_ms: u64,
     transport_id: &str,
+    connection_id: Option<u32>,
 ) -> Result<CultNetRudpSocketTransportConnection> {
     let bind_addr = if target.is_ipv4() {
         SocketAddr::from(([0, 0, 0, 0], 0))
@@ -1022,7 +1027,7 @@ fn connect_rudp_client(
             socket,
             mode: cultnet_rs::CultNetRudpSocketMode::Client,
             remote_addr: Some(target),
-            connection_id: fresh_rudp_connection_epoch(),
+            connection_id: connection_id.unwrap_or_else(fresh_rudp_connection_epoch),
             initial_sequence: None,
             resend_delay_ms,
             transport_id: Some(transport_id.to_string()),
@@ -1040,7 +1045,12 @@ fn connect_rudp_client(
         thread::sleep(poll_interval);
     }
     if !client.connected() {
-        anyhow::bail!("timed out connecting CultMesh RUDP client {runtime_id} to {target}");
+        let hint = if connection_id.is_none() {
+            "; a peer that serves one fixed RUDP connection id (the default C# RudpCultNetSchemaServer serves 0x43554c54) is reached by naming it in connection_id"
+        } else {
+            ""
+        };
+        anyhow::bail!("timed out connecting CultMesh RUDP client {runtime_id} to {target}{hint}");
     }
     Ok(client)
 }

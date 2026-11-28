@@ -25,7 +25,7 @@ static async Task<int> ProgramMainAsync(string[] args)
     {
         if (args.Length == 0)
         {
-            throw new InvalidOperationException("Expected mode: serve | probe | dial | rudp-serve-once | rudp-dial-once | rudp-serve-message-once | rudp-dial-message-once | quic-realtime-serve | receipt-serve | receipt-relay");
+            throw new InvalidOperationException("Expected mode: serve | probe | dial | rudp-serve-once | rudp-dial-once | rudp-serve-message-once | rudp-dial-message-once | quic-realtime-serve | receipt-serve | receipt-relay | rudp-subscription-serve");
         }
 
         var mode = args[0];
@@ -55,6 +55,11 @@ static async Task<int> ProgramMainAsync(string[] args)
                 return 0;
             case "receipt-serve":
                 await GameCult.Networking.InteropPeer.ReceiptHarness.ServeAsync();
+                return 0;
+            case "rudp-subscription-serve":
+                await GameCult.Networking.InteropPeer.SubscriptionHarness.ServeAsync(
+                    options.TryGetValue("connection-id", out var connectionId) ? uint.Parse(connectionId, CultureInfo.InvariantCulture) : 0x43554c54,
+                    options.TryGetValue("port", out var port) ? int.Parse(port, CultureInfo.InvariantCulture) : 0);
                 return 0;
             case "receipt-relay":
                 await GameCult.Networking.InteropPeer.ReceiptHarness.RelayAsync(int.Parse(options["port"], CultureInfo.InvariantCulture));
