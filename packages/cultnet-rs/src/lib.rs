@@ -21,6 +21,7 @@ mod schema_discovery;
 mod security;
 mod selection;
 mod shard_catalog;
+mod subscription;
 mod transport;
 
 pub use content::*;
@@ -45,4 +46,5 @@ pub use schema_discovery::*;
 pub use security::*;
 pub use selection::*;
 pub use shard_catalog::*;
+pub use subscription::*;
 pub use transport::*;

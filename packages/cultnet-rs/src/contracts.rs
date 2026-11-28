@@ -440,6 +440,31 @@ pub enum CultNetMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supported_body_transports: Option<Vec<String>>,
     },
+    /// Mirrors `CultNetDatabaseUnsubscribeMessage`.
+    #[serde(rename = "cultnet.database_unsubscribe.v0", rename_all = "camelCase")]
+    DatabaseUnsubscribe {
+        message_id: String,
+        subscription_id: String,
+    },
+    /// One change of a live subscription. Mirrors `CultNetDatabaseChangeRawMessage`: the writer
+    /// sends every key, nil where unset; the decoder refuses what the reference's receiver
+    /// refuses (see `validate_message`).
+    #[serde(rename = "cultnet.database_change_raw.v0", rename_all = "camelCase")]
+    DatabaseChangeRaw {
+        message_id: String,
+        subscription_id: String,
+        change_kind: DatabaseChangeKind,
+        #[serde(default)]
+        document: Option<SelectionDocumentRecord>,
+        #[serde(default)]
+        record_key: Option<String>,
+        #[serde(default)]
+        schema_id: Option<String>,
+        #[serde(default)]
+        commit_id: Option<String>,
+        #[serde(default)]
+        commit_count: Option<u32>,
+    },
     /// `cultnet.snapshot_response_raw.v1` (section 2: `SelectionPage`). Decoded by the derive from
     /// the message bytes in one pass (rows and scalars, a duplicated key refused); encoded by
     /// `encode_raw_cultnet_schema_message` for the reference's fixed nil-keyed shape. Mirrors
@@ -552,6 +577,25 @@ fn messagepack_base64_encoding() -> String {
     "messagepack-base64".to_string()
 }
 
+/// The `changeKind` of a `cultnet.database_change_raw.v0` message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DatabaseChangeKind {
+    Added,
+    Updated,
+    Removed,
+}
+
+impl DatabaseChangeKind {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Updated => "updated",
+            Self::Removed => "removed",
+        }
+    }
+}
+
 fn true_default() -> bool {
     true
 }
@@ -566,6 +610,8 @@ pub fn encode_cultnet_message_for_wire(
             CultNetMessage::DocumentPutRaw { .. }
             | CultNetMessage::SnapshotResponseRaw { .. }
             | CultNetMessage::SnapshotResponseRawV1 { .. }
+            | CultNetMessage::DatabaseChangeRaw { .. }
+            | CultNetMessage::DatabaseUnsubscribe { .. }
             | CultNetMessage::ContentChunkRequest { .. }
             | CultNetMessage::ContentChunkResponse { .. }
             | CultNetMessage::Error { .. }
@@ -753,6 +799,60 @@ fn validate_message(message: &CultNetMessage) -> Result<()> {
                 supported_body_transports.as_deref(),
                 "supportedBodyTransports",
             )?;
+        }
+        CultNetMessage::DatabaseUnsubscribe { message_id, subscription_id } => {
+            require_non_empty(message_id, "messageId")?;
+            require_non_empty(subscription_id, "subscriptionId")?;
+        }
+        CultNetMessage::DatabaseChangeRaw {
+            message_id,
+            subscription_id,
+            change_kind,
+            document,
+            record_key,
+            schema_id,
+            commit_id,
+            commit_count,
+        } => {
+            require_non_empty(message_id, "messageId")?;
+            require_non_empty(subscription_id, "subscriptionId")?;
+            match change_kind {
+                DatabaseChangeKind::Removed => {
+                    if record_key.as_deref().is_none_or(|key| key.is_empty())
+                        || schema_id.as_deref().is_none_or(|id| id.is_empty())
+                    {
+                        return Err(anyhow!(
+                            "CultNet database change 'removed' must carry recordKey and schemaId"
+                        ));
+                    }
+                }
+                DatabaseChangeKind::Added | DatabaseChangeKind::Updated => {
+                    if document.is_none() {
+                        return Err(anyhow!(
+                            "CultNet database change '{}' must carry a document",
+                            change_kind.wire()
+                        ));
+                    }
+                }
+            }
+            match (commit_id.as_deref(), commit_count) {
+                (None, None) => {}
+                (Some(id), Some(count)) => {
+                    if id.is_empty() {
+                        return Err(anyhow!("CultNet field commitId must be non-empty"));
+                    }
+                    if *count < 2 {
+                        return Err(anyhow!(
+                            "CultNet field commitCount must be at least 2, received {count}"
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(anyhow!(
+                        "CultNet fields commitId and commitCount are set together or not at all"
+                    ));
+                }
+            }
         }
         CultNetMessage::SnapshotResponseRawV1 {
             message_id,
@@ -1286,6 +1386,43 @@ fn encode_raw_cultnet_schema_message(message: &CultNetMessage) -> Result<rmpv::V
                     .unwrap_or(rmpv::Value::Nil),
             ),
         ],
+        CultNetMessage::DatabaseUnsubscribe { message_id, subscription_id } => vec![
+            (rmpv::Value::from("schemaVersion"), rmpv::Value::from("cultnet.database_unsubscribe.v0")),
+            (rmpv::Value::from("messageId"), rmpv::Value::from(message_id.as_str())),
+            (rmpv::Value::from("subscriptionId"), rmpv::Value::from(subscription_id.as_str())),
+        ],
+        // The C# writer's key order, every key present, nil where unset.
+        CultNetMessage::DatabaseChangeRaw {
+            message_id,
+            subscription_id,
+            change_kind,
+            document,
+            record_key,
+            schema_id,
+            commit_id,
+            commit_count,
+        } => {
+            let text = |value: &Option<String>| {
+                value.as_deref().map(rmpv::Value::from).unwrap_or(rmpv::Value::Nil)
+            };
+            vec![
+                (rmpv::Value::from("schemaVersion"), rmpv::Value::from("cultnet.database_change_raw.v0")),
+                (rmpv::Value::from("messageId"), rmpv::Value::from(message_id.as_str())),
+                (rmpv::Value::from("subscriptionId"), rmpv::Value::from(subscription_id.as_str())),
+                (rmpv::Value::from("changeKind"), rmpv::Value::from(change_kind.wire())),
+                (
+                    rmpv::Value::from("document"),
+                    document.as_ref().map(encode_typed).unwrap_or(rmpv::Value::Nil),
+                ),
+                (rmpv::Value::from("recordKey"), text(record_key)),
+                (rmpv::Value::from("schemaId"), text(schema_id)),
+                (rmpv::Value::from("commitId"), text(commit_id)),
+                (
+                    rmpv::Value::from("commitCount"),
+                    commit_count.map(rmpv::Value::from).unwrap_or(rmpv::Value::Nil),
+                ),
+            ]
+        }
         CultNetMessage::ContentChunkRequest {
             message_id,
             chunk_hash,
