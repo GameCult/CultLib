@@ -517,6 +517,13 @@ fn connected_client(
     server_socket: &UdpSocket,
     server_addr: SocketAddr,
 ) -> Result<CultNetRudpSocketTransportConnection> {
+    Ok(connected_client_and_session(server_socket, server_addr)?.0)
+}
+
+fn connected_client_and_session(
+    server_socket: &UdpSocket,
+    server_addr: SocketAddr,
+) -> Result<(CultNetRudpSocketTransportConnection, CultNetRudpSession)> {
     let mut client = CultNetRudpSocketTransportConnection::new(CultNetRudpSocketTransportOptions::client(
         "client",
         socket()?,
@@ -533,11 +540,12 @@ fn connected_client(
             break (packet, from);
         }
     };
-    let accept = session(500).accept_connect(&connect, 0, Vec::new())?;
+    let mut server_session = session(500);
+    let accept = server_session.accept_connect(&connect, 0, Vec::new())?;
     server_socket.send_to(&encode_rudp_packet(&accept)?, client_addr)?;
     client.receive_once()?;
     assert!(client.connected());
-    Ok(client)
+    Ok((client, server_session))
 }
 
 /// A receipt belongs to the transport that issued it: asked of another
@@ -1019,5 +1027,56 @@ fn the_hub_admits_a_pinned_client_that_restarts_on_the_same_address() -> Result<
     hub_event_matching(&mut hub, |event| matches!(event, CultNetRudpServerEvent::Connected { .. }))?;
     restarted.receive(&receive_packet(&peer)?, 3_001)?;
     assert!(restarted.connected(), "the restarted pinned client was never admitted");
+    Ok(())
+}
+
+/// A send that lands behind a full flow window is queued, not refused: it gets
+/// a receipt for the sequence it was assigned, and the receipt reads Pending
+/// while the packet is still queued. A silent peer fills the window without a
+/// clock.
+#[test]
+fn a_send_queued_behind_a_full_window_returns_a_pending_receipt() -> Result<()> {
+    let server = socket()?;
+    let server_addr = server.local_addr()?;
+    let (mut client, mut session) = connected_client_and_session(&server, server_addr)?;
+    let mut receipts = Vec::new();
+    for _ in 0..CULTNET_RUDP_RELIABLE_SEND_WINDOW_PACKETS {
+        receipts.push(client.send_reliable("schema", b"fill".to_vec())?);
+    }
+    assert_eq!(client.outstanding_reliable_packet_count(), CULTNET_RUDP_RELIABLE_SEND_WINDOW_PACKETS);
+    let queued = client.send_reliable("schema", b"queued".to_vec())?;
+    assert_eq!(client.outstanding_reliable_packet_count(), CULTNET_RUDP_RELIABLE_SEND_WINDOW_PACKETS + 1);
+    assert_eq!(client.reliable_send_status(&queued), CultNetRudpReliableSendStatus::Pending);
+    // Drain: the server acknowledges every packet it sees; the queued one then
+    // goes out and is acknowledged too.
+    let mut buffer = vec![0_u8; 65_535];
+    for _ in 0..200 {
+        if let Ok((received, from)) = server.recv_from(&mut buffer) {
+            let packet = decode_rudp_packet(&buffer[..received])?;
+            if packet.packet_type == CultNetRudpPacketType::Data {
+                session.receive(&packet, 0)?;
+                server.send_to(&encode_rudp_packet(&session.create_ack())?, from)?;
+            }
+        }
+        client.poll_resends()?;
+        while client.receive_once()?.is_some() {}
+        if client.reliable_send_status(&queued) == CultNetRudpReliableSendStatus::Acknowledged {
+            break;
+        }
+    }
+    assert_eq!(client.reliable_send_status(&queued), CultNetRudpReliableSendStatus::Acknowledged);
+    assert!(receipts.iter().all(|r| client.reliable_send_status(r) == CultNetRudpReliableSendStatus::Acknowledged));
+    Ok(())
+}
+
+/// An expiring channel cannot give a receipt: a queued packet that expires
+/// unsent would otherwise read Acknowledged.
+#[test]
+fn a_receipt_is_refused_on_an_expiring_channel() -> Result<()> {
+    let server = socket()?;
+    let server_addr = server.local_addr()?;
+    let mut client = connected_client(&server, server_addr)?;
+    assert!(client.send_reliable("media", b"m".to_vec()).is_err());
+    assert_eq!(client.outstanding_reliable_packet_count(), 0, "a refused send queues nothing");
     Ok(())
 }
