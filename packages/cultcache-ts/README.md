@@ -152,6 +152,7 @@ const settings = cache.getRequiredGlobal(settingsDocument);
 - `defineDocumentType(...)`
 - `defineDocumentRegistry(...)`
 - `CultCache.builder()`
+- `new CultCache({ clock })` and the settable `cache.clock` (`() => Date`, `new Date()` by default): the one clock that stamps fresh writes. Pin it to write reproducible stores; a replacing write is still stamped later than the record it replaces. A pinned clock alone is not byte-identity where a writer mints random values of its own (the C# writer's unset element ids); this writer mints none.
 - `registerDocumentType(...)`
 - `registerRegistry(...)`
 - `registerNameLookup(...)`

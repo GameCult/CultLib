@@ -814,27 +814,19 @@ def parse_stored_at(text: Any) -> datetime | None:
         return None
 
 
-def mint_stored_at(previous: str | None, now: datetime) -> str:
-    """A stored_at later than `previous` (C# MintStoredAt): `now`, or the microsecond after `previous` when `now` is not later.
-    A previous that does not parse leaves `now`. Raises ValueError, nothing minted, when `previous` is the last instant a stamp
-    can name, so a write over it is refused and writes nothing."""
-    now = now.astimezone(timezone.utc)
-    last = parse_stored_at(previous)
-    if last is not None and now <= last:
-        try:
-            now = last + timedelta(microseconds=1)
-        except OverflowError:
-            raise ValueError(f"stored_at {previous!r} is the last instant a stamp can name; a write over it cannot be stored later") from None
-    return now.isoformat(timespec="microseconds")
-
-
 def stored_at_over(staged: str, replaced: str) -> str:
-    """The stored_at a record replacing `replaced` is written with (C# StoredAtOver): `staged` when both parse and it is strictly
-    later, else one minted over `replaced`. No content is compared: every replacing write is stamped later."""
+    """The stored_at a record replacing `replaced` is written with (C# StoredAtOver), derived from the two stamps and no clock
+    (variants:ruling:sibling-restamp-staged-derived): `staged` when both parse and it is strictly later, else the microsecond after
+    `replaced`. A `replaced` that does not parse leaves nothing to be later than, so `staged` stands as written. Raises ValueError,
+    nothing minted, when `replaced` is the last instant a stamp can name, so a write over it is refused and writes nothing. No
+    content is compared: every replacing write is stamped later."""
     later, earlier = parse_stored_at(staged), parse_stored_at(replaced)
-    if later is not None and earlier is not None and later > earlier:
+    if earlier is None or (later is not None and later > earlier):
         return staged
-    return mint_stored_at(replaced, datetime.now(timezone.utc))
+    try:
+        return (earlier + timedelta(microseconds=1)).isoformat(timespec="microseconds")
+    except OverflowError:
+        raise ValueError(f"stored_at {replaced!r} is the last instant a stamp can name; a write over it cannot be stored later") from None
 
 
 def record_version(envelope: CultCacheEnvelope) -> str:

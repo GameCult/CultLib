@@ -76,6 +76,7 @@ store.
 - `leaves` (typed slot leaves)
 - `define_document_registry(...)`
 - `CultCache.builder()`
+- `CultCache(clock=...)`, `CultCacheBuilder.with_clock(clock)` and the settable `cache.clock`: the one clock (a `() -> datetime`, timezone-aware; the wall clock by default) that stamps fresh writes. Pin it to write reproducible stores; a replacing write is still stamped later than the record it replaces. A pinned clock alone is not byte-identity where a writer mints random values of its own (the C# writer's unset element ids); this writer mints none.
 - `register_document_type(...)`
 - `register_registry(...)`
 - `register_name_lookup(...)`

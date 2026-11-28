@@ -7,6 +7,7 @@ import os
 import threading
 from decimal import Decimal
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Generic, Iterable, TypeVar
 
@@ -18,7 +19,6 @@ from .stores import (
     SingleFileMessagePackBackingStore,
     parse_stored_at,
     retyped,
-    stored_at_over,
     written_owns,
 )
 
@@ -188,9 +188,17 @@ _Indexes = dict[tuple[str, str, str], str]
 _LookupKeysByType = dict[str, dict[str, _LookupKeys]]
 
 
+def _wall_clock() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 class CultCacheBuilder:
     def __init__(self) -> None:
         self._cache = CultCache()
+
+    def with_clock(self, clock: Callable[[], datetime]) -> "CultCacheBuilder":
+        self._cache.clock = clock
+        return self
 
     def register_document_type(self, document: DocumentDefinition[Any]) -> "CultCacheBuilder":
         self._cache.register_document_type(document)
@@ -227,7 +235,12 @@ class CultCache:
     def builder(cls) -> CultCacheBuilder:
         return CultCacheBuilder()
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], datetime] | None = None) -> None:
+        """`clock` is the one source of "now" for every stamp this cache mints: a timezone-aware datetime, the wall clock by default.
+        Pin it to write reproducible stores. A replacing write is still stamped later than the record it replaces, derived from the
+        two stamps and no clock. A pinned clock alone is not byte-identity where a writer mints random values of its own (the C#
+        writer's unset element ids); this writer mints none."""
+        self._clock: Callable[[], datetime] = clock or _wall_clock
         self._state = _State()
         # Mutations hold this lock and refuse to start on the thread already inside one (see _mutating).
         # It is reentrant so a mutation's extractors, decoders and updaters may still read the cache.
@@ -236,6 +249,18 @@ class CultCache:
         # Two unlocked calls can straddle a write or pull, and see different states.
         self._lock = threading.RLock()
         self._mutating_thread: int | None = None
+
+    @property
+    def clock(self) -> Callable[[], datetime]:
+        return self._clock
+
+    @clock.setter
+    def clock(self, clock: Callable[[], datetime]) -> None:
+        self._clock = clock
+
+    def now_stamp(self) -> str:
+        """The stored_at a fresh write is stamped with now, from this cache's clock."""
+        return self._clock().astimezone(timezone.utc).isoformat()
 
     @_mutating
     def register_document_type(self, document: DocumentDefinition[Any]) -> None:
@@ -530,6 +555,7 @@ class CultCache:
             payload=document.encode_payload(value),
             schema_id=catalog_entry.schema_id,
             catalog_entry=catalog_entry,
+            stored_at=self.now_stamp(),
         )
         return self._write(document, [(envelope, value)], batch=False, expected=expected)
 
@@ -647,11 +673,6 @@ class CultCache:
                 stamps[records[0][0].key] = store.push(records[0][0])
             if legacy_key is not None:
                 self._retire_legacy_global(store, type, legacy_key)
-        else:
-            for envelope, _ in records:
-                held_at = next((held for held in (by_type.get(envelope.key) for by_type in self._state.envelopes.values()) if held is not None), None)
-                if held_at is not None:
-                    stamps[envelope.key] = stored_at_over(envelope.stored_at, held_at.stored_at)
         self._state.legacy_global_keys.pop(type, None)
         values = self._state.values.setdefault(type, {})
         envelopes = self._state.envelopes.setdefault(type, {})
@@ -718,7 +739,7 @@ class CultCache:
             raise CultCacheError(f"Global document {document.type} must use key {GLOBAL_KEY}")
         self._refuse_unread([key])
         entry = document.catalog_entry()
-        probe = CultCacheEnvelope.create(key=key, type=document.type, payload=b"", schema_id=entry.schema_id, catalog_entry=entry)
+        probe = CultCacheEnvelope.create(key=key, type=document.type, payload=b"", schema_id=entry.schema_id, catalog_entry=entry, stored_at=self.now_stamp())
         return self._refuse_retype(document, [probe])
 
     def _refuse_unread(self, keys: list[str]) -> None:

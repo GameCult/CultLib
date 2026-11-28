@@ -194,8 +194,25 @@ function registryDefinitions(
     : (registry as CultCacheDocumentRegistry).definitions;
 }
 
+export interface CultCacheOptions {
+  /** The one source of "now" for every stamp this cache mints; the wall clock by default. Pin it to write reproducible stores. */
+  clock?: () => Date;
+}
+
 export class CultCache {
   static readonly GLOBAL_KEY = "__global__";
+
+  /**
+   * The one source of "now" for every stamp this cache mints (`new Date()` by default). Pin it to write reproducible stores. A
+   * replacing write is still stamped later than the record it replaces, derived from the two stamps and no clock. A pinned clock
+   * alone is not byte-identity where a writer mints random values of its own (the C# writer's unset element ids); this writer
+   * mints none.
+   */
+  clock: () => Date;
+
+  constructor(options: CultCacheOptions = {}) {
+    this.clock = options.clock ?? (() => new Date());
+  }
 
   static {
     registerNow = (cache, definition) => cache.#registerNow(definition);
@@ -830,7 +847,7 @@ export class CultCache {
       key,
       type: definition.type,
       payload: this.#cloneBytes(payload),
-      storedAt: new Date().toISOString(),
+      storedAt: this.clock().toISOString(),
       schemaId: registered.catalogEntry.schemaId,
       catalogEntry: registered.catalogEntry,
     };

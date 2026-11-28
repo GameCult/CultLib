@@ -26,7 +26,7 @@ from cultcache_py import (
     leaves as t,
 )
 from cultcache_py.cache import GLOBAL_KEY, CultCacheError
-from cultcache_py.stores import parse_stored_at, mint_stored_at, record_version, stored_at_over
+from cultcache_py.stores import parse_stored_at, record_version, stored_at_over
 
 
 @dataclass
@@ -633,11 +633,17 @@ class StoreRestampTests(Fixture):
                 self.assertTrue(self.later_than_alpha(held))
                 self.assertEqual(held, self.stamp_on_disk(SingleFileMessagePackBackingStore(path)))
 
-    def test_a_store_less_cache_stamps_a_replacing_write_later(self) -> None:
+    def test_a_store_less_cache_keeps_the_stamp_it_was_given(self) -> None:
+        # No store restamps: put and update alike hold the stamp as written, as the Rust and TypeScript caches do.
         cache = self.cache(store=False)
         cache.put_envelope(item_doc, self.envelope(1))
         cache.put_envelope(item_doc, self.envelope(2, "2000-01-01T00:00:00Z"))
-        self.assertTrue(self.later_than_alpha(cache.get_envelope(item_doc, "k").stored_at))
+        self.assertEqual(cache.get_envelope(item_doc, "k").stored_at, "2000-01-01T00:00:00Z")
+        cache.update(item_doc, "k", lambda item: Item(item.name, 3))
+        self.assertNotEqual(cache.get_envelope(item_doc, "k").stored_at, "")
+        cache.clock = lambda: datetime(2031, 1, 1, tzinfo=timezone.utc)
+        cache.put(item_doc, "k", Item("n", 4))
+        self.assertEqual(cache.get_envelope(item_doc, "k").stored_at, "2031-01-01T00:00:00+00:00")
 
     def test_only_the_stamp_shape_the_runtimes_write_parses(self) -> None:
         """An RFC 3339 date-time with T, a fraction of 1 to 9 digits and Z or a numeric offset, on every interpreter (the shape is
@@ -671,11 +677,8 @@ class StoreRestampTests(Fixture):
         for text in ("9999-12-31T23:30:00-05:00", "0001-01-01T00:00:00+05:00"):
             with self.subTest(text=text):
                 self.assertIsNone(parse_stored_at(text))
-        now = datetime(2030, 1, 1, tzinfo=timezone.utc)
-        self.assertEqual(mint_stored_at("9999-12-31T23:30:00-05:00", now), "2030-01-01T00:00:00.000000+00:00")
+        self.assertEqual(stored_at_over("2000-01-01T00:00:00Z", "9999-12-31T23:30:00-05:00"), "2000-01-01T00:00:00Z")
         edge = "9999-12-31T23:59:59.9999999Z"
-        with self.assertRaisesRegex(ValueError, "last instant"):
-            mint_stored_at(edge, now)
         with self.assertRaisesRegex(ValueError, "last instant"):
             stored_at_over("2000-01-01T00:00:00Z", edge)
         # A write over a record stamped at the edge is refused by the store and writes nothing, from push, commit_if and update.
@@ -703,11 +706,9 @@ class StoreRestampTests(Fixture):
                 self.assertEqual(parse_stored_at(text).tzinfo, timezone.utc)
         self.assertIsNone(parse_stored_at("garbage"))
         self.assertIsNone(parse_stored_at(None))
-        now = datetime(2030, 1, 1, tzinfo=timezone.utc)
-        self.assertEqual(mint_stored_at("garbage", now), "2030-01-01T00:00:00.000000+00:00")
-        self.assertEqual(stored_at_over("2000-01-01T00:00:00Z", "2000-01-01T00:00:00Z")[:4], str(datetime.now(timezone.utc).year))  # no later: minted at now
-        self.assertEqual(mint_stored_at("2030-01-01T00:00:00Z", now), "2030-01-01T00:00:00.000001+00:00")  # equal is not later
-        self.assertEqual(mint_stored_at("2099-01-01T00:00:00.1234567Z", now), "2099-01-01T00:00:00.123457+00:00")
+        self.assertEqual(stored_at_over("2030-01-01T00:00:00Z", "garbage"), "2030-01-01T00:00:00Z")  # nothing to be later than
+        self.assertEqual(stored_at_over("garbage", "garbage"), "garbage")
+        self.assertEqual(stored_at_over("2000-01-01T00:00:00Z", "2000-01-01T00:00:00Z"), "2000-01-01T00:00:00.000001+00:00")  # equal is not later
         self.assertEqual(stored_at_over("2000-01-01T00:00:00Z", "2099-01-01T00:00:00.1234567Z"), "2099-01-01T00:00:00.123457+00:00")
 
         for reported in (True, 1, "garbage"):

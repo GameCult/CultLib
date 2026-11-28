@@ -92,7 +92,7 @@ test("update with retry: restock twice reads value 20 through a second cache", a
 // The docs show the region between `// snippet:<region>begin` and `end` markers verbatim, the package import aside.
 async function assertDocsShow(region: "" | "update:") {
   // Compiled to dist-test/test/first-call.test.js, so the package root is two levels up.
-  const source = await readFile(join(__dirname, "..", "..", "test", "first-call.test.ts"), "utf8");
+  const source = (await readFile(join(__dirname, "..", "..", "test", "first-call.test.ts"), "utf8")).replace(/\r\n/g, "\n");
   const snippet = source
     .split(`// snippet:${region}begin\n`)[1]
     .split(`// snippet:${region}end\n`)[0]

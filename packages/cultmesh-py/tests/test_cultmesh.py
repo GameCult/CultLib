@@ -797,12 +797,28 @@ class CultMeshTests(unittest.TestCase):
         self.assertEqual(node.get_required(document, "note:second").body, "second catalog publication")
         self.assertIsInstance(node.get_required(alias, "note:second"), UiNote)
 
+    def attach_store(self, cache) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        cache.add_generic_store(SingleFileMessagePackBackingStore(Path(directory.name) / "store.cc"))
+        cache.pull_all_backing_stores()
+
+    def test_raw_put_stamps_from_the_cache_clock(self) -> None:
+        document = define_database_entry_type("mesh.clock_item", [("name", 0), ("category", 1), ("value", 2, 0)], cls=Item)
+        node = create_node(runtime_id="python-node")
+        node.register_document(document)
+        node.database.cache.clock = lambda: datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC)
+        wire = node.put_raw_message(document, "item:clock", Item("pinned", "gear", 1)).to_wire()
+        self.assertEqual(wire["document"]["storedAt"], "2026-03-04T05:06:07+00:00")
+        self.assertEqual(node.database.cache.get_required_envelope(document, "item:clock").stored_at, "2026-03-04T05:06:07+00:00")
+
     def test_raw_put_publishes_and_logs_the_stamp_the_store_wrote(self) -> None:
         document = define_database_entry_type("mesh.stamp_item", [("name", 0), ("category", 1), ("value", 2, 0)], cls=Item)
         node = create_node(runtime_id="python-node")
         node.register_document(document)
         cache = node.database.cache
         entry = document.catalog_entry()
+        self.attach_store(cache)  # a store restamps a replacing write; a store-less cache holds the stamp as given
         future = "2099-01-01T00:00:00.000000+00:00"
         cache.put_envelope(
             document,
@@ -828,6 +844,7 @@ class CultMeshTests(unittest.TestCase):
         node.register_document(document)
         cache = node.database.cache
         entry = document.catalog_entry()
+        self.attach_store(cache)  # a store restamps a replacing write; a store-less cache holds the stamp as given
 
         def envelope(value: int, stored_at: str) -> CultCacheEnvelope:
             return CultCacheEnvelope("item:applied", document.type, document.encode_payload(Item("n", "gear", value)), stored_at, entry.schema_id, entry)

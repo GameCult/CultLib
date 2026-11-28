@@ -569,6 +569,7 @@ class CultMeshDatabase:
             payload=registered.encode_payload(parsed),
             schema_id=catalog_entry.schema_id,
             catalog_entry=catalog_entry,
+            stored_at=self.cache.now_stamp(),
         )
         value = self.cache.put_envelope(registered, envelope)
         # The stamp the write was stored at, which a replacing write mints later than the record it replaces: the cache holds it.

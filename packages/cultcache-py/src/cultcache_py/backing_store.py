@@ -46,12 +46,14 @@ class CultCacheEnvelope:
         payload: bytes,
         schema_id: str | None = None,
         catalog_entry: CultCacheSchemaCatalogEntry | None = None,
+        stored_at: str | None = None,
     ) -> "CultCacheEnvelope":
+        """A cache stamps through its own clock and passes `stored_at`; a direct store caller leaves it out and gets the wall clock."""
         return cls(
             key=key,
             type=type,
             payload=payload,
-            stored_at=datetime.now(timezone.utc).isoformat(),
+            stored_at=datetime.now(timezone.utc).isoformat() if stored_at is None else stored_at,
             schema_id=schema_id,
             catalog_entry=catalog_entry,
         )
