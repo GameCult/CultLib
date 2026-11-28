@@ -65,5 +65,50 @@ namespace GameCult.Caching.Tests
             Upsert(cache);
             Assert.That(Upsert(cache), Is.EqualTo("2026-01-01T00:00:00.0000001+00:00"), "the same instant again is one tick later");
         }
+
+        private static readonly CultDocumentRegistry DeckRegistry = CultDocumentRegistry.ForTypes(new[] { typeof(ElementIdTests.IdDeck) });
+        private static readonly DateTimeOffset Pinned = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        private static ElementIdTests.IdDeck Deck(string? reelId) => new()
+        {
+            Name = "deck",
+            Reels = { new ElementIdTests.IdReel { Label = "reel", Id = reelId ?? string.Empty, Marks = { new ElementIdTests.IdMark { Text = "m", Id = "00000000c10a" } } } }
+        };
+
+        // Replays the same keyed writes (a write, then a replacement) into a fresh store file and returns the file's bytes.
+        private byte[] Replay(string name, string? reelId)
+        {
+            var path = Path.Combine(_directory, name);
+            using (var cache = CultCacheMessagePack.Create(path, new CultCacheOpenOptions { Registry = DeckRegistry }))
+            {
+                cache.Clock = () => Pinned;
+                cache.Commit(batch => batch.Upsert(typeof(ElementIdTests.IdDeck), Deck(reelId), new CultRecordKey("deck")));
+                cache.FlushAsync().GetAwaiter().GetResult();
+                cache.Commit(batch => batch.Upsert(typeof(ElementIdTests.IdDeck), Deck(reelId), new CultRecordKey("deck")));
+                cache.FlushAsync().GetAwaiter().GetResult();
+            }
+
+            return File.ReadAllBytes(path);
+        }
+
+        [Test]
+        public void TwoReplaysWithAPinnedClockWriteIdenticalBytes()
+        {
+            Assert.That(Replay("a.cc", "00000000c10b"), Is.EqualTo(Replay("b.cc", "00000000c10b")));
+        }
+
+        [Test]
+        public void AnUnsetElementIdBreaksByteIdentity()
+        {
+            Assert.That(Replay("a.cc", null), Is.Not.EqualTo(Replay("b.cc", null)), "a write mints an unset element id at random");
+        }
+
+        [Test]
+        public void SettingANullClockThrows()
+        {
+            using var cache = Open();
+            Assert.Throws<ArgumentNullException>(() => cache.Clock = null!);
+            Assert.That(Upsert(cache), Is.Not.Null, "the refused value left the clock as it was");
+        }
     }
 }

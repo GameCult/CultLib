@@ -16,6 +16,7 @@ All notable changes to this package are documented in this file.
 
 ### Added
 
+- `CultCache.Clock` is public: the clock behind every `storedAt` the cache and its attached stores mint (default `DateTimeOffset.UtcNow`; null throws). Pin it to write reproducible stores. Byte-identity also needs consumer-set keys and element ids, because a cache write mints an unset element id and a keyless add's key at random.
 - `CultCache.IsWritable(CultRecordKey)`: whether a removal of the key, or a write of the record's own type, would be let through, answered by the write's own decision: false for a foreign record, undeclared drift that drops slots, unread slots, a read-only home store, or a record no attached store is home to; true for a key the cache does not hold unless a store lists it foreign. It does not predict a `Flatten` refused for its base chain. Live and advisory: the write still decides.
 - `CultUnreadSlots` (`TypeName`, `SlotCount`, `DeclaredCount`, `Occurrences`, `Explained`), `CultStoredDocument.UnreadSlots`, and `CultSchemaConflictException.UnreadSlots` with its constructor overload: what a load found past the reader's slots, holding no slot value. The refusal message names the type and both counts, never a value.
 

@@ -125,6 +125,20 @@ Each persisted record carries:
 - `storedAt`
 - `payload`
 
+### Reproducible stores
+
+`CultCache.Clock` is the clock behind every `storedAt` a cache and its attached stores mint (default
+`DateTimeOffset.UtcNow`; setting null throws). Pin it to write reproducible stores. A replacing write is still stamped
+later than the record it replaces, per key, so a pinned clock advances one tick per rewrite. Two stores written by the
+same pinned-clock replay are byte-identical when three things hold: the clock is pinned, every record key is the
+consumer's (a keyless add mints a random key), and every element id is set by the consumer or derived (an unset id is
+minted at random on a cache write; `[CultElementId(nameof(Name))]` derives it from the element).
+
+```csharp
+var cache = await CultCacheMessagePack.OpenAsync("Data.msgpack");
+cache.Clock = () => new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+```
+
 ## Happy Path
 
 ```csharp

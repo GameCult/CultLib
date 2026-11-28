@@ -2976,8 +2976,15 @@ namespace GameCult.Caching
             throw new ArgumentException($"Expect({key.Value}) was given an instance this cache does not hold at that key.", nameof(current));
         }
 
-        // The wall clock behind every storedAt. Internal: a test that writes a golden store pins it, so the bytes reproduce.
-        internal Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
+        private Func<DateTimeOffset> _clock = () => DateTimeOffset.UtcNow;
+
+        /// <summary>The clock behind every <c>storedAt</c> this cache and its attached stores mint. Defaults to <see cref="DateTimeOffset.UtcNow"/>. Pin it to write reproducible stores: two caches with the same pinned clock replay the same writes into the same bytes, provided the keys and element ids are the consumer's too (a keyless add mints a random key, and an unset element id is minted at random on write; set them, or derive element ids). A replacing write is still stamped later than the record it replaces, per key, so a pinned clock advances one tick per rewrite. A detached store, which has no cache, restamps from the wall clock.</summary>
+        /// <exception cref="ArgumentNullException">The value is null.</exception>
+        public Func<DateTimeOffset> Clock
+        {
+            get => _clock;
+            set => _clock = value ?? throw new ArgumentNullException(nameof(value), "A cache's clock cannot be null.");
+        }
 
         internal static string MintStoredAt(string? previous, DateTimeOffset now)
         {
