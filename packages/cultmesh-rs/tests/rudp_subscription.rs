@@ -1,11 +1,14 @@
 //! The RUDP subscription client against a scripted peer (a real RUDP session on a loopback socket that replays the
 //! C#-written `database-subscription` vector), and against a live C# subscription server when asked to.
 
-use cultmesh_rs::{CultMeshRudpSubscriptionClient, CultMeshRudpSubscriptionOptions, CultMeshSubscriptionEvent};
+use cultmesh_rs::{
+    CultMeshRudpSubscriptionClient, CultMeshRudpSubscriptionOptions, CultMeshSubscriptionEvent, MemberRows, NoMembersReason,
+    RowChange,
+};
 use cultnet_rs::{
-    Change, CultNetErrorCode, CultNetMessage, CultNetRudpSocketMode, CultNetRudpSocketTransportConnection,
-    CultNetRudpSocketTransportOptions, CultNetWireContract, DatabaseChangeKind, Selection, SubscriptionEvent,
-    decode_cultnet_message_from_slice, decode_rudp_packet, encode_cultnet_message_to_vec,
+    CultNetErrorCode, CultNetMessage, CultNetRudpSocketMode, CultNetRudpSocketTransportConnection,
+    CultNetRudpSocketTransportOptions, CultNetSchemaDescriptor, CultNetSchemaKind, CultNetSchemaMember, CultNetWireContract,
+    DatabaseChangeKind, Selection, decode_cultnet_message_from_slice, decode_rudp_packet, encode_cultnet_message_to_vec,
 };
 use pretty_assertions::assert_eq;
 use std::net::{SocketAddr, UdpSocket};
@@ -159,6 +162,22 @@ fn options(peer: &Peer) -> CultMeshRudpSubscriptionOptions {
     options
 }
 
+/// Options for a test that ends the session. The peer's goodbye is one unreliable datagram that may never arrive, so
+/// `Disconnected` must come either from it or from the client's own idle timeout, which these options make short.
+fn options_ending_sessions(peer: &Peer) -> CultMeshRudpSubscriptionOptions {
+    let mut options = options(peer);
+    options.keepalive_interval = Duration::from_millis(100);
+    options.idle_timeout = Duration::from_millis(800);
+    options
+}
+
+fn disconnect_reason(event: &CultMeshSubscriptionEvent) -> &str {
+    match event {
+        CultMeshSubscriptionEvent::Disconnected { reason } => reason,
+        other => panic!("expected a disconnect, got {other:?}"),
+    }
+}
+
 /// The C#-written session, one message per entry: subscribe, snapshot, a single change, a two-change commit (two
 /// messages), a removal.
 fn session() -> Vec<Vec<u8>> {
@@ -221,6 +240,117 @@ fn single_change(message_id: &str, subscription: &str) -> CultNetMessage {
     }
 }
 
+/// The schema id and content hash every record of the vector names.
+fn vector_schema() -> (String, String) {
+    match decode(&session()[1]) {
+        CultNetMessage::SnapshotResponseRawV1 { documents, .. } => {
+            let document = &documents.expect("the vector snapshot has documents")[0];
+            (document.schema_id.clone(), document.schema_content_hash.clone().expect("the vector names a hash"))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn member(slot: u32, name: &str) -> CultNetSchemaMember {
+    CultNetSchemaMember {
+        slot,
+        name: name.into(),
+        type_name: "string".into(),
+        is_reference: false,
+        is_many: false,
+        target_schema_name: None,
+        is_name: slot == 0,
+        index_alias: None,
+    }
+}
+
+fn vector_members() -> Vec<CultNetSchemaMember> {
+    vec![member(0, "id"), member(1, "title")]
+}
+
+fn descriptor(schema_id: &str, hash: &str, members: Option<Vec<CultNetSchemaMember>>) -> CultNetSchemaDescriptor {
+    CultNetSchemaDescriptor {
+        schema_id: schema_id.into(),
+        kind: CultNetSchemaKind::DocumentPayload,
+        schema_version: None,
+        document_type: None,
+        title: None,
+        wire_contracts: vec![CultNetWireContract::CultNetSchemaV0],
+        content_hash: hash.into(),
+        schema_json: None,
+        members,
+    }
+}
+
+/// The next message the peer receives, which must be a catalog request that asks for members: its id and schema ids.
+fn catalog_request(peer: &Peer) -> (String, Vec<String>) {
+    match peer.next() {
+        CultNetMessage::SchemaCatalogRequest { message_id, include_members, schema_ids, .. } => {
+            assert_eq!(include_members, Some(true));
+            (message_id, schema_ids.expect("the request names the schemas it needs"))
+        }
+        other => panic!("expected a catalog request, got {other:?}"),
+    }
+}
+
+fn answer_catalog(peer: &Peer, message_id: &str, schemas: Vec<CultNetSchemaDescriptor>) {
+    peer.send(&CultNetMessage::SchemaCatalogResponse { message_id: message_id.into(), schemas });
+}
+
+/// Answers the next catalog request with the vector schema's rows.
+fn serve_rows(peer: &Peer) {
+    let (message_id, ids) = catalog_request(peer);
+    let (schema_id, hash) = vector_schema();
+    assert_eq!(ids, [schema_id.clone()]);
+    answer_catalog(peer, &message_id, vec![descriptor(&schema_id, &hash, Some(vector_members()))]);
+}
+
+fn no_more_requests(peer: &Peer) {
+    assert!(peer.received.recv_timeout(Duration::from_millis(200)).is_err(), "no further request");
+}
+
+fn served(rows: Vec<CultNetSchemaMember>) -> MemberRows {
+    MemberRows::Served(rows.into())
+}
+
+/// A copy of the vector's first change message with its own id, naming `hash` when given.
+fn change_naming(message_id: &str, hash: Option<&str>) -> CultNetMessage {
+    let mut message = decode(&session()[2]);
+    let CultNetMessage::DatabaseChangeRaw { message_id: id, document: Some(document), .. } = &mut message else {
+        panic!("{message:?}")
+    };
+    *id = message_id.into();
+    if let Some(hash) = hash {
+        document.schema_content_hash = Some(hash.into());
+    }
+    message
+}
+
+fn commit_rows(event: &CultMeshSubscriptionEvent) -> Vec<&MemberRows> {
+    match event {
+        CultMeshSubscriptionEvent::Commit { changes, .. } => {
+            changes.iter().map(|c| &c.record.as_ref().expect("a document").members).collect()
+        }
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+fn snapshot_rows(event: &CultMeshSubscriptionEvent) -> Vec<&MemberRows> {
+    match event {
+        CultMeshSubscriptionEvent::Snapshot { documents, .. } => documents.iter().map(|d| &d.members).collect(),
+        other => panic!("expected a snapshot, got {other:?}"),
+    }
+}
+
+/// Subscribes, answers the snapshot and returns once the client has delivered it with its rows served.
+fn subscribed(peer: &Peer, client: &CultMeshRudpSubscriptionClient) {
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    peer.send(&snapshot_answering(&message_id));
+    serve_rows(peer);
+    assert_eq!(drain_events(client, 1).len(), 1);
+}
+
 /// Drains until `count` events have arrived, or fails after five seconds.
 fn drain_events(client: &CultMeshRudpSubscriptionClient, count: usize) -> Vec<CultMeshSubscriptionEvent> {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -240,8 +370,8 @@ fn quiet(client: &CultMeshRudpSubscriptionClient) {
 
 fn keys(event: &CultMeshSubscriptionEvent) -> Vec<&str> {
     match event {
-        CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Commit { changes, .. }) => {
-            changes.iter().map(|Change { record_key, .. }| record_key.as_str()).collect()
+        CultMeshSubscriptionEvent::Commit { changes, .. } => {
+            changes.iter().map(|RowChange { record_key, .. }| record_key.as_str()).collect()
         }
         other => panic!("expected a commit, got {other:?}"),
     }
@@ -249,7 +379,7 @@ fn keys(event: &CultMeshSubscriptionEvent) -> Vec<&str> {
 
 fn faulted(event: &CultMeshSubscriptionEvent) -> &str {
     match event {
-        CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Faulted { reason }) => reason,
+        CultMeshSubscriptionEvent::Faulted { reason } => reason,
         other => panic!("expected a fault, got {other:?}"),
     }
 }
@@ -279,13 +409,19 @@ fn the_vector_session_yields_a_snapshot_two_commits_and_a_removal_in_order() {
     for bytes in session().into_iter().skip(2) {
         peer.send_raw(bytes);
     }
+    serve_rows(&peer);
     let events = drain_events(&client, 4);
-    let CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Snapshot { subscription_id, documents }) = &events[0]
-    else {
-        panic!("{events:?}")
-    };
+    let CultMeshSubscriptionEvent::Snapshot { subscription_id, documents } = &events[0] else { panic!("{events:?}") };
     assert_eq!(subscription_id, "sub-1");
-    assert_eq!(documents.iter().map(|d| d.record_key.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    assert_eq!(documents.iter().map(|d| d.document.record_key.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    // Rows joined: every snapshot document and every changed document carries the catalog's rows.
+    assert_eq!(snapshot_rows(&events[0]), [&served(vector_members()), &served(vector_members())]);
+    assert_eq!(commit_rows(&events[1]), [&served(vector_members())]);
+    assert_eq!(commit_rows(&events[2]), [&served(vector_members()), &served(vector_members())]);
+    let CultMeshSubscriptionEvent::Commit { changes, .. } = &events[3] else { panic!("{events:?}") };
+    assert_eq!(changes[0].record, None, "a removal has no document and so no rows");
+    // One request served the whole session: the rows are cached by (schema id, hash).
+    no_more_requests(&peer);
     assert_eq!(keys(&events[1]), ["c"]);
     assert_eq!(keys(&events[2]), ["a", "b"]);
     assert_eq!(keys(&events[3]), ["c"]);
@@ -303,6 +439,7 @@ fn a_sixty_fifth_incomplete_commit_faults_then_nothing_and_resubscribe_all_snaps
     for (message_id, _) in &first {
         peer.send(&snapshot_answering(message_id));
     }
+    serve_rows(&peer);
     assert_eq!(drain_events(&client, 2).len(), 2);
     for index in 0..65 {
         peer.send(&change_part(&format!("m{index}"), "one", &format!("c{index}")));
@@ -321,7 +458,8 @@ fn a_sixty_fifth_incomplete_commit_faults_then_nothing_and_resubscribe_all_snaps
         peer.send(&snapshot_answering(message_id));
     }
     let events = drain_events(&client, 2);
-    assert!(events.iter().all(|e| matches!(e, CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Snapshot { .. }))));
+    assert!(events.iter().all(|e| matches!(e, CultMeshSubscriptionEvent::Snapshot { .. })));
+    no_more_requests(&peer);
 }
 
 #[test]
@@ -373,25 +511,21 @@ fn an_error_for_something_else_leaves_the_subscription_alone() {
     let (message_id, _) = peer.subscribe_id();
     peer.send(&CultNetMessage::ErrorV1 { error: "x".into(), code: None, details: None, message_id: Some("other".into()) });
     peer.send(&snapshot_answering(&message_id));
+    serve_rows(&peer);
     let events = drain_events(&client, 1);
-    assert!(matches!(&events[0], CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Snapshot { .. })));
+    assert!(matches!(&events[0], CultMeshSubscriptionEvent::Snapshot { .. }));
 }
 
 #[test]
 fn the_peer_going_away_is_one_disconnected_and_resubscribe_all_reconnects() {
     let peer = Peer::start();
-    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
-    client.subscribe("sub-1", vector_selection()).unwrap();
-    let (message_id, _) = peer.subscribe_id();
-    peer.send(&snapshot_answering(&message_id));
-    assert_eq!(drain_events(&client, 1).len(), 1);
+    let client = CultMeshRudpSubscriptionClient::connect(options_ending_sessions(&peer)).unwrap();
+    subscribed(&peer, &client);
 
     peer.disconnect();
     let events = drain_events(&client, 1);
-    assert!(
-        matches!(&events[0], CultMeshSubscriptionEvent::Disconnected { reason } if reason.contains("scripted-goodbye")),
-        "{events:?}"
-    );
+    let reason = disconnect_reason(&events[0]);
+    assert!(reason.contains("scripted-goodbye") || reason.contains("no packet"), "{events:?}");
     quiet(&client);
     // A subscribe while disconnected is kept, not lost and not a hang.
     client.subscribe("late", vector_selection()).unwrap();
@@ -410,7 +544,7 @@ fn the_peer_going_away_is_one_disconnected_and_resubscribe_all_reconnects() {
 #[test]
 fn a_reconnect_to_a_peer_that_is_gone_is_a_disconnected_not_a_hang() {
     let peer = Peer::start();
-    let mut options = options(&peer);
+    let mut options = options_ending_sessions(&peer);
     options.connect_timeout = Duration::from_millis(200);
     let client = CultMeshRudpSubscriptionClient::connect(options).unwrap();
     client.subscribe("sub-1", vector_selection()).unwrap();
@@ -436,19 +570,14 @@ fn dropping_the_client_unsubscribes_each_live_id_and_stops_its_thread() {
     // An unsubscribed id is forgotten: not resent, not unsubscribed again.
     client.resubscribe_all().unwrap();
     assert_eq!(peer.subscribe_id().1, "one");
-    let before = thread_count();
+    let pump = client.pump_liveness();
+    assert!(pump.upgrade().is_some(), "the pump thread runs while its handle lives");
     let started = Instant::now();
-    drop(client);
-    assert!(started.elapsed() < Duration::from_secs(2), "drop joins promptly");
+    assert!(client.close(), "a live peer acknowledges the unsubscribe");
+    assert!(started.elapsed() < Duration::from_secs(2), "close returns promptly");
     assert!(matches!(peer.next(), CultNetMessage::DatabaseUnsubscribe { subscription_id, .. } if subscription_id == "one"));
     assert!(peer.received.recv_timeout(Duration::from_millis(300)).is_err(), "nothing else is sent");
-    if cfg!(target_os = "linux") {
-        assert!(thread_count() < before, "the pump thread is gone with its handle");
-    }
-}
-
-fn thread_count() -> usize {
-    std::fs::read_dir("/proc/self/task").map(|tasks| tasks.count()).unwrap_or(usize::MAX)
+    assert!(pump.upgrade().is_none(), "the pump thread is gone with its handle");
 }
 
 #[test]
@@ -460,13 +589,14 @@ fn what_the_caller_leaves_undrained_is_bounded_and_past_it_the_subscription_faul
     client.subscribe("sub-1", vector_selection()).unwrap();
     let (message_id, _) = peer.subscribe_id();
     peer.send(&snapshot_answering(&message_id)); // two documents
+    serve_rows(&peer);
     peer.send(&single_change("c1", "sub-1")); // three: at the bound
     peer.send(&single_change("c2", "sub-1")); // four: past it
     peer.send(&single_change("c3", "sub-1"));
     thread::sleep(Duration::from_millis(400)); // the caller is not draining
     let events = client.try_drain();
     assert_eq!(events.len(), 3, "{events:?}");
-    assert!(matches!(&events[0], CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Snapshot { .. })));
+    assert!(matches!(&events[0], CultMeshSubscriptionEvent::Snapshot { .. }));
     assert_eq!(keys(&events[1]), ["k"]);
     assert_eq!(
         faulted(&events[2]),
@@ -478,7 +608,7 @@ fn what_the_caller_leaves_undrained_is_bounded_and_past_it_the_subscription_faul
     client.resubscribe_all().unwrap();
     let (message_id, _) = peer.subscribe_id();
     peer.send(&snapshot_answering(&message_id));
-    assert!(matches!(&drain_events(&client, 1)[0], CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Snapshot { .. })));
+    assert!(matches!(&drain_events(&client, 1)[0], CultMeshSubscriptionEvent::Snapshot { .. }));
 }
 
 struct Csharp {
@@ -532,14 +662,14 @@ impl Drop for Csharp {
 }
 
 fn is_snapshot(event: &CultMeshSubscriptionEvent) -> bool {
-    matches!(event, CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Snapshot { subscription_id, .. }) if subscription_id == "live")
+    matches!(event, CultMeshSubscriptionEvent::Snapshot { subscription_id, .. } if subscription_id == "live")
 }
 
 fn commit_sizes(events: &[CultMeshSubscriptionEvent]) -> Vec<usize> {
     events
         .iter()
         .filter_map(|e| match e {
-            CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Commit { changes, .. }) => Some(changes.len()),
+            CultMeshSubscriptionEvent::Commit { changes, .. } => Some(changes.len()),
             _ => None,
         })
         .collect()
@@ -579,6 +709,13 @@ fn live_csharp_subscription() {
     let events = drain_until(&client, 30, |events| commit_sizes(events).contains(&2));
     assert!(is_snapshot(&events[0]), "{events:?}");
     assert_eq!(commit_sizes(&events), [1, 2], "{events:?}");
+    // Every record arrives with the member rows the C# catalog serves for its schema, so it decodes by name.
+    for event in events.iter().filter(|e| matches!(e, CultMeshSubscriptionEvent::Commit { .. })) {
+        for rows in commit_rows(event) {
+            let names: Vec<_> = rows.rows().unwrap_or_else(|| panic!("no rows: {rows:?}")).iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(names, ["Text"], "{events:?}");
+        }
+    }
 
     csharp.kill();
     let started = Instant::now();
@@ -615,7 +752,8 @@ fn a_silent_peer_is_disconnected_after_the_idle_timeout_and_resubscribe_all_hand
     let (message_id, subscription_id) = peer.subscribe_id();
     assert_eq!(subscription_id, "sub-1");
     peer.send(&snapshot_answering(&message_id));
-    assert!(matches!(&drain_events(&client, 1)[0], CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Snapshot { .. })));
+    serve_rows(&peer);
+    assert!(matches!(&drain_events(&client, 1)[0], CultMeshSubscriptionEvent::Snapshot { .. }));
 }
 
 /// A live peer's pongs keep a quiet session open past the idle timeout.
@@ -630,4 +768,378 @@ fn a_quiet_but_live_peer_is_not_disconnected() {
     peer.subscribe_id();
     thread::sleep(Duration::from_millis(1200));
     assert_eq!(client.try_drain(), vec![]);
+}
+
+#[test]
+fn an_unseen_content_hash_holds_later_events_behind_one_catalog_request_and_releases_them_in_order() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
+    subscribed(&peer, &client);
+    let (schema_id, _) = vector_schema();
+    let other_rows = vec![member(0, "id"), member(1, "title"), member(2, "added")];
+
+    peer.send(&change_naming("known", None));
+    assert_eq!(commit_rows(&drain_events(&client, 1)[0]), [&served(vector_members())], "known rows deliver at once");
+    no_more_requests(&peer);
+
+    peer.send(&change_naming("held-new", Some("hash-two")));
+    peer.send(&change_naming("held-old", None));
+    peer.send(&change_naming("held-new-again", Some("hash-two")));
+    let (message_id, ids) = catalog_request(&peer);
+    assert_eq!(ids, [schema_id.clone()]);
+    quiet(&client);
+    no_more_requests(&peer);
+
+    answer_catalog(&peer, &message_id, vec![descriptor(&schema_id, "hash-two", Some(other_rows.clone()))]);
+    let events = drain_events(&client, 3);
+    // Arrival order, each with the rows of its own hash; the first hash's rows were not re-requested.
+    assert_eq!(commit_rows(&events[0]), [&served(other_rows.clone())]);
+    assert_eq!(commit_rows(&events[1]), [&served(vector_members())]);
+    assert_eq!(commit_rows(&events[2]), [&served(other_rows)]);
+    no_more_requests(&peer);
+}
+
+/// A server that answers a catalog request in one of the ways that leave a record without rows.
+fn delivered_without_rows(answer: impl FnOnce(&Peer, &str, &str, &str)) -> (Vec<CultMeshSubscriptionEvent>, Peer) {
+    let peer = Peer::start();
+    let mut options = options(&peer);
+    options.catalog_timeout = Duration::from_millis(300);
+    let client = CultMeshRudpSubscriptionClient::connect(options).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    peer.send(&snapshot_answering(&message_id));
+    let (request_id, _) = catalog_request(&peer);
+    let (schema_id, hash) = vector_schema();
+    answer(&peer, &request_id, &schema_id, &hash);
+    let mut events = drain_events(&client, 1);
+    // The next record of that schema is settled the same way, without a second request.
+    peer.send(&change_naming("again", None));
+    events.extend(drain_events(&client, 1));
+    no_more_requests(&peer);
+    (events, peer)
+}
+
+fn assert_absent(events: &[CultMeshSubscriptionEvent], reason: NoMembersReason) {
+    let absent = MemberRows::NoMembers(reason);
+    assert_eq!(snapshot_rows(&events[0]), [&absent, &absent], "documents arrive, never dropped: {events:?}");
+    assert_eq!(commit_rows(&events[1]), [&absent]);
+}
+
+#[test]
+fn a_server_without_member_rows_yields_documents_with_a_stated_absence() {
+    // An old server: the descriptor has no `members`.
+    let (events, _peer) = delivered_without_rows(|peer, request, schema, hash| {
+        answer_catalog(peer, request, vec![descriptor(schema, hash, None)]);
+    });
+    assert_absent(&events, NoMembersReason::MembersAbsent);
+    // The same, a server that answers `members: []`.
+    let (events, _peer) = delivered_without_rows(|peer, request, schema, hash| {
+        answer_catalog(peer, request, vec![descriptor(schema, hash, Some(vec![]))]);
+    });
+    assert_absent(&events, NoMembersReason::MembersAbsent);
+}
+
+#[test]
+fn a_schema_the_catalog_lacks_or_serves_under_another_hash_is_a_stated_absence_not_a_guess() {
+    let (events, _peer) = delivered_without_rows(|peer, request, _, _| answer_catalog(peer, request, vec![]));
+    assert_absent(&events, NoMembersReason::NotInCatalog);
+    // Rows for another hash are never taken for this record's.
+    let (events, _peer) = delivered_without_rows(|peer, request, schema, _| {
+        answer_catalog(peer, request, vec![descriptor(schema, "some-other-hash", Some(vector_members()))]);
+    });
+    assert_absent(&events, NoMembersReason::ContentHashDiffers { served: "some-other-hash".into() });
+}
+
+#[test]
+fn a_refused_or_unanswered_catalog_request_releases_the_records_without_rows() {
+    let (events, _peer) = delivered_without_rows(|peer, request, _, _| {
+        peer.send(&CultNetMessage::ErrorV1 {
+            error: "CANARY-secret".into(),
+            code: None,
+            details: None,
+            message_id: Some(request.into()),
+        });
+    });
+    assert_absent(&events, NoMembersReason::CatalogRefused { detail: String::new() });
+    let (events, _peer) = delivered_without_rows(|_, _, _, _| {});
+    assert_absent(&events, NoMembersReason::CatalogTimedOut);
+}
+
+#[test]
+fn a_record_that_names_no_hash_is_delivered_without_rows_and_asks_for_nothing() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    let mut snapshot = snapshot_answering(&message_id);
+    let CultNetMessage::SnapshotResponseRawV1 { documents, .. } = &mut snapshot else { panic!("{snapshot:?}") };
+    documents.iter_mut().flatten().for_each(|d| d.schema_content_hash = None);
+    peer.send(&snapshot);
+    let absent = MemberRows::NoMembers(NoMembersReason::RecordNamesNoHash);
+    assert_eq!(snapshot_rows(&drain_events(&client, 1)[0]), [&absent, &absent]);
+    no_more_requests(&peer);
+}
+
+#[test]
+fn records_waiting_for_rows_when_the_session_ends_are_delivered_not_dropped() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options_ending_sessions(&peer)).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    peer.send(&snapshot_answering(&message_id));
+    catalog_request(&peer);
+    peer.disconnect();
+    let events = drain_events(&client, 2);
+    let ended = MemberRows::NoMembers(NoMembersReason::SessionEnded);
+    assert_eq!(snapshot_rows(&events[0]), [&ended, &ended]);
+    assert!(matches!(&events[1], CultMeshSubscriptionEvent::Disconnected { .. }), "{events:?}");
+}
+
+#[test]
+fn events_waiting_for_rows_count_toward_the_undrained_bound() {
+    let peer = Peer::start();
+    let mut options = options(&peer);
+    options.max_undrained = 3;
+    let client = CultMeshRudpSubscriptionClient::connect(options).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    peer.send(&snapshot_answering(&message_id)); // two documents, held: no answer comes
+    peer.send(&single_change("c1", "sub-1")); // three
+    peer.send(&single_change("c2", "sub-1")); // four: past the bound
+    let events = drain_events(&client, 1);
+    assert_eq!(
+        faulted(&events[0]),
+        "the consumer left more than 3 documents and changes undrained; drain, then resubscribe"
+    );
+}
+
+#[test]
+fn only_the_answer_to_the_request_in_flight_releases_waiting_events() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    peer.send(&snapshot_answering(&message_id));
+    let (request_id, _) = catalog_request(&peer);
+    let (schema_id, hash) = vector_schema();
+    answer_catalog(&peer, "someone-elses-request", vec![descriptor(&schema_id, &hash, Some(vec![member(0, "stray")]))]);
+    quiet(&client);
+    answer_catalog(&peer, &request_id, vec![descriptor(&schema_id, &hash, Some(vector_members()))]);
+    assert_eq!(snapshot_rows(&drain_events(&client, 1)[0]), [&served(vector_members()), &served(vector_members())]);
+}
+
+#[test]
+fn an_unsubscribed_id_forgets_the_events_waiting_for_rows() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    peer.send(&snapshot_answering(&message_id));
+    let (request_id, _) = catalog_request(&peer);
+    client.unsubscribe("sub-1").unwrap();
+    assert!(matches!(peer.next(), CultNetMessage::DatabaseUnsubscribe { .. }));
+    let (schema_id, hash) = vector_schema();
+    answer_catalog(&peer, &request_id, vec![descriptor(&schema_id, &hash, Some(vector_members()))]);
+    quiet(&client);
+}
+
+#[test]
+fn a_new_session_asks_again_for_rows_that_were_absent_but_keeps_the_rows_it_has() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    peer.send(&snapshot_answering(&message_id));
+    let (request_id, _) = catalog_request(&peer);
+    let (schema_id, hash) = vector_schema();
+    answer_catalog(&peer, &request_id, vec![descriptor(&schema_id, &hash, None)]); // an old server
+    assert_eq!(drain_events(&client, 1).len(), 1);
+
+    // The server was upgraded: after resubscribing, the absence is not remembered.
+    client.resubscribe_all().unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    peer.send(&snapshot_answering(&message_id));
+    serve_rows(&peer);
+    assert_eq!(snapshot_rows(&drain_events(&client, 1)[0]), [&served(vector_members()), &served(vector_members())]);
+
+    // Rows already held are kept across the resubscribe.
+    client.resubscribe_all().unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    peer.send(&snapshot_answering(&message_id));
+    assert_eq!(drain_events(&client, 1).len(), 1);
+    no_more_requests(&peer);
+}
+
+/// Both ways a session ends. A peer's goodbye is one unreliable datagram: when it arrives the client says so at
+/// once, however long its idle timeout; when it is lost (here: never sent) the client's own idle timeout ends the
+/// session. Neither test needs the other's datagram.
+#[test]
+fn a_goodbye_that_arrives_ends_the_session_at_once() {
+    let peer = Peer::start();
+    // A goodbye may be lost on a loaded host; the claim is that one which arrives is not waited out, so a lost one is
+    // tried again on a fresh session, and only five losses in a row fail.
+    for _ in 0..5 {
+        let mut options = options(&peer);
+        options.idle_timeout = Duration::from_secs(30);
+        let client = CultMeshRudpSubscriptionClient::connect(options).unwrap();
+        client.subscribe("sub-1", vector_selection()).unwrap();
+        peer.subscribe_id();
+        peer.disconnect();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while events.is_empty() && Instant::now() < deadline {
+            events = client.try_drain();
+            thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(event) = events.first() {
+            assert!(disconnect_reason(event).contains("scripted-goodbye"), "{events:?}");
+            return;
+        }
+    }
+    panic!("no goodbye arrived in five sessions");
+}
+
+#[test]
+fn a_goodbye_that_never_arrives_is_the_idle_timeout() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options_ending_sessions(&peer)).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    peer.subscribe_id();
+    peer.stall(); // the peer is gone and said nothing
+    let started = Instant::now();
+    let events = drain_events(&client, 1);
+    assert!(disconnect_reason(&events[0]).contains("no packet"), "{events:?}");
+    assert!(started.elapsed() >= Duration::from_millis(600), "not before the idle timeout: {:?}", started.elapsed());
+}
+
+/// A change of the vector naming another schema (and the hash of its own).
+fn change_for_schema(message_id: &str, schema_id: &str) -> CultNetMessage {
+    let mut message = change_naming(message_id, None);
+    let CultNetMessage::DatabaseChangeRaw { document: Some(document), .. } = &mut message else { panic!("{message:?}") };
+    document.schema_id = schema_id.into();
+    message
+}
+
+#[test]
+fn unseen_schemas_behind_a_silent_peer_wait_one_timeout_not_one_each() {
+    let peer = Peer::start();
+    let mut options = options(&peer);
+    options.catalog_timeout = Duration::from_millis(500);
+    let client = CultMeshRudpSubscriptionClient::connect(options).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    let mut snapshot = snapshot_answering(&message_id);
+    let CultNetMessage::SnapshotResponseRawV1 { documents, .. } = &mut snapshot else { panic!("{snapshot:?}") };
+    for (index, document) in documents.iter_mut().flatten().enumerate() {
+        document.schema_id = format!("schema-{index}");
+    }
+    let started = Instant::now();
+    peer.send(&snapshot);
+    peer.send(&change_for_schema("later", "schema-9"));
+    let (_, mut first) = catalog_request(&peer);
+    first.sort();
+    assert_eq!(first, ["schema-0", "schema-1"], "one request lists every unseen schema of the event");
+    let (_, second) = catalog_request(&peer);
+    assert_eq!(second, ["schema-9"], "a later unseen schema is asked for at once, not after the first times out");
+    let events = drain_events(&client, 2);
+    assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+    let absent = MemberRows::NoMembers(NoMembersReason::CatalogTimedOut);
+    assert_eq!(snapshot_rows(&events[0]), [&absent, &absent]);
+    assert_eq!(commit_rows(&events[1]), [&absent]);
+}
+
+#[test]
+fn a_catalog_timeout_is_not_latched_a_later_record_asks_again() {
+    let peer = Peer::start();
+    let mut options = options(&peer);
+    options.catalog_timeout = Duration::from_millis(300);
+    let client = CultMeshRudpSubscriptionClient::connect(options).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    peer.send(&snapshot_answering(&message_id));
+    catalog_request(&peer); // never answered
+    let absent = MemberRows::NoMembers(NoMembersReason::CatalogTimedOut);
+    assert_eq!(snapshot_rows(&drain_events(&client, 1)[0]), [&absent, &absent]);
+    // Within the backoff the pair is not asked for again.
+    peer.send(&change_naming("soon", None));
+    assert_eq!(commit_rows(&drain_events(&client, 1)[0]), [&absent]);
+    no_more_requests(&peer);
+    // After it a record asks afresh, and the answer is served.
+    thread::sleep(Duration::from_millis(350));
+    peer.send(&change_naming("after", None));
+    serve_rows(&peer);
+    assert_eq!(commit_rows(&drain_events(&client, 1)[0]), [&served(vector_members())]);
+}
+
+#[test]
+fn an_error_for_another_request_does_not_release_events_waiting_for_rows() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    peer.send(&snapshot_answering(&message_id));
+    let (request_id, _) = catalog_request(&peer);
+    peer.send(&CultNetMessage::ErrorV1 { error: "x".into(), code: None, details: None, message_id: Some("other".into()) });
+    quiet(&client);
+    let (schema_id, hash) = vector_schema();
+    answer_catalog(&peer, &request_id, vec![descriptor(&schema_id, &hash, Some(vector_members()))]);
+    assert_eq!(snapshot_rows(&drain_events(&client, 1)[0]), [&served(vector_members()), &served(vector_members())]);
+}
+
+#[test]
+fn unsubscribing_releases_the_weight_of_the_events_it_forgets() {
+    let peer = Peer::start();
+    let mut options = options(&peer);
+    options.max_undrained = 3;
+    let client = CultMeshRudpSubscriptionClient::connect(options).unwrap();
+    client.subscribe("one", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    let mut snapshot = snapshot_answering(&message_id);
+    let CultNetMessage::SnapshotResponseRawV1 { .. } = &snapshot else { panic!() };
+    peer.send(&snapshot); // two documents wait for rows
+    let (request_id, _) = catalog_request(&peer);
+    client.unsubscribe("one").unwrap();
+    assert!(matches!(peer.next(), CultNetMessage::DatabaseUnsubscribe { .. }));
+    client.subscribe("two", vector_selection()).unwrap();
+    let (message_id, _) = peer.subscribe_id();
+    if let CultNetMessage::SnapshotResponseRawV1 { message_id: id, .. } = &mut snapshot {
+        *id = message_id;
+    }
+    peer.send(&snapshot); // two more: with the forgotten two still counted this would be four, past the bound
+    peer.send(&single_change("c", "two")); // three
+    let (schema_id, hash) = vector_schema();
+    answer_catalog(&peer, &request_id, vec![descriptor(&schema_id, &hash, Some(vector_members()))]);
+    let events = drain_events(&client, 2);
+    assert!(matches!(&events[0], CultMeshSubscriptionEvent::Snapshot { subscription_id, .. } if subscription_id == "two"), "{events:?}");
+    assert_eq!(keys(&events[1]), ["k"]);
+}
+
+#[test]
+fn close_waits_for_the_acknowledgement_and_says_when_it_does_not_come() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    peer.subscribe_id();
+    peer.stall(); // reads nothing, acknowledges nothing
+    thread::sleep(Duration::from_millis(100)); // the peer thread has taken the stall before the client closes
+    let started = Instant::now();
+    assert!(!client.close(), "no acknowledgement came");
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(400), "close waited for the acknowledgement: {waited:?}");
+    assert!(waited < Duration::from_secs(2), "and only a bounded time: {waited:?}");
+}
+
+#[test]
+fn drop_does_not_wait_for_a_peer_that_acknowledges_nothing() {
+    let peer = Peer::start();
+    let client = CultMeshRudpSubscriptionClient::connect(options(&peer)).unwrap();
+    client.subscribe("sub-1", vector_selection()).unwrap();
+    peer.subscribe_id();
+    peer.stall();
+    thread::sleep(Duration::from_millis(100));
+    let pump = client.pump_liveness();
+    let started = Instant::now();
+    drop(client);
+    assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
+    assert!(pump.upgrade().is_none(), "the thread still stops");
 }

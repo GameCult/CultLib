@@ -10,22 +10,35 @@
 //!
 //! Bounds: the assembler bounds what it holds of incomplete commits and faults the connection past that. What the
 //! caller has not drained is bounded too, by [`CultMeshRudpSubscriptionOptions::max_undrained`], counted in
-//! documents and changes: a caller that stops draining past it gets a [`SubscriptionEvent::Faulted`], delivery
+//! documents and changes, those still waiting in the pump for their rows included: a caller that stops draining
+//! past it gets a [`CultMeshSubscriptionEvent::Faulted`], delivery
 //! stops, and [`resubscribe_all`](CultMeshRudpSubscriptionClient::resubscribe_all) starts over from fresh
 //! snapshots. Memory never grows without bound.
+//!
+//! Member rows: a consumer decodes a record by member name, so every delivered record carries the rows of its
+//! schema ([`RecordWithRows`]). The pump asks the peer for them with `schema_catalog_request{includeMembers}` the
+//! first time it meets a (`schemaId`, `schemaContentHash`) pair and keeps the answer by that pair: the hash is
+//! computed over the rows, so an entry cannot go stale unnoticed, and it is compared here as an opaque string. Events
+//! whose rows are not yet known wait in the pump, in arrival order, behind the one catalog request in flight, and are
+//! delivered when the answer arrives; the answer, a refusal, or
+//! [`catalog_timeout`](CultMeshRudpSubscriptionOptions::catalog_timeout) releases them. They count toward
+//! `max_undrained`. A record whose rows the peer does not serve is delivered with [`MemberRows::NoMembers`] and the
+//! reason, never dropped and never decoded by position.
 
 use super::{connect_rudp_client, recognised_refusal};
 use anyhow::{Result, anyhow};
 use cultnet_rs::{
     CultNetMessage, CultNetRudpReliableSendReceipt, CultNetRudpReliableSendStatus, CultNetRudpSocketTransportConnection,
-    CultNetWireContract, Selection, SubscriptionAssembler, SubscriptionEvent, decode_cultnet_message_from_slice,
+    CultNetSchemaDescriptor, CultNetSchemaMember, CultNetWireContract, DatabaseChangeKind, Selection,
+    SelectionDocumentRecord, SubscriptionAssembler, SubscriptionEvent, decode_cultnet_message_from_slice,
     encode_cultnet_message_to_vec,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -50,9 +63,13 @@ pub struct CultMeshRudpSubscriptionOptions {
     /// fresh one. The C# transport's `CheckTimeout(timeoutMs)` is the same rule, but its caller must drive it and
     /// no default exists there; this one is stated here.
     pub idle_timeout: Duration,
-    /// The most documents and changes that may sit undrained before the subscription faults. A single snapshot
-    /// larger than this always faults, however promptly it is drained.
+    /// The most documents and changes that may sit undrained, or wait in the pump for their member rows, before the
+    /// subscription faults. A single snapshot larger than this always faults, however promptly it is drained.
     pub max_undrained: usize,
+    /// How long events wait for a catalog answer. Past it the records waiting on it are delivered with
+    /// [`NoMembersReason::CatalogTimedOut`], and a later record of the same schema asks again once this long has
+    /// passed since (a timeout never latches for the session).
+    pub catalog_timeout: Duration,
 }
 
 impl CultMeshRudpSubscriptionOptions {
@@ -67,40 +84,144 @@ impl CultMeshRudpSubscriptionOptions {
             resend_delay_ms: 50,
             connection_id: None,
             max_undrained: 1_000_000,
+            catalog_timeout: Duration::from_secs(5),
         }
     }
 }
 
-/// What a subscription client delivers: the assembler's events, and the end of the session.
+/// Why a record arrived without its member rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoMembersReason {
+    /// The record names no `schemaContentHash`, so no rows can be keyed for it.
+    RecordNamesNoHash,
+    /// The catalog answered without a descriptor for the record's schema id.
+    NotInCatalog,
+    /// The descriptor carries no member rows: a peer that predates `includeMembers`, or a schema with none.
+    MembersAbsent,
+    /// The catalog serves rows for another content hash than the record names.
+    ContentHashDiffers { served: String },
+    /// The peer refused the catalog request (the text only when it is a recognised refusal).
+    CatalogRefused { detail: String },
+    /// No answer came within `catalog_timeout`.
+    CatalogTimedOut,
+    /// The session ended while the record waited for its rows.
+    SessionEnded,
+}
+
+impl fmt::Display for NoMembersReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RecordNamesNoHash => f.write_str("the record names no schema content hash"),
+            Self::NotInCatalog => f.write_str("the peer's schema catalog has no descriptor for the record's schema"),
+            Self::MembersAbsent => f.write_str("the peer's schema descriptor carries no member rows"),
+            Self::ContentHashDiffers { served } => {
+                write!(f, "the peer serves member rows for content hash '{served}', not the record's")
+            }
+            Self::CatalogRefused { detail } => write!(f, "the peer refused the schema catalog request{detail}"),
+            Self::CatalogTimedOut => f.write_str("the schema catalog request was not answered in time"),
+            Self::SessionEnded => f.write_str("the session ended before the member rows arrived"),
+        }
+    }
+}
+
+/// The member rows of a record's schema, or the stated reason there are none. A consumer that cannot decode by name
+/// refuses on `NoMembers`; it never decodes the payload by position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberRows {
+    Served(Arc<[CultNetSchemaMember]>),
+    NoMembers(NoMembersReason),
+}
+
+impl MemberRows {
+    pub fn rows(&self) -> Option<&[CultNetSchemaMember]> {
+        match self {
+            Self::Served(rows) => Some(rows),
+            Self::NoMembers(_) => None,
+        }
+    }
+}
+
+/// A delivered record with the member rows of its schema.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordWithRows {
+    pub document: SelectionDocumentRecord,
+    pub members: MemberRows,
+}
+
+/// One change of a commit. `record` is `None` for a removal, which has no document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowChange {
+    pub kind: DatabaseChangeKind,
+    pub record_key: String,
+    pub schema_id: String,
+    pub record: Option<RecordWithRows>,
+}
+
+/// What a subscription client delivers: the assembler's events with each record joined to its rows, and the end of
+/// the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CultMeshSubscriptionEvent {
-    Subscription(SubscriptionEvent),
+    /// The answer to a subscribe.
+    Snapshot { subscription_id: String, documents: Vec<RecordWithRows> },
+    /// One change, or every change of one commit in arrival order; a partial commit is never delivered.
+    Commit { subscription_id: String, changes: Vec<RowChange> },
+    /// The connection's replica no longer matches its source. Nothing more is delivered until `resubscribe_all`.
+    Faulted { reason: String },
     /// The session ended or failed. Delivered once; nothing follows until `resubscribe_all` reconnects.
     Disconnected { reason: String },
 }
 
-impl CultMeshSubscriptionEvent {
-    fn weight(&self) -> usize {
-        match self {
-            Self::Subscription(SubscriptionEvent::Snapshot { documents, .. }) => documents.len().max(1),
-            Self::Subscription(SubscriptionEvent::Commit { changes, .. }) => changes.len().max(1),
-            _ => 1,
-        }
+/// The one weight of an event: its documents or changes, at least one. It is counted when the event is admitted,
+/// travels with the event to the consumer's queue, and is released when drained.
+fn event_weight(event: &SubscriptionEvent) -> usize {
+    match event {
+        SubscriptionEvent::Snapshot { documents, .. } => documents.len().max(1),
+        SubscriptionEvent::Commit { changes, .. } => changes.len().max(1),
+        SubscriptionEvent::Faulted { .. } => 1,
     }
+}
+
+fn documents_of(event: &SubscriptionEvent) -> Vec<&SelectionDocumentRecord> {
+    match event {
+        SubscriptionEvent::Snapshot { documents, .. } => documents.iter().collect(),
+        SubscriptionEvent::Commit { changes, .. } => changes.iter().filter_map(|change| change.document.as_ref()).collect(),
+        SubscriptionEvent::Faulted { .. } => Vec::new(),
+    }
+}
+
+fn subscription_of(event: &SubscriptionEvent) -> Option<&str> {
+    match event {
+        SubscriptionEvent::Snapshot { subscription_id, .. } | SubscriptionEvent::Commit { subscription_id, .. } => {
+            Some(subscription_id)
+        }
+        SubscriptionEvent::Faulted { .. } => None,
+    }
+}
+
+type SchemaKey = (String, String);
+
+/// The one catalog request in flight and the (schemaId, hash) pairs it was sent for.
+struct Awaiting {
+    message_id: String,
+    keys: BTreeSet<SchemaKey>,
+    sent: Instant,
 }
 
 enum Command {
     Subscribe(String, Selection),
     Unsubscribe(String),
     Resubscribe,
-    Close,
+    /// Ends the session. With a `reply`, waits (bounded) for the unsubscribes to be acknowledged and says whether
+    /// they were; without one, sends them and goes.
+    Close { reply: Option<Sender<bool>> },
 }
 
 /// A live subscription connection. Methods never block on the network.
 pub struct CultMeshRudpSubscriptionClient {
     commands: Sender<Command>,
-    events: Mutex<Receiver<CultMeshSubscriptionEvent>>,
+    events: Mutex<Receiver<(CultMeshSubscriptionEvent, usize)>>,
     undrained: Arc<AtomicUsize>,
+    pump_alive: Weak<()>,
     pump: Option<JoinHandle<()>>,
 }
 
@@ -114,10 +235,18 @@ impl CultMeshRudpSubscriptionClient {
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = mpsc::channel();
         let undrained = Arc::new(AtomicUsize::new(0));
+        let alive = Arc::new(());
+        let pump_alive = Arc::downgrade(&alive);
         let pump = Pump {
             options,
             session: Some(session),
             assembler: SubscriptionAssembler::new(),
+            rows: BTreeMap::new(),
+            pending: VecDeque::new(),
+            pending_weight: 0,
+            awaiting: Vec::new(),
+            backoff: BTreeMap::new(),
+            alive,
             subscriptions: BTreeMap::new(),
             receipts: Vec::new(),
             epoch: super::fresh_rudp_connection_epoch(),
@@ -130,7 +259,13 @@ impl CultMeshRudpSubscriptionClient {
         let pump = thread::Builder::new()
             .name("cultmesh-rudp-subscription".into())
             .spawn(move || pump.run())?;
-        Ok(Self { commands, events: Mutex::new(events), undrained, pump: Some(pump) })
+        Ok(Self { commands, events: Mutex::new(events), undrained, pump_alive, pump: Some(pump) })
+    }
+
+    /// A weak handle that upgrades while this client's own pump thread exists, and never after it has been joined.
+    /// Tests use it to prove that dropping the client ends its thread.
+    pub fn pump_liveness(&self) -> Weak<()> {
+        self.pump_alive.clone()
     }
 
     /// Queues a subscribe with a snapshot and returns; the snapshot arrives as an event. Subscribing an id that is
@@ -155,8 +290,8 @@ impl CultMeshRudpSubscriptionClient {
     /// Everything delivered since the last call, in order. Never blocks.
     pub fn try_drain(&self) -> Vec<CultMeshSubscriptionEvent> {
         let events = self.events.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let drained: Vec<_> = events.try_iter().collect();
-        self.undrained.fetch_sub(drained.iter().map(CultMeshSubscriptionEvent::weight).sum(), Ordering::SeqCst);
+        let (drained, weights): (Vec<_>, Vec<usize>) = events.try_iter().unzip();
+        self.undrained.fetch_sub(weights.iter().sum(), Ordering::SeqCst);
         drained
     }
 
@@ -165,9 +300,26 @@ impl CultMeshRudpSubscriptionClient {
     }
 }
 
+impl CultMeshRudpSubscriptionClient {
+    /// The explicit shutdown: unsubscribes each live id, waits up to 500 ms for the peer to acknowledge, ends the
+    /// session and joins the pump thread. Returns whether the acknowledgement arrived; `false` says the peer may
+    /// still hold the subscriptions until its own idle timeout.
+    pub fn close(mut self) -> bool {
+        let (reply, answer) = mpsc::channel();
+        let sent = self.commands.send(Command::Close { reply: Some(reply) }).is_ok();
+        let acknowledged = sent && answer.recv_timeout(CLOSE_ACK_WAIT * 2).unwrap_or(false);
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+        acknowledged
+    }
+}
+
+/// Best effort: sends the unsubscribes and stops the pump thread without waiting for the peer. Use
+/// [`close`](CultMeshRudpSubscriptionClient::close) to learn whether the peer acknowledged.
 impl Drop for CultMeshRudpSubscriptionClient {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Close);
+        let _ = self.commands.send(Command::Close { reply: None });
         if let Some(pump) = self.pump.take() {
             let _ = pump.join();
         }
@@ -190,12 +342,28 @@ fn open(options: &CultMeshRudpSubscriptionOptions) -> Result<CultNetRudpSocketTr
 const FRAMES_PER_PASS: usize = 64;
 /// The longest peer-supplied goodbye text an event carries.
 const REASON_CHARS: usize = 200;
+/// The longest `close` waits for its unsubscribes to be acknowledged.
+const CLOSE_ACK_WAIT: Duration = Duration::from_millis(500);
 
 struct Pump {
     options: CultMeshRudpSubscriptionOptions,
     /// `None` after the session ended: the pump reads nothing and waits for a command.
     session: Option<CultNetRudpSocketTransportConnection>,
     assembler: SubscriptionAssembler,
+    /// Member rows by (schemaId, schemaContentHash); an entry is immutable for its hash. A stated absence is kept
+    /// too, so a missing row is not refetched in a loop; absences end with the session, rows never do.
+    rows: BTreeMap<SchemaKey, Result<Arc<[CultNetSchemaMember]>, NoMembersReason>>,
+    /// Assembled events whose rows are not all known yet, in arrival order, and their weight.
+    pending: VecDeque<SubscriptionEvent>,
+    pending_weight: usize,
+    /// The catalog requests in flight; their keys are not asked for again.
+    awaiting: Vec<Awaiting>,
+    /// When a pair whose request timed out may be asked for again. Not an absence: the record that arrives after
+    /// this passes asks afresh.
+    backoff: BTreeMap<SchemaKey, Instant>,
+    /// Held for as long as the pump thread runs; see `pump_liveness`.
+    #[allow(dead_code)]
+    alive: Arc<()>,
     /// What `resubscribe_all` resends. The assembler owns what is live; it holds no selections.
     subscriptions: BTreeMap<String, Selection>,
     receipts: Vec<CultNetRudpReliableSendReceipt>,
@@ -203,7 +371,7 @@ struct Pump {
     last_ping: Instant,
     sent: u64,
     commands: Receiver<Command>,
-    events: Sender<CultMeshSubscriptionEvent>,
+    events: Sender<(CultMeshSubscriptionEvent, usize)>,
     undrained: Arc<AtomicUsize>,
 }
 
@@ -214,17 +382,17 @@ impl Pump {
                 match self.commands.try_recv() {
                     Ok(command) => Some(command),
                     Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => Some(Command::Close),
+                    Err(TryRecvError::Disconnected) => Some(Command::Close { reply: None }),
                 }
             } else {
                 match self.commands.recv_timeout(Duration::from_secs(3600)) {
                     Ok(command) => Some(command),
                     Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => Some(Command::Close),
+                    Err(RecvTimeoutError::Disconnected) => Some(Command::Close { reply: None }),
                 }
             };
             match command {
-                Some(Command::Close) => return self.close(),
+                Some(Command::Close { reply }) => return self.close(reply),
                 Some(command) => self.apply(command),
                 None => self.service(),
             }
@@ -236,17 +404,19 @@ impl Pump {
             Command::Subscribe(id, selection) => {
                 if self.subscriptions.insert(id.clone(), selection).is_some() {
                     self.assembler.end(&id);
+                    self.drop_pending(&id);
                 }
                 self.begin(&id);
             }
             Command::Unsubscribe(id) => {
                 self.subscriptions.remove(&id);
                 self.assembler.end(&id);
+                self.drop_pending(&id);
                 let message = CultNetMessage::DatabaseUnsubscribe { message_id: self.next_message_id(), subscription_id: id };
                 self.transmit(&message);
             }
             Command::Resubscribe => self.resubscribe(),
-            Command::Close => unreachable!("handled by the loop"),
+            Command::Close { .. } => unreachable!("handled by the loop"),
         }
     }
 
@@ -287,12 +457,17 @@ impl Pump {
                 }
                 Err(error) => {
                     let reason = format!("reconnect failed: {error}");
-                    return self.push(CultMeshSubscriptionEvent::Disconnected { reason });
+                    return self.push(CultMeshSubscriptionEvent::Disconnected { reason }, 1);
                 }
             }
         }
         self.assembler.reset();
         self.receipts.clear();
+        self.pending.clear();
+        self.pending_weight = 0;
+        self.awaiting.clear();
+        self.backoff.clear();
+        self.rows.retain(|_, rows| rows.is_ok());
         let ids: Vec<_> = self.subscriptions.keys().cloned().collect();
         for id in ids {
             self.begin(&id);
@@ -334,6 +509,9 @@ impl Pump {
         if failure.is_none() {
             failure = self.invalidated();
         }
+        if failure.is_none() {
+            self.expire_requests();
+        }
         if let Some(reason) = failure {
             self.disconnected(reason);
         }
@@ -343,6 +521,14 @@ impl Pump {
     fn receive(&mut self, payload: &[u8]) {
         let Ok(message) = decode_cultnet_message_from_slice(payload, CultNetWireContract::CultNetSchemaV0) else { return };
         let events = match message {
+            CultNetMessage::SchemaCatalogResponse { message_id, schemas } => {
+                self.catalog_answered(&message_id, schemas);
+                return;
+            }
+            CultNetMessage::ErrorV1 { error, message_id: Some(id), .. } if self.awaiting.iter().any(|a| a.message_id == id) => {
+                let detail = recognised_refusal(&error);
+                return self.catalog_refused(&id, detail);
+            }
             CultNetMessage::Error { error, .. } => self.assembler.refused(None, &recognised_refusal(&error)),
             CultNetMessage::ErrorV1 { error, message_id, .. } => {
                 self.assembler.refused(message_id.as_deref(), &recognised_refusal(&error))
@@ -350,32 +536,178 @@ impl Pump {
             other => self.assembler.accept(other),
         };
         for event in events {
-            self.deliver(event);
+            self.admit(event);
         }
+        self.release();
     }
 
-    /// Past `max_undrained` the event is not queued: the connection faults instead, once, and the consumer
-    /// resubscribes for a snapshot.
-    fn deliver(&mut self, event: SubscriptionEvent) {
-        let event = CultMeshSubscriptionEvent::Subscription(event);
-        let queued = self.undrained.load(Ordering::SeqCst);
-        let fault = matches!(event, CultMeshSubscriptionEvent::Subscription(SubscriptionEvent::Faulted { .. }));
-        if !fault && queued.saturating_add(event.weight()) > self.options.max_undrained {
+    /// Past `max_undrained` (delivered but undrained, plus waiting for rows) the event is not queued: the connection
+    /// faults instead, once, and the consumer resubscribes for a snapshot.
+    fn admit(&mut self, event: SubscriptionEvent) {
+        let weight = event_weight(&event);
+        let fault = matches!(event, SubscriptionEvent::Faulted { .. });
+        let held = self.undrained.load(Ordering::SeqCst).saturating_add(self.pending_weight);
+        if !fault && held.saturating_add(weight) > self.options.max_undrained {
             let reason = format!(
                 "the consumer left more than {} documents and changes undrained; drain, then resubscribe",
                 self.options.max_undrained
             );
+            self.pending.clear();
+            self.pending_weight = 0;
             for fault in self.assembler.latch_fault(reason) {
-                self.push(CultMeshSubscriptionEvent::Subscription(fault));
+                self.pending_weight += event_weight(&fault);
+                self.pending.push_back(fault);
             }
             return;
         }
-        self.push(event);
+        self.pending_weight += weight;
+        self.pending.push_back(event);
     }
 
-    fn push(&self, event: CultMeshSubscriptionEvent) {
-        self.undrained.fetch_add(event.weight(), Ordering::SeqCst);
-        let _ = self.events.send(event);
+    /// Delivers pending events in order while their rows are known. Whatever the waiting events lack, across all
+    /// of them and not already asked for, goes out in one catalog request, so that N unseen schemas wait one
+    /// timeout, not N.
+    fn release(&mut self) {
+        let lacking: BTreeSet<SchemaKey> =
+            self.pending.iter().flat_map(documents_of).filter_map(|d| self.lookup(d).err()).collect();
+        let unasked: BTreeSet<SchemaKey> =
+            lacking.into_iter().filter(|key| !self.awaiting.iter().any(|a| a.keys.contains(key))).collect();
+        if !unasked.is_empty() {
+            self.request_catalog(unasked);
+        }
+        while let Some(front) = self.pending.front() {
+            if documents_of(front).into_iter().any(|d| self.lookup(d).is_err()) {
+                return;
+            }
+            let event = self.pending.pop_front().expect("front was just read");
+            self.pending_weight -= event_weight(&event);
+            self.deliver(event, &NoMembersReason::SessionEnded);
+        }
+    }
+
+    /// The rows for a document, or the (schemaId, hash) pair that must be fetched to know them.
+    fn lookup(&self, document: &SelectionDocumentRecord) -> Result<MemberRows, SchemaKey> {
+        let Some(hash) = &document.schema_content_hash else {
+            return Ok(MemberRows::NoMembers(NoMembersReason::RecordNamesNoHash));
+        };
+        let key = (document.schema_id.clone(), hash.clone());
+        match self.rows.get(&key) {
+            Some(Ok(rows)) => Ok(MemberRows::Served(rows.clone())),
+            Some(Err(reason)) => Ok(MemberRows::NoMembers(reason.clone())),
+            None if self.backoff.get(&key).is_some_and(|until| Instant::now() < *until) => {
+                Ok(MemberRows::NoMembers(NoMembersReason::CatalogTimedOut))
+            }
+            None => Err(key),
+        }
+    }
+
+    /// The one join of a record to its rows, for snapshot documents and commit changes alike. A pair not yet
+    /// known takes `unknown`.
+    fn join(&self, document: SelectionDocumentRecord, unknown: &NoMembersReason) -> RecordWithRows {
+        let members = self.lookup(&document).unwrap_or_else(|_| MemberRows::NoMembers(unknown.clone()));
+        RecordWithRows { document, members }
+    }
+
+    fn deliver(&mut self, event: SubscriptionEvent, unknown: &NoMembersReason) {
+        let weight = event_weight(&event);
+        let event = match event {
+            SubscriptionEvent::Snapshot { subscription_id, documents } => CultMeshSubscriptionEvent::Snapshot {
+                subscription_id,
+                documents: documents.into_iter().map(|document| self.join(document, unknown)).collect(),
+            },
+            SubscriptionEvent::Commit { subscription_id, changes } => CultMeshSubscriptionEvent::Commit {
+                subscription_id,
+                changes: changes
+                    .into_iter()
+                    .map(|change| RowChange {
+                        kind: change.kind,
+                        record_key: change.record_key,
+                        schema_id: change.schema_id,
+                        record: change.document.map(|document| self.join(document, unknown)),
+                    })
+                    .collect(),
+            },
+            SubscriptionEvent::Faulted { reason } => CultMeshSubscriptionEvent::Faulted { reason },
+        };
+        self.push(event, weight);
+    }
+
+    fn request_catalog(&mut self, keys: BTreeSet<SchemaKey>) {
+        let message_id = self.next_message_id();
+        let schema_ids: BTreeSet<String> = keys.iter().map(|(id, _)| id.clone()).collect();
+        self.awaiting.push(Awaiting { message_id: message_id.clone(), keys, sent: Instant::now() });
+        let message = CultNetMessage::SchemaCatalogRequest {
+            message_id,
+            include_schema_json: None,
+            include_members: Some(true),
+            schema_ids: Some(schema_ids.into_iter().collect()),
+            kinds: None,
+        };
+        self.transmit(&message);
+    }
+
+    /// The answer to a request in flight: every pair it asked for is settled, by its rows or by the stated reason
+    /// it has none. An answer to nothing in flight is ignored.
+    fn catalog_answered(&mut self, message_id: &str, schemas: Vec<CultNetSchemaDescriptor>) {
+        let Some(at) = self.awaiting.iter().position(|a| a.message_id == message_id) else { return };
+        let awaiting = self.awaiting.remove(at);
+        for descriptor in &schemas {
+            if let Some(members) = descriptor.members.as_ref().filter(|members| !members.is_empty()) {
+                let key = (descriptor.schema_id.clone(), descriptor.content_hash.clone());
+                self.rows.insert(key, Ok(members.as_slice().into()));
+            }
+        }
+        for (id, hash) in awaiting.keys {
+            if self.rows.contains_key(&(id.clone(), hash.clone())) {
+                continue;
+            }
+            let reason = match schemas.iter().find(|d| d.schema_id == id) {
+                None => NoMembersReason::NotInCatalog,
+                Some(d) if d.content_hash != hash => NoMembersReason::ContentHashDiffers { served: d.content_hash.clone() },
+                Some(_) => NoMembersReason::MembersAbsent,
+            };
+            self.rows.insert((id, hash), Err(reason));
+        }
+        self.release();
+    }
+
+    /// The peer refused the request: its pairs are absent for this session.
+    fn catalog_refused(&mut self, message_id: &str, detail: String) {
+        let Some(at) = self.awaiting.iter().position(|a| a.message_id == message_id) else { return };
+        for key in self.awaiting.remove(at).keys {
+            self.rows.insert(key, Err(NoMembersReason::CatalogRefused { detail: detail.clone() }));
+        }
+        self.release();
+    }
+
+    /// A request past `catalog_timeout` is given up: its records are delivered without rows, and its pairs may be
+    /// asked for again by a record arriving once the same time has passed.
+    fn expire_requests(&mut self) {
+        let timeout = self.options.catalog_timeout;
+        let (expired, live): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.awaiting).into_iter().partition(|a| a.sent.elapsed() >= timeout);
+        self.awaiting = live;
+        if expired.is_empty() {
+            return;
+        }
+        let until = Instant::now() + timeout;
+        for key in expired.into_iter().flat_map(|a| a.keys) {
+            self.backoff.insert(key, until);
+        }
+        self.release();
+    }
+
+    fn drop_pending(&mut self, subscription_id: &str) {
+        let before = self.pending.len();
+        self.pending.retain(|event| subscription_of(event) != Some(subscription_id));
+        if self.pending.len() != before {
+            self.pending_weight = self.pending.iter().map(event_weight).sum();
+        }
+    }
+
+    fn push(&self, event: CultMeshSubscriptionEvent, weight: usize) {
+        self.undrained.fetch_add(weight, Ordering::SeqCst);
+        let _ = self.events.send((event, weight));
     }
 
     fn next_message_id(&mut self) -> String {
@@ -412,18 +744,38 @@ impl Pump {
     fn disconnected(&mut self, reason: String) {
         if self.session.take().is_some() {
             self.receipts.clear();
-            self.push(CultMeshSubscriptionEvent::Disconnected { reason });
+            self.awaiting.clear();
+            // Records already received are delivered, with the stated reason they have no rows, not dropped.
+            while let Some(event) = self.pending.pop_front() {
+                self.pending_weight -= event_weight(&event);
+                self.deliver(event, &NoMembersReason::SessionEnded);
+            }
+            self.push(CultMeshSubscriptionEvent::Disconnected { reason }, 1);
         }
     }
 
-    fn close(&mut self) {
+    /// Unsubscribes every live id and ends the session. With `reply`, first waits up to `CLOSE_ACK_WAIT` for every
+    /// outstanding reliable send to be acknowledged (resending a lost one), since nothing resends after the goodbye,
+    /// and tells whether they all were.
+    fn close(&mut self, reply: Option<Sender<bool>>) {
         let ids: Vec<_> = self.subscriptions.keys().cloned().collect();
         for id in ids {
             let message = CultNetMessage::DatabaseUnsubscribe { message_id: self.next_message_id(), subscription_id: id };
             self.transmit(&message);
         }
+        if reply.is_some() {
+            let deadline = Instant::now() + CLOSE_ACK_WAIT;
+            while self.session.is_some() && !self.receipts.is_empty() && Instant::now() < deadline {
+                self.service();
+                thread::sleep(self.options.poll_interval);
+            }
+        }
+        let acknowledged = self.session.is_some() && self.receipts.is_empty();
         if let Some(session) = self.session.as_mut() {
             let _ = session.disconnect(b"subscription-closed".to_vec());
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(acknowledged);
         }
     }
 }
