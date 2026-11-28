@@ -3436,6 +3436,8 @@ pub struct CultCache {
     foreign: Vec<(usize, CultCacheEnvelope)>,
     /// Whether the cache holds an image of its stores. While it is not `Pulled`, every write and removal is refused.
     load: LoadState,
+    /// The one source of "now" for every stamp a write of this cache mints; `Utc::now` unless `set_clock` replaced it.
+    clock: Box<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send>,
 }
 
 /// What the cache knows of its stores. `Unpulled` is the state of a cache that has never pulled, or that gained a store
@@ -3592,7 +3594,16 @@ impl CultCache {
             stores: Vec::new(),
             foreign: Vec::new(),
             load: LoadState::Unpulled,
+            clock: Box::new(chrono::Utc::now),
         }
+    }
+
+    /// Replaces the clock that stamps fresh writes (`Utc::now` by default; stamps keep second precision). Pin it to write
+    /// reproducible stores. A replacing write is still stamped later than the record it replaces, per key, derived from the
+    /// two stamps and no clock. A pinned clock alone does not make two stores byte-identical where a writer mints random
+    /// values of its own (the C# writer's unset element ids); this writer mints none.
+    pub fn set_clock(&mut self, clock: impl Fn() -> chrono::DateTime<chrono::Utc> + Send + 'static) {
+        self.clock = Box::new(clock);
     }
 
     pub fn register_entry_type<T: DatabaseEntry>(&mut self) -> Result<()> {
@@ -4131,7 +4142,7 @@ impl CultCache {
             key: key.clone(),
             r#type: T::TYPE.to_string(),
             payload,
-            stored_at: now_utc_second(),
+            stored_at: (self.clock)().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             schema_id: Some(T::TYPE.to_string()),
         };
         Ok((entry, parsed))
@@ -4724,35 +4735,33 @@ fn record_version(entry: &CultCacheEnvelope) -> String {
     Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// A stamp strictly later than `previous` (to the microsecond): `now` truncated to the microsecond when that is later,
-/// otherwise `previous` truncated plus one microsecond. An absent or unparseable `previous` gives `now`. A successor past
-/// year 9999 does not exist as a stamp any runtime reads, so it is refused (C# `MintStoredAt` throws there).
-fn mint_stored_at(previous: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Result<String> {
+/// The stamp one microsecond after `replaced` (truncated to the microsecond), or `None` when `replaced` does not parse. A
+/// successor past year 9999 does not exist as a stamp any runtime reads, so it is refused (C# `MintStoredAt` throws there).
+fn successor_stamp(replaced: &str) -> Result<Option<String>> {
     use chrono::SubsecRound;
-    let now = now.trunc_subsecs(6);
-    let minted = match previous.and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok()) {
-        Some(previous) => {
-            let previous = previous.with_timezone(&chrono::Utc).trunc_subsecs(6);
-            if now <= previous {
-                previous
-                    .checked_add_signed(chrono::Duration::microseconds(1))
-                    .filter(|successor| chrono::Datelike::year(successor) <= 9999)
-                    .ok_or_else(|| anyhow!("stored_at {previous} has no later stamp: the successor is past year 9999"))?
-            } else {
-                now
-            }
-        }
-        None => now,
+    let Ok(replaced) = chrono::DateTime::parse_from_rfc3339(replaced) else {
+        return Ok(None);
     };
-    Ok(minted.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+    let replaced = replaced.with_timezone(&chrono::Utc).trunc_subsecs(6);
+    let successor = replaced
+        .checked_add_signed(chrono::Duration::microseconds(1))
+        .filter(|successor| chrono::Datelike::year(successor) <= 9999)
+        .ok_or_else(|| anyhow!("stored_at {replaced} has no later stamp: the successor is past year 9999"))?;
+    Ok(Some(successor.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
 }
 
-/// The stamp a replacing write carries: `staged` stands only when both stamps parse and it is strictly later than `replaced`.
+/// The stamp a replacing write carries, derived from the two stamps and no clock: `staged` stands only when both parse and it
+/// is strictly later than `replaced`; otherwise the replaced stamp plus one microsecond. A `replaced` that does not parse
+/// leaves nothing to be later than, so `staged` stands.
 fn stored_at_over(staged: &str, replaced: &str) -> Result<String> {
-    match (chrono::DateTime::parse_from_rfc3339(staged), chrono::DateTime::parse_from_rfc3339(replaced)) {
-        (Ok(staged_at), Ok(replaced_at)) if staged_at > replaced_at => Ok(staged.to_string()),
-        _ => mint_stored_at(Some(replaced), chrono::Utc::now()),
+    let later = matches!(
+        (chrono::DateTime::parse_from_rfc3339(staged), chrono::DateTime::parse_from_rfc3339(replaced)),
+        (Ok(staged_at), Ok(replaced_at)) if staged_at > replaced_at
+    );
+    if later {
+        return Ok(staged.to_string());
     }
+    Ok(successor_stamp(replaced)?.unwrap_or_else(|| staged.to_string()))
 }
 
 /// `entry` stamped later than the record the store holds at its key, of any type; unchanged where nothing is held.
@@ -4829,10 +4838,6 @@ fn require_stored_at_stamp(entry: &CultCacheEnvelope) -> Result<()> {
         "CultCache envelope stored_at for type {:?} must be an RFC 3339 stamp",
         entry.r#type
     ))
-}
-
-fn now_utc_second() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 /// The catalog names each schema id once. An entry the file already holds is arrived, and its type is its schema's name;
@@ -5895,6 +5900,60 @@ mod tests {
         Ok(())
     }
 
+    fn pinned_cache(path: &std::path::Path, at: chrono::DateTime<chrono::Utc>) -> Result<CultCache> {
+        let mut cache = CultCache::new();
+        cache.register_entry_type::<Settings>()?;
+        cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(path))?;
+        cache.pull_all_backing_stores()?;
+        cache.set_clock(move || at);
+        Ok(cache)
+    }
+
+    #[test]
+    fn a_cache_with_no_set_clock_stamps_near_now() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut cache = CultCache::new();
+        cache.register_entry_type::<Settings>()?;
+        cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(temp.path().join("a.cc")))?;
+        cache.pull_all_backing_stores()?;
+        cache.put("app", &settings_one())?;
+        let stamp = cache.get_required_envelope::<Settings>("app")?.stored_at;
+        let stamped = chrono::DateTime::parse_from_rfc3339(&stamp).unwrap().with_timezone(&chrono::Utc);
+        assert!((chrono::Utc::now() - stamped).num_seconds().abs() < 5, "{stamp}");
+        Ok(())
+    }
+
+    #[test]
+    fn two_replays_with_a_pinned_clock_write_identical_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let at = chrono::DateTime::parse_from_rfc3339("2026-03-04T05:06:07Z").unwrap().with_timezone(&chrono::Utc);
+        let mut files = Vec::new();
+        for name in ["a.cc", "b.cc"] {
+            let path = temp.path().join(name);
+            let mut cache = pinned_cache(&path, at)?;
+            cache.put("app", &settings_one())?;
+            cache.put("app", &Settings { theme: "blue".to_string(), retries: 2 })?;
+            cache.put("other", &settings_one())?;
+            files.push(std::fs::read(&path)?);
+        }
+        assert_eq!(files[0], files[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pinned_clock_still_stamps_a_replacing_write_later() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let at = chrono::DateTime::parse_from_rfc3339("2026-03-04T05:06:07Z").unwrap().with_timezone(&chrono::Utc);
+        let mut cache = pinned_cache(&temp.path().join("a.cc"), at)?;
+        cache.put("app", &settings_one())?;
+        let first = cache.get_required_envelope::<Settings>("app")?.stored_at;
+        assert_eq!(first, "2026-03-04T05:06:07Z");
+        cache.put("app", &Settings { theme: "blue".to_string(), retries: 2 })?;
+        let second = cache.get_required_envelope::<Settings>("app")?.stored_at;
+        assert_eq!(second, "2026-03-04T05:06:07.000001Z");
+        Ok(())
+    }
+
     fn settings_one() -> Settings {
         Settings { theme: "green".to_string(), retries: 1 }
     }
@@ -6538,13 +6597,9 @@ mod tests {
             }
         }
         assert_eq!(stored_at_over("2020-01-01T00:00:00Z", "2099-01-01T00:00:00Z").unwrap(), "2099-01-01T00:00:00.000001Z");
-        // An unparseable stamp on either side is never kept: the minted stamp is the replaced's successor or now.
-        let minted = stored_at_over("not a stamp", "2099-01-01T00:00:00Z").unwrap();
-        assert_eq!(minted, "2099-01-01T00:00:00.000001Z");
-        let minted = stored_at_over("2099-01-01T00:00:00Z", "not a stamp").unwrap();
-        assert!(is_minted_text(&minted));
-        assert!((chrono::Utc::now() - at(&minted).with_timezone(&chrono::Utc)).num_seconds().abs() < 60, "{minted}");
-        assert!(is_minted_text(&mint_stored_at(None, chrono::Utc::now()).unwrap()));
+        // An unparseable staged stamp is never kept: the replaced's successor. An unparseable replaced leaves nothing to be later than.
+        assert_eq!(stored_at_over("not a stamp", "2099-01-01T00:00:00Z").unwrap(), "2099-01-01T00:00:00.000001Z");
+        assert_eq!(stored_at_over("2099-01-01T00:00:00Z", "not a stamp").unwrap(), "2099-01-01T00:00:00Z");
     }
 
     #[test]
@@ -7530,7 +7585,7 @@ mod tests {
             key: "app".to_string(),
             r#type: "settings".to_string(),
             payload: vec![0xc1],
-            stored_at: now_utc_second(),
+            stored_at: "2026-01-01T00:00:00Z".to_string(),
             schema_id: Some("settings".to_string()),
         })?;
 
@@ -7596,7 +7651,7 @@ mod tests {
             key: "app".to_string(),
             r#type: Settings::TYPE.to_string(),
             payload: vec![0xc1],
-            stored_at: now_utc_second(),
+            stored_at: "2026-01-01T00:00:00Z".to_string(),
             schema_id: Some("dynamic.settings.v1".to_string()),
         };
 
@@ -7620,7 +7675,7 @@ mod tests {
                     key: "note".to_string(),
                     r#type: Note::TYPE.to_string(),
                     payload: Vec::new(),
-                    stored_at: now_utc_second(),
+                    stored_at: "2026-01-01T00:00:00Z".to_string(),
                     schema_id: Some("dynamic.settings.v1".to_string()),
                 })
                 .is_err()
@@ -7632,7 +7687,7 @@ mod tests {
                     key: "foreign".to_string(),
                     r#type: "unregistered".to_string(),
                     payload: Vec::new(),
-                    stored_at: now_utc_second(),
+                    stored_at: "2026-01-01T00:00:00Z".to_string(),
                     schema_id: None,
                 })
                 .is_err()
@@ -7652,7 +7707,7 @@ mod tests {
             key: "app".to_string(),
             r#type: Settings::TYPE.to_string(),
             payload: vec![0x91, 0x01, 0xc0],
-            stored_at: now_utc_second(),
+            stored_at: "2026-01-01T00:00:00Z".to_string(),
             schema_id: None,
         };
         let error = format!("{:#}", cache.put_raw_envelope(tailed.clone()).unwrap_err());

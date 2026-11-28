@@ -170,6 +170,7 @@ without pretending Rust has runtime reflection hiding under the floorboards.
 ## Current Surface
 
 - `CultCache::new`
+- `set_clock` (the clock that stamps fresh writes; pin it for reproducible stores; a writer that mints random values of its own, such as the C# writer's unset element ids, still breaks byte-identity)
 - `register_entry_type::<T>`
 - `add_generic_backing_store`
 - `add_backing_store`
