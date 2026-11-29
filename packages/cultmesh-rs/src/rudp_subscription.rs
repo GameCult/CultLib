@@ -11,6 +11,27 @@
 //! instead of waiting out `connect_timeout`. A closed or failed session is an event ([`CultMeshSubscriptionEvent::Disconnected`]), never a hang;
 //! after it the thread reads nothing and waits for `resubscribe_all` or the drop.
 //!
+//! Wake: a consumer that cannot poll `try_drain` on a timer connects with
+//! [`connect_with_wake`](CultMeshRudpSubscriptionClient::connect_with_wake) and blocks on whatever its closure
+//! feeds (a channel, a condvar, an OS event loop). The closure carries no data: it says "drain now". It runs on the
+//! pump thread after the event is in the queue and counted, so a `try_drain` made inside or after the call sees the
+//! event; once per delivered event (a snapshot, a commit, `Faulted`, `Disconnected`), not once per batch, so
+//! coalescing is the consumer's; and it must not block, because a slow wake delays the pump and so RUDP acks and
+//! resends. A panic in it is caught and discarded, payload included even when the payload's own drop panics: the
+//! pump survives and the event stays queued. (Under `panic = "abort"` a panicking wake aborts the process: nothing
+//! can catch it.) It may call `try_drain`, `subscribe`, `unsubscribe` or `resubscribe_all`. The closure exists
+//! before the client does, so it reaches the client through a `Weak` (or a slot filled after `connect_with_wake`
+//! returns) and should hold it only weakly: if the owner drops its handle while the wake holds an upgraded one,
+//! the wake's handle is the last, and `Drop` then runs on the pump thread. There it signals the pump to end and
+//! does not join (a thread cannot join itself), so the pump ends once the wake returns. A wake that held a strong
+//! handle for good would keep the client, and so the pump, alive forever.
+//!
+//! The wake runs once more when the pump thread ends, after `close` or `Drop` has sent the unsubscribes and the
+//! goodbye, and never again. Both consume the client, so by then there is nothing left to `try_drain`: that last
+//! wake only releases a consumer blocked on its own wait (on another thread, within the bounds above: 500 ms of
+//! acknowledgement wait, a poll interval, and a reconnect abandoned at its next poll), which learns the client is
+//! gone from its own handle, a `Weak` that no longer upgrades. What the pump had queued ends with the client.
+//!
 //! Bounds: the assembler bounds what it holds of incomplete commits and faults the connection past that. What the
 //! caller has not drained is bounded too, by [`CultMeshRudpSubscriptionOptions::max_undrained`], counted in
 //! documents and changes, those still waiting in the pump for their rows included: a caller that stops draining
@@ -232,8 +253,25 @@ pub struct CultMeshRudpSubscriptionClient {
 }
 
 impl CultMeshRudpSubscriptionClient {
-    /// Connects (blocking up to `connect_timeout`) and starts the pump thread.
+    /// Connects (blocking up to `connect_timeout`) and starts the pump thread. Nothing signals the caller when an
+    /// event arrives: it polls `try_drain`. See [`connect_with_wake`](Self::connect_with_wake) to block instead.
     pub fn connect(options: CultMeshRudpSubscriptionOptions) -> Result<Self> {
+        Self::start(options, None)
+    }
+
+    /// As `connect`, and `wake` is called on the pump thread once for every event it queues (after the event is
+    /// queued, so `try_drain` already holds it) and once more when the pump thread ends after `close` or `Drop`.
+    /// The closure is installed before the pump starts, so no event is queued without it. It carries no data, must
+    /// not block, and may call this client's methods; a panic in it is caught and discarded. The module docs state
+    /// the whole contract.
+    pub fn connect_with_wake(
+        options: CultMeshRudpSubscriptionOptions,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::start(options, Some(Arc::new(wake)))
+    }
+
+    fn start(options: CultMeshRudpSubscriptionOptions, wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<Self> {
         if options.runtime_id.trim().is_empty() {
             return Err(anyhow!("runtime_id must be non-empty"));
         }
@@ -266,6 +304,7 @@ impl CultMeshRudpSubscriptionClient {
             commands: command_rx,
             events: event_tx,
             undrained: undrained.clone(),
+            wake,
         };
         let pump = thread::Builder::new()
             .name("cultmesh-rudp-subscription".into())
@@ -287,6 +326,13 @@ impl CultMeshRudpSubscriptionClient {
     #[cfg(feature = "test-hooks")]
     pub fn pump_liveness(&self) -> std::sync::Weak<()> {
         self.pump_alive.clone()
+    }
+
+    /// The weight (documents and changes) delivered and not yet drained, which `max_undrained` bounds. Only under
+    /// the `test-hooks` feature, which this crate's own tests enable: not part of the API a consumer builds against.
+    #[cfg(feature = "test-hooks")]
+    pub fn undrained_weight(&self) -> usize {
+        self.undrained.load(Ordering::SeqCst)
     }
 
     /// Queues a subscribe with a snapshot and returns; the snapshot arrives as an event. Subscribing an id that is
@@ -340,7 +386,11 @@ impl Drop for CultMeshRudpSubscriptionClient {
         self.closing.store(true, Ordering::SeqCst);
         let _ = self.commands.send(Command::Close { wait: false });
         if let Some(pump) = self.pump.take() {
-            let _ = pump.join();
+            // The last handle can be dropped by a wake, on the pump thread, which cannot join itself: the Close
+            // just sent ends the pump once that wake returns.
+            if pump.thread().id() != thread::current().id() {
+                let _ = pump.join();
+            }
         }
     }
 }
@@ -396,6 +446,8 @@ struct Pump {
     commands: Receiver<Command>,
     events: Sender<(CultMeshSubscriptionEvent, usize)>,
     undrained: Arc<AtomicUsize>,
+    /// Called after an event is queued and once when the pump ends; see the module docs.
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Pump {
@@ -416,7 +468,11 @@ impl Pump {
                 }
             };
             match command {
-                Some(Command::Close { wait }) => return self.close(wait),
+                Some(Command::Close { wait }) => {
+                    let acknowledged = self.close(wait);
+                    self.notify();
+                    return acknowledged;
+                }
                 Some(command) => self.apply(command),
                 None => self.service(),
             }
@@ -732,6 +788,17 @@ impl Pump {
     fn push(&self, event: CultMeshSubscriptionEvent, weight: usize) {
         self.undrained.fetch_add(weight, Ordering::SeqCst);
         let _ = self.events.send((event, weight));
+        self.notify();
+    }
+
+    /// Runs the wake, if any. A panic in it is the consumer's, and the pump survives it.
+    fn notify(&self) {
+        if let Some(wake) = &self.wake {
+            // The payload is dropped inside its own catch: a payload whose drop panics must not end the pump.
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake())) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)));
+            }
+        }
     }
 
     fn next_message_id(&mut self) -> String {
