@@ -4,34 +4,34 @@ Purpose: ground CultNet's distributed realtime database design in prior art
 before adding more machinery. The goal is a coherent local-first mesh database
 over CultCache, not a hand-rolled distributed-systems costume party.
 
-## Sources Stored Here
+## Reference Sources
 
-- `hashgraph-swirlds-tr-2016-01.pdf`
+- Swirlds Hashgraph Consensus Algorithm (TR-2016-01)
   - Source: <https://www.swirlds.com/downloads/SWIRLDS-TR-2016-01.pdf>
   - Topic: gossip-about-gossip, virtual voting, fair ordering, asynchronous BFT.
-- `raft-extended.html`
+- Raft Extended Consensus Paper (HTML)
   - Source: <https://yygcode.com/papers/consensus-raft-extended-version.html>
   - Topic: understandable consensus, leader election, log replication, safety.
-- `raft-extended.pdf`
+- Raft Extended Consensus Paper (PDF)
   - Source: <https://web.stanford.edu/~ouster/cgi-bin/papers/raft-extended.pdf>
   - Topic: canonical Raft paper copy.
-- `dynamo-amazon-science.html`
+- Dynamo: Amazon's Highly Available Key-Value Store (Amazon Science)
   - Source: <https://www.amazon.science/publications/dynamo-amazons-highly-available-key-value-store>
   - Topic: Dynamo publication page and abstract.
-- `dynamo-sosp2007.pdf`
+- Dynamo: Amazon's Highly Available Key-Value Store (SOSP 2007)
   - Source: <https://web.stanford.edu/class/cs244/papers/amazon-dynamo-sosp2007.pdf>
   - Topic: highly available key-value store, consistent hashing, versioning,
     quorums, hinted handoff, anti-entropy.
-- `swim.pdf`
+- SWIM: Scalable Weakly Consistent Process Group Membership
   - Source: <https://www.cs.cornell.edu/projects/quicksilver/public_pdfs/SWIM.pdf>
   - Topic: scalable weakly consistent process-group membership.
-- `rethinkdb-changefeeds.html`
+- RethinkDB Changefeeds Documentation
   - Source: <https://rethinkdb.com/docs/changefeeds/java/>
   - Topic: realtime query/changefeed ergonomics.
-- `firebase-realtime-offline.html`
+- Firebase Realtime Database Offline Capabilities
   - Source: <https://firebase.google.com/docs/database/web/offline-capabilities>
   - Topic: offline behavior, presence, server-side disconnect operations.
-- `crdt-arxiv-1805.06358.html`
+- Conflict-Free Replicated Data Types (arXiv:1805.06358)
   - Source: <https://arxiv.org/abs/1805.06358>
   - Topic: conflict-free replicated data types and deterministic convergence.
 

@@ -19,14 +19,12 @@ It is designed for:
 - `NullLogger`: no-op implementation
 - `ConsoleLogger`: writes to `System.Console`
 - `FileLogger`: appends timestamped log lines to a file
-- `UnityLogger`: Unity-specific implementation in `src/GameCult.Logging.Unity`
 
 ## Behavior Notes
 
 - `NullLogger` is the safe default used by other libraries when no logger is supplied.
 - `ConsoleLogger` colors warnings and errors.
 - `FileLogger` writes plain text entries with timestamps.
-- `UnityLogger` schedules logging to the next Unity frame instead of writing immediately.
 
 ## Typical Usage
 
