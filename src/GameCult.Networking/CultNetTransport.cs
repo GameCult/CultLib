@@ -641,6 +641,14 @@ namespace GameCult.Networking
         public static CultNetRudpPacket Decode(byte[] wire)
         {
             if (wire == null) throw new ArgumentNullException(nameof(wire));
+            return Decode(wire.AsSpan());
+        }
+
+        /// <summary>
+        /// Decodes a RUDP packet from the canonical binary envelope span.
+        /// </summary>
+        public static CultNetRudpPacket Decode(ReadOnlySpan<byte> wire)
+        {
             if (wire.Length < FixedHeaderBytes)
             {
                 throw new InvalidOperationException("CultNet RUDP packet is shorter than the fixed header.");
@@ -673,7 +681,7 @@ namespace GameCult.Networking
             }
 
             // Compared as a long: a declared length past int.MaxValue is a malformed packet, not an overflow.
-            var declaredPayloadLength = BinaryPrimitives.ReadUInt32BigEndian(wire.AsSpan(30, 4));
+            var declaredPayloadLength = BinaryPrimitives.ReadUInt32BigEndian(wire.Slice(30, 4));
             if (declaredPayloadLength != (long)wire.Length - headerBytes)
             {
                 throw new InvalidOperationException("CultNet RUDP packet payload length does not match the packet size.");
@@ -682,22 +690,33 @@ namespace GameCult.Networking
             var payloadLength = (int)declaredPayloadLength;
 
             var flags = wire[6];
-            var payload = new byte[payloadLength];
-            Array.Copy(wire, headerBytes, payload, 0, payload.Length);
+            byte[] payload;
+            if (payloadLength == 0)
+            {
+                payload = Array.Empty<byte>();
+            }
+            else
+            {
+                payload = new byte[payloadLength];
+                wire.Slice(headerBytes, payloadLength).CopyTo(payload);
+            }
+
             return new CultNetRudpPacket
             {
                 PacketType = type,
                 Reliable = (flags & 0b0000_0001) != 0,
                 Ordered = (flags & 0b0000_0010) != 0,
                 Sequenced = (flags & 0b0000_0100) != 0,
-                ConnectionId = BinaryPrimitives.ReadUInt32BigEndian(wire.AsSpan(8, 4)),
-                Sequence = BinaryPrimitives.ReadUInt32BigEndian(wire.AsSpan(12, 4)),
-                Ack = BinaryPrimitives.ReadUInt32BigEndian(wire.AsSpan(16, 4)),
-                AckMask = BinaryPrimitives.ReadUInt32BigEndian(wire.AsSpan(20, 4)),
-                FragmentId = BinaryPrimitives.ReadUInt16BigEndian(wire.AsSpan(24, 2)),
-                FragmentIndex = BinaryPrimitives.ReadUInt16BigEndian(wire.AsSpan(26, 2)),
-                FragmentCount = BinaryPrimitives.ReadUInt16BigEndian(wire.AsSpan(28, 2)),
-                ChannelId = Encoding.UTF8.GetString(wire, FixedHeaderBytes, channelIdLength),
+                ConnectionId = BinaryPrimitives.ReadUInt32BigEndian(wire.Slice(8, 4)),
+                Sequence = BinaryPrimitives.ReadUInt32BigEndian(wire.Slice(12, 4)),
+                Ack = BinaryPrimitives.ReadUInt32BigEndian(wire.Slice(16, 4)),
+                AckMask = BinaryPrimitives.ReadUInt32BigEndian(wire.Slice(20, 4)),
+                FragmentId = BinaryPrimitives.ReadUInt16BigEndian(wire.Slice(24, 2)),
+                FragmentIndex = BinaryPrimitives.ReadUInt16BigEndian(wire.Slice(26, 2)),
+                FragmentCount = BinaryPrimitives.ReadUInt16BigEndian(wire.Slice(28, 2)),
+                ChannelId = channelIdLength == 0
+                    ? string.Empty
+                    : Encoding.UTF8.GetString(wire.Slice(FixedHeaderBytes, channelIdLength)),
                 Payload = payload
             };
         }
@@ -2035,6 +2054,8 @@ namespace GameCult.Networking
         private readonly CultNetTransportStats _stats = new CultNetTransportStats();
         private readonly Queue<CultNetTransportFrame> _deliveredFrames = new Queue<CultNetTransportFrame>();
         private readonly Queue<byte[]> _pongPayloads = new Queue<byte[]>();
+        private readonly byte[] _receiveBuffer = new byte[65535];
+        private readonly EndPoint _receiveAnyEndPoint;
         private EndPoint? _remoteEndPoint;
         private bool _disposed;
 
@@ -2048,6 +2069,9 @@ namespace GameCult.Networking
             _socket = options.Socket ?? throw new ArgumentNullException(nameof(options.Socket));
             if (_socket.ReceiveBufferSize < MinimumReceiveBufferBytes)
                 _socket.ReceiveBufferSize = MinimumReceiveBufferBytes;
+            _receiveAnyEndPoint = new IPEndPoint(
+                _socket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any,
+                0);
             _mode = options.Mode;
             _remoteEndPoint = options.RemoteEndPoint;
             _maxFragmentBytes = options.MaxFragmentBytes;
@@ -2431,8 +2455,7 @@ namespace GameCult.Networking
 
             delivered = null;
 
-            var buffer = new byte[65535];
-            EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+            EndPoint remote;
             int received;
             try
             {
@@ -2441,7 +2464,8 @@ namespace GameCult.Networking
                     return false;
                 }
 
-                received = _socket.ReceiveFrom(buffer, ref remote);
+                remote = _receiveAnyEndPoint;
+                received = _socket.ReceiveFrom(_receiveBuffer, ref remote);
             }
             catch (SocketException error) when (
                 error.SocketErrorCode == SocketError.WouldBlock ||
@@ -2463,12 +2487,10 @@ namespace GameCult.Networking
             // malformed frame, another session's connection id, a sender that is not the peer and
             // a packet the session refuses are dropped and counted. Only the socket ends a loop.
             // The id is checked before the peer endpoint is claimed, so a stray cannot become it.
-            var wire = new byte[received];
-            Array.Copy(buffer, wire, received);
             CultNetRudpPacket packet;
             try
             {
-                packet = CultNetRudpPacketCodec.Decode(wire);
+                packet = CultNetRudpPacketCodec.Decode(_receiveBuffer.AsSpan(0, received));
             }
             catch (Exception error) when (error is InvalidOperationException || error is ArgumentException)
             {
@@ -2568,7 +2590,7 @@ namespace GameCult.Networking
                     SendPacket(result.Reply);
                 SendPackets(result.ReadyToSend);
                 if (packet.PacketType == CultNetRudpPacketType.Accept ||
-                    packet.PacketType == CultNetRudpPacketType.Data)
+                    (packet.PacketType == CultNetRudpPacketType.Data && packet.Reliable))
                     acknowledgement = _session.CreateAckForReceived(packet.Sequence);
             }
             if (result.Pong)
@@ -2603,8 +2625,6 @@ namespace GameCult.Networking
         /// </summary>
         public void PollResends()
         {
-            if (_socket.Poll(0, SelectMode.SelectRead))
-                return;
             lock (_sessionGate)
                 SendPackets(_session.DueResends(NowMs()));
         }
@@ -2805,6 +2825,8 @@ namespace GameCult.Networking
         // to retire them. Only the polling thread changes _peers or raises PeerDisconnected; a send on
         // a caller's thread ends the session and leaves the peer here.
         private readonly ConcurrentQueue<CultNetRudpSocketServerPeer> _unsendablePeers = new ConcurrentQueue<CultNetRudpSocketServerPeer>();
+        private readonly byte[] _receiveBuffer = new byte[65535];
+        private readonly EndPoint _receiveAnyEndPoint;
         private bool _disposed;
 
         /// <summary>
@@ -2817,6 +2839,9 @@ namespace GameCult.Networking
             _socket = options.Socket ?? throw new ArgumentNullException(nameof(options.Socket));
             if (_socket.ReceiveBufferSize < MinimumReceiveBufferBytes)
                 _socket.ReceiveBufferSize = MinimumReceiveBufferBytes;
+            _receiveAnyEndPoint = new IPEndPoint(
+                _socket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any,
+                0);
             CultNetRudpSession.ValidateLimits(options.InitialSequence, options.MaxPendingReliablePackets);
             _connectionId = options.ConnectionId;
             _initialSequence = options.InitialSequence;
@@ -2942,8 +2967,7 @@ namespace GameCult.Networking
 
             delivered = null;
 
-            var buffer = new byte[65535];
-            EndPoint remote = new IPEndPoint(IPAddress.Any, 0);
+            EndPoint remote;
             int received;
             try
             {
@@ -2952,7 +2976,8 @@ namespace GameCult.Networking
                     return false;
                 }
 
-                received = _socket.ReceiveFrom(buffer, ref remote);
+                remote = _receiveAnyEndPoint;
+                received = _socket.ReceiveFrom(_receiveBuffer, ref remote);
             }
             catch (SocketException error) when (
                 error.SocketErrorCode == SocketError.WouldBlock ||
@@ -2969,13 +2994,11 @@ namespace GameCult.Networking
             }
 
             _stats.BytesReceived += received;
-            var wire = new byte[received];
-            Array.Copy(buffer, wire, received);
 
             CultNetRudpPacket packet;
             try
             {
-                packet = CultNetRudpPacketCodec.Decode(wire);
+                packet = CultNetRudpPacketCodec.Decode(_receiveBuffer.AsSpan(0, received));
             }
             catch (Exception error) when (error is InvalidOperationException || error is ArgumentException)
             {
@@ -3102,7 +3125,7 @@ namespace GameCult.Networking
                     if (outcome.Reply != null)
                         unsendable = SendPacket(existingPeer.RemoteEndPoint, outcome.Reply);
                     unsendable ??= SendPackets(existingPeer, outcome.ReadyToSend, out _);
-                    if (packet.PacketType == CultNetRudpPacketType.Data)
+                    if (packet.PacketType == CultNetRudpPacketType.Data && packet.Reliable)
                         acknowledgement = existingPeer.Session.CreateAckForReceived(packet.Sequence);
                 }
             }
@@ -3153,8 +3176,6 @@ namespace GameCult.Networking
         {
             RetireUnsendablePeers();
             EndAnsweredPeers();
-            if (_socket.Poll(0, SelectMode.SelectRead))
-                return;
             foreach (var peer in _peers.Values.ToArray())
             {
                 SocketException? unsendable;
@@ -3274,7 +3295,8 @@ namespace GameCult.Networking
         // Polling thread only.
         private void EndAnsweredPeers()
         {
-            foreach (var peer in _peers.Values.ToArray())
+            List<(CultNetRudpSocketServerPeer Peer, byte[] Reason)>? ending = null;
+            foreach (var peer in _peers.Values)
             {
                 byte[]? reason;
                 lock (peer.SessionGate)
@@ -3285,7 +3307,15 @@ namespace GameCult.Networking
                         : null;
                 }
                 if (reason != null)
-                    EndPeerSession(peer, reason);
+                {
+                    ending ??= new List<(CultNetRudpSocketServerPeer, byte[])>();
+                    ending.Add((peer, reason));
+                }
+            }
+            if (ending != null)
+            {
+                foreach (var item in ending)
+                    EndPeerSession(item.Peer, item.Reason);
             }
         }
 
