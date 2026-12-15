@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PackageId>GameCult.Networking.Quic</PackageId>
+    <Description>CultNet unified QUIC transport over quinn, RFC 9221 unreliable datagrams, and RFC 7250 Ed25519 Raw Public Keys.</Description>
+    <PackageTags>game;networking;quic;quinn;cultnet;rpk</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GameCult.Networking\GameCult.Networking.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Condition="Exists('..\..\artifacts\cultnet-quic-native\win-x64\cultnet_quic.dll')"
+          Include="..\..\artifacts\cultnet-quic-native\win-x64\cultnet_quic.dll"
+          Pack="true"
+          PackagePath="runtimes\win-x64\native\" />
+    <None Condition="Exists('..\..\artifacts\cultnet-quic-native\linux-x64\libcultnet_quic.so')"
+          Include="..\..\artifacts\cultnet-quic-native\linux-x64\libcultnet_quic.so"
+          Pack="true"
+          PackagePath="runtimes\linux-x64\native\" />
+  </ItemGroup>
+</Project>

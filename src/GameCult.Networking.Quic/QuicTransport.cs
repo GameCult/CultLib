@@ -1,0 +1,745 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace GameCult.Networking.Quic;
+
+/// <summary>
+/// 4-byte big-endian length-prefixed framing helper matching `cultnet-rs/src/framing.rs`.
+/// </summary>
+public static class CultNetQuicFrameCodec
+{
+    /// <summary>Number of bytes in the big-endian length prefix.</summary>
+    public const int FrameHeaderBytes = 4;
+
+    /// <summary>Encodes <paramref name="payload"/> with a 4-byte big-endian length prefix.</summary>
+    public static byte[] EncodeFrame(ReadOnlySpan<byte> payload)
+    {
+        var frame = new byte[FrameHeaderBytes + payload.Length];
+        BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(0, FrameHeaderBytes), (uint)payload.Length);
+        payload.CopyTo(frame.AsSpan(FrameHeaderBytes));
+        return frame;
+    }
+
+    /// <summary>Incremental decoder for 4-byte big-endian length-prefixed frames.</summary>
+    public sealed class IncrementalFramer
+    {
+        private readonly List<byte> _buffer = new List<byte>();
+
+        /// <summary>Appends a stream chunk and returns all complete decoded payloads.</summary>
+        public List<byte[]> Push(ReadOnlySpan<byte> chunk)
+        {
+            for (int i = 0; i < chunk.Length; i++)
+            {
+                _buffer.Add(chunk[i]);
+            }
+
+            var frames = new List<byte[]>();
+            Span<byte> hdr = stackalloc byte[FrameHeaderBytes];
+            while (_buffer.Count >= FrameHeaderBytes)
+            {
+                for (int i = 0; i < FrameHeaderBytes; i++) hdr[i] = _buffer[i];
+                uint payloadLen = BinaryPrimitives.ReadUInt32BigEndian(hdr);
+                if (payloadLen > int.MaxValue - FrameHeaderBytes)
+                {
+                    throw new InvalidDataException($"Frame length {payloadLen} exceeds maximum supported size.");
+                }
+                int totalLen = FrameHeaderBytes + (int)payloadLen;
+                if (_buffer.Count < totalLen)
+                {
+                    break;
+                }
+                var payload = new byte[(int)payloadLen];
+                _buffer.CopyTo(FrameHeaderBytes, payload, 0, (int)payloadLen);
+                _buffer.RemoveRange(0, totalLen);
+                frames.Add(payload);
+            }
+            return frames;
+        }
+    }
+}
+
+internal sealed class AsyncQueue<T>
+{
+    private readonly object _gate = new object();
+    private readonly Queue<T> _items = new Queue<T>();
+    private readonly Queue<TaskCompletionSource<bool>> _waiters = new Queue<TaskCompletionSource<bool>>();
+    private bool _closed;
+
+    public void Enqueue(T item)
+    {
+        lock (_gate)
+        {
+            if (_closed) return;
+            _items.Enqueue(item);
+            while (_waiters.Count > 0)
+            {
+                var waiter = _waiters.Dequeue();
+                if (waiter.TrySetResult(true))
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    public bool TryDequeue(out T item)
+    {
+        lock (_gate)
+        {
+            if (_items.Count > 0)
+            {
+                item = _items.Dequeue();
+                return true;
+            }
+            item = default!;
+            return false;
+        }
+    }
+
+    public void Complete()
+    {
+        List<TaskCompletionSource<bool>>? toWake = null;
+        lock (_gate)
+        {
+            if (_closed) return;
+            _closed = true;
+            if (_waiters.Count > 0)
+            {
+                toWake = new List<TaskCompletionSource<bool>>(_waiters);
+                _waiters.Clear();
+            }
+        }
+        if (toWake != null)
+        {
+            foreach (var w in toWake) w.TrySetResult(false);
+        }
+    }
+
+    public async ValueTask<(bool HasItem, T Item)> DequeueAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            TaskCompletionSource<bool> waiter;
+            lock (_gate)
+            {
+                if (_items.Count > 0)
+                {
+                    return (true, _items.Dequeue());
+                }
+                if (_closed)
+                {
+                    return (false, default!);
+                }
+                waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _waiters.Enqueue(waiter);
+            }
+
+            using var reg = cancellationToken.Register(
+                static s => ((TaskCompletionSource<bool>)s!).TrySetCanceled(),
+                waiter);
+            await waiter.Task.ConfigureAwait(false);
+        }
+    }
+}
+
+/// <summary>
+/// Local QUIC endpoint bound to a UDP socket with RFC 7250 Ed25519 RPK identity.
+/// </summary>
+public sealed class QuicEndpoint : IDisposable
+{
+    private readonly QuicRuntime _runtime;
+    private readonly ulong _endpointId;
+    private readonly AsyncQueue<QuicConnection> _acceptQueue = new AsyncQueue<QuicConnection>();
+    private int _closed;
+
+    private QuicEndpoint(QuicRuntime runtime, ulong endpointId, IPEndPoint localEndPoint, QuicPeerId localPeerId)
+    {
+        _runtime = runtime;
+        _endpointId = endpointId;
+        LocalEndPoint = localEndPoint;
+        LocalPeerId = localPeerId;
+    }
+
+    /// <summary>Binds a server-capable QUIC endpoint.</summary>
+    public static QuicEndpoint BindServer(
+        QuicRuntime runtime,
+        IPEndPoint bindEndPoint,
+        QuicRpkIdentity identity,
+        QuicTrustPolicy? clientTrust = null)
+        => BindInternal(runtime, bindEndPoint, identity, enableServer: true, clientTrust ?? QuicTrustPolicy.Default);
+
+    /// <summary>Binds a client-only QUIC endpoint.</summary>
+    public static QuicEndpoint BindClient(
+        QuicRuntime runtime,
+        IPEndPoint bindEndPoint,
+        QuicRpkIdentity identity,
+        QuicTrustPolicy? serverTrust = null)
+        => BindInternal(runtime, bindEndPoint, identity, enableServer: false, serverTrust ?? QuicTrustPolicy.Default);
+
+    /// <summary>Binds a dual-peer QUIC endpoint capable of both accepting and initiating connections.</summary>
+    public static QuicEndpoint BindDual(
+        QuicRuntime runtime,
+        IPEndPoint bindEndPoint,
+        QuicRpkIdentity identity,
+        QuicTrustPolicy? trust = null)
+        => BindInternal(runtime, bindEndPoint, identity, enableServer: true, trust ?? QuicTrustPolicy.Default);
+
+    private static unsafe QuicEndpoint BindInternal(
+        QuicRuntime runtime,
+        IPEndPoint bindEndPoint,
+        QuicRpkIdentity identity,
+        bool enableServer,
+        QuicTrustPolicy trust)
+    {
+        if (runtime == null) throw new ArgumentNullException(nameof(runtime));
+        if (bindEndPoint == null) throw new ArgumentNullException(nameof(bindEndPoint));
+        if (identity == null) throw new ArgumentNullException(nameof(identity));
+        if (trust == null) throw new ArgumentNullException(nameof(trust));
+
+        var bindUtf8 = Encoding.UTF8.GetBytes(bindEndPoint.ToString() + "\0");
+        var seed = identity.GetSeedUnsafe();
+        var allowCount = trust.AllowedPeers.Count;
+        var allowBytes = allowCount > 0 ? new byte[allowCount * QuicPeerId.Size] : Array.Empty<byte>();
+        for (int i = 0; i < allowCount; i++)
+        {
+            trust.AllowedPeers[i].AsSpan().CopyTo(allowBytes.AsSpan(i * QuicPeerId.Size, QuicPeerId.Size));
+        }
+
+        ulong endpointId;
+        ushort boundPort;
+        fixed (byte* pBind = bindUtf8)
+        fixed (byte* pSeed = seed)
+        fixed (byte* pAllow = allowBytes)
+        {
+            var rc = NativeMethods.EndpointOpen(
+                runtime.Handle,
+                pBind,
+                pSeed,
+                enableServer ? NativeMethods.EndpointEnableServer : NativeMethods.EndpointClientOnly,
+                (uint)trust.Mode,
+                allowCount > 0 ? pAllow : null,
+                allowCount,
+                out endpointId,
+                out boundPort);
+            if (rc != NativeMethods.Ok || endpointId == 0)
+            {
+                throw new InvalidOperationException($"cultnet_quic_endpoint_open failed ({rc}): {runtime.ReadLastError()}");
+            }
+        }
+
+        var localEp = new IPEndPoint(bindEndPoint.Address, boundPort);
+        var endpoint = new QuicEndpoint(runtime, endpointId, localEp, identity.PeerId);
+        runtime.RegisterEndpoint(endpointId, endpoint);
+        return endpoint;
+    }
+
+    /// <summary>Local bound UDP endpoint (including ephemeral port).</summary>
+    public IPEndPoint LocalEndPoint { get; }
+
+    /// <summary>Bound UDP port.</summary>
+    public ushort BoundPort => (ushort)LocalEndPoint.Port;
+
+    /// <summary>Local Ed25519 RPK <see cref="QuicPeerId"/>.</summary>
+    public QuicPeerId LocalPeerId { get; }
+
+    /// <summary>Dynamically allows or revokes <paramref name="peerId"/> on an AllowList endpoint.</summary>
+    public unsafe bool SetPeerAllowed(QuicPeerId peerId, bool allowed)
+    {
+        if (!peerId.IsValid) throw new ArgumentException("PeerId must be valid.", nameof(peerId));
+        if (Volatile.Read(ref _closed) != 0) throw new ObjectDisposedException(nameof(QuicEndpoint));
+
+        var bytes = peerId.ToArray();
+        fixed (byte* pPeer = bytes)
+        {
+            var rc = NativeMethods.EndpointSetPeerAllowed(_runtime.Handle, _endpointId, pPeer, allowed ? 1 : 0);
+            return rc == NativeMethods.Ok;
+        }
+    }
+
+    /// <summary>Accepts the next inbound RPK-authenticated connection, or `null` when the endpoint closes.</summary>
+    public async ValueTask<QuicConnection?> AcceptAsync(CancellationToken cancellationToken = default)
+    {
+        var (hasItem, conn) = await _acceptQueue.DequeueAsync(cancellationToken).ConfigureAwait(false);
+        return hasItem ? conn : null;
+    }
+
+    /// <summary>Initiates an outbound QUIC connection, optionally pinning <paramref name="expectedPeerId"/>.</summary>
+    public async Task<QuicConnection> ConnectAsync(
+        IPEndPoint remoteEndPoint,
+        QuicPeerId? expectedPeerId = null,
+        string? serverName = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (remoteEndPoint == null) throw new ArgumentNullException(nameof(remoteEndPoint));
+        if (Volatile.Read(ref _closed) != 0) throw new ObjectDisposedException(nameof(QuicEndpoint));
+        if (expectedPeerId.HasValue && !expectedPeerId.Value.IsValid)
+        {
+            throw new ArgumentException("Expected PeerId must be valid.", nameof(expectedPeerId));
+        }
+
+        var remoteUtf8 = Encoding.UTF8.GetBytes(remoteEndPoint.ToString() + "\0");
+        var sniUtf8 = string.IsNullOrWhiteSpace(serverName)
+            ? null
+            : Encoding.UTF8.GetBytes(serverName + "\0");
+        var peerBytes = expectedPeerId.HasValue ? expectedPeerId.Value.ToArray() : null;
+
+        ulong connId;
+        unsafe
+        {
+            fixed (byte* pRemote = remoteUtf8)
+            fixed (byte* pSni = sniUtf8)
+            fixed (byte* pPeer = peerBytes)
+            {
+                var rc = NativeMethods.ConnectionOpen(
+                    _runtime.Handle,
+                    _endpointId,
+                    pRemote,
+                    sniUtf8 != null ? pSni : null,
+                    peerBytes != null ? pPeer : null,
+                    out connId);
+                if (rc != NativeMethods.Ok || connId == 0)
+                {
+                    throw new IOException($"cultnet_quic_connection_open failed ({rc}): {_runtime.ReadLastError()}");
+                }
+            }
+        }
+
+        var conn = new QuicConnection(_runtime, connId, expectedPeerId ?? default, isConnected: false);
+        _runtime.RegisterConnection(connId, conn);
+
+        try
+        {
+            await conn.WaitUntilConnectedAsync(cancellationToken).ConfigureAwait(false);
+            return conn;
+        }
+        catch
+        {
+            conn.Dispose();
+            throw;
+        }
+    }
+
+    internal void OnConnectionAccepted(QuicConnection connection)
+    {
+        if (Volatile.Read(ref _closed) != 0)
+        {
+            connection.Dispose();
+            return;
+        }
+        _acceptQueue.Enqueue(connection);
+    }
+
+    internal void OnClosed()
+    {
+        if (Interlocked.Exchange(ref _closed, 1) == 0)
+        {
+            _acceptQueue.Complete();
+        }
+    }
+
+    /// <summary>Closes the native endpoint and stops accepting new connections.</summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        _acceptQueue.Complete();
+        _runtime.UnregisterEndpoint(_endpointId);
+        try
+        {
+            NativeMethods.EndpointClose(_runtime.Handle, _endpointId);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+}
+
+/// <summary>
+/// Active or closed QUIC connection carrying verified remote <see cref="RemotePeerId"/>,
+/// RFC 9221 unreliable datagrams, and reliable streams.
+/// </summary>
+public sealed class QuicConnection : IDisposable
+{
+    private readonly QuicRuntime _runtime;
+    private readonly ulong _connectionId;
+    private readonly TaskCompletionSource<bool> _connectedTcs =
+        new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<bool> _disconnectedTcs =
+        new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly AsyncQueue<byte[]> _datagramQueue = new AsyncQueue<byte[]>();
+    private readonly AsyncQueue<QuicStream> _inboundStreamQueue = new AsyncQueue<QuicStream>();
+    private int _closed;
+    private int _connected;
+
+    internal QuicConnection(QuicRuntime runtime, ulong connectionId, QuicPeerId remotePeerId, bool isConnected)
+    {
+        _runtime = runtime;
+        _connectionId = connectionId;
+        RemotePeerId = remotePeerId;
+        if (isConnected)
+        {
+            _connected = 1;
+            _connectedTcs.TrySetResult(true);
+        }
+    }
+
+    /// <summary>Native monotonic connection identifier.</summary>
+    public ulong ConnectionId => _connectionId;
+
+    /// <summary>Verified remote <see cref="QuicPeerId"/> from TLS 1.3 RFC 7250 RPK handshake.</summary>
+    public QuicPeerId RemotePeerId { get; private set; }
+
+    /// <summary>True once the handshake has succeeded and before shutdown.</summary>
+    public bool IsConnected => Volatile.Read(ref _connected) != 0 && Volatile.Read(ref _closed) == 0;
+
+    /// <summary>True once `CONNECTION_SHUTDOWN` has been observed or local close ran.</summary>
+    public bool IsClosed => Volatile.Read(ref _closed) != 0;
+
+    /// <summary>Application or transport shutdown code if closed.</summary>
+    public ulong? CloseCode { get; private set; }
+
+    /// <summary>UTF-8 shutdown reason if closed.</summary>
+    public string? CloseReason { get; private set; }
+
+    /// <summary>Raised when the connection shuts down.</summary>
+    public event Action<QuicConnection>? Disconnected;
+
+    /// <summary>Maximum RFC 9221 unreliable datagram payload size currently permitted.</summary>
+    public int MaxDatagramSize
+    {
+        get
+        {
+            ThrowIfClosed();
+            var rc = NativeMethods.ConnectionMaxDatagramSize(_runtime.Handle, _connectionId, out var max);
+            if (rc != NativeMethods.Ok)
+            {
+                throw new IOException($"cultnet_quic_connection_max_datagram_size failed ({rc}): {_runtime.ReadLastError()}");
+            }
+            return max;
+        }
+    }
+
+    /// <summary>Sends an unreliable RFC 9221 datagram, failing closed if payload exceeds <see cref="MaxDatagramSize"/>.</summary>
+    public unsafe void SendDatagram(ReadOnlySpan<byte> payload)
+    {
+        ThrowIfClosed();
+        fixed (byte* pPayload = payload)
+        {
+            var rc = NativeMethods.ConnectionSendDatagram(_runtime.Handle, _connectionId, pPayload, payload.Length);
+            if (rc == NativeMethods.Ok) return;
+            if (rc == NativeMethods.ErrBadArgument)
+            {
+                throw new ArgumentOutOfRangeException(nameof(payload), _runtime.ReadLastError());
+            }
+            throw new IOException($"cultnet_quic_connection_send_datagram failed ({rc}): {_runtime.ReadLastError()}");
+        }
+    }
+
+    /// <summary>Non-blocking dequeue of an arrived RFC 9221 datagram.</summary>
+    public bool TryReceiveDatagram(out byte[] payload) => _datagramQueue.TryDequeue(out payload);
+
+    /// <summary>Asynchronously awaits the next RFC 9221 datagram.</summary>
+    public async ValueTask<byte[]> ReceiveDatagramAsync(CancellationToken cancellationToken = default)
+    {
+        var (hasItem, data) = await _datagramQueue.DequeueAsync(cancellationToken).ConfigureAwait(false);
+        if (!hasItem)
+        {
+            throw new IOException($"QUIC connection closed while awaiting datagram ({CloseReason ?? "closed"}).");
+        }
+        return data;
+    }
+
+    /// <summary>Opens an outbound reliable bidirectional stream.</summary>
+    public Task<QuicStream> OpenBidirectionalStreamAsync(CancellationToken cancellationToken = default)
+        => OpenStreamInternalAsync(bidirectional: true, cancellationToken);
+
+    /// <summary>Opens an outbound reliable unidirectional stream.</summary>
+    public Task<QuicStream> OpenUnidirectionalStreamAsync(CancellationToken cancellationToken = default)
+        => OpenStreamInternalAsync(bidirectional: false, cancellationToken);
+
+    private Task<QuicStream> OpenStreamInternalAsync(bool bidirectional, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfClosed();
+        var rc = NativeMethods.StreamOpen(_runtime.Handle, _connectionId, bidirectional ? 1 : 0, out var streamId);
+        if (rc != NativeMethods.Ok || streamId == 0)
+        {
+            throw new IOException($"cultnet_quic_stream_open failed ({rc}): {_runtime.ReadLastError()}");
+        }
+        var stream = new QuicStream(_runtime, streamId, isUnidirectional: !bidirectional);
+        _runtime.RegisterStream(streamId, stream);
+        return Task.FromResult(stream);
+    }
+
+    /// <summary>Accepts the next inbound stream opened by the peer, or `null` on connection shutdown.</summary>
+    public async ValueTask<QuicStream?> AcceptStreamAsync(CancellationToken cancellationToken = default)
+    {
+        var (hasItem, stream) = await _inboundStreamQueue.DequeueAsync(cancellationToken).ConfigureAwait(false);
+        return hasItem ? stream : null;
+    }
+
+    /// <summary>Awaits connection shutdown.</summary>
+    public async Task WaitForDisconnectedAsync(CancellationToken cancellationToken = default)
+    {
+        if (IsClosed) return;
+        using var reg = cancellationToken.Register(
+            static s => ((TaskCompletionSource<bool>)s!).TrySetCanceled(),
+            _disconnectedTcs);
+        await _disconnectedTcs.Task.ConfigureAwait(false);
+    }
+
+    internal async Task WaitUntilConnectedAsync(CancellationToken cancellationToken)
+    {
+        using var reg = cancellationToken.Register(
+            static s => ((TaskCompletionSource<bool>)s!).TrySetCanceled(),
+            _connectedTcs);
+        await _connectedTcs.Task.ConfigureAwait(false);
+    }
+
+    internal void OnConnected(QuicPeerId verifiedPeerId)
+    {
+        RemotePeerId = verifiedPeerId;
+        Interlocked.Exchange(ref _connected, 1);
+        _connectedTcs.TrySetResult(true);
+    }
+
+    internal void OnShutdown(ulong code, string reason)
+    {
+        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        CloseCode = code;
+        CloseReason = reason;
+        _connectedTcs.TrySetException(new IOException($"QUIC connection shutdown ({code}): {reason}"));
+        _datagramQueue.Complete();
+        _inboundStreamQueue.Complete();
+        _disconnectedTcs.TrySetResult(true);
+        Disconnected?.Invoke(this);
+    }
+
+    internal void OnDatagramReceived(byte[] payload) => _datagramQueue.Enqueue(payload);
+    internal void OnStreamOpened(QuicStream stream) => _inboundStreamQueue.Enqueue(stream);
+
+    /// <summary>Closes the QUIC connection with an optional application error code and reason.</summary>
+    public unsafe void Close(ulong errorCode = 0, string? reason = null)
+    {
+        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        CloseCode = errorCode;
+        CloseReason = reason ?? "closed";
+        _connectedTcs.TrySetException(new IOException($"QUIC connection closed locally ({errorCode}): {CloseReason}"));
+        _datagramQueue.Complete();
+        _inboundStreamQueue.Complete();
+        _disconnectedTcs.TrySetResult(true);
+
+        _runtime.UnregisterConnection(_connectionId);
+        try
+        {
+            var reasonUtf8 = string.IsNullOrEmpty(reason) ? null : Encoding.UTF8.GetBytes(reason + "\0");
+            fixed (byte* pReason = reasonUtf8)
+            {
+                NativeMethods.ConnectionClose(_runtime.Handle, _connectionId, errorCode, reasonUtf8 != null ? pReason : null);
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private void ThrowIfClosed()
+    {
+        if (Volatile.Read(ref _closed) != 0)
+        {
+            throw new IOException($"QUIC connection {_connectionId} is closed ({CloseReason ?? "closed"}).");
+        }
+    }
+
+    /// <summary>Disposes and closes the connection.</summary>
+    public void Dispose() => Close(0, "disposed");
+}
+
+/// <summary>
+/// Reliable bidirectional or unidirectional QUIC stream carrying raw bytes + FIN.
+/// </summary>
+public sealed class QuicStream : IDisposable
+{
+    internal readonly struct Chunk
+    {
+        public readonly byte[] Data;
+        public readonly bool Fin;
+
+        public Chunk(byte[] data, bool fin)
+        {
+            Data = data;
+            Fin = fin;
+        }
+    }
+
+    private readonly QuicRuntime _runtime;
+    private readonly ulong _streamId;
+    private readonly AsyncQueue<Chunk> _recvQueue = new AsyncQueue<Chunk>();
+    private readonly CultNetQuicFrameCodec.IncrementalFramer _framer = new CultNetQuicFrameCodec.IncrementalFramer();
+    private readonly Queue<byte[]> _decodedFrames = new Queue<byte[]>();
+    private int _closed;
+    private bool _recvEof;
+
+    internal QuicStream(QuicRuntime runtime, ulong streamId, bool isUnidirectional)
+    {
+        _runtime = runtime;
+        _streamId = streamId;
+        IsUnidirectional = isUnidirectional;
+    }
+
+    /// <summary>Native monotonic stream identifier.</summary>
+    public ulong StreamId => _streamId;
+
+    /// <summary>True for unidirectional streams.</summary>
+    public bool IsUnidirectional { get; }
+
+    /// <summary>True once the stream has closed.</summary>
+    public bool IsClosed => Volatile.Read(ref _closed) != 0;
+
+    /// <summary>Queues raw bytes (and optional FIN) synchronously onto the stream.</summary>
+    public unsafe void Send(ReadOnlySpan<byte> payload, bool fin = false)
+    {
+        if (Volatile.Read(ref _closed) != 0)
+        {
+            throw new IOException($"QUIC stream {_streamId} is closed.");
+        }
+        fixed (byte* pPayload = payload)
+        {
+            var rc = NativeMethods.StreamSend(_runtime.Handle, _streamId, pPayload, payload.Length, fin ? 1 : 0);
+            if (rc == NativeMethods.Ok) return;
+            if (rc == NativeMethods.ErrBackpressure)
+            {
+                throw new InvalidOperationException("QUIC stream outbound queue is full (backpressure).");
+            }
+            throw new IOException($"cultnet_quic_stream_send failed ({rc}): {_runtime.ReadLastError()}");
+        }
+    }
+
+    /// <summary>Asynchronously queues raw bytes (and optional FIN), yielding cleanly if outbound backpressure occurs.</summary>
+    public async ValueTask SendAsync(ReadOnlyMemory<byte> payload, bool fin = false, CancellationToken cancellationToken = default)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Volatile.Read(ref _closed) != 0)
+            {
+                throw new IOException($"QUIC stream {_streamId} is closed.");
+            }
+
+            int rc = TrySendRaw(payload.Span, fin);
+            if (rc == NativeMethods.Ok) return;
+            if (rc == NativeMethods.ErrBackpressure)
+            {
+                await Task.Delay(2, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+            throw new IOException($"cultnet_quic_stream_send failed ({rc}): {_runtime.ReadLastError()}");
+        }
+    }
+
+    private unsafe int TrySendRaw(ReadOnlySpan<byte> payload, bool fin)
+    {
+        fixed (byte* pPayload = payload)
+        {
+            return NativeMethods.StreamSend(_runtime.Handle, _streamId, pPayload, payload.Length, fin ? 1 : 0);
+        }
+    }
+
+    /// <summary>Encodes <paramref name="payload"/> with a 4-byte BE length prefix and sends it on the stream.</summary>
+    public void SendFramed(ReadOnlySpan<byte> payload, bool fin = false)
+    {
+        var frame = CultNetQuicFrameCodec.EncodeFrame(payload);
+        Send(frame, fin);
+    }
+
+    /// <summary>Reads the next raw stream chunk and FIN flag.</summary>
+    public async ValueTask<(byte[] Data, bool Fin)> ReadChunkAsync(CancellationToken cancellationToken = default)
+    {
+        if (_recvEof) return (Array.Empty<byte>(), true);
+        var (hasItem, chunk) = await _recvQueue.DequeueAsync(cancellationToken).ConfigureAwait(false);
+        if (!hasItem)
+        {
+            _recvEof = true;
+            return (Array.Empty<byte>(), true);
+        }
+        if (chunk.Fin)
+        {
+            _recvEof = true;
+        }
+        return (chunk.Data, chunk.Fin);
+    }
+
+    /// <summary>Reads the next non-empty byte chunk, or `null` on EOF/FIN.</summary>
+    public async ValueTask<byte[]?> ReadAsync(CancellationToken cancellationToken = default)
+    {
+        while (true)
+        {
+            var (data, fin) = await ReadChunkAsync(cancellationToken).ConfigureAwait(false);
+            if (data.Length > 0) return data;
+            if (fin) return null;
+        }
+    }
+
+    /// <summary>Reads one complete 4-byte BE length-prefixed frame, or `null` on clean EOF.</summary>
+    public async ValueTask<byte[]?> ReadFramedAsync(CancellationToken cancellationToken = default)
+    {
+        while (true)
+        {
+            if (_decodedFrames.Count > 0)
+            {
+                return _decodedFrames.Dequeue();
+            }
+            var (data, fin) = await ReadChunkAsync(cancellationToken).ConfigureAwait(false);
+            if (data.Length > 0)
+            {
+                var frames = _framer.Push(data);
+                for (int i = 0; i < frames.Count; i++)
+                {
+                    _decodedFrames.Enqueue(frames[i]);
+                }
+                if (_decodedFrames.Count > 0)
+                {
+                    return _decodedFrames.Dequeue();
+                }
+            }
+            if (fin)
+            {
+                return null;
+            }
+        }
+    }
+
+    internal void OnData(byte[] payload, bool fin) => _recvQueue.Enqueue(new Chunk(payload, fin));
+
+    internal void OnClosed(ulong code)
+    {
+        if (Interlocked.Exchange(ref _closed, 1) == 0)
+        {
+            _recvQueue.Complete();
+        }
+    }
+
+    /// <summary>Aborts/closes the stream.</summary>
+    public void Close(ulong errorCode = 0)
+    {
+        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        _recvQueue.Complete();
+        _runtime.UnregisterStream(_streamId);
+        try
+        {
+            NativeMethods.StreamClose(_runtime.Handle, _streamId, errorCode);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    /// <summary>Disposes and closes the stream.</summary>
+    public void Dispose() => Close(0);
+}

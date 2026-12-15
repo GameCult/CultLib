@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>GameCult.Networking.Quic.Tests</RootNamespace>
+    <NativeQuicWinOutput>$(MSBuildThisFileDirectory)..\..\artifacts\cultnet-quic-native\win-x64</NativeQuicWinOutput>
+    <NativeQuicLinuxOutput>$(MSBuildThisFileDirectory)..\..\artifacts\cultnet-quic-native\linux-x64</NativeQuicLinuxOutput>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\GameCult.Networking.Quic\GameCult.Networking.Quic.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NUnit" Version="4.*" />
+    <PackageReference Include="NUnit3TestAdapter" Version="6.2.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.4.0" />
+    <PackageReference Include="FluentAssertions" Version="8.9.0" />
+  </ItemGroup>
+
+  <Target Name="BuildCultNetQuicNativeWin" BeforeTargets="Build" Condition="'$(OS)' == 'Windows_NT'">
+    <Exec Command="&quot;$(SystemRoot)\System32\WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\scripts\build-cultnet-quic-native.ps1&quot; -Configuration Release -OutputDirectory &quot;$(NativeQuicWinOutput)&quot;" />
+  </Target>
+
+  <Target Name="CopyCultNetQuicNativeWin" AfterTargets="Build" Condition="'$(OS)' == 'Windows_NT'">
+    <Copy SourceFiles="$(NativeQuicWinOutput)\cultnet_quic.dll" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="BuildCultNetQuicNativeLinux" BeforeTargets="Build" Condition="'$(OS)' != 'Windows_NT'">
+    <Exec Command="bash &quot;$(MSBuildThisFileDirectory)../../scripts/build-cultnet-quic-native.sh&quot; &quot;$(NativeQuicLinuxOutput)&quot;" />
+  </Target>
+
+  <Target Name="CopyCultNetQuicNativeLinux" AfterTargets="Build" Condition="'$(OS)' != 'Windows_NT'">
+    <Copy SourceFiles="$(NativeQuicLinuxOutput)/libcultnet_quic.so" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>
