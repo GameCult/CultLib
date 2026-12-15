@@ -1,6 +1,6 @@
 #![allow(clippy::missing_safety_doc)] // C ABI safety contracts live in include/cultnet_quic.h.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::{offset_of, size_of};
 use std::net::SocketAddr;
@@ -95,36 +95,51 @@ struct InFlightGate {
     count: usize,
 }
 
+#[derive(Default)]
+struct EndpointLifecycleState {
+    closed: bool,
+    connections: HashSet<u64>,
+}
+
 struct EndpointEntry {
     endpoint_id: u64,
     endpoint: QuicEndpoint,
     client_trust: TrustPolicy,
-    closed: AtomicBool,
     cancel_tx: watch::Sender<bool>,
-    connection_ids: Mutex<Vec<u64>>,
+    state: Mutex<EndpointLifecycleState>,
+}
+
+#[derive(Default)]
+struct ConnectionLifecycleState {
+    shutdown_emitted: bool,
+    streams: HashMap<u64, Arc<StreamEntry>>,
 }
 
 struct ConnectionEntry {
     endpoint_id: u64,
     connection_id: u64,
+    endpoint_entry: Arc<EndpointEntry>,
     conn: Mutex<Option<QuicConnection>>,
     peer_id: Mutex<Option<PeerId>>,
-    shutdown_emitted: AtomicBool,
     cancel_tx: watch::Sender<bool>,
-    stream_ids: Mutex<Vec<u64>>,
+    state: Mutex<ConnectionLifecycleState>,
 }
 
-enum StreamOutboundCmd {
-    Write { data: Bytes, fin: bool },
-    Reset { error_code: u64 },
+struct StreamOutboundWrite {
+    data: Bytes,
+    fin: bool,
 }
 
 struct StreamEntry {
     endpoint_id: u64,
     connection_id: u64,
     stream_id: u64,
-    tx: Option<mpsc::Sender<StreamOutboundCmd>>,
+    conn_entry: Arc<ConnectionEntry>,
+    tx: Mutex<Option<mpsc::Sender<StreamOutboundWrite>>>,
     closed_emitted: AtomicBool,
+    local_closed: AtomicBool,
+    local_close_notify: Notify,
+    abort_code: AtomicU64,
     cancel_tx: watch::Sender<bool>,
 }
 
@@ -252,27 +267,120 @@ fn cstr_to_str<'a>(ptr: *const c_char) -> Result<&'a str, i32> {
 }
 
 fn emit_stream_closed_once(inner: &RuntimeInner, entry: &StreamEntry, code: u64) {
+    let mut conn_state = entry
+        .conn_entry
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if entry.closed_emitted.swap(true, Ordering::AcqRel) {
         return;
     }
+    conn_state.streams.remove(&entry.stream_id);
     if let Ok(mut streams) = inner.streams.lock() {
         streams.remove(&entry.stream_id);
     }
+    if let Ok(mut tx_guard) = entry.tx.lock() {
+        *tx_guard = None;
+    }
     let _ = entry.cancel_tx.send(true);
-    inner.push_lifecycle_event(
-        CultNetQuicEvent {
-            event_type: CULTNET_QUIC_EVENT_STREAM_CLOSED,
-            flags: CULTNET_QUIC_FLAG_NONE,
-            endpoint_id: entry.endpoint_id,
-            connection_id: entry.connection_id,
-            stream_id: entry.stream_id,
-            code,
-            payload_length: 0,
-            reserved: 0,
-            peer_id: [0u8; 32],
-        },
-        Vec::new(),
-    );
+    if !conn_state.shutdown_emitted {
+        inner.push_lifecycle_event(
+            CultNetQuicEvent {
+                event_type: CULTNET_QUIC_EVENT_STREAM_CLOSED,
+                flags: CULTNET_QUIC_FLAG_NONE,
+                endpoint_id: entry.endpoint_id,
+                connection_id: entry.connection_id,
+                stream_id: entry.stream_id,
+                code,
+                payload_length: 0,
+                reserved: 0,
+                peer_id: [0u8; 32],
+            },
+            Vec::new(),
+        );
+    }
+}
+
+fn emit_connection_shutdown_internal(
+    inner: &RuntimeInner,
+    entry: &ConnectionEntry,
+    code: u64,
+    reason: &str,
+    prune_from_endpoint: bool,
+) {
+    let wire_code = VarInt::from_u64(code).unwrap_or(VarInt::MAX).into_inner();
+    {
+        let mut conn_state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if conn_state.shutdown_emitted {
+            return;
+        }
+        conn_state.shutdown_emitted = true;
+        let drained_streams = std::mem::take(&mut conn_state.streams);
+        for (sid, se) in drained_streams {
+            if let Ok(mut streams) = inner.streams.lock() {
+                streams.remove(&sid);
+            }
+            if !se.closed_emitted.swap(true, Ordering::AcqRel) {
+                if let Ok(mut tx_guard) = se.tx.lock() {
+                    *tx_guard = None;
+                }
+                se.abort_code.store(wire_code, Ordering::Release);
+                let _ = se.cancel_tx.send(true);
+                inner.push_lifecycle_event(
+                    CultNetQuicEvent {
+                        event_type: CULTNET_QUIC_EVENT_STREAM_CLOSED,
+                        flags: CULTNET_QUIC_FLAG_NONE,
+                        endpoint_id: se.endpoint_id,
+                        connection_id: se.connection_id,
+                        stream_id: se.stream_id,
+                        code: wire_code,
+                        payload_length: 0,
+                        reserved: 0,
+                        peer_id: [0u8; 32],
+                    },
+                    Vec::new(),
+                );
+            }
+        }
+        if let Ok(mut conns) = inner.connections.lock() {
+            conns.remove(&entry.connection_id);
+        }
+        let _ = entry.cancel_tx.send(true);
+        if let Ok(guard) = entry.conn.lock()
+            && let Some(ref c) = *guard
+        {
+            c.close(wire_code, reason.as_bytes());
+        }
+        let peer_bytes = entry
+            .peer_id
+            .lock()
+            .ok()
+            .and_then(|p| *p)
+            .map(|p| *p.as_bytes())
+            .unwrap_or([0u8; 32]);
+        inner.push_lifecycle_event(
+            CultNetQuicEvent {
+                event_type: CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN,
+                flags: CULTNET_QUIC_FLAG_NONE,
+                endpoint_id: entry.endpoint_id,
+                connection_id: entry.connection_id,
+                stream_id: 0,
+                code: wire_code,
+                payload_length: reason.len() as i32,
+                reserved: 0,
+                peer_id: peer_bytes,
+            },
+            reason.as_bytes().to_vec(),
+        );
+    }
+    if prune_from_endpoint {
+        let mut ep_state = entry
+            .endpoint_entry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ep_state.connections.remove(&entry.connection_id);
+    }
 }
 
 fn emit_connection_shutdown_once(
@@ -281,69 +389,20 @@ fn emit_connection_shutdown_once(
     code: u64,
     reason: &str,
 ) {
-    if entry.shutdown_emitted.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    if let Ok(mut conns) = inner.connections.lock() {
-        conns.remove(&entry.connection_id);
-    }
-    let stream_ids = if let Ok(mut list) = entry.stream_ids.lock() {
-        std::mem::take(&mut *list)
-    } else {
-        Vec::new()
-    };
-    for sid in stream_ids {
-        let stream_entry = inner
-            .streams
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(&sid));
-        if let Some(se) = stream_entry {
-            emit_stream_closed_once(inner, &se, code);
-        }
-    }
-    let _ = entry.cancel_tx.send(true);
-    if let Ok(guard) = entry.conn.lock()
-        && let Some(ref c) = *guard
-    {
-        c.close(code.min(u32::MAX as u64) as u32, reason.as_bytes());
-    }
-    let peer_bytes = entry
-        .peer_id
-        .lock()
-        .ok()
-        .and_then(|p| *p)
-        .map(|p| *p.as_bytes())
-        .unwrap_or([0u8; 32]);
-    inner.push_lifecycle_event(
-        CultNetQuicEvent {
-            event_type: CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN,
-            flags: CULTNET_QUIC_FLAG_NONE,
-            endpoint_id: entry.endpoint_id,
-            connection_id: entry.connection_id,
-            stream_id: 0,
-            code,
-            payload_length: reason.len() as i32,
-            reserved: 0,
-            peer_id: peer_bytes,
-        },
-        reason.as_bytes().to_vec(),
-    );
+    emit_connection_shutdown_internal(inner, entry, code, reason, true);
 }
 
 fn close_endpoint_entry(inner: &RuntimeInner, entry: &EndpointEntry) {
-    if entry.closed.swap(true, Ordering::AcqRel) {
+    let mut ep_state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+    if ep_state.closed {
         return;
     }
+    ep_state.closed = true;
     if let Ok(mut eps) = inner.endpoints.lock() {
         eps.remove(&entry.endpoint_id);
     }
     let _ = entry.cancel_tx.send(true);
-    let conn_ids = if let Ok(mut list) = entry.connection_ids.lock() {
-        std::mem::take(&mut *list)
-    } else {
-        Vec::new()
-    };
+    let conn_ids = std::mem::take(&mut ep_state.connections);
     for cid in conn_ids {
         let conn_entry = inner
             .connections
@@ -351,7 +410,7 @@ fn close_endpoint_entry(inner: &RuntimeInner, entry: &EndpointEntry) {
             .ok()
             .and_then(|map| map.get(&cid).cloned());
         if let Some(ce) = conn_entry {
-            emit_connection_shutdown_once(inner, &ce, 0, "endpoint closed");
+            emit_connection_shutdown_internal(inner, &ce, 0, "endpoint closed", false);
         }
     }
     entry.endpoint.close(0, b"endpoint closed");
@@ -389,52 +448,60 @@ fn register_inbound_stream(
     recv: RecvStream,
     unidirectional: bool,
 ) {
-    if conn_entry.shutdown_emitted.load(Ordering::Acquire) {
-        return;
-    }
-    let stream_id = inner.next_id();
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let (tx, rx) = if send.is_some() {
-        let (s, r) = mpsc::channel::<StreamOutboundCmd>(MAX_STREAM_OUTBOUND_QUEUE);
-        (Some(s), Some(r))
-    } else {
-        (None, None)
-    };
-    let stream_entry = Arc::new(StreamEntry {
-        endpoint_id: conn_entry.endpoint_id,
-        connection_id: conn_entry.connection_id,
-        stream_id,
-        tx,
-        closed_emitted: AtomicBool::new(false),
-        cancel_tx,
-    });
-    if let Ok(mut streams) = inner.streams.lock() {
-        streams.insert(stream_id, Arc::clone(&stream_entry));
-    }
-    if let Ok(mut list) = conn_entry.stream_ids.lock() {
-        list.push(stream_id);
-    }
-
-    let flags = if unidirectional {
-        CULTNET_QUIC_FLAG_UNIDIRECTIONAL
-    } else {
-        CULTNET_QUIC_FLAG_NONE
-    };
-    // Emit STREAM_OPENED synchronously before spawning read/write pumps.
-    inner.push_lifecycle_event(
-        CultNetQuicEvent {
-            event_type: CULTNET_QUIC_EVENT_STREAM_OPENED,
-            flags,
+    let (stream_entry, rx, cancel_rx) = {
+        let mut conn_state = conn_entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if conn_state.shutdown_emitted {
+            return;
+        }
+        let stream_id = inner.next_id();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (tx, rx) = if send.is_some() {
+            let (s, r) = mpsc::channel::<StreamOutboundWrite>(MAX_STREAM_OUTBOUND_QUEUE);
+            (Some(s), Some(r))
+        } else {
+            (None, None)
+        };
+        let stream_entry = Arc::new(StreamEntry {
             endpoint_id: conn_entry.endpoint_id,
             connection_id: conn_entry.connection_id,
             stream_id,
-            code: 0,
-            payload_length: 0,
-            reserved: 0,
-            peer_id: [0u8; 32],
-        },
-        Vec::new(),
-    );
+            conn_entry: Arc::clone(conn_entry),
+            tx: Mutex::new(tx),
+            closed_emitted: AtomicBool::new(false),
+            local_closed: AtomicBool::new(false),
+            local_close_notify: Notify::new(),
+            abort_code: AtomicU64::new(0),
+            cancel_tx,
+        });
+        conn_state
+            .streams
+            .insert(stream_id, Arc::clone(&stream_entry));
+        if let Ok(mut streams) = inner.streams.lock() {
+            streams.insert(stream_id, Arc::clone(&stream_entry));
+        }
+
+        let flags = if unidirectional {
+            CULTNET_QUIC_FLAG_UNIDIRECTIONAL
+        } else {
+            CULTNET_QUIC_FLAG_NONE
+        };
+        // Emit STREAM_OPENED under conn_state lock before spawning read/write pumps.
+        inner.push_lifecycle_event(
+            CultNetQuicEvent {
+                event_type: CULTNET_QUIC_EVENT_STREAM_OPENED,
+                flags,
+                endpoint_id: conn_entry.endpoint_id,
+                connection_id: conn_entry.connection_id,
+                stream_id,
+                code: 0,
+                payload_length: 0,
+                reserved: 0,
+                peer_id: [0u8; 32],
+            },
+            Vec::new(),
+        );
+        (stream_entry, rx, cancel_rx)
+    };
 
     let inner_clone = Arc::clone(inner);
     spawn_on_runtime(inner, async move {
@@ -442,40 +509,79 @@ fn register_inbound_stream(
     });
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SendOutcome {
+    Finished,
+    Stopped(u64),
+    Error(u64),
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RecvOutcome {
+    CleanFin,
+    Reset(u64),
+    Error(u64),
+    Cancelled,
+}
+
 async fn drive_stream_send(
+    entry: Arc<StreamEntry>,
     mut send: SendStream,
-    mut rx: mpsc::Receiver<StreamOutboundCmd>,
+    mut rx: mpsc::Receiver<StreamOutboundWrite>,
     mut cancel_rx: watch::Receiver<bool>,
-) -> u64 {
+    mut peer_reset_rx: watch::Receiver<bool>,
+) -> SendOutcome {
     loop {
+        if *cancel_rx.borrow() {
+            let code = entry.abort_code.load(Ordering::Acquire);
+            let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+            return SendOutcome::Cancelled;
+        }
+        if *peer_reset_rx.borrow() {
+            return SendOutcome::Cancelled;
+        }
         tokio::select! {
+            biased;
+            res = cancel_rx.changed() => {
+                if res.is_err() || *cancel_rx.borrow() {
+                    let code = entry.abort_code.load(Ordering::Acquire);
+                    let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                    return SendOutcome::Cancelled;
+                }
+            }
+            res = peer_reset_rx.changed() => {
+                if res.is_err() || *peer_reset_rx.borrow() {
+                    return SendOutcome::Cancelled;
+                }
+            }
             cmd = rx.recv() => {
                 match cmd {
-                    Some(StreamOutboundCmd::Write { data, fin }) => {
+                    Some(StreamOutboundWrite { data, fin }) => {
                         if !data.is_empty() && send.write_all(&data).await.is_err() {
-                            return 1;
+                            return SendOutcome::Error(1);
                         }
                         if fin {
                             let _ = send.finish();
-                            break;
+                            return SendOutcome::Finished;
                         }
                     }
-                    Some(StreamOutboundCmd::Reset { error_code }) => {
-                        let _ = send.reset(VarInt::from_u32(error_code.min(u32::MAX as u64) as u32));
-                        return error_code;
+                    None => {
+                        // Graceful close: all queued writes drained; ensure FIN is sent.
+                        let _ = send.finish();
+                        return SendOutcome::Finished;
                     }
-                    None => break,
                 }
             }
-            res = cancel_rx.changed() => {
-                if res.is_err() || *cancel_rx.borrow() {
-                    let _ = send.reset(VarInt::from_u32(0));
-                    return 0;
+            stopped_res = send.stopped() => {
+                match stopped_res {
+                    Ok(Some(code)) => return SendOutcome::Stopped(code.into_inner()),
+                    Ok(None) => return SendOutcome::Finished,
+                    Err(_) => return SendOutcome::Error(1),
                 }
             }
         }
     }
-    0
 }
 
 async fn drive_stream_recv(
@@ -483,13 +589,34 @@ async fn drive_stream_recv(
     entry: Arc<StreamEntry>,
     mut recv: RecvStream,
     mut cancel_rx: watch::Receiver<bool>,
-) -> u64 {
+    mut local_recv_cancel: watch::Receiver<bool>,
+) -> RecvOutcome {
     let mut buf = vec![0u8; STREAM_READ_CHUNK_BYTES];
     loop {
         if *cancel_rx.borrow() {
-            return 0;
+            let code = entry.abort_code.load(Ordering::Acquire);
+            let _ = recv.stop(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+            return RecvOutcome::Cancelled;
+        }
+        if *local_recv_cancel.borrow() {
+            let _ = recv.stop(VarInt::from_u32(0));
+            return RecvOutcome::Cancelled;
         }
         tokio::select! {
+            biased;
+            res = cancel_rx.changed() => {
+                if res.is_err() || *cancel_rx.borrow() {
+                    let code = entry.abort_code.load(Ordering::Acquire);
+                    let _ = recv.stop(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                    return RecvOutcome::Cancelled;
+                }
+            }
+            res = local_recv_cancel.changed() => {
+                if res.is_err() || *local_recv_cancel.borrow() {
+                    let _ = recv.stop(VarInt::from_u32(0));
+                    return RecvOutcome::Cancelled;
+                }
+            }
             read_res = recv.read(&mut buf) => {
                 match read_res {
                     Ok(Some(n)) => {
@@ -508,7 +635,7 @@ async fn drive_stream_recv(
                             buf[..n].to_vec(),
                         ).await;
                         if !ok {
-                            return 0;
+                            return RecvOutcome::Cancelled;
                         }
                     }
                     Ok(None) => {
@@ -526,20 +653,14 @@ async fn drive_stream_recv(
                             },
                             Vec::new(),
                         ).await;
-                        return 0;
+                        return RecvOutcome::CleanFin;
                     }
                     Err(quinn::ReadError::Reset(code)) => {
-                        return code.into_inner();
+                        return RecvOutcome::Reset(code.into_inner());
                     }
                     Err(_) => {
-                        return 1;
+                        return RecvOutcome::Error(1);
                     }
-                }
-            }
-            res = cancel_rx.changed() => {
-                if res.is_err() || *cancel_rx.borrow() {
-                    let _ = recv.stop(VarInt::from_u32(0));
-                    return 0;
                 }
             }
         }
@@ -551,23 +672,86 @@ async fn drive_stream(
     entry: Arc<StreamEntry>,
     send: Option<SendStream>,
     recv: Option<RecvStream>,
-    rx: Option<mpsc::Receiver<StreamOutboundCmd>>,
+    rx: Option<mpsc::Receiver<StreamOutboundWrite>>,
     cancel_rx: watch::Receiver<bool>,
 ) {
+    let (peer_reset_tx, peer_reset_rx) = watch::channel(false);
+    let (local_recv_cancel_tx, local_recv_cancel_rx) = watch::channel(false);
+
     let send_fut = async {
         match (send, rx) {
-            (Some(s), Some(r)) => drive_stream_send(s, r, cancel_rx.clone()).await,
-            _ => 0,
+            (Some(s), Some(r)) => {
+                drive_stream_send(Arc::clone(&entry), s, r, cancel_rx.clone(), peer_reset_rx).await
+            }
+            _ => SendOutcome::Finished,
         }
     };
     let recv_fut = async {
         match recv {
-            Some(r) => drive_stream_recv(Arc::clone(&inner), Arc::clone(&entry), r, cancel_rx.clone()).await,
-            None => 0,
+            Some(r) => {
+                drive_stream_recv(
+                    Arc::clone(&inner),
+                    Arc::clone(&entry),
+                    r,
+                    cancel_rx.clone(),
+                    local_recv_cancel_rx,
+                )
+                .await
+            }
+            None => RecvOutcome::CleanFin,
         }
     };
-    let (send_code, recv_code) = tokio::join!(send_fut, recv_fut);
-    let close_code = if recv_code != 0 { recv_code } else { send_code };
+
+    tokio::pin!(send_fut);
+    tokio::pin!(recv_fut);
+
+    let mut send_outcome: Option<SendOutcome> = None;
+    let mut recv_outcome: Option<RecvOutcome> = None;
+
+    while send_outcome.is_none() || recv_outcome.is_none() {
+        let local_closed_now = send_outcome.is_some() && entry.local_closed.load(Ordering::Acquire);
+        if local_closed_now {
+            let _ = local_recv_cancel_tx.send(true);
+        }
+
+        tokio::select! {
+            so = &mut send_fut, if send_outcome.is_none() => {
+                send_outcome = Some(so);
+                if entry.local_closed.load(Ordering::Acquire) {
+                    let _ = local_recv_cancel_tx.send(true);
+                }
+            }
+            ro = &mut recv_fut, if recv_outcome.is_none() => {
+                recv_outcome = Some(ro);
+                if matches!(ro, RecvOutcome::Reset(_) | RecvOutcome::Error(_)) {
+                    // Peer reset/closed its stream half: wake any idle local sender so STREAM_CLOSED fires promptly.
+                    if let Ok(mut streams) = inner.streams.lock() {
+                        streams.remove(&entry.stream_id);
+                    }
+                    if let Ok(mut tx_guard) = entry.tx.lock() {
+                        *tx_guard = None;
+                    }
+                    let _ = peer_reset_tx.send(true);
+                }
+            }
+            _ = entry.local_close_notify.notified(), if send_outcome.is_some() && recv_outcome.is_none() => {
+                if entry.local_closed.load(Ordering::Acquire) {
+                    let _ = local_recv_cancel_tx.send(true);
+                }
+            }
+        }
+    }
+
+    let close_code = match (
+        send_outcome.unwrap_or(SendOutcome::Finished),
+        recv_outcome.unwrap_or(RecvOutcome::CleanFin),
+    ) {
+        (_, RecvOutcome::Reset(c)) => c,
+        (SendOutcome::Stopped(c), _) => c,
+        (_, RecvOutcome::Error(c)) => c,
+        (SendOutcome::Error(c), _) => c,
+        _ => 0,
+    };
     emit_stream_closed_once(&inner, &entry, close_code);
 }
 
@@ -954,9 +1138,8 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
             endpoint_id,
             endpoint: endpoint.clone(),
             client_trust: trust,
-            closed: AtomicBool::new(false),
             cancel_tx,
-            connection_ids: Mutex::new(Vec::new()),
+            state: Mutex::new(EndpointLifecycleState::default()),
         });
         if let Ok(mut eps) = guard.inner.endpoints.lock() {
             eps.insert(endpoint_id, Arc::clone(&ep_entry));
@@ -972,7 +1155,7 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
                             let Some(incoming) = incoming_opt else {
                                 break;
                             };
-                            if ep_clone.closed.load(Ordering::Acquire) {
+                            if ep_clone.state.lock().map(|s| s.closed).unwrap_or(true) {
                                 incoming.refuse();
                                 break;
                             }
@@ -983,43 +1166,46 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
                                     // Rejected inbound handshake (e.g. allowlist / bad RPK).
                                     return;
                                 };
-                                if ep_hs.closed.load(Ordering::Acquire) {
-                                    quic_conn.close(0, b"endpoint closed");
-                                    return;
-                                }
-                                let conn_id = inner_hs.next_id();
-                                let remote_pid = quic_conn.remote_peer_id();
-                                let remote_spki = quic_conn.remote_spki_der().to_vec();
-                                let (conn_cancel_tx, _) = watch::channel(false);
-                                let conn_entry = Arc::new(ConnectionEntry {
-                                    endpoint_id: ep_hs.endpoint_id,
-                                    connection_id: conn_id,
-                                    conn: Mutex::new(Some(quic_conn.clone())),
-                                    peer_id: Mutex::new(Some(remote_pid)),
-                                    shutdown_emitted: AtomicBool::new(false),
-                                    cancel_tx: conn_cancel_tx,
-                                    stream_ids: Mutex::new(Vec::new()),
-                                });
-                                if let Ok(mut conns) = inner_hs.connections.lock() {
-                                    conns.insert(conn_id, Arc::clone(&conn_entry));
-                                }
-                                if let Ok(mut list) = ep_hs.connection_ids.lock() {
-                                    list.push(conn_id);
-                                }
-                                inner_hs.push_lifecycle_event(
-                                    CultNetQuicEvent {
-                                        event_type: CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED,
-                                        flags: CULTNET_QUIC_FLAG_NONE,
+                                let (conn_id, conn_entry) = {
+                                    let mut ep_state = ep_hs.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    if ep_state.closed {
+                                        quic_conn.close(0, b"endpoint closed");
+                                        return;
+                                    }
+                                    let conn_id = inner_hs.next_id();
+                                    let remote_pid = quic_conn.remote_peer_id();
+                                    let remote_spki = quic_conn.remote_spki_der().to_vec();
+                                    let (conn_cancel_tx, _) = watch::channel(false);
+                                    let conn_entry = Arc::new(ConnectionEntry {
                                         endpoint_id: ep_hs.endpoint_id,
                                         connection_id: conn_id,
-                                        stream_id: 0,
-                                        code: 0,
-                                        payload_length: remote_spki.len() as i32,
-                                        reserved: 0,
-                                        peer_id: *remote_pid.as_bytes(),
-                                    },
-                                    remote_spki,
-                                );
+                                        endpoint_entry: Arc::clone(&ep_hs),
+                                        conn: Mutex::new(Some(quic_conn.clone())),
+                                        peer_id: Mutex::new(Some(remote_pid)),
+                                        cancel_tx: conn_cancel_tx,
+                                        state: Mutex::new(ConnectionLifecycleState::default()),
+                                    });
+                                    ep_state.connections.insert(conn_id);
+                                    if let Ok(mut conns) = inner_hs.connections.lock() {
+                                        conns.insert(conn_id, Arc::clone(&conn_entry));
+                                    }
+                                    inner_hs.push_lifecycle_event(
+                                        CultNetQuicEvent {
+                                            event_type: CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED,
+                                            flags: CULTNET_QUIC_FLAG_NONE,
+                                            endpoint_id: ep_hs.endpoint_id,
+                                            connection_id: conn_id,
+                                            stream_id: 0,
+                                            code: 0,
+                                            payload_length: remote_spki.len() as i32,
+                                            reserved: 0,
+                                            peer_id: *remote_pid.as_bytes(),
+                                        },
+                                        remote_spki,
+                                    );
+                                    (conn_id, conn_entry)
+                                };
+                                let _ = conn_id;
                                 drive_connection(inner_hs, conn_entry, quic_conn).await;
                             });
                         }
@@ -1153,27 +1339,28 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
         let Some(ep) = ep else {
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
-        if ep.closed.load(Ordering::Acquire) {
-            return CULTNET_QUIC_ERR_BAD_CALL;
-        }
-
-        let conn_id = guard.inner.next_id();
-        let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        let conn_entry = Arc::new(ConnectionEntry {
-            endpoint_id,
-            connection_id: conn_id,
-            conn: Mutex::new(None),
-            peer_id: Mutex::new(None),
-            shutdown_emitted: AtomicBool::new(false),
-            cancel_tx,
-            stream_ids: Mutex::new(Vec::new()),
-        });
-        if let Ok(mut conns) = guard.inner.connections.lock() {
-            conns.insert(conn_id, Arc::clone(&conn_entry));
-        }
-        if let Ok(mut list) = ep.connection_ids.lock() {
-            list.push(conn_id);
-        }
+        let (conn_id, conn_entry, mut cancel_rx) = {
+            let mut ep_state = ep.state.lock().unwrap_or_else(|e| e.into_inner());
+            if ep_state.closed {
+                return CULTNET_QUIC_ERR_BAD_CALL;
+            }
+            let conn_id = guard.inner.next_id();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let conn_entry = Arc::new(ConnectionEntry {
+                endpoint_id,
+                connection_id: conn_id,
+                endpoint_entry: Arc::clone(&ep),
+                conn: Mutex::new(None),
+                peer_id: Mutex::new(None),
+                cancel_tx,
+                state: Mutex::new(ConnectionLifecycleState::default()),
+            });
+            ep_state.connections.insert(conn_id);
+            if let Ok(mut conns) = guard.inner.connections.lock() {
+                conns.insert(conn_id, Arc::clone(&conn_entry));
+            }
+            (conn_id, conn_entry, cancel_rx)
+        };
 
         let inner_clone = Arc::clone(&guard.inner);
         let ep_clone = Arc::clone(&ep);
@@ -1196,33 +1383,42 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
                     emit_connection_shutdown_once(&inner_clone, &entry_clone, 1, &reason);
                 }
                 Some(Ok(quic_conn)) => {
-                    if *cancel_rx.borrow() || entry_clone.shutdown_emitted.load(Ordering::Acquire) {
-                        quic_conn.close(0, b"closed locally");
-                        emit_connection_shutdown_once(&inner_clone, &entry_clone, 0, "closed locally");
-                        return;
+                    {
+                        let conn_state = entry_clone.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if *cancel_rx.borrow() || conn_state.shutdown_emitted {
+                            drop(conn_state);
+                            quic_conn.close(0, b"closed locally");
+                            emit_connection_shutdown_once(
+                                &inner_clone,
+                                &entry_clone,
+                                0,
+                                "closed locally",
+                            );
+                            return;
+                        }
+                        let remote_pid = quic_conn.remote_peer_id();
+                        let remote_spki = quic_conn.remote_spki_der().to_vec();
+                        if let Ok(mut g) = entry_clone.conn.lock() {
+                            *g = Some(quic_conn.clone());
+                        }
+                        if let Ok(mut p) = entry_clone.peer_id.lock() {
+                            *p = Some(remote_pid);
+                        }
+                        inner_clone.push_lifecycle_event(
+                            CultNetQuicEvent {
+                                event_type: CULTNET_QUIC_EVENT_CONNECTION_CONNECTED,
+                                flags: CULTNET_QUIC_FLAG_NONE,
+                                endpoint_id,
+                                connection_id: conn_id,
+                                stream_id: 0,
+                                code: 0,
+                                payload_length: remote_spki.len() as i32,
+                                reserved: 0,
+                                peer_id: *remote_pid.as_bytes(),
+                            },
+                            remote_spki,
+                        );
                     }
-                    let remote_pid = quic_conn.remote_peer_id();
-                    let remote_spki = quic_conn.remote_spki_der().to_vec();
-                    if let Ok(mut g) = entry_clone.conn.lock() {
-                        *g = Some(quic_conn.clone());
-                    }
-                    if let Ok(mut p) = entry_clone.peer_id.lock() {
-                        *p = Some(remote_pid);
-                    }
-                    inner_clone.push_lifecycle_event(
-                        CultNetQuicEvent {
-                            event_type: CULTNET_QUIC_EVENT_CONNECTION_CONNECTED,
-                            flags: CULTNET_QUIC_FLAG_NONE,
-                            endpoint_id,
-                            connection_id: conn_id,
-                            stream_id: 0,
-                            code: 0,
-                            payload_length: remote_spki.len() as i32,
-                            reserved: 0,
-                            peer_id: *remote_pid.as_bytes(),
-                        },
-                        remote_spki,
-                    );
                     drive_connection(inner_clone, entry_clone, quic_conn).await;
                 }
             }
@@ -1378,31 +1574,39 @@ pub unsafe extern "C" fn cultnet_quic_stream_open(
         let Some(conn_entry) = entry else {
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
-        if conn_entry.shutdown_emitted.load(Ordering::Acquire) {
-            return CULTNET_QUIC_ERR_BAD_CALL;
-        }
         let conn_opt = conn_entry.conn.lock().ok().and_then(|g| g.clone());
         let Some(quic_conn) = conn_opt else {
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
 
-        let stream_id = guard.inner.next_id();
-        let (tx, rx) = mpsc::channel::<StreamOutboundCmd>(MAX_STREAM_OUTBOUND_QUEUE);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let stream_entry = Arc::new(StreamEntry {
-            endpoint_id: conn_entry.endpoint_id,
-            connection_id,
-            stream_id,
-            tx: Some(tx),
-            closed_emitted: AtomicBool::new(false),
-            cancel_tx,
-        });
-        if let Ok(mut streams) = guard.inner.streams.lock() {
-            streams.insert(stream_id, Arc::clone(&stream_entry));
-        }
-        if let Ok(mut list) = conn_entry.stream_ids.lock() {
-            list.push(stream_id);
-        }
+        let (stream_id, stream_entry, rx, cancel_rx) = {
+            let mut conn_state = conn_entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if conn_state.shutdown_emitted {
+                return CULTNET_QUIC_ERR_BAD_CALL;
+            }
+            let stream_id = guard.inner.next_id();
+            let (tx, rx) = mpsc::channel::<StreamOutboundWrite>(MAX_STREAM_OUTBOUND_QUEUE);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let stream_entry = Arc::new(StreamEntry {
+                endpoint_id: conn_entry.endpoint_id,
+                connection_id,
+                stream_id,
+                conn_entry: Arc::clone(&conn_entry),
+                tx: Mutex::new(Some(tx)),
+                closed_emitted: AtomicBool::new(false),
+                local_closed: AtomicBool::new(false),
+                local_close_notify: Notify::new(),
+                abort_code: AtomicU64::new(0),
+                cancel_tx,
+            });
+            conn_state
+                .streams
+                .insert(stream_id, Arc::clone(&stream_entry));
+            if let Ok(mut streams) = guard.inner.streams.lock() {
+                streams.insert(stream_id, Arc::clone(&stream_entry));
+            }
+            (stream_id, stream_entry, rx, cancel_rx)
+        };
 
         let inner_clone = Arc::clone(&guard.inner);
         let is_bidi = bidirectional != 0;
@@ -1476,8 +1680,11 @@ pub unsafe extern "C" fn cultnet_quic_stream_send(
         let Some(stream_entry) = stream_entry else {
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
-        let Some(ref tx) = stream_entry.tx else {
-            guard.inner.set_error("cannot send on an inbound unidirectional stream");
+        let tx_opt = stream_entry.tx.lock().ok().and_then(|g| g.clone());
+        let Some(tx) = tx_opt else {
+            guard
+                .inner
+                .set_error("cannot send on closed or inbound unidirectional stream");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         let data = if length == 0 {
@@ -1485,7 +1692,7 @@ pub unsafe extern "C" fn cultnet_quic_stream_send(
         } else {
             Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, length as usize) })
         };
-        match tx.try_send(StreamOutboundCmd::Write {
+        match tx.try_send(StreamOutboundWrite {
             data,
             fin: fin != 0,
         }) {
@@ -1515,12 +1722,23 @@ pub unsafe extern "C" fn cultnet_quic_stream_close(
             .streams
             .lock()
             .ok()
-            .and_then(|map| map.get(&stream_id).cloned());
+            .and_then(|mut map| map.remove(&stream_id));
         if let Some(entry) = stream_entry {
-            if let Some(ref tx) = entry.tx {
-                let _ = tx.try_send(StreamOutboundCmd::Reset { error_code });
+            if error_code == 0 {
+                // Graceful close: drop tx so drive_stream_send drains all queued writes + FIN.
+                if let Ok(mut tx_guard) = entry.tx.lock() {
+                    *tx_guard = None;
+                }
+                entry.local_closed.store(true, Ordering::Release);
+                entry.local_close_notify.notify_waiters();
+            } else {
+                let wire_code = VarInt::from_u64(error_code).unwrap_or(VarInt::MAX).into_inner();
+                entry.abort_code.store(wire_code, Ordering::Release);
+                if let Ok(mut tx_guard) = entry.tx.lock() {
+                    *tx_guard = None;
+                }
+                emit_stream_closed_once(&guard.inner, &entry, wire_code);
             }
-            emit_stream_closed_once(&guard.inner, &entry, error_code);
         }
     }));
 }

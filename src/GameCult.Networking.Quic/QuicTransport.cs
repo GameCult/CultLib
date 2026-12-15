@@ -31,6 +31,8 @@ public static class CultNetQuicFrameCodec
     {
         private readonly List<byte> _buffer = new List<byte>();
 
+        internal int BufferedBytes => _buffer.Count;
+
         /// <summary>Appends a stream chunk and returns all complete decoded payloads.</summary>
         public List<byte[]> Push(ReadOnlySpan<byte> chunk)
         {
@@ -70,6 +72,7 @@ internal sealed class AsyncQueue<T>
     private readonly Queue<T> _items = new Queue<T>();
     private readonly Queue<TaskCompletionSource<bool>> _waiters = new Queue<TaskCompletionSource<bool>>();
     private bool _closed;
+    private Exception? _error;
 
     public void Enqueue(T item)
     {
@@ -102,13 +105,14 @@ internal sealed class AsyncQueue<T>
         }
     }
 
-    public void Complete()
+    public void Complete(Exception? error = null)
     {
         List<TaskCompletionSource<bool>>? toWake = null;
         lock (_gate)
         {
             if (_closed) return;
             _closed = true;
+            _error = error;
             if (_waiters.Count > 0)
             {
                 toWake = new List<TaskCompletionSource<bool>>(_waiters);
@@ -135,6 +139,10 @@ internal sealed class AsyncQueue<T>
                 }
                 if (_closed)
                 {
+                    if (_error != null)
+                    {
+                        throw _error;
+                    }
                     return (false, default!);
                 }
                 waiter = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -214,29 +222,33 @@ public sealed class QuicEndpoint : IDisposable
 
         ulong endpointId;
         ushort boundPort;
-        fixed (byte* pBind = bindUtf8)
-        fixed (byte* pSeed = seed)
-        fixed (byte* pAllow = allowBytes)
+        QuicEndpoint endpoint;
+        lock (runtime.RegistrationGate)
         {
-            var rc = NativeMethods.EndpointOpen(
-                runtime.Handle,
-                pBind,
-                pSeed,
-                enableServer ? NativeMethods.EndpointEnableServer : NativeMethods.EndpointClientOnly,
-                (uint)trust.Mode,
-                allowCount > 0 ? pAllow : null,
-                allowCount,
-                out endpointId,
-                out boundPort);
-            if (rc != NativeMethods.Ok || endpointId == 0)
+            fixed (byte* pBind = bindUtf8)
+            fixed (byte* pSeed = seed)
+            fixed (byte* pAllow = allowBytes)
             {
-                throw new InvalidOperationException($"cultnet_quic_endpoint_open failed ({rc}): {runtime.ReadLastError()}");
+                var rc = NativeMethods.EndpointOpen(
+                    runtime.Handle,
+                    pBind,
+                    pSeed,
+                    enableServer ? NativeMethods.EndpointEnableServer : NativeMethods.EndpointClientOnly,
+                    (uint)trust.Mode,
+                    allowCount > 0 ? pAllow : null,
+                    allowCount,
+                    out endpointId,
+                    out boundPort);
+                if (rc != NativeMethods.Ok || endpointId == 0)
+                {
+                    throw new InvalidOperationException($"cultnet_quic_endpoint_open failed ({rc}): {runtime.ReadLastError()}");
+                }
             }
-        }
 
-        var localEp = new IPEndPoint(bindEndPoint.Address, boundPort);
-        var endpoint = new QuicEndpoint(runtime, endpointId, localEp, identity.PeerId);
-        runtime.RegisterEndpoint(endpointId, endpoint);
+            var localEp = new IPEndPoint(bindEndPoint.Address, boundPort);
+            endpoint = new QuicEndpoint(runtime, endpointId, localEp, identity.PeerId);
+            runtime.RegisterEndpoint(endpointId, endpoint);
+        }
         return endpoint;
     }
 
@@ -290,29 +302,33 @@ public sealed class QuicEndpoint : IDisposable
             : Encoding.UTF8.GetBytes(serverName + "\0");
         var peerBytes = expectedPeerId.HasValue ? expectedPeerId.Value.ToArray() : null;
 
-        ulong connId;
-        unsafe
+        QuicConnection conn;
+        lock (_runtime.RegistrationGate)
         {
-            fixed (byte* pRemote = remoteUtf8)
-            fixed (byte* pSni = sniUtf8)
-            fixed (byte* pPeer = peerBytes)
+            ulong connId;
+            unsafe
             {
-                var rc = NativeMethods.ConnectionOpen(
-                    _runtime.Handle,
-                    _endpointId,
-                    pRemote,
-                    sniUtf8 != null ? pSni : null,
-                    peerBytes != null ? pPeer : null,
-                    out connId);
-                if (rc != NativeMethods.Ok || connId == 0)
+                fixed (byte* pRemote = remoteUtf8)
+                fixed (byte* pSni = sniUtf8)
+                fixed (byte* pPeer = peerBytes)
                 {
-                    throw new IOException($"cultnet_quic_connection_open failed ({rc}): {_runtime.ReadLastError()}");
+                    var rc = NativeMethods.ConnectionOpen(
+                        _runtime.Handle,
+                        _endpointId,
+                        pRemote,
+                        sniUtf8 != null ? pSni : null,
+                        peerBytes != null ? pPeer : null,
+                        out connId);
+                    if (rc != NativeMethods.Ok || connId == 0)
+                    {
+                        throw new IOException($"cultnet_quic_connection_open failed ({rc}): {_runtime.ReadLastError()}");
+                    }
                 }
             }
-        }
 
-        var conn = new QuicConnection(_runtime, connId, expectedPeerId ?? default, isConnected: false);
-        _runtime.RegisterConnection(connId, conn);
+            conn = new QuicConnection(_runtime, connId, expectedPeerId ?? default, isConnected: false);
+            _runtime.RegisterConnection(connId, conn);
+        }
 
         try
         {
@@ -467,13 +483,17 @@ public sealed class QuicConnection : IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfClosed();
-        var rc = NativeMethods.StreamOpen(_runtime.Handle, _connectionId, bidirectional ? 1 : 0, out var streamId);
-        if (rc != NativeMethods.Ok || streamId == 0)
+        QuicStream stream;
+        lock (_runtime.RegistrationGate)
         {
-            throw new IOException($"cultnet_quic_stream_open failed ({rc}): {_runtime.ReadLastError()}");
+            var rc = NativeMethods.StreamOpen(_runtime.Handle, _connectionId, bidirectional ? 1 : 0, out var streamId);
+            if (rc != NativeMethods.Ok || streamId == 0)
+            {
+                throw new IOException($"cultnet_quic_stream_open failed ({rc}): {_runtime.ReadLastError()}");
+            }
+            stream = new QuicStream(_runtime, streamId, isUnidirectional: !bidirectional, isInbound: false);
+            _runtime.RegisterStream(streamId, stream);
         }
-        var stream = new QuicStream(_runtime, streamId, isUnidirectional: !bidirectional);
-        _runtime.RegisterStream(streamId, stream);
         return Task.FromResult(stream);
     }
 
@@ -487,19 +507,33 @@ public sealed class QuicConnection : IDisposable
     /// <summary>Awaits connection shutdown.</summary>
     public async Task WaitForDisconnectedAsync(CancellationToken cancellationToken = default)
     {
-        if (IsClosed) return;
-        using var reg = cancellationToken.Register(
-            static s => ((TaskCompletionSource<bool>)s!).TrySetCanceled(),
-            _disconnectedTcs);
-        await _disconnectedTcs.Task.ConfigureAwait(false);
+        if (IsClosed || _disconnectedTcs.Task.IsCompleted) return;
+        await AwaitTaskWithCancellationAsync(_disconnectedTcs.Task, cancellationToken).ConfigureAwait(false);
     }
 
     internal async Task WaitUntilConnectedAsync(CancellationToken cancellationToken)
     {
+        await AwaitTaskWithCancellationAsync(_connectedTcs.Task, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task AwaitTaskWithCancellationAsync(Task targetTask, CancellationToken cancellationToken)
+    {
+        if (!cancellationToken.CanBeCanceled)
+        {
+            await targetTask.ConfigureAwait(false);
+            return;
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var reg = cancellationToken.Register(
-            static s => ((TaskCompletionSource<bool>)s!).TrySetCanceled(),
-            _connectedTcs);
-        await _connectedTcs.Task.ConfigureAwait(false);
+            static s => ((TaskCompletionSource<bool>)s!).TrySetResult(true),
+            cancelTcs);
+        var completed = await Task.WhenAny(targetTask, cancelTcs.Task).ConfigureAwait(false);
+        if (completed == cancelTcs.Task)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        await targetTask.ConfigureAwait(false);
     }
 
     internal void OnConnected(QuicPeerId verifiedPeerId)
@@ -518,7 +552,25 @@ public sealed class QuicConnection : IDisposable
         _datagramQueue.Complete();
         _inboundStreamQueue.Complete();
         _disconnectedTcs.TrySetResult(true);
-        Disconnected?.Invoke(this);
+        var handler = Disconnected;
+        if (handler != null)
+        {
+            ThreadPool.QueueUserWorkItem(static state =>
+            {
+                var (conn, h) = ((QuicConnection, Action<QuicConnection>))state!;
+                foreach (var d in h.GetInvocationList())
+                {
+                    try
+                    {
+                        ((Action<QuicConnection>)d)(conn);
+                    }
+                    catch
+                    {
+                        // Isolate subscriber exceptions from ThreadPool and pump thread stability.
+                    }
+                }
+            }, (this, handler));
+        }
     }
 
     internal void OnDatagramReceived(byte[] payload) => _datagramQueue.Enqueue(payload);
@@ -580,17 +632,20 @@ public sealed class QuicStream : IDisposable
 
     private readonly QuicRuntime _runtime;
     private readonly ulong _streamId;
+    private readonly bool _hasRecvHalf;
     private readonly AsyncQueue<Chunk> _recvQueue = new AsyncQueue<Chunk>();
     private readonly CultNetQuicFrameCodec.IncrementalFramer _framer = new CultNetQuicFrameCodec.IncrementalFramer();
     private readonly Queue<byte[]> _decodedFrames = new Queue<byte[]>();
     private int _closed;
     private bool _recvEof;
+    private volatile bool _sawFin;
 
-    internal QuicStream(QuicRuntime runtime, ulong streamId, bool isUnidirectional)
+    internal QuicStream(QuicRuntime runtime, ulong streamId, bool isUnidirectional, bool isInbound)
     {
         _runtime = runtime;
         _streamId = streamId;
         IsUnidirectional = isUnidirectional;
+        _hasRecvHalf = !isUnidirectional || isInbound;
     }
 
     /// <summary>Native monotonic stream identifier.</summary>
@@ -710,18 +765,41 @@ public sealed class QuicStream : IDisposable
             }
             if (fin)
             {
+                if (_framer.BufferedBytes > 0)
+                {
+                    throw new EndOfStreamException(
+                        $"QUIC stream {_streamId} ended mid-frame with {_framer.BufferedBytes} incomplete bytes.");
+                }
                 return null;
             }
         }
     }
 
-    internal void OnData(byte[] payload, bool fin) => _recvQueue.Enqueue(new Chunk(payload, fin));
+    internal void OnData(byte[] payload, bool fin)
+    {
+        if (fin)
+        {
+            _sawFin = true;
+        }
+        _recvQueue.Enqueue(new Chunk(payload, fin));
+    }
 
     internal void OnClosed(ulong code)
     {
         if (Interlocked.Exchange(ref _closed, 1) == 0)
         {
-            _recvQueue.Complete();
+            if (code != 0)
+            {
+                _recvQueue.Complete(new IOException($"QUIC stream {_streamId} closed with error code {code}."));
+            }
+            else if (_hasRecvHalf && !_sawFin)
+            {
+                _recvQueue.Complete(new EndOfStreamException($"QUIC stream {_streamId} closed before FIN."));
+            }
+            else
+            {
+                _recvQueue.Complete();
+            }
         }
     }
 

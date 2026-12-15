@@ -239,8 +239,9 @@ impl QuicEndpoint {
     }
 
     /// Closes all active connections on this endpoint immediately.
-    pub fn close(&self, error_code: u32, reason: &[u8]) {
-        self.endpoint.close(VarInt::from_u32(error_code), reason);
+    pub fn close(&self, error_code: u64, reason: &[u8]) {
+        self.endpoint
+            .close(VarInt::from_u64(error_code).unwrap_or(VarInt::MAX), reason);
     }
 
     /// Waits for all connections on this endpoint to shut down cleanly.
@@ -370,8 +371,9 @@ impl QuicConnection {
     }
 
     /// Initiates immediate QUIC connection close with an application error code and UTF-8 reason.
-    pub fn close(&self, error_code: u32, reason: &[u8]) {
-        self.conn.close(VarInt::from_u32(error_code), reason);
+    pub fn close(&self, error_code: u64, reason: &[u8]) {
+        self.conn
+            .close(VarInt::from_u64(error_code).unwrap_or(VarInt::MAX), reason);
     }
 
     /// Exposes the underlying `quinn::Connection`.

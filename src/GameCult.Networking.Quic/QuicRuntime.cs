@@ -20,6 +20,7 @@ public sealed class QuicRuntime : IDisposable
     private readonly ConcurrentDictionary<ulong, QuicEndpoint> _endpoints = new ConcurrentDictionary<ulong, QuicEndpoint>();
     private readonly ConcurrentDictionary<ulong, QuicConnection> _connections = new ConcurrentDictionary<ulong, QuicConnection>();
     private readonly ConcurrentDictionary<ulong, QuicStream> _streams = new ConcurrentDictionary<ulong, QuicStream>();
+    internal readonly object RegistrationGate = new object();
     private volatile bool _disposed;
 
     /// <summary>Opens a new native QUIC runtime and starts its single event pump thread.</summary>
@@ -79,6 +80,7 @@ public sealed class QuicRuntime : IDisposable
 
     private static unsafe void PumpEntry(WeakReference<QuicRuntime> weakRuntime, PumpSharedState state)
     {
+        state.PumpThread = Thread.CurrentThread;
         var buffer = new byte[4096];
         try
         {
@@ -110,9 +112,16 @@ public sealed class QuicRuntime : IDisposable
                 byte[] payload = evt.PayloadLength > 0
                     ? buffer.AsSpan(0, evt.PayloadLength).ToArray()
                     : Array.Empty<byte>();
-                if (!DispatchToWeakRuntime(weakRuntime, state, in evt, payload))
+                try
                 {
-                    break;
+                    if (!DispatchToWeakRuntime(weakRuntime, state, in evt, payload))
+                    {
+                        break;
+                    }
+                }
+                catch
+                {
+                    // Isolate unexpected dispatch exceptions so the pump thread never terminates fatally.
                 }
             }
         }
@@ -139,89 +148,92 @@ public sealed class QuicRuntime : IDisposable
 
     private unsafe void DispatchEvent(in CultNetQuicEvent evt, byte[] payload)
     {
-        switch (evt.EventType)
+        lock (RegistrationGate)
         {
-            case NativeMethods.EventConnectionAccepted:
+            switch (evt.EventType)
             {
-                if (_endpoints.TryGetValue(evt.EndpointId, out var ep))
+                case NativeMethods.EventConnectionAccepted:
                 {
-                    var peerBytes = new byte[QuicPeerId.Size];
-                    fixed (byte* pSrc = evt.PeerId)
+                    if (_endpoints.TryGetValue(evt.EndpointId, out var ep))
                     {
-                        new ReadOnlySpan<byte>(pSrc, QuicPeerId.Size).CopyTo(peerBytes);
+                        var peerBytes = new byte[QuicPeerId.Size];
+                        fixed (byte* pSrc = evt.PeerId)
+                        {
+                            new ReadOnlySpan<byte>(pSrc, QuicPeerId.Size).CopyTo(peerBytes);
+                        }
+                        var remotePeer = QuicPeerId.FromBytes(peerBytes);
+                        var conn = new QuicConnection(this, evt.ConnectionId, remotePeer, isConnected: true);
+                        _connections[evt.ConnectionId] = conn;
+                        ep.OnConnectionAccepted(conn);
                     }
-                    var remotePeer = QuicPeerId.FromBytes(peerBytes);
-                    var conn = new QuicConnection(this, evt.ConnectionId, remotePeer, isConnected: true);
-                    _connections[evt.ConnectionId] = conn;
-                    ep.OnConnectionAccepted(conn);
+                    break;
                 }
-                break;
-            }
-            case NativeMethods.EventConnectionConnected:
-            {
-                if (_connections.TryGetValue(evt.ConnectionId, out var conn))
+                case NativeMethods.EventConnectionConnected:
                 {
-                    var peerBytes = new byte[QuicPeerId.Size];
-                    fixed (byte* pSrc = evt.PeerId)
+                    if (_connections.TryGetValue(evt.ConnectionId, out var conn))
                     {
-                        new ReadOnlySpan<byte>(pSrc, QuicPeerId.Size).CopyTo(peerBytes);
+                        var peerBytes = new byte[QuicPeerId.Size];
+                        fixed (byte* pSrc = evt.PeerId)
+                        {
+                            new ReadOnlySpan<byte>(pSrc, QuicPeerId.Size).CopyTo(peerBytes);
+                        }
+                        conn.OnConnected(QuicPeerId.FromBytes(peerBytes));
                     }
-                    conn.OnConnected(QuicPeerId.FromBytes(peerBytes));
+                    break;
                 }
-                break;
-            }
-            case NativeMethods.EventConnectionShutdown:
-            {
-                if (_connections.TryRemove(evt.ConnectionId, out var conn))
+                case NativeMethods.EventConnectionShutdown:
                 {
-                    var reason = payload.Length > 0 ? Encoding.UTF8.GetString(payload) : "connection closed";
-                    conn.OnShutdown(evt.Code, reason);
+                    if (_connections.TryRemove(evt.ConnectionId, out var conn))
+                    {
+                        var reason = payload.Length > 0 ? Encoding.UTF8.GetString(payload) : "connection closed";
+                        conn.OnShutdown(evt.Code, reason);
+                    }
+                    break;
                 }
-                break;
-            }
-            case NativeMethods.EventDatagramReceived:
-            {
-                if (_connections.TryGetValue(evt.ConnectionId, out var conn))
+                case NativeMethods.EventDatagramReceived:
                 {
-                    conn.OnDatagramReceived(payload);
+                    if (_connections.TryGetValue(evt.ConnectionId, out var conn))
+                    {
+                        conn.OnDatagramReceived(payload);
+                    }
+                    break;
                 }
-                break;
-            }
-            case NativeMethods.EventStreamOpened:
-            {
-                if (_connections.TryGetValue(evt.ConnectionId, out var conn))
+                case NativeMethods.EventStreamOpened:
                 {
-                    var isUni = (evt.Flags & NativeMethods.FlagUnidirectional) != 0;
-                    var stream = new QuicStream(this, evt.StreamId, isUni);
-                    _streams[evt.StreamId] = stream;
-                    conn.OnStreamOpened(stream);
+                    if (_connections.TryGetValue(evt.ConnectionId, out var conn))
+                    {
+                        var isUni = (evt.Flags & NativeMethods.FlagUnidirectional) != 0;
+                        var stream = new QuicStream(this, evt.StreamId, isUni, isInbound: true);
+                        _streams[evt.StreamId] = stream;
+                        conn.OnStreamOpened(stream);
+                    }
+                    break;
                 }
-                break;
-            }
-            case NativeMethods.EventStreamData:
-            {
-                if (_streams.TryGetValue(evt.StreamId, out var stream))
+                case NativeMethods.EventStreamData:
                 {
-                    var fin = (evt.Flags & NativeMethods.FlagFin) != 0;
-                    stream.OnData(payload, fin);
+                    if (_streams.TryGetValue(evt.StreamId, out var stream))
+                    {
+                        var fin = (evt.Flags & NativeMethods.FlagFin) != 0;
+                        stream.OnData(payload, fin);
+                    }
+                    break;
                 }
-                break;
-            }
-            case NativeMethods.EventStreamClosed:
-            {
-                if (_streams.TryRemove(evt.StreamId, out var stream))
+                case NativeMethods.EventStreamClosed:
                 {
-                    stream.OnClosed(evt.Code);
+                    if (_streams.TryRemove(evt.StreamId, out var stream))
+                    {
+                        stream.OnClosed(evt.Code);
+                    }
+                    break;
                 }
-                break;
-            }
-            case NativeMethods.EventEndpointClosed:
-            {
-                if (_endpoints.TryRemove(evt.EndpointId, out var ep))
+                case NativeMethods.EventEndpointClosed:
                 {
-                    ep.OnClosed();
+                    if (_endpoints.TryRemove(evt.EndpointId, out var ep))
+                    {
+                        ep.OnClosed();
+                    }
+                    break;
                 }
-                break;
             }
         }
     }

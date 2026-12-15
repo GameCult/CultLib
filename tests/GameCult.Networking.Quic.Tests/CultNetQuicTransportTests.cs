@@ -277,6 +277,292 @@ public class CultNetQuicTransportTests
             $"thread count grew from {baselineThreads} to {afterThreads} after 110 runtime/endpoint cycles");
     }
 
+    [Test]
+    public async Task Loopback_RevokedPeer_CannotReconnectOrDeliverDatagram_ViaTlsResumption()
+    {
+        using var runtime = new QuicRuntime();
+        using var serverId = QuicRpkIdentity.Generate();
+        using var clientId = QuicRpkIdentity.Generate();
+
+        using var server = QuicEndpoint.BindServer(
+            runtime,
+            LoopbackAny,
+            serverId,
+            QuicTrustPolicy.AllowList(new[] { clientId.PeerId }));
+        using var client = QuicEndpoint.BindClient(
+            runtime,
+            LoopbackAny,
+            clientId,
+            QuicTrustPolicy.Pinned(serverId.PeerId));
+
+        var serverEp = new IPEndPoint(IPAddress.Loopback, server.BoundPort);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        // 1. Initial connection succeeds and delivers datagram.
+        var accept1 = server.AcceptAsync(cts.Token).AsTask();
+        using (var conn1 = await client.ConnectAsync(serverEp, serverId.PeerId, "localhost", cts.Token))
+        using (var srvConn1 = await accept1)
+        {
+            srvConn1.Should().NotBeNull();
+            conn1.SendDatagram(Encoding.UTF8.GetBytes("before-revoke"));
+            var rx1 = await srvConn1!.ReceiveDatagramAsync(cts.Token);
+            Encoding.UTF8.GetString(rx1).Should().Be("before-revoke");
+        }
+
+        // 2. Revoke client and reconnect from the SAME client endpoint (resumption would skip RpkVerifier).
+        server.SetPeerAllowed(clientId.PeerId, false).Should().BeTrue();
+
+        QuicConnection? conn2 = null;
+        try
+        {
+            conn2 = await client.ConnectAsync(serverEp, serverId.PeerId, "localhost", cts.Token);
+            try { conn2.SendDatagram(Encoding.UTF8.GetBytes("bypass-after-revoke")); } catch { }
+            using var waitCts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await conn2.WaitForDisconnectedAsync(waitCts.Token);
+            conn2.IsClosed.Should().BeTrue();
+        }
+        catch (IOException)
+        {
+            // Prompt handshake/TLS alert failure is expected.
+        }
+        finally
+        {
+            conn2?.Dispose();
+        }
+
+        // Server must NOT accept the revoked client again.
+        using var probeAcceptCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        Func<Task> probeAccept = async () => await server.AcceptAsync(probeAcceptCts.Token);
+        await probeAccept.Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    [Test]
+    public async Task Stream_ImmediateDisposeAfterSendFin_DeliversAll20Payloads()
+    {
+        using var runtime = new QuicRuntime();
+        using var serverId = QuicRpkIdentity.Generate();
+        using var clientId = QuicRpkIdentity.Generate();
+
+        using var server = QuicEndpoint.BindServer(runtime, LoopbackAny, serverId, QuicTrustPolicy.Pinned(clientId.PeerId));
+        using var client = QuicEndpoint.BindClient(runtime, LoopbackAny, clientId, QuicTrustPolicy.Pinned(serverId.PeerId));
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var acceptTask = server.AcceptAsync(cts.Token).AsTask();
+        using var clientConn = await client.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, server.BoundPort),
+            serverId.PeerId,
+            "localhost",
+            cts.Token);
+        using var serverConn = (await acceptTask)!;
+
+        const int trials = 20;
+        for (int i = 0; i < trials; i++)
+        {
+            using var st = await clientConn.OpenUnidirectionalStreamAsync(cts.Token);
+            st.Send(Encoding.UTF8.GetBytes($"msg-{i:D2}"), fin: true);
+        }
+
+        var received = new List<string>(trials);
+        for (int i = 0; i < trials; i++)
+        {
+            var srvStream = await serverConn.AcceptStreamAsync(cts.Token);
+            srvStream.Should().NotBeNull();
+            using (srvStream!)
+            {
+                using var ms = new MemoryStream();
+                while (true)
+                {
+                    var chunk = await srvStream.ReadAsync(cts.Token);
+                    if (chunk == null) break;
+                    ms.Write(chunk, 0, chunk.Length);
+                }
+                received.Add(Encoding.UTF8.GetString(ms.ToArray()));
+            }
+        }
+
+        received.Sort();
+        var expected = Enumerable.Range(0, trials).Select(i => $"msg-{i:D2}").ToList();
+        received.Should().Equal(expected);
+    }
+
+    [Test]
+    public async Task BidiStream_PeerReset_WakesIdleRead_AndTruncatedFrameThrowsOnEof()
+    {
+        using var runtime = new QuicRuntime();
+        using var serverId = QuicRpkIdentity.Generate();
+        using var clientId = QuicRpkIdentity.Generate();
+
+        using var server = QuicEndpoint.BindServer(runtime, LoopbackAny, serverId, QuicTrustPolicy.Pinned(clientId.PeerId));
+        using var client = QuicEndpoint.BindClient(runtime, LoopbackAny, clientId, QuicTrustPolicy.Pinned(serverId.PeerId));
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var acceptTask = server.AcceptAsync(cts.Token).AsTask();
+        using var clientConn = await client.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, server.BoundPort),
+            serverId.PeerId,
+            "localhost",
+            cts.Token);
+        using var serverConn = (await acceptTask)!;
+
+        // 1. Bidi stream: 14-byte truncated 500-byte frame + abortive Close(77) while server sender is idle.
+        using (var cliBidi = await clientConn.OpenBidirectionalStreamAsync(cts.Token))
+        {
+            var encoded = CultNetQuicFrameCodec.EncodeFrame(new byte[500]);
+            cliBidi.Send(encoded.AsSpan(0, 14), fin: false);
+            await Task.Delay(30, cts.Token);
+            cliBidi.Close(77);
+        }
+
+        using (var srvBidi = (await serverConn.AcceptStreamAsync(cts.Token))!)
+        {
+            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            Func<Task> readTruncatedReset = async () => await srvBidi.ReadFramedAsync(readCts.Token);
+            await readTruncatedReset.Should().ThrowAsync<IOException>();
+        }
+
+        // 2. Uni stream: 14-byte truncated frame + abortive Close(88) must throw IOException (never null).
+        using (var cliUniReset = await clientConn.OpenUnidirectionalStreamAsync(cts.Token))
+        {
+            var encoded = CultNetQuicFrameCodec.EncodeFrame(new byte[500]);
+            cliUniReset.Send(encoded.AsSpan(0, 14), fin: false);
+            await Task.Delay(30, cts.Token);
+            cliUniReset.Close(88);
+        }
+
+        using (var srvUniReset = (await serverConn.AcceptStreamAsync(cts.Token))!)
+        {
+            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            Func<Task> readUniReset = async () => await srvUniReset.ReadFramedAsync(readCts.Token);
+            await readUniReset.Should().ThrowAsync<IOException>();
+        }
+
+        // 3. Uni stream: 14-byte truncated frame + clean FIN must throw EndOfStreamException (never null).
+        using (var cliUniFinTrunc = await clientConn.OpenUnidirectionalStreamAsync(cts.Token))
+        {
+            var encoded = CultNetQuicFrameCodec.EncodeFrame(new byte[500]);
+            cliUniFinTrunc.Send(encoded.AsSpan(0, 14), fin: true);
+        }
+
+        using (var srvUniFinTrunc = (await serverConn.AcceptStreamAsync(cts.Token))!)
+        {
+            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            Func<Task> readUniFinTrunc = async () => await srvUniFinTrunc.ReadFramedAsync(readCts.Token);
+            await readUniFinTrunc.Should().ThrowAsync<EndOfStreamException>();
+        }
+
+        // 4. Uni stream: clean 0-byte boundary EOF with FIN must return null.
+        using (var cliUniEmpty = await clientConn.OpenUnidirectionalStreamAsync(cts.Token))
+        {
+            cliUniEmpty.Send(ReadOnlySpan<byte>.Empty, fin: true);
+        }
+
+        using (var srvUniEmpty = (await serverConn.AcceptStreamAsync(cts.Token))!)
+        {
+            using var readCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            var eof = await srvUniEmpty.ReadFramedAsync(readCts.Token);
+            eof.Should().BeNull();
+        }
+    }
+
+    [Test]
+    public async Task DisconnectedCallback_ExceptionIsolated_AndDisposeInsideDisconnected_DoesNotDeadlock()
+    {
+        // Part A: throwing Disconnected subscriber does not crash pump/process and does not block other subscribers.
+        using (var runtime = new QuicRuntime())
+        using (var serverId = QuicRpkIdentity.Generate())
+        using (var clientId = QuicRpkIdentity.Generate())
+        using (var server = QuicEndpoint.BindServer(runtime, LoopbackAny, serverId, QuicTrustPolicy.Pinned(clientId.PeerId)))
+        using (var client = QuicEndpoint.BindClient(runtime, LoopbackAny, clientId, QuicTrustPolicy.Pinned(serverId.PeerId)))
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var acceptTask = server.AcceptAsync(cts.Token).AsTask();
+            using var clientConn = await client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, server.BoundPort),
+                serverId.PeerId,
+                "localhost",
+                cts.Token);
+            using var serverConn = (await acceptTask)!;
+
+            var secondSubscriberFired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            clientConn.Disconnected += _ => throw new InvalidOperationException("user callback boom");
+            clientConn.Disconnected += _ => secondSubscriberFired.TrySetResult(true);
+
+            serverConn.Close(7, "boom-test");
+            (await secondSubscriberFired.Task.WaitAsync(TimeSpan.FromSeconds(3))).Should().BeTrue();
+
+            // Verify pump thread is still healthy by performing another connection on the same runtime.
+            var accept2 = server.AcceptAsync(cts.Token).AsTask();
+            using var clientConn2 = await client.ConnectAsync(
+                new IPEndPoint(IPAddress.Loopback, server.BoundPort),
+                serverId.PeerId,
+                "localhost",
+                cts.Token);
+            using var serverConn2 = (await accept2)!;
+            clientConn2.IsConnected.Should().BeTrue();
+        }
+
+        // Part B: calling runtime.Dispose() inside Disconnected completes quickly (<< 500ms, never 5s deadlock).
+        var runtimeToDispose = new QuicRuntime();
+        using var sId = QuicRpkIdentity.Generate();
+        using var cId = QuicRpkIdentity.Generate();
+        var srv = QuicEndpoint.BindServer(runtimeToDispose, LoopbackAny, sId, QuicTrustPolicy.Pinned(cId.PeerId));
+        var cli = QuicEndpoint.BindClient(runtimeToDispose, LoopbackAny, cId, QuicTrustPolicy.Pinned(sId.PeerId));
+
+        using var ctsB = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var accTask = srv.AcceptAsync(ctsB.Token).AsTask();
+        var cConn = await cli.ConnectAsync(new IPEndPoint(IPAddress.Loopback, srv.BoundPort), sId.PeerId, "localhost", ctsB.Token);
+        var sConn = (await accTask)!;
+
+        var disposeElapsedTcs = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+        cConn.Disconnected += _ =>
+        {
+            var sw = Stopwatch.StartNew();
+            runtimeToDispose.Dispose();
+            sw.Stop();
+            disposeElapsedTcs.TrySetResult(sw.Elapsed);
+        };
+
+        sConn.Close(9, "dispose-in-callback");
+        var elapsed = await disposeElapsedTcs.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(500),
+            "QuicRuntime.Dispose() inside Disconnected must never deadlock on ReleaseHandle");
+    }
+
+    [Test]
+    public async Task WaitForDisconnectedAsync_CancelledWaiter_DoesNotPoisonSubsequentWait()
+    {
+        using var runtime = new QuicRuntime();
+        using var serverId = QuicRpkIdentity.Generate();
+        using var clientId = QuicRpkIdentity.Generate();
+
+        using var server = QuicEndpoint.BindServer(runtime, LoopbackAny, serverId, QuicTrustPolicy.Pinned(clientId.PeerId));
+        using var client = QuicEndpoint.BindClient(runtime, LoopbackAny, clientId, QuicTrustPolicy.Pinned(serverId.PeerId));
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var acceptTask = server.AcceptAsync(cts.Token).AsTask();
+        using var clientConn = await client.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, server.BoundPort),
+            serverId.PeerId,
+            "localhost",
+            cts.Token);
+        using var serverConn = (await acceptTask)!;
+
+        using (var cts1 = new CancellationTokenSource(TimeSpan.FromMilliseconds(30)))
+        {
+            Func<Task> wait1 = () => clientConn.WaitForDisconnectedAsync(cts1.Token);
+            await wait1.Should().ThrowAsync<OperationCanceledException>();
+        }
+
+        using var cts2 = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var wait2 = clientConn.WaitForDisconnectedAsync(cts2.Token);
+        await Task.Delay(30, cts.Token);
+        wait2.IsCompleted.Should().BeFalse("cancelled first waiter must not poison shared _disconnectedTcs");
+
+        serverConn.Close(12, "clean-disconnect");
+        await wait2;
+        clientConn.IsClosed.Should().BeTrue();
+    }
+
     private static void RunSingleDisposeCycle()
     {
         using var rt = new QuicRuntime();

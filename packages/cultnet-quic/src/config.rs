@@ -80,6 +80,9 @@ impl QuicConfig {
             .with_client_cert_verifier(verifier)
             .with_cert_resolver(resolver);
         rustls_cfg.alpn_protocols = vec![self.alpn.clone()];
+        // Disable TLS 1.3 session resumption/tickets so TrustPolicy revocations always re-run RpkVerifier.
+        rustls_cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        rustls_cfg.send_tls13_tickets = 0;
 
         let quic_tls = QuicServerConfig::try_from(rustls_cfg)
             .map_err(|e| CultNetQuicError::TlsConfig(e.to_string()))?;
@@ -106,6 +109,8 @@ impl QuicConfig {
             .with_custom_certificate_verifier(verifier)
             .with_client_cert_resolver(resolver);
         rustls_cfg.alpn_protocols = vec![self.alpn.clone()];
+        // Disable client-side TLS 1.3 PSK/ticket resumption so server RPK pinning/verification always executes.
+        rustls_cfg.resumption = rustls::client::Resumption::disabled();
 
         let quic_tls = QuicClientConfig::try_from(rustls_cfg)
             .map_err(|e| CultNetQuicError::TlsConfig(e.to_string()))?;

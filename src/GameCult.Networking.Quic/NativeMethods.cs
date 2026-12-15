@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace GameCult.Networking.Quic;
 
@@ -26,12 +27,24 @@ internal sealed class CultNetQuicRuntimeHandle : SafeHandle
             return true;
         }
 
-        // Ensure the pump thread has exited before freeing the underlying native RuntimeHandle.
         var pumpState = _pumpState;
         if (pumpState != null)
         {
             pumpState.Stop = true;
-            pumpState.Exited.Wait(5000);
+            // Never wait for Exited from the pump thread itself (deadlock), and never call
+            // RuntimeClose before PumpEntry exits (use-after-free).
+            if (Thread.CurrentThread == pumpState.PumpThread || !pumpState.Exited.Wait(5000))
+            {
+                IntPtr deferredHandle = handle;
+                SetHandle(IntPtr.Zero);
+                ThreadPool.QueueUserWorkItem(static state =>
+                {
+                    var (ps, h) = ((PumpSharedState, IntPtr))state!;
+                    ps.Exited.Wait();
+                    NativeMethods.RuntimeClose(h);
+                }, (pumpState, deferredHandle));
+                return true;
+            }
         }
 
         NativeMethods.RuntimeClose(handle);
@@ -44,7 +57,8 @@ internal sealed class PumpSharedState
 {
     public readonly IntPtr NativePtr;
     public volatile bool Stop;
-    public readonly System.Threading.ManualResetEventSlim Exited = new System.Threading.ManualResetEventSlim(false);
+    public volatile Thread? PumpThread;
+    public readonly ManualResetEventSlim Exited = new ManualResetEventSlim(false);
 
     public PumpSharedState(IntPtr nativePtr)
     {
