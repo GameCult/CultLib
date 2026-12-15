@@ -1,0 +1,29 @@
+[package]
+name = "cultnet-quic"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Unified CultNet QUIC transport over quinn, RFC 9221 unreliable datagrams, and RFC 7250 Ed25519 Raw Public Keys, with a poll-queue C ABI."
+
+[lib]
+name = "cultnet_quic"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+bytes = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom", "log"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+ed25519-dalek = "2.2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

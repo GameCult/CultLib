@@ -314,6 +314,8 @@ node_modules/
 !packages/cultcache-rs/**
 !packages/cultnet-rs/
 !packages/cultnet-rs/**
+!packages/cultnet-quic/
+!packages/cultnet-quic/**
 !packages/cultmesh-rs/
 !packages/cultmesh-rs/**
 !packages/cultmath/
