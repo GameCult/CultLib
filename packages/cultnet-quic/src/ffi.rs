@@ -137,8 +137,7 @@ struct StreamEntry {
     conn_entry: Arc<ConnectionEntry>,
     tx: Mutex<Option<mpsc::Sender<StreamOutboundWrite>>>,
     closed_emitted: AtomicBool,
-    local_closed: AtomicBool,
-    local_close_notify: Notify,
+    local_close_tx: watch::Sender<bool>,
     abort_code: AtomicU64,
     cancel_tx: watch::Sender<bool>,
 }
@@ -215,13 +214,40 @@ impl RuntimeInner {
         self.queue_cv.notify_all();
     }
 
-    async fn push_data_event(&self, header: CultNetQuicEvent, payload: Vec<u8>) -> bool {
-        let mut cancel_rx = self.shutdown_cancel.subscribe();
+    async fn push_data_event(
+        &self,
+        conn_entry: &ConnectionEntry,
+        stream_entry: Option<&StreamEntry>,
+        mut extra_cancel_rx: Option<&mut watch::Receiver<bool>>,
+        header: CultNetQuicEvent,
+        payload: Vec<u8>,
+    ) -> bool {
+        let mut runtime_cancel_rx = self.shutdown_cancel.subscribe();
+        let mut conn_cancel_rx = conn_entry.cancel_tx.subscribe();
+        let mut stream_cancel_rx = stream_entry.map(|se| se.cancel_tx.subscribe());
         loop {
-            if *cancel_rx.borrow() {
+            if *runtime_cancel_rx.borrow()
+                || *conn_cancel_rx.borrow()
+                || stream_cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                || extra_cancel_rx.as_deref().is_some_and(|rx| *rx.borrow())
+            {
                 return false;
             }
+            let space_fut = self.space_notify.notified();
+            tokio::pin!(space_fut);
+            space_fut.as_mut().enable();
             {
+                // Lock order: conn_entry.state -> self.queue (matches emit_connection_shutdown_internal
+                // and emit_stream_closed_once) so shutdown/stream-closed and data enqueue are atomic.
+                let conn_state = conn_entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                if conn_state.shutdown_emitted {
+                    return false;
+                }
+                if let Some(se) = stream_entry
+                    && se.closed_emitted.load(Ordering::Acquire)
+                {
+                    return false;
+                }
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 if q.closing {
                     return false;
@@ -238,12 +264,34 @@ impl RuntimeInner {
                 }
             }
             tokio::select! {
-                _ = self.space_notify.notified() => {}
-                res = cancel_rx.changed() => {
-                    if res.is_err() || *cancel_rx.borrow() {
+                biased;
+                res = runtime_cancel_rx.changed() => {
+                    if res.is_err() || *runtime_cancel_rx.borrow_and_update() {
                         return false;
                     }
                 }
+                res = conn_cancel_rx.changed() => {
+                    if res.is_err() || *conn_cancel_rx.borrow_and_update() {
+                        return false;
+                    }
+                }
+                abort = async {
+                    let rx = stream_cancel_rx.as_mut().unwrap();
+                    rx.changed().await.is_err() || *rx.borrow_and_update()
+                }, if stream_cancel_rx.is_some() => {
+                    if abort {
+                        return false;
+                    }
+                }
+                abort = async {
+                    let rx = extra_cancel_rx.as_deref_mut().unwrap();
+                    rx.changed().await.is_err() || *rx.borrow_and_update()
+                }, if extra_cancel_rx.is_some() => {
+                    if abort {
+                        return false;
+                    }
+                }
+                _ = &mut space_fut => {}
             }
         }
     }
@@ -450,11 +498,12 @@ fn register_inbound_stream(
 ) {
     let (stream_entry, rx, cancel_rx) = {
         let mut conn_state = conn_entry.state.lock().unwrap_or_else(|e| e.into_inner());
-        if conn_state.shutdown_emitted {
+        if conn_state.shutdown_emitted || *conn_entry.cancel_tx.borrow() {
             return;
         }
         let stream_id = inner.next_id();
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (local_close_tx, _) = watch::channel(false);
         let (tx, rx) = if send.is_some() {
             let (s, r) = mpsc::channel::<StreamOutboundWrite>(MAX_STREAM_OUTBOUND_QUEUE);
             (Some(s), Some(r))
@@ -468,8 +517,7 @@ fn register_inbound_stream(
             conn_entry: Arc::clone(conn_entry),
             tx: Mutex::new(tx),
             closed_emitted: AtomicBool::new(false),
-            local_closed: AtomicBool::new(false),
-            local_close_notify: Notify::new(),
+            local_close_tx,
             abort_code: AtomicU64::new(0),
             cancel_tx,
         });
@@ -621,6 +669,9 @@ async fn drive_stream_recv(
                 match read_res {
                     Ok(Some(n)) => {
                         let ok = inner.push_data_event(
+                            &entry.conn_entry,
+                            Some(&entry),
+                            Some(&mut local_recv_cancel),
                             CultNetQuicEvent {
                                 event_type: CULTNET_QUIC_EVENT_STREAM_DATA,
                                 flags: CULTNET_QUIC_FLAG_NONE,
@@ -635,11 +686,20 @@ async fn drive_stream_recv(
                             buf[..n].to_vec(),
                         ).await;
                         if !ok {
+                            if *cancel_rx.borrow() {
+                                let code = entry.abort_code.load(Ordering::Acquire);
+                                let _ = recv.stop(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                            } else if *local_recv_cancel.borrow() {
+                                let _ = recv.stop(VarInt::from_u32(0));
+                            }
                             return RecvOutcome::Cancelled;
                         }
                     }
                     Ok(None) => {
-                        let _ = inner.push_data_event(
+                        let ok = inner.push_data_event(
+                            &entry.conn_entry,
+                            Some(&entry),
+                            Some(&mut local_recv_cancel),
                             CultNetQuicEvent {
                                 event_type: CULTNET_QUIC_EVENT_STREAM_DATA,
                                 flags: CULTNET_QUIC_FLAG_FIN,
@@ -653,6 +713,9 @@ async fn drive_stream_recv(
                             },
                             Vec::new(),
                         ).await;
+                        if !ok {
+                            return RecvOutcome::Cancelled;
+                        }
                         return RecvOutcome::CleanFin;
                     }
                     Err(quinn::ReadError::Reset(code)) => {
@@ -705,19 +768,22 @@ async fn drive_stream(
     tokio::pin!(send_fut);
     tokio::pin!(recv_fut);
 
+    let mut local_close_rx = entry.local_close_tx.subscribe();
+    let mut local_recv_cancelled = false;
     let mut send_outcome: Option<SendOutcome> = None;
     let mut recv_outcome: Option<RecvOutcome> = None;
 
     while send_outcome.is_none() || recv_outcome.is_none() {
-        let local_closed_now = send_outcome.is_some() && entry.local_closed.load(Ordering::Acquire);
-        if local_closed_now {
+        if send_outcome.is_some() && !local_recv_cancelled && *local_close_rx.borrow() {
+            local_recv_cancelled = true;
             let _ = local_recv_cancel_tx.send(true);
         }
 
         tokio::select! {
             so = &mut send_fut, if send_outcome.is_none() => {
                 send_outcome = Some(so);
-                if entry.local_closed.load(Ordering::Acquire) {
+                if !local_recv_cancelled && *local_close_rx.borrow() {
+                    local_recv_cancelled = true;
                     let _ = local_recv_cancel_tx.send(true);
                 }
             }
@@ -734,8 +800,9 @@ async fn drive_stream(
                     let _ = peer_reset_tx.send(true);
                 }
             }
-            _ = entry.local_close_notify.notified(), if send_outcome.is_some() && recv_outcome.is_none() => {
-                if entry.local_closed.load(Ordering::Acquire) {
+            res = local_close_rx.changed(), if send_outcome.is_some() && recv_outcome.is_none() && !local_recv_cancelled => {
+                if res.is_err() || *local_close_rx.borrow_and_update() {
+                    local_recv_cancelled = true;
                     let _ = local_recv_cancel_tx.send(true);
                 }
             }
@@ -786,11 +853,23 @@ async fn drive_connection(
     let mut dg_cancel = entry.cancel_tx.subscribe();
     let dg_task = tokio::spawn(async move {
         loop {
+            if *dg_cancel.borrow() {
+                break;
+            }
             tokio::select! {
+                biased;
+                res = dg_cancel.changed() => {
+                    if res.is_err() || *dg_cancel.borrow() {
+                        break;
+                    }
+                }
                 res = conn_dg.recv_datagram() => {
                     match res {
                         Ok(bytes) => {
                             let ok = inner_dg.push_data_event(
+                                &entry_dg,
+                                None,
+                                None,
                                 CultNetQuicEvent {
                                     event_type: CULTNET_QUIC_EVENT_DATAGRAM_RECEIVED,
                                     flags: CULTNET_QUIC_FLAG_NONE,
@@ -811,11 +890,6 @@ async fn drive_connection(
                         Err(_) => break,
                     }
                 }
-                res = dg_cancel.changed() => {
-                    if res.is_err() || *dg_cancel.borrow() {
-                        break;
-                    }
-                }
             }
         }
     });
@@ -826,18 +900,22 @@ async fn drive_connection(
     let mut bi_cancel = entry.cancel_tx.subscribe();
     let bi_task = tokio::spawn(async move {
         loop {
+            if *bi_cancel.borrow() {
+                break;
+            }
             tokio::select! {
+                biased;
+                res = bi_cancel.changed() => {
+                    if res.is_err() || *bi_cancel.borrow() {
+                        break;
+                    }
+                }
                 res = conn_bi.accept_bi() => {
                     match res {
                         Ok((send, recv)) => {
                             register_inbound_stream(&inner_bi, &entry_bi, Some(send), recv, false);
                         }
                         Err(_) => break,
-                    }
-                }
-                res = bi_cancel.changed() => {
-                    if res.is_err() || *bi_cancel.borrow() {
-                        break;
                     }
                 }
             }
@@ -850,7 +928,16 @@ async fn drive_connection(
     let mut uni_cancel = entry.cancel_tx.subscribe();
     let uni_task = tokio::spawn(async move {
         loop {
+            if *uni_cancel.borrow() {
+                break;
+            }
             tokio::select! {
+                biased;
+                res = uni_cancel.changed() => {
+                    if res.is_err() || *uni_cancel.borrow() {
+                        break;
+                    }
+                }
                 res = conn_uni.accept_uni() => {
                     match res {
                         Ok(recv) => {
@@ -859,20 +946,20 @@ async fn drive_connection(
                         Err(_) => break,
                     }
                 }
-                res = uni_cancel.changed() => {
-                    if res.is_err() || *uni_cancel.borrow() {
-                        break;
-                    }
-                }
             }
         }
     });
 
-    let (code, reason) = tokio::select! {
-        err = quic_conn.closed() => shutdown_details_from_quinn_error(&err),
-        res = cancel_rx.changed() => {
-            let _ = res;
-            (0, "closed locally".to_string())
+    let (code, reason) = if *cancel_rx.borrow() {
+        (0, "closed locally".to_string())
+    } else {
+        tokio::select! {
+            biased;
+            res = cancel_rx.changed() => {
+                let _ = res;
+                (0, "closed locally".to_string())
+            }
+            err = quic_conn.closed() => shutdown_details_from_quinn_error(&err),
         }
     };
 
@@ -1587,6 +1674,7 @@ pub unsafe extern "C" fn cultnet_quic_stream_open(
             let stream_id = guard.inner.next_id();
             let (tx, rx) = mpsc::channel::<StreamOutboundWrite>(MAX_STREAM_OUTBOUND_QUEUE);
             let (cancel_tx, cancel_rx) = watch::channel(false);
+            let (local_close_tx, _) = watch::channel(false);
             let stream_entry = Arc::new(StreamEntry {
                 endpoint_id: conn_entry.endpoint_id,
                 connection_id,
@@ -1594,8 +1682,7 @@ pub unsafe extern "C" fn cultnet_quic_stream_open(
                 conn_entry: Arc::clone(&conn_entry),
                 tx: Mutex::new(Some(tx)),
                 closed_emitted: AtomicBool::new(false),
-                local_closed: AtomicBool::new(false),
-                local_close_notify: Notify::new(),
+                local_close_tx,
                 abort_code: AtomicU64::new(0),
                 cancel_tx,
             });
@@ -1729,8 +1816,7 @@ pub unsafe extern "C" fn cultnet_quic_stream_close(
                 if let Ok(mut tx_guard) = entry.tx.lock() {
                     *tx_guard = None;
                 }
-                entry.local_closed.store(true, Ordering::Release);
-                entry.local_close_notify.notify_waiters();
+                let _ = entry.local_close_tx.send(true);
             } else {
                 let wire_code = VarInt::from_u64(error_code).unwrap_or(VarInt::MAX).into_inner();
                 entry.abort_code.store(wire_code, Ordering::Release);

@@ -890,3 +890,600 @@ fn ffi_high_churn_shutdown_ordering_and_u64_error_code_roundtrip() {
         cultnet_quic_runtime_close(rt);
     }
 }
+
+#[test]
+fn ffi_burst_datagrams_and_streams_vs_connection_close_zero_data_after_shutdown() {
+    unsafe {
+        let mut rt: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(cultnet_quic_runtime_open(&mut rt), CULTNET_QUIC_OK);
+
+        let mut srv_seed = [0u8; 32];
+        let mut cli_seed = [0u8; 32];
+        assert_eq!(cultnet_quic_generate_seed(srv_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        assert_eq!(cultnet_quic_generate_seed(cli_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        let mut srv_pid = [0u8; 32];
+        let mut cli_pid = [0u8; 32];
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(srv_seed.as_ptr(), srv_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(cli_seed.as_ptr(), cli_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+
+        let bind_addr = CString::new("127.0.0.1:0").unwrap();
+        let mut srv_ep = 0u64;
+        let mut srv_port = 0u16;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                srv_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                cli_pid.as_ptr(),
+                1,
+                &mut srv_ep,
+                &mut srv_port,
+            ),
+            CULTNET_QUIC_OK
+        );
+        let mut cli_ep = 0u64;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                cli_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                srv_pid.as_ptr(),
+                1,
+                &mut cli_ep,
+                std::ptr::null_mut(),
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let remote_addr = CString::new(format!("127.0.0.1:{srv_port}")).unwrap();
+        let sni = CString::new("localhost").unwrap();
+
+        for round in 0..30 {
+            let mut cli_conn = 0u64;
+            assert_eq!(
+                cultnet_quic_connection_open(
+                    rt,
+                    cli_ep,
+                    remote_addr.as_ptr(),
+                    sni.as_ptr(),
+                    srv_pid.as_ptr(),
+                    &mut cli_conn,
+                ),
+                CULTNET_QUIC_OK
+            );
+            let mut srv_conn = None;
+            let mut cli_ready = false;
+            poll_until(rt, Duration::from_secs(3), |e, _| {
+                if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED {
+                    srv_conn = Some(e.connection_id);
+                } else if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_CONNECTED
+                    && e.connection_id == cli_conn
+                {
+                    cli_ready = true;
+                }
+                srv_conn.is_some() && cli_ready
+            });
+            let srv_conn = srv_conn.unwrap();
+
+            let mut sid = 0u64;
+            assert_eq!(cultnet_quic_stream_open(rt, cli_conn, 1, &mut sid), CULTNET_QUIC_OK);
+
+            // Race a burst of datagrams + stream chunks on cli_conn against local close of srv_conn.
+            let rt_addr = rt as usize;
+            let delay_ms = (round % 3) as u64;
+            let closer = std::thread::spawn(move || {
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                cultnet_quic_connection_close(
+                    rt_addr as *mut std::ffi::c_void,
+                    srv_conn,
+                    55,
+                    std::ptr::null(),
+                );
+            });
+
+            let dg_payload = [0xABu8; 64];
+            for i in 0..64 {
+                let _ = cultnet_quic_connection_send_datagram(
+                    rt,
+                    cli_conn,
+                    dg_payload.as_ptr(),
+                    dg_payload.len() as i32,
+                );
+                let chunk = format!("burst-{round}-{i:02}");
+                let _ = cultnet_quic_stream_send(
+                    rt,
+                    sid,
+                    chunk.as_ptr(),
+                    chunk.len() as i32,
+                    i32::from(i == 63),
+                );
+            }
+            closer.join().unwrap();
+
+            // Drain all events for this round and assert 0 data events after CONNECTION_SHUTDOWN.
+            let mut shutdown_conns = HashSet::new();
+            let mut closed_streams = HashSet::new();
+            let mut evt = CultNetQuicEvent::default();
+            let mut buf = vec![0u8; 4096];
+            let mut req = 0i32;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let rc = cultnet_quic_next_event(
+                    rt,
+                    25,
+                    &mut evt,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    &mut req,
+                );
+                if rc == CULTNET_QUIC_BUFFER_TOO_SMALL {
+                    buf.resize(req as usize, 0);
+                    continue;
+                }
+                if rc == CULTNET_QUIC_OK {
+                    if shutdown_conns.contains(&srv_conn) && shutdown_conns.contains(&cli_conn) {
+                        break;
+                    }
+                    continue;
+                }
+                assert_eq!(rc, CULTNET_QUIC_EVENT_DELIVERED);
+                match evt.event_type {
+                    CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN => {
+                        assert!(
+                            shutdown_conns.insert(evt.connection_id),
+                            "round {round}: duplicate CONNECTION_SHUTDOWN for conn {}",
+                            evt.connection_id
+                        );
+                    }
+                    CULTNET_QUIC_EVENT_STREAM_CLOSED => {
+                        assert!(
+                            !shutdown_conns.contains(&evt.connection_id),
+                            "round {round}: STREAM_CLOSED after CONNECTION_SHUTDOWN for conn {}",
+                            evt.connection_id
+                        );
+                        closed_streams.insert(evt.stream_id);
+                    }
+                    CULTNET_QUIC_EVENT_DATAGRAM_RECEIVED => {
+                        assert!(
+                            !shutdown_conns.contains(&evt.connection_id),
+                            "round {round}: DATAGRAM_RECEIVED after CONNECTION_SHUTDOWN for conn {}",
+                            evt.connection_id
+                        );
+                    }
+                    CULTNET_QUIC_EVENT_STREAM_DATA => {
+                        assert!(
+                            !shutdown_conns.contains(&evt.connection_id),
+                            "round {round}: STREAM_DATA after CONNECTION_SHUTDOWN for conn {}",
+                            evt.connection_id
+                        );
+                        assert!(
+                            !closed_streams.contains(&evt.stream_id),
+                            "round {round}: STREAM_DATA after STREAM_CLOSED for stream {}",
+                            evt.stream_id
+                        );
+                    }
+                    CULTNET_QUIC_EVENT_STREAM_OPENED => {
+                        assert!(
+                            !shutdown_conns.contains(&evt.connection_id),
+                            "round {round}: STREAM_OPENED after CONNECTION_SHUTDOWN for conn {}",
+                            evt.connection_id
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            assert!(shutdown_conns.contains(&srv_conn), "round {round}: missing srv_conn shutdown");
+            assert!(shutdown_conns.contains(&cli_conn), "round {round}: missing cli_conn shutdown");
+        }
+
+        cultnet_quic_runtime_close(rt);
+    }
+}
+
+#[test]
+fn ffi_saturated_queue_local_close_zero_data_after_shutdown_or_stream_closed() {
+    unsafe {
+        let mut rt: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(cultnet_quic_runtime_open(&mut rt), CULTNET_QUIC_OK);
+
+        let mut srv_seed = [0u8; 32];
+        let mut cli_seed = [0u8; 32];
+        assert_eq!(cultnet_quic_generate_seed(srv_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        assert_eq!(cultnet_quic_generate_seed(cli_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        let mut srv_pid = [0u8; 32];
+        let mut cli_pid = [0u8; 32];
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(srv_seed.as_ptr(), srv_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(cli_seed.as_ptr(), cli_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+
+        let bind_addr = CString::new("127.0.0.1:0").unwrap();
+        let mut srv_ep = 0u64;
+        let mut srv_port = 0u16;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                srv_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                cli_pid.as_ptr(),
+                1,
+                &mut srv_ep,
+                &mut srv_port,
+            ),
+            CULTNET_QUIC_OK
+        );
+        let mut cli_ep = 0u64;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                cli_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                srv_pid.as_ptr(),
+                1,
+                &mut cli_ep,
+                std::ptr::null_mut(),
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let remote_addr = CString::new(format!("127.0.0.1:{srv_port}")).unwrap();
+        let sni = CString::new("localhost").unwrap();
+
+        // c1 saturates the 4096-event data queue; c2 tests stream_close(77) and connection_close under saturation.
+        let mut cli_c1 = 0u64;
+        let mut cli_c2 = 0u64;
+        assert_eq!(
+            cultnet_quic_connection_open(rt, cli_ep, remote_addr.as_ptr(), sni.as_ptr(), srv_pid.as_ptr(), &mut cli_c1),
+            CULTNET_QUIC_OK
+        );
+        assert_eq!(
+            cultnet_quic_connection_open(rt, cli_ep, remote_addr.as_ptr(), sni.as_ptr(), srv_pid.as_ptr(), &mut cli_c2),
+            CULTNET_QUIC_OK
+        );
+
+        let mut accepted = Vec::new();
+        let mut connected = HashSet::new();
+        poll_until(rt, Duration::from_secs(3), |e, _| {
+            if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED {
+                accepted.push(e.connection_id);
+            } else if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_CONNECTED {
+                connected.insert(e.connection_id);
+            }
+            accepted.len() == 2 && connected.contains(&cli_c1) && connected.contains(&cli_c2)
+        });
+
+        // Identify srv_c2 by opening a stream on cli_c2 and seeing STREAM_OPENED on the server.
+        let mut cli_s2 = 0u64;
+        assert_eq!(cultnet_quic_stream_open(rt, cli_c2, 1, &mut cli_s2), CULTNET_QUIC_OK);
+        assert_eq!(
+            cultnet_quic_stream_send(rt, cli_s2, b"prime".as_ptr(), 5, 0),
+            CULTNET_QUIC_OK
+        );
+        let mut srv_s2 = 0u64;
+        let mut srv_c2 = 0u64;
+        poll_until(rt, Duration::from_secs(3), |e, _| {
+            if e.event_type == CULTNET_QUIC_EVENT_STREAM_OPENED {
+                srv_s2 = e.stream_id;
+                srv_c2 = e.connection_id;
+                true
+            } else {
+                false
+            }
+        });
+        assert_ne!(srv_s2, 0);
+        assert_ne!(srv_c2, 0);
+
+        // Also open another stream srv_s2_b on c2 to test connection_close while stream_recv is parked.
+        let mut cli_s2_b = 0u64;
+        assert_eq!(cultnet_quic_stream_open(rt, cli_c2, 1, &mut cli_s2_b), CULTNET_QUIC_OK);
+        assert_eq!(
+            cultnet_quic_stream_send(rt, cli_s2_b, b"prime-b".as_ptr(), 7, 0),
+            CULTNET_QUIC_OK
+        );
+        let mut srv_s2_b = 0u64;
+        poll_until(rt, Duration::from_secs(3), |e, _| {
+            if e.event_type == CULTNET_QUIC_EVENT_STREAM_OPENED && e.stream_id != srv_s2 {
+                srv_s2_b = e.stream_id;
+                true
+            } else {
+                false
+            }
+        });
+        assert_ne!(srv_s2_b, 0);
+
+        // Stop polling and saturate the 4096-event data queue via c1 datagrams.
+        let dg_fill = [0x5Au8; 8];
+        for i in 0..5500 {
+            let _ = cultnet_quic_connection_send_datagram(
+                rt,
+                cli_c1,
+                dg_fill.as_ptr(),
+                dg_fill.len() as i32,
+            );
+            if i % 100 == 99 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Now send data on c2 datagrams, cli_s2, and cli_s2_b so srv_c2 tasks park on the saturated queue.
+        for _ in 0..16 {
+            let _ = cultnet_quic_connection_send_datagram(
+                rt,
+                cli_c2,
+                dg_fill.as_ptr(),
+                dg_fill.len() as i32,
+            );
+            let _ = cultnet_quic_stream_send(rt, cli_s2, b"sat-chunk".as_ptr(), 9, 0);
+            let _ = cultnet_quic_stream_send(rt, cli_s2_b, b"sat-chunk-b".as_ptr(), 11, 0);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Close srv_s2 with code 77 while queue is saturated, then close srv_c2 with code 88.
+        cultnet_quic_stream_close(rt, srv_s2, 77);
+        std::thread::sleep(Duration::from_millis(20));
+        cultnet_quic_connection_close(rt, srv_c2, 88, std::ptr::null());
+        std::thread::sleep(Duration::from_millis(20));
+
+        // First drain non-blocking (timeout_ms = 0) to verify queue was truly at 4096 and
+        // STREAM_CLOSED(77) + CONNECTION_SHUTDOWN(88) were already queued without stalling.
+        let mut initial_data_events = 0usize;
+        let mut total_data_events = 0usize;
+        let mut closed_streams: HashMap<u64, u64> = HashMap::new();
+        let mut shutdown_conns: HashMap<u64, u64> = HashMap::new();
+        let mut evt = CultNetQuicEvent::default();
+        let mut buf = vec![0u8; 4096];
+        let mut req = 0i32;
+        let mut nonblocking = true;
+        loop {
+            let timeout = if nonblocking { 0 } else { 100 };
+            let rc = cultnet_quic_next_event(
+                rt,
+                timeout,
+                &mut evt,
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+                &mut req,
+            );
+            if rc == CULTNET_QUIC_BUFFER_TOO_SMALL {
+                buf.resize(req as usize, 0);
+                continue;
+            }
+            if rc == CULTNET_QUIC_OK {
+                if nonblocking {
+                    assert!(
+                        initial_data_events >= 4096,
+                        "expected queue already saturated at 4096 before drain, got {initial_data_events}"
+                    );
+                    assert_eq!(
+                        closed_streams.get(&srv_s2),
+                        Some(&77),
+                        "STREAM_CLOSED(77) must already be queued before blocking drain"
+                    );
+                    assert_eq!(
+                        shutdown_conns.get(&srv_c2),
+                        Some(&88),
+                        "CONNECTION_SHUTDOWN(88) must already be queued before blocking drain"
+                    );
+                    nonblocking = false;
+                    continue;
+                }
+                break;
+            }
+            assert_eq!(rc, CULTNET_QUIC_EVENT_DELIVERED);
+            match evt.event_type {
+                CULTNET_QUIC_EVENT_DATAGRAM_RECEIVED => {
+                    if nonblocking {
+                        initial_data_events += 1;
+                    }
+                    total_data_events += 1;
+                    assert!(
+                        !shutdown_conns.contains_key(&evt.connection_id),
+                        "DATAGRAM_RECEIVED emitted after CONNECTION_SHUTDOWN for conn {}",
+                        evt.connection_id
+                    );
+                }
+                CULTNET_QUIC_EVENT_STREAM_DATA => {
+                    if nonblocking {
+                        initial_data_events += 1;
+                    }
+                    total_data_events += 1;
+                    assert!(
+                        !shutdown_conns.contains_key(&evt.connection_id),
+                        "STREAM_DATA emitted after CONNECTION_SHUTDOWN for conn {}",
+                        evt.connection_id
+                    );
+                    assert!(
+                        !closed_streams.contains_key(&evt.stream_id),
+                        "STREAM_DATA emitted after STREAM_CLOSED for stream {}",
+                        evt.stream_id
+                    );
+                }
+                CULTNET_QUIC_EVENT_STREAM_CLOSED => {
+                    assert!(
+                        !shutdown_conns.contains_key(&evt.connection_id),
+                        "STREAM_CLOSED emitted after CONNECTION_SHUTDOWN for conn {}",
+                        evt.connection_id
+                    );
+                    assert!(
+                        closed_streams.insert(evt.stream_id, evt.code).is_none(),
+                        "duplicate STREAM_CLOSED for stream {}",
+                        evt.stream_id
+                    );
+                }
+                CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN => {
+                    assert!(
+                        shutdown_conns.insert(evt.connection_id, evt.code).is_none(),
+                        "duplicate CONNECTION_SHUTDOWN for conn {}",
+                        evt.connection_id
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        assert!(
+            total_data_events >= 4096,
+            "expected saturated queue (>= 4096 data events), got {total_data_events}"
+        );
+
+        cultnet_quic_runtime_close(rt);
+    }
+}
+
+#[test]
+fn ffi_saturated_queue_remote_peer_close_emits_shutdown_promptly_without_stall() {
+    unsafe {
+        let mut srv_rt: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(cultnet_quic_runtime_open(&mut srv_rt), CULTNET_QUIC_OK);
+
+        let mut srv_seed = [0u8; 32];
+        let mut cli_seed = [0u8; 32];
+        assert_eq!(cultnet_quic_generate_seed(srv_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        assert_eq!(cultnet_quic_generate_seed(cli_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        let mut srv_pid = [0u8; 32];
+        let mut cli_pid = [0u8; 32];
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(srv_seed.as_ptr(), srv_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(cli_seed.as_ptr(), cli_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+
+        let bind_addr = CString::new("127.0.0.1:0").unwrap();
+        let mut srv_ep = 0u64;
+        let mut srv_port = 0u16;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                srv_rt,
+                bind_addr.as_ptr(),
+                srv_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                cli_pid.as_ptr(),
+                1,
+                &mut srv_ep,
+                &mut srv_port,
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let client_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let client_id = Arc::new(RpkIdentity::from_seed(cli_seed).unwrap());
+        let server_peer = PeerId::from_bytes(srv_pid);
+        let server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), srv_port);
+
+        let cli_conn = client_rt.block_on(async {
+            let client_ep = QuicEndpoint::bind_client(
+                loopback_ephemeral(),
+                client_id,
+                TrustPolicy::pinned(server_peer),
+                QuicConfig::default(),
+            )
+            .unwrap();
+            client_ep
+                .connect(server_addr, "localhost", Some(server_peer))
+                .await
+                .unwrap()
+        });
+
+        let mut srv_conn = None;
+        poll_until(srv_rt, Duration::from_secs(3), |e, _| {
+            if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED {
+                srv_conn = Some(e.connection_id);
+                true
+            } else {
+                false
+            }
+        });
+        let srv_conn = srv_conn.unwrap();
+
+        // Saturate srv_rt's 4096-event data queue and park dg_task inside push_data_event.
+        let payload = Bytes::from_static(&[0x33u8; 8]);
+        for i in 0..5500 {
+            let _ = cli_conn.send_datagram(payload.clone());
+            if i % 100 == 99 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Remote peer closes with code 77 while srv_rt's queue is saturated at 4096.
+        cli_conn.close(77, b"remote-close-77");
+        std::thread::sleep(Duration::from_millis(60));
+
+        // Drain strictly non-blocking (timeout_ms = 0): CONNECTION_SHUTDOWN(77) MUST already be
+        // queued without stalling behind dg_task or waiting for data events to drain first.
+        let mut dg_count = 0usize;
+        let mut shutdown_idx = None;
+        let mut shutdown_code = None;
+        let mut idx = 0usize;
+        let mut evt = CultNetQuicEvent::default();
+        let mut buf = vec![0u8; 4096];
+        let mut req = 0i32;
+        loop {
+            let rc = cultnet_quic_next_event(
+                srv_rt,
+                0,
+                &mut evt,
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+                &mut req,
+            );
+            if rc == CULTNET_QUIC_BUFFER_TOO_SMALL {
+                buf.resize(req as usize, 0);
+                continue;
+            }
+            if rc == CULTNET_QUIC_OK {
+                break;
+            }
+            assert_eq!(rc, CULTNET_QUIC_EVENT_DELIVERED);
+            if evt.event_type == CULTNET_QUIC_EVENT_DATAGRAM_RECEIVED {
+                assert!(
+                    shutdown_idx.is_none(),
+                    "DATAGRAM_RECEIVED emitted after CONNECTION_SHUTDOWN at idx {idx}"
+                );
+                dg_count += 1;
+            } else if evt.event_type == CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN
+                && evt.connection_id == srv_conn
+            {
+                assert!(shutdown_idx.is_none(), "duplicate CONNECTION_SHUTDOWN");
+                shutdown_idx = Some(idx);
+                shutdown_code = Some(evt.code);
+            }
+            idx += 1;
+        }
+
+        assert_eq!(dg_count, 4096, "queue must have been saturated at exactly 4096 without dg_task pushing extras during drain");
+        assert_eq!(shutdown_idx, Some(4096), "CONNECTION_SHUTDOWN(77) must already be queued right after the 4096 datagrams");
+        assert_eq!(shutdown_code, Some(77));
+
+        cultnet_quic_runtime_close(srv_rt);
+    }
+}
