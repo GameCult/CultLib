@@ -18,6 +18,7 @@ $outputRoot = if ([IO.Path]::IsPathRooted($OutputDirectory)) {
 # so a new internal dependency cannot leave the feed short of a package.
 $rootProjects = @(
   "src\GameCult.Mesh\GameCult.Mesh.csproj",
+  "src\GameCult.Networking.Quic\GameCult.Networking.Quic.csproj",
   "src\GameCult.Networking.WebSockets\GameCult.Networking.WebSockets.csproj"
 )
 

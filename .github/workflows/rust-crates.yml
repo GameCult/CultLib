@@ -9,7 +9,10 @@ on:
     paths:
       - "packages/cultcache-rs/**"
       - "packages/cultnet-rs/**"
+      - "packages/cultnet-quic/**"
       - "packages/cultmesh-rs/**"
+      - "src/GameCult.Networking.Quic/**"
+      - "tests/GameCult.Networking.Quic.Tests/**"
       - "tests/vectors/**"
       - "contracts/cultnet/**"
       - "contracts/cultmesh/**"
@@ -44,11 +47,20 @@ jobs:
       # covers all three libraries; every crate is still run for its own tests.
       - name: cargo test --locked
         run: |
-          for crate in cultcache-rs cultnet-rs cultmesh-rs; do
+          for crate in cultcache-rs cultnet-rs cultnet-quic cultmesh-rs; do
             echo "::group::$crate"
             cargo test --locked --manifest-path "packages/$crate/Cargo.toml"
             echo "::endgroup::"
           done
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: dotnet test GameCult.Networking.Quic.Tests
+        run: |
+          dotnet test tests/GameCult.Networking.Quic.Tests/GameCult.Networking.Quic.Tests.csproj -m:1 --disable-build-servers -p:UseSharedCompilation=false -nr:false
 
       # fmt and clippy are reported, not gated: main is not clean for either
       # (fmt: 746 / 659 / 279 diffs in cultcache-rs / cultnet-rs / cultmesh-rs;
@@ -58,13 +70,13 @@ jobs:
       - name: cargo fmt --check (report only)
         continue-on-error: true
         run: |
-          for crate in cultcache-rs cultnet-rs cultmesh-rs; do
+          for crate in cultcache-rs cultnet-rs cultnet-quic cultmesh-rs; do
             cargo fmt --check --manifest-path "packages/$crate/Cargo.toml"
           done
 
       - name: cargo clippy (report only)
         continue-on-error: true
         run: |
-          for crate in cultcache-rs cultnet-rs cultmesh-rs; do
+          for crate in cultcache-rs cultnet-rs cultnet-quic cultmesh-rs; do
             cargo clippy --locked --all-targets --manifest-path "packages/$crate/Cargo.toml"
           done
