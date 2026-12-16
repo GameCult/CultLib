@@ -16,6 +16,7 @@ test-hooks = []
 [dependencies]
 anyhow = "1"
 cultcache-rs = { path = "../cultcache-rs" }
+cultnet-quic = { path = "../cultnet-quic" }
 cultnet-rs = { path = "../cultnet-rs" }
 base64 = "0.22"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }

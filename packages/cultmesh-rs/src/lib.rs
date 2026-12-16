@@ -5,29 +5,38 @@ use cultcache_rs::CultSoaTable;
 use cultcache_rs::DatabaseEntry;
 use cultcache_rs::SingleFileMessagePackBackingStore;
 use cultcache_rs::SoaDocument;
-use cultnet_rs::CultNetDocumentPutOptions;
-use cultnet_rs::CultNetDocumentRegistry;
-use cultnet_rs::CultNetRudpSocketTransportConnection;
-use cultnet_rs::CultNetRudpSocketTransportOptions;
-use cultnet_rs::CultNetWireContract;
-use cultnet_rs::decode_cultnet_message_from_slice;
-use cultnet_rs::encode_cultnet_message_to_vec;
+use cultnet_quic::{RpkIdentity, TrustPolicy};
+use cultnet_rs::{
+    CultNetDocumentPutOptions, CultNetDocumentRegistry, CultNetQuicClientOptions,
+    CultNetQuicEndpoint, CultNetQuicSocketOptions, CultNetQuicTransportConnection,
+    CultNetRudpSocketTransportConnection, CultNetRudpSocketTransportOptions, CultNetWireContract,
+    decode_cultnet_message_from_slice, encode_cultnet_message_to_vec,
+};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::collections::hash_map::RandomState;
 use std::env;
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::net::UdpSocket;
 use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+pub mod authority;
+mod document_admission;
+mod quic_document_server;
 mod rudp_document_server;
 mod rudp_subscription;
-pub mod authority;
+mod subscription_core;
 
+pub use document_admission::{
+    CultMeshRawDocumentSink, CultMeshServerClock, CultMeshSnapshotSource, CultMeshSystemClock,
+    MAX_CONSECUTIVE_REFUSED_FRAMES,
+};
+pub use quic_document_server::*;
 pub use rudp_document_server::*;
 pub use rudp_subscription::*;
 
@@ -160,6 +169,94 @@ impl Default for CultMeshRudpDocumentPublishOptions {
             source_agent_id: None,
             source_role: None,
             tags: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CultMeshQuicDocumentPublishOptions {
+    pub endpoint: String,
+    pub runtime_id: String,
+    pub identity: Option<Arc<RpkIdentity>>,
+    pub trust_policy: Option<TrustPolicy>,
+    pub alpn: Option<Vec<u8>>,
+    pub connect_timeout: Duration,
+    pub flush_timeout: Duration,
+    pub result_window: Duration,
+    pub poll_interval: Duration,
+    pub source_agent_id: Option<String>,
+    pub source_role: Option<String>,
+    pub tags: Vec<String>,
+}
+
+impl CultMeshQuicDocumentPublishOptions {
+    pub fn odin(endpoint: impl Into<String>, runtime_id: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            runtime_id: runtime_id.into(),
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for CultMeshQuicDocumentPublishOptions {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            runtime_id: "cultmesh-quic-document-publisher".to_string(),
+            identity: None,
+            trust_policy: None,
+            alpn: None,
+            connect_timeout: Duration::from_secs(3),
+            flush_timeout: Duration::from_secs(5),
+            result_window: Duration::from_millis(500),
+            poll_interval: Duration::from_millis(10),
+            source_agent_id: None,
+            source_role: None,
+            tags: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CultMeshQuicSnapshotOptions {
+    pub endpoint: String,
+    pub runtime_id: String,
+    pub message_id: String,
+    pub identity: Option<Arc<RpkIdentity>>,
+    pub trust_policy: Option<TrustPolicy>,
+    pub alpn: Option<Vec<u8>>,
+    pub connect_timeout: Duration,
+    pub response_timeout: Duration,
+    pub poll_interval: Duration,
+    pub schema_ids: Option<Vec<String>>,
+    pub record_keys: Option<Vec<String>>,
+}
+
+impl CultMeshQuicSnapshotOptions {
+    pub fn odin(endpoint: impl Into<String>, runtime_id: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            runtime_id: runtime_id.into(),
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for CultMeshQuicSnapshotOptions {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            runtime_id: "cultmesh-quic-snapshot-client".to_string(),
+            message_id: String::new(),
+            identity: None,
+            trust_policy: None,
+            alpn: None,
+            connect_timeout: Duration::from_secs(3),
+            response_timeout: Duration::from_secs(3),
+            poll_interval: Duration::from_millis(10),
+            schema_ids: None,
+            record_keys: None,
         }
     }
 }
@@ -768,6 +865,66 @@ impl CultMeshNode {
         }
         Ok(applied)
     }
+
+    pub fn publish_document_to_quic_catalog<T>(
+        &self,
+        key: impl Into<String>,
+        value: &T,
+        options: CultMeshQuicDocumentPublishOptions,
+    ) -> Result<()>
+    where
+        T: DatabaseEntry + Serialize,
+    {
+        let message = self.create_quic_document_message(key, value, &options)?;
+        publish_cultnet_message_to_quic_catalog(&message, options)
+    }
+
+    pub fn create_quic_document_message<T>(
+        &self,
+        key: impl Into<String>,
+        value: &T,
+        options: &CultMeshQuicDocumentPublishOptions,
+    ) -> Result<cultnet_rs::CultNetMessage>
+    where
+        T: DatabaseEntry + Serialize,
+    {
+        let key = key.into();
+        self.documents.create_raw_document_put_message(
+            format!("{}:{}:{}", options.runtime_id, T::TYPE, key),
+            key,
+            value,
+            CultNetDocumentPutOptions {
+                source_runtime_id: Some(options.runtime_id.clone()),
+                source_agent_id: options.source_agent_id.clone(),
+                source_role: options.source_role.clone(),
+                tags: if options.tags.is_empty() {
+                    None
+                } else {
+                    Some(options.tags.clone())
+                },
+                ..CultNetDocumentPutOptions::default()
+            },
+        )
+    }
+
+    pub fn pull_quic_catalog_snapshot(
+        &mut self,
+        mut options: CultMeshQuicSnapshotOptions,
+    ) -> Result<usize> {
+        if options.message_id.trim().is_empty() {
+            options.message_id = format!(
+                "{}:snapshot:{}:{}",
+                options.runtime_id,
+                unix_millis(),
+                fresh_rudp_connection_epoch()
+            );
+        }
+        let response = request_raw_snapshot_from_quic_catalog(options)?;
+        let cultnet_rs::CultNetMessage::SnapshotResponseRaw { documents, .. } = response else {
+            anyhow::bail!("expected cultnet.snapshot_response_raw.v0");
+        };
+        self.apply_raw_snapshot_documents(documents)
+    }
 }
 
 fn registered_document_type_for_schema(
@@ -1061,11 +1218,253 @@ fn connect_rudp_client(
     Ok(client)
 }
 
-fn fresh_rudp_connection_epoch() -> u32 {
+pub fn fresh_rudp_connection_epoch() -> u32 {
     let mut hasher = RandomState::new().build_hasher();
     hasher.write_u128(unix_millis());
     let epoch = hasher.finish() as u32;
     if epoch == 0 { 1 } else { epoch }
+}
+
+fn connect_quic_catalog_client(
+    endpoint: &str,
+    runtime_id: &str,
+    identity: Option<Arc<RpkIdentity>>,
+    trust_policy: Option<TrustPolicy>,
+    alpn: Option<Vec<u8>>,
+    connect_timeout: Duration,
+) -> Result<CultNetQuicTransportConnection> {
+    let resolved = if trust_policy.is_some() && !endpoint.contains("?peer-id=") {
+        CultNetQuicEndpoint::parse_allow_unpinned(endpoint)?
+    } else {
+        CultMesh::resolve_quic_endpoint(endpoint)?
+    };
+    CultNetQuicTransportConnection::connect(
+        runtime_id,
+        &resolved,
+        CultNetQuicClientOptions {
+            socket_options: CultNetQuicSocketOptions {
+                identity,
+                trust_policy,
+                alpn,
+                ..Default::default()
+            },
+            connect_timeout,
+        },
+    )
+}
+
+/// Request a raw CultNet snapshot over QUIC without importing it into a local cache.
+pub fn request_raw_snapshot_from_quic_catalog(
+    options: CultMeshQuicSnapshotOptions,
+) -> Result<cultnet_rs::CultNetMessage> {
+    if options.runtime_id.trim().is_empty() {
+        anyhow::bail!("runtime_id must be non-empty");
+    }
+    if options.message_id.trim().is_empty() {
+        anyhow::bail!("raw CultMesh QUIC snapshot requires a message_id");
+    }
+    let message_id = options.message_id.clone();
+    let mut client = connect_quic_catalog_client(
+        &options.endpoint,
+        &options.runtime_id,
+        options.identity,
+        options.trust_policy,
+        options.alpn,
+        options.connect_timeout,
+    )?;
+
+    let request = cultnet_rs::CultNetMessage::SnapshotRequest {
+        message_id: message_id.clone(),
+        schema_ids: options.schema_ids,
+        record_keys: options.record_keys,
+    };
+    client.send_schema_message(&request)?;
+    let response_deadline = Instant::now() + options.response_timeout;
+    while Instant::now() < response_deadline {
+        let remaining = response_deadline.saturating_duration_since(Instant::now());
+        if let Some(frame) = client.receive_once_timeout(options.poll_interval.min(remaining))? {
+            if frame.channel_id != "schema" {
+                continue;
+            }
+            let message = decode_cultnet_message_from_slice(
+                &frame.payload,
+                CultNetWireContract::CultNetSchemaV0,
+            )?;
+            match &message {
+                cultnet_rs::CultNetMessage::SnapshotResponseRaw {
+                    message_id: received,
+                    ..
+                } if received == &message_id => {
+                    let _ = client.disconnect(b"snapshot-complete".to_vec());
+                    return Ok(message);
+                }
+                cultnet_rs::CultNetMessage::Error { error, .. }
+                | cultnet_rs::CultNetMessage::ErrorV1 { error, .. } => {
+                    let _ = client.disconnect(b"snapshot-error".to_vec());
+                    anyhow::bail!(
+                        "CultMesh QUIC catalog {} refused the snapshot{}",
+                        options.endpoint,
+                        recognised_refusal(error)
+                    );
+                }
+                _ => {}
+            }
+        } else if !client.connected() {
+            anyhow::bail!(
+                "CultMesh QUIC catalog {} closed connection before snapshot response",
+                options.endpoint
+            );
+        }
+    }
+    let _ = client.disconnect(b"snapshot-timeout".to_vec());
+    anyhow::bail!(
+        "timed out waiting for CultMesh QUIC snapshot from {}",
+        options.endpoint
+    )
+}
+
+/// Publish one raw CultNet schema message to a QUIC catalog.
+pub fn publish_cultnet_message_to_quic_catalog(
+    message: &cultnet_rs::CultNetMessage,
+    options: CultMeshQuicDocumentPublishOptions,
+) -> Result<()> {
+    publish_cultnet_messages_to_quic_catalog(std::slice::from_ref(message), options)
+}
+
+/// Publish a batch of raw CultNet schema messages to a QUIC catalog on one connection.
+///
+/// Negotiates write-receipt capability (`cultnet.write_admitted.v0` + `cultnet.error.v1`) via `Hello`;
+/// settles each write on `WriteAdmitted` / `ErrorV1` (or falls back to `result_window` on legacy servers).
+pub fn publish_cultnet_messages_to_quic_catalog(
+    messages: &[cultnet_rs::CultNetMessage],
+    options: CultMeshQuicDocumentPublishOptions,
+) -> Result<()> {
+    if options.runtime_id.trim().is_empty() {
+        anyhow::bail!("runtime_id must be non-empty");
+    }
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let mut client = connect_quic_catalog_client(
+        &options.endpoint,
+        &options.runtime_id,
+        options.identity,
+        options.trust_policy,
+        options.alpn,
+        options.connect_timeout,
+    )?;
+
+    let hello = cultnet_rs::CultNetMessage::Hello {
+        runtime_id: options.runtime_id.clone(),
+        runtime_kind: "cultmesh-rs".into(),
+        agent_id: options.source_agent_id.clone(),
+        role: options.source_role.clone(),
+        display_name: None,
+        supported_document_types: None,
+        supported_mutation_contracts: None,
+        supported_message_versions: Some(vec![
+            document_admission::WRITE_ADMITTED_VERSION.into(),
+            document_admission::ERROR_V1_VERSION.into(),
+        ]),
+        transport_profiles: None,
+        supports_schema_catalog: None,
+    };
+    client.send_schema_message(&hello)?;
+
+    let mut expected_ids = BTreeSet::new();
+    for message in messages {
+        if let cultnet_rs::CultNetMessage::DocumentPutRaw { message_id, .. }
+        | cultnet_rs::CultNetMessage::DocumentDelete { message_id, .. } = message
+        {
+            expected_ids.insert(message_id.clone());
+        }
+        client.send_schema_message(message)?;
+    }
+    client.flush_reliable(options.flush_timeout)?;
+
+    let sent_at = Instant::now();
+    let mut server_receipt_capable = false;
+    let mut admitted_count = 0usize;
+    let mut legacy_successes = 0usize;
+    loop {
+        let window = if server_receipt_capable {
+            options.flush_timeout.max(options.result_window)
+        } else {
+            options.result_window
+        };
+        if sent_at.elapsed() >= window {
+            let _ = client.disconnect(b"document-completed".to_vec());
+            if server_receipt_capable && !expected_ids.is_empty() {
+                anyhow::bail!(
+                    "timed out waiting for write receipts from CultMesh QUIC catalog {}",
+                    options.endpoint
+                );
+            }
+            return Ok(());
+        }
+        let remaining = window.saturating_sub(sent_at.elapsed());
+        if let Some(frame) = client.receive_once_timeout(options.poll_interval.min(remaining))? {
+            if frame.channel_id != "schema" {
+                continue;
+            }
+            match decode_cultnet_message_from_slice(
+                &frame.payload,
+                CultNetWireContract::CultNetSchemaV0,
+            ) {
+                Ok(cultnet_rs::CultNetMessage::Hello {
+                    supported_message_versions,
+                    ..
+                }) => {
+                    let listed = |v: &str| {
+                        supported_message_versions
+                            .iter()
+                            .flatten()
+                            .any(|c| c == v)
+                    };
+                    if listed(document_admission::WRITE_ADMITTED_VERSION)
+                        && listed(document_admission::ERROR_V1_VERSION)
+                    {
+                        server_receipt_capable = true;
+                    }
+                }
+                Ok(cultnet_rs::CultNetMessage::WriteAdmitted { message_id, .. }) => {
+                    expected_ids.remove(&message_id);
+                    admitted_count += 1;
+                    if expected_ids.is_empty() && admitted_count >= messages.len() {
+                        let _ = client.disconnect(b"document-completed".to_vec());
+                        return Ok(());
+                    }
+                }
+                Ok(
+                    cultnet_rs::CultNetMessage::Error { error, .. }
+                    | cultnet_rs::CultNetMessage::ErrorV1 { error, .. },
+                ) => {
+                    let _ = client.disconnect(b"document-refused".to_vec());
+                    anyhow::bail!(
+                        "CultMesh QUIC catalog {} refused the put{}",
+                        options.endpoint,
+                        recognised_refusal(&error)
+                    );
+                }
+                Ok(_) => {
+                    legacy_successes += 1;
+                    if !server_receipt_capable && legacy_successes >= messages.len() {
+                        let _ = client.disconnect(b"document-completed".to_vec());
+                        return Ok(());
+                    }
+                }
+                Err(_) => {}
+            }
+        } else if !client.connected() {
+            if expected_ids.is_empty() && admitted_count >= messages.len() {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "CultMesh QUIC catalog {} closed connection before settling writes",
+                options.endpoint
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1084,6 +1483,20 @@ impl CultMesh {
             return parse_rudp_socket_addr(&resolved);
         }
         parse_socket_addr(&text)
+    }
+
+    pub fn resolve_quic_endpoint(endpoint: &str) -> Result<CultNetQuicEndpoint> {
+        let text = require_non_empty(endpoint.trim().to_string(), "endpoint")?;
+        if text.starts_with("cultnet+quic://") {
+            return CultNetQuicEndpoint::parse(&text);
+        }
+        if text.starts_with("cultmesh://") {
+            let resolved = default_cultmesh_quic_endpoint_resolver(&text)?.ok_or_else(|| {
+                anyhow::anyhow!("CultMesh URI {text} did not resolve to a QUIC endpoint")
+            })?;
+            return CultNetQuicEndpoint::parse(&resolved);
+        }
+        anyhow::bail!("QUIC endpoint must use cultnet+quic:// or cultmesh:// scheme, got {text:?}")
     }
 
     pub fn create_node<D>(
@@ -1157,6 +1570,10 @@ pub fn resolve_rudp_endpoint(endpoint: &str) -> Result<SocketAddr> {
     CultMesh::resolve_rudp_endpoint(endpoint)
 }
 
+pub fn resolve_quic_endpoint(endpoint: &str) -> Result<CultNetQuicEndpoint> {
+    CultMesh::resolve_quic_endpoint(endpoint)
+}
+
 fn parse_rudp_socket_addr(value: &str) -> Result<SocketAddr> {
     let text = value.trim().strip_prefix("rudp://").unwrap_or(value.trim());
     parse_socket_addr(text)
@@ -1198,6 +1615,38 @@ fn default_cultmesh_rudp_endpoint_resolver(uri: &str) -> Result<Option<String>> 
                 } else {
                     format!("rudp://{text}")
                 }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn default_cultmesh_quic_endpoint_resolver(uri: &str) -> Result<Option<String>> {
+    let authority = cultmesh_uri_authority(uri)?;
+    let slug = authority
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    if slug.is_empty() {
+        return Ok(None);
+    }
+
+    for key in [
+        format!("CULTMESH_URI_{slug}_QUIC"),
+        format!("{slug}_CULTMESH_QUIC_ENDPOINT"),
+    ] {
+        if let Ok(value) = env::var(&key) {
+            let text = value.trim();
+            if !text.is_empty() {
+                return Ok(Some(text.to_string()));
             }
         }
     }

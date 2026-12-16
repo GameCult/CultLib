@@ -1161,7 +1161,9 @@ impl CultNetQuicServerHub {
             return Ok(false);
         }
         if let Some(rt) = self.runtime.as_ref() {
-            let _ = rt.block_on(tokio::time::timeout(Duration::from_millis(500), ack_rx));
+            let _ = rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(500), ack_rx).await
+            });
         }
         Ok(true)
     }
