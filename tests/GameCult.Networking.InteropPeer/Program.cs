@@ -5,16 +5,14 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
-using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using GameCult.Caching;
 using GameCult.Mesh;
-using GameCult.Mesh.Quic;
 using GameCult.Networking;
+using GameCult.Networking.Quic;
 using MessagePack;
 
 return await ProgramMainAsync(args);
@@ -1234,26 +1232,24 @@ static async Task WaitForeverAsync(CancellationToken cancellationToken)
 
 static async Task QuicRealtimeServeAsync(QuicRealtimeServeConfig config)
 {
-    using var certificate = CreateQuicInteropCertificate();
+    using var serverIdentity = QuicRpkIdentity.Generate();
     await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
     {
         ListenEndPoint = new IPEndPoint(IPAddress.Loopback, config.Port),
-        ServerCertificate = certificate
+        ServerIdentity = serverIdentity
     });
-    var pin = Convert.ToHexString(SHA256.HashData(certificate.RawData));
-    var endpoint = $"cultmesh-state+quic://127.0.0.1:{server.LocalEndPoint.Port}?cert-sha256={pin}";
+    var endpoint = $"cultmesh-state+quic://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
     WriteJsonLine(new { status = "ready", endpoint });
 
-    // The harness dials only after reading the line above, so broadcasting
-    // immediately would send to nobody: MsQuic's own send path silently no-ops
-    // over an empty peer set. Wait for at least one connection first, bounded,
-    // so a peer that never shows up still exits instead of hanging forever.
+    // The harness dials only after reading the line above, so wait for at least one
+    // connected client before broadcasting frames, bounded so a missing peer exits cleanly.
     await WaitForFirstConnectionAsync(server, TimeSpan.FromSeconds(30));
 
     var delivery = config.Delivery switch
     {
         "reliable-ordered" => CultMeshRealtimeDelivery.ReliableOrdered,
         "latest-only" => CultMeshRealtimeDelivery.LatestOnly,
+        "unreliable" => CultMeshRealtimeDelivery.Unreliable,
         _ => throw new InvalidOperationException($"Unsupported --delivery '{config.Delivery}'.")
     };
 
@@ -1304,30 +1300,6 @@ static QuicRealtimeServeConfig ParseQuicRealtimeServeConfig(Dictionary<string, s
         ParseOptionalIntArg(options, "frames", 5),
         options.TryGetValue("delivery", out var delivery) ? delivery : "latest-only",
         ParseOptionalIntArg(options, "interval-ms", 50));
-}
-
-static X509Certificate2 CreateQuicInteropCertificate()
-{
-    using var key = RSA.Create(2048);
-    var request = new CertificateRequest(
-        "CN=localhost",
-        key,
-        HashAlgorithmName.SHA256,
-        RSASignaturePadding.Pkcs1);
-    request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
-    request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, false));
-    request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
-        new OidCollection { new("1.3.6.1.5.5.7.3.1") },
-        false));
-    var names = new SubjectAlternativeNameBuilder();
-    names.AddDnsName("localhost");
-    names.AddIpAddress(IPAddress.Loopback);
-    request.CertificateExtensions.Add(names.Build());
-    request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
-    using var generated = request.CreateSelfSigned(
-        DateTimeOffset.UtcNow.AddMinutes(-1),
-        DateTimeOffset.UtcNow.AddHours(1));
-    return X509CertificateLoader.LoadPkcs12(generated.Export(X509ContentType.Pfx), null);
 }
 
 static Dictionary<string, string> ParseArgs(string[] args)

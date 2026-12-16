@@ -12,8 +12,7 @@ The measured paths are:
 - CultMesh content transfer over CultNet RUDP, including chunk verification,
   partial-file writes, final SHA-256 verification, and atomic promotion.
 - TCP stream to a file, followed by SHA-256 verification.
-- QUIC stream to a file, followed by SHA-256 verification. .NET delegates QUIC
-  to MsQuic on supported platforms.
+- QUIC stream to a file, followed by SHA-256 verification via `GameCult.Networking.Quic` (`cultnet_quic` over `quinn` + RFC 7250 RPK).
 
 Run the Aetheria-sized comparison with:
 

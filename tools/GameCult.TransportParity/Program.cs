@@ -2,45 +2,33 @@ using System.Diagnostics;
 using System.Buffers.Binary;
 using System.IO.MemoryMappedFiles;
 using System.Net;
-using System.Net.Quic;
-using System.Net.Security;
 using System.Net.Sockets;
-using System.Security.Authentication;
 using System.Security.Cryptography;
-using System.Security.Cryptography.X509Certificates;
 using GameCult.Caching;
 using GameCult.Mesh;
-using GameCult.Mesh.Quic;
 using GameCult.Networking;
+using GameCult.Networking.Quic;
 
 var payloadBytes = ReadPayloadBytes(args);
 var payload = new byte[payloadBytes];
 new Random(0xAE7E).NextBytes(payload);
 var expectedHash = Convert.ToHexString(SHA256.HashData(payload));
 
-Console.WriteLine($"payloadBytes={payloadBytes} quicSupported={QuicListener.IsSupported}");
+Console.WriteLine($"payloadBytes={payloadBytes} quicSupported=true");
 if (!args.Contains("--state-only", StringComparer.Ordinal))
 {
     Print(MeasureMappedFile(payload));
     var tcp = await MeasureTcpAsync(payload, expectedHash);
     Print(tcp);
     Print(await MeasureCultMeshTcpAsync(payload));
-
-    if (QuicListener.IsSupported)
-        Print(await MeasureQuicAsync(payload, expectedHash));
-    else
-        Console.WriteLine("plane=quic status=unsupported");
-
+    Print(await MeasureQuicAsync(payload, expectedHash));
     Print(await MeasureCultMeshRudpAsync(payload));
 }
 
 var statePayloadBytes = ReadPositiveOption(args, "--state-bytes", 16 * 1024);
 var stateFrameCount = ReadPositiveOption(args, "--state-frames", 1_000);
 Console.WriteLine($"statePayloadBytes={statePayloadBytes} stateFrames={stateFrameCount}");
-if (QuicListener.IsSupported)
-    PrintState(await MeasureCultMeshQuicStateAsync(statePayloadBytes, stateFrameCount));
-else
-    Console.WriteLine("plane=cultmesh-quic-latest status=unsupported");
+PrintState(await MeasureCultMeshQuicStateAsync(statePayloadBytes, stateFrameCount));
 PrintState(await MeasureCultNetRudpLatestStateAsync(statePayloadBytes, stateFrameCount));
 
 static int ReadPayloadBytes(string[] args)
@@ -127,81 +115,75 @@ static async Task<Result> MeasureTcpAsync(byte[] payload, string expectedHash)
 
 static async Task<Result> MeasureQuicAsync(byte[] payload, string expectedHash)
 {
-    var protocol = new SslApplicationProtocol("cultmesh-parity");
-    using var certificate = CreateCertificate();
-    await using var listener = await QuicListener.ListenAsync(new QuicListenerOptions
-    {
-        ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-        ApplicationProtocols = [protocol],
-        ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new QuicServerConnectionOptions
-        {
-            DefaultCloseErrorCode = 0,
-            DefaultStreamErrorCode = 0,
-            ServerAuthenticationOptions = new SslServerAuthenticationOptions
-            {
-                ApplicationProtocols = [protocol],
-                EnabledSslProtocols = SslProtocols.Tls13,
-                ServerCertificate = certificate
-            }
-        })
-    });
+    using var runtime = new QuicRuntime();
+    using var serverIdentity = QuicRpkIdentity.Generate();
+    using var clientIdentity = QuicRpkIdentity.Generate();
+    using var serverEndpoint = QuicEndpoint.BindServer(
+        runtime,
+        new IPEndPoint(IPAddress.Loopback, 0),
+        serverIdentity,
+        QuicTrustPolicy.Pinned(clientIdentity.PeerId),
+        "cultmesh-parity");
+    using var clientEndpoint = QuicEndpoint.BindClient(
+        runtime,
+        new IPEndPoint(IPAddress.Loopback, 0),
+        clientIdentity,
+        QuicTrustPolicy.Pinned(serverIdentity.PeerId),
+        "cultmesh-parity");
 
     var server = Task.Run(async () =>
     {
-        await using var connection = await listener.AcceptConnectionAsync();
-        await using var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Unidirectional);
-        await stream.WriteAsync(payload);
-        stream.CompleteWrites();
-        await stream.WritesClosed;
+        using var connection = (await serverEndpoint.AcceptAsync())!;
+        using var stream = await connection.OpenUnidirectionalStreamAsync();
+        const int chunkSize = 64 * 1024;
+        for (var offset = 0; offset < payload.Length; offset += chunkSize)
+        {
+            var count = Math.Min(chunkSize, payload.Length - offset);
+            var isLast = offset + count >= payload.Length;
+            await stream.SendAsync(payload.AsMemory(offset, count), fin: isLast);
+        }
     });
 
     var output = TempPath("quic");
     var elapsed = Stopwatch.StartNew();
-    await using (var connection = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
-    {
-        RemoteEndPoint = listener.LocalEndPoint,
-        DefaultCloseErrorCode = 0,
-        DefaultStreamErrorCode = 0,
-        MaxInboundUnidirectionalStreams = 1,
-        ClientAuthenticationOptions = new SslClientAuthenticationOptions
-        {
-            ApplicationProtocols = [protocol],
-            EnabledSslProtocols = SslProtocols.Tls13,
-            RemoteCertificateValidationCallback = (_, _, _, _) => true
-        }
-    }))
-    await using (var stream = await connection.AcceptInboundStreamAsync())
+    using (var connection = await clientEndpoint.ConnectAsync(
+        new IPEndPoint(IPAddress.Loopback, serverEndpoint.BoundPort),
+        serverIdentity.PeerId,
+        "localhost"))
+    using (var stream = (await connection.AcceptStreamAsync())!)
     await using (var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None,
         1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
     {
-        await stream.CopyToAsync(file);
+        while (true)
+        {
+            var chunk = await stream.ReadAsync();
+            if (chunk == null) break;
+            await file.WriteAsync(chunk);
+        }
         await file.FlushAsync();
     }
     await server;
     VerifyAndDelete(output, expectedHash);
     elapsed.Stop();
-    return Result.Create("quic-msquic", payload.LongLength, elapsed.Elapsed);
+    return Result.Create("quic-quinn", payload.LongLength, elapsed.Elapsed);
 }
 
 static async Task<StateResult> MeasureCultMeshQuicStateAsync(int payloadBytes, int frameCount)
 {
-    using var certificate = CreateCertificate();
+    using var serverIdentity = QuicRpkIdentity.Generate();
     await using var server = await CultMeshQuicRealtimeServer.ListenAsync(
         new CultMeshQuicRealtimeServerOptions
         {
             ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-            ServerCertificate = certificate
+            ServerIdentity = serverIdentity
         });
-    var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}";
+    var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
     using var discovery = new CultMeshDiscoveryService([new RouteSource(endpoint)]);
     using var sessions = new CultMeshSessionManager(
         discovery,
         Array.Empty<ICultMeshTransportConnector>(),
         Array.Empty<ICultMeshContentTransportConnector>(),
-        [new CultMeshQuicRealtimeTransportConnector(new CultMeshQuicRealtimeConnectorOptions
-        {
-            ValidateProviderCertificate = (_, _, _, _) => true
-        })],
+        [new CultMeshQuicRealtimeTransportConnector()],
         LocalDevelopmentSessions());
     var session = await sessions.ConnectRealtimeAsync(
         new CultMeshSessionTarget("parity", "service:parity.provider"));
@@ -436,24 +418,6 @@ static async Task<Result> MeasureCultMeshTcpAsync(byte[] payload)
     {
         if (Directory.Exists(directory)) Directory.Delete(directory, true);
     }
-}
-
-static X509Certificate2 CreateCertificate()
-{
-    using var key = RSA.Create(2048);
-    var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-    request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
-    request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, false));
-    request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
-        new OidCollection { new("1.3.6.1.5.5.7.3.1") }, false));
-    var names = new SubjectAlternativeNameBuilder();
-    names.AddDnsName("localhost");
-    names.AddIpAddress(IPAddress.Loopback);
-    request.CertificateExtensions.Add(names.Build());
-    request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
-    using var certificate = request.CreateSelfSigned(
-        DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
-    return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), null);
 }
 
 static string TempPath(string plane) =>
