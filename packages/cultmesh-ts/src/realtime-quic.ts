@@ -487,9 +487,7 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
       ).then(
         (transport) => ({ ok: true as const, transport }),
         (error) => ({ ok: false as const, error: error instanceof Error ? error : new Error(String(error)) }),
-      ).finally(() => {
-        inFlight.delete(attempt);
-      });
+      );
       allAttempts.push(attempt);
       inFlight.add(attempt);
     };
@@ -499,14 +497,14 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
       while (inFlight.size > 0) {
         let raceResult:
           | { kind: "stagger" }
-          | { kind: "attempt"; outcome: AttemptOutcome };
+          | { kind: "attempt"; attempt: Promise<AttemptOutcome>; outcome: AttemptOutcome };
         if (nextIndex < addresses.length && !attemptAbort.signal.aborted) {
           raceResult = await new Promise((resolve) => {
             const stagger = setTimeout(() => resolve({ kind: "stagger" }), 200);
             for (const p of inFlight) {
               void p.then((outcome) => {
                 clearTimeout(stagger);
-                resolve({ kind: "attempt", outcome });
+                resolve({ kind: "attempt", attempt: p, outcome });
               });
             }
           });
@@ -517,10 +515,14 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
             continue;
           }
         } else {
-          const outcome = await Promise.race(inFlight);
-          raceResult = { kind: "attempt", outcome };
+          raceResult = await Promise.race(
+            [...inFlight].map((attempt) =>
+              attempt.then((outcome) => ({ kind: "attempt" as const, attempt, outcome })),
+            ),
+          );
         }
 
+        inFlight.delete(raceResult.attempt);
         if (raceResult.outcome.ok) {
           winner = raceResult.outcome.transport;
           break;

@@ -1463,3 +1463,110 @@ test("connectAnyAddress dual-stack localhost disposes settled losing attempt and
     await keeper.release();
   }
 });
+
+test("connectAnyAddress returns winning Attempt 2 when Attempt 1 rejects in the same turn", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const records = await lookup("localhost", { all: true });
+  const hasV4 = records.some((r) => r.family === 4);
+  const hasV6 = records.some((r) => r.family === 6);
+  if (!hasV4 || !hasV6) {
+    return void t.skip("localhost does not resolve to both IPv4 and IPv6 on this host");
+  }
+
+  const serverIdentity = generateQuicRpkIdentity();
+  let providerV6: CultMeshQuicRealtimeProvider | undefined;
+  let providerV4: CultMeshQuicRealtimeProvider | undefined;
+  let sharedPort = 0;
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const v6 = await CultMeshQuicRealtimeProvider.listen({
+      host: "::1",
+      port: 0,
+      serverIdentity,
+    });
+    const port = parseQuicRealtimeEndpoint(v6.advertisedEndpoint).port;
+    try {
+      const v4 = await CultMeshQuicRealtimeProvider.listen({
+        host: "127.0.0.1",
+        port,
+        serverIdentity,
+      });
+      providerV6 = v6;
+      providerV4 = v4;
+      sharedPort = port;
+      break;
+    } catch {
+      v6.dispose();
+    }
+  }
+  assert.ok(providerV6 && providerV4 && sharedPort > 0, "expected dual-stack loopback listeners on shared port");
+
+  const keeper = await CultMeshQuicNativeRuntime.open();
+  const baselineRefCount = CultMeshQuicNativeRuntime.refCount;
+  try {
+    // Hold Attempt 1's CONNECTION_CONNECTED, then when Attempt 2's CONNECTION_CONNECTED
+    // arrives after the 200ms stagger, reject Attempt 1 via onFault and deliver Attempt 2's
+    // CONNECTION_CONNECTED in the same synchronous turn.
+    const origOnConn = keeper.onConnectionEvent.bind(keeper);
+    let firstFault: ((error: Error) => void) | undefined;
+    let seenFirstConnected = false;
+    keeper.onConnectionEvent = (connectionId, listener, onFault) => {
+      origOnConn(
+        connectionId,
+        (event: CultMeshQuicNativeEvent) => {
+          if (event.type === CULTNET_QUIC_EVENT_CONNECTION_CONNECTED) {
+            if (!seenFirstConnected) {
+              seenFirstConnected = true;
+              firstFault = onFault;
+              return;
+            }
+            keeper.onConnectionEvent = origOnConn;
+            firstFault?.(new Error("injected same-turn attempt 1 failure"));
+            listener(event);
+            return;
+          }
+          listener(event);
+        },
+        onFault,
+      );
+    };
+
+    const connector = new CultMeshQuicRealtimeConnector({ handshakeTimeoutMs: 5_000 });
+    const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
+    const winner = await connector.connect(
+      {
+        endpoint: `cultmesh-state+quic://localhost:${sharedPort}?peer-id=${serverIdentity.peerIdHex}`,
+        authorityRuntimeId: target.authorityRuntimeId,
+        priority: 0,
+        generation: "gen-1",
+      },
+      target,
+    );
+    try {
+      assert.equal(winner.isVerifiedFor(target, serverIdentity.peerIdHex), true);
+      const loserDeadline = Date.now() + 3_000;
+      while (providerV6.connectionCount + providerV4.connectionCount > 1 && Date.now() < loserDeadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(
+        providerV6.connectionCount + providerV4.connectionCount,
+        1,
+        `expected exactly 1 winning connection remaining, got v6=${providerV6.connectionCount}, v4=${providerV4.connectionCount}`,
+      );
+    } finally {
+      winner.dispose();
+    }
+
+    const closeDeadline = Date.now() + 3_000;
+    while (providerV6.connectionCount + providerV4.connectionCount > 0 && Date.now() < closeDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(providerV6.connectionCount, 0, "IPv6 listener must report 0 connections after winner.dispose()");
+    assert.equal(providerV4.connectionCount, 0, "IPv4 listener must report 0 connections after winner.dispose()");
+    assert.equal(CultMeshQuicNativeRuntime.refCount, baselineRefCount, "runtime refCount must return to baseline");
+  } finally {
+    providerV6.dispose();
+    providerV4.dispose();
+    await keeper.release();
+  }
+});
