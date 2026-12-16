@@ -443,3 +443,67 @@ fn quic_transport_profile_and_authorized_peer_facade_parity() -> Result<()> {
     assert_ne!(session.remote_peer_id, PeerId::from_bytes([0; 32]));
     Ok(())
 }
+
+#[test]
+fn quic_flush_reliable_before_disconnect_delivers_30_of_30_32kib_frames() -> Result<()> {
+    let mut hub = CultNetQuicServerHub::new(CultNetQuicServerHubOptions::new("flush-30x-hub"))?;
+    let endpoint = hub.endpoint_uri().to_string();
+
+    for iter in 0..30_u8 {
+        let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
+            format!("flush-client-{iter}"),
+            &endpoint,
+            CultNetQuicClientOptions::default(),
+        )?;
+        let session = wait_for_hub_connected(&mut hub)?;
+
+        let mut payload = vec![iter.wrapping_mul(37).wrapping_add(1); 32 * 1024];
+        payload[0] = iter;
+        payload[32 * 1024 - 1] = iter ^ 0xA5;
+
+        client.send("schema", payload.clone())?;
+        client.flush_reliable(Duration::from_secs(2))?;
+        client.disconnect(b"done".to_vec())?;
+
+        let (rx_session, rx_frame) = wait_for_hub_frame(&mut hub)?;
+        assert_eq!(rx_session.session_generation, session.session_generation);
+        assert_eq!(rx_frame.channel_id, "schema");
+        assert_eq!(
+            rx_frame.payload.len(),
+            32 * 1024,
+            "iteration {iter} payload truncated"
+        );
+        assert_eq!(rx_frame.payload, payload, "iteration {iter} payload corrupted");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn quic_ipv6_loopback_default_client_connects_and_roundtrips() -> Result<()> {
+    let mut hub_opts = CultNetQuicServerHubOptions::new("ipv6-loopback-hub");
+    hub_opts.bind_host = Some("::1".to_string());
+    let mut hub = CultNetQuicServerHub::new(hub_opts)?;
+    let endpoint = hub.endpoint_uri().to_string();
+    assert!(
+        endpoint.starts_with("cultnet+quic://[::1]:"),
+        "expected IPv6 loopback URI, got {endpoint}"
+    );
+
+    let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
+        "ipv6-default-client",
+        &endpoint,
+        CultNetQuicClientOptions::default(),
+    )?;
+    assert!(client.local_addr()?.is_ipv6());
+    let session = wait_for_hub_connected(&mut hub)?;
+
+    let payload = b"ipv6-loopback-schema-frame".to_vec();
+    client.send("schema", payload.clone())?;
+    client.flush_reliable(Duration::from_secs(2))?;
+    let (rx_session, rx_frame) = wait_for_hub_frame(&mut hub)?;
+    assert_eq!(rx_session.session_generation, session.session_generation);
+    assert_eq!(rx_frame.payload, payload);
+    client.disconnect(b"done".to_vec())?;
+    Ok(())
+}

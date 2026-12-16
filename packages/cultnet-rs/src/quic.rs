@@ -359,11 +359,10 @@ fn build_quic_config(
 }
 
 fn client_bind_ip(remote_addr: SocketAddr) -> IpAddr {
-    match (remote_addr.ip().is_loopback(), remote_addr) {
-        (true, SocketAddr::V4(_)) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        (true, SocketAddr::V6(_)) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        (false, SocketAddr::V4(_)) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        (false, SocketAddr::V6(_)) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    match remote_addr {
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     }
 }
 
@@ -449,8 +448,24 @@ fn is_reliable_channel(profile: &CultNetTransportProfile, channel_id: &str) -> b
 enum PeerCmd {
     SendReliable(Vec<u8>, oneshot::Sender<Result<()>>),
     SendDatagram(Bytes, oneshot::Sender<Result<()>>),
-    Flush(oneshot::Sender<Result<()>>),
+    Flush(Duration, oneshot::Sender<Result<()>>),
     Close(Vec<u8>, oneshot::Sender<()>),
+}
+
+pub struct CultNetQuicReliableFlush {
+    rx: oneshot::Receiver<Result<()>>,
+}
+
+impl CultNetQuicReliableFlush {
+    pub fn try_poll(&mut self) -> Option<Result<()>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Some(Err(anyhow!("QUIC flush acknowledgement dropped")))
+            }
+        }
+    }
 }
 
 enum ClientInbound {
@@ -658,19 +673,24 @@ impl CultNetQuicTransportConnection {
         self.send("schema", payload)
     }
 
-    pub fn flush_reliable(&mut self, timeout: Duration) -> Result<()> {
+    pub fn begin_flush_reliable(&mut self, timeout: Duration) -> Result<CultNetQuicReliableFlush> {
         if !self.connected() {
             bail!("QUIC transport connection is closed");
         }
         let (ack_tx, ack_rx) = oneshot::channel();
         self.outbound_tx
-            .send(PeerCmd::Flush(ack_tx))
+            .send(PeerCmd::Flush(timeout, ack_tx))
             .map_err(|_| anyhow!("QUIC connection driver stopped"))?;
+        Ok(CultNetQuicReliableFlush { rx: ack_rx })
+    }
+
+    pub fn flush_reliable(&mut self, timeout: Duration) -> Result<()> {
+        let flush = self.begin_flush_reliable(timeout)?;
         let Some(rt) = self.runtime.as_ref() else {
             bail!("QUIC runtime already shut down");
         };
         rt.block_on(async {
-            tokio::time::timeout(timeout, ack_rx)
+            tokio::time::timeout(timeout, flush.rx)
                 .await
                 .map_err(|_| anyhow!("QUIC reliable flush timed out"))?
                 .map_err(|_| anyhow!("QUIC flush acknowledgement dropped"))?
@@ -782,10 +802,12 @@ async fn run_connection_driver(
 ) -> Vec<u8> {
     let (stream_frame_tx, mut stream_frame_rx) = tokio_mpsc::unbounded_channel::<Vec<u8>>();
     let mut reader_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut flush_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut schema_send = None;
 
     let close_reason = loop {
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     conn.close(0, b"shutdown");
@@ -794,6 +816,47 @@ async fn run_connection_driver(
             }
             Some(payload) = stream_frame_rx.recv() => {
                 record_received_frame(&stats, "schema", payload, &mut on_frame);
+            }
+            accepted = conn.accept_bi() => {
+                match accepted {
+                    Ok((send, mut recv)) => {
+                        if schema_send.is_none() {
+                            schema_send = Some(send);
+                        }
+                        reader_tasks.retain(|handle| !handle.is_finished());
+                        let tx = stream_frame_tx.clone();
+                        reader_tasks.push(tokio::spawn(async move {
+                            while let Ok(Some(frame)) = read_framed(&mut recv, max_frame_bytes).await {
+                                if tx.send(frame).is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) => break err.to_string().into_bytes(),
+                }
+            }
+            datagram = conn.recv_datagram() => {
+                match datagram {
+                    Ok(bytes) => {
+                        record_received_frame(&stats, GAMECULT_MEDIA_CHANNEL, bytes.to_vec(), &mut on_frame);
+                    }
+                    Err(err) => {
+                        while let Ok((send, mut recv)) = conn.accept_bi().await {
+                            drop(send);
+                            reader_tasks.retain(|handle| !handle.is_finished());
+                            let tx = stream_frame_tx.clone();
+                            reader_tasks.push(tokio::spawn(async move {
+                                while let Ok(Some(frame)) = read_framed(&mut recv, max_frame_bytes).await {
+                                    if tx.send(frame).is_err() {
+                                        break;
+                                    }
+                                }
+                            }));
+                        }
+                        break err.to_string().into_bytes();
+                    }
+                }
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
@@ -810,6 +873,7 @@ async fn run_connection_driver(
                             match conn.open_bi().await {
                                 Ok((send, mut recv)) => {
                                     schema_send = Some(send);
+                                    reader_tasks.retain(|handle| !handle.is_finished());
                                     let tx = stream_frame_tx.clone();
                                     reader_tasks.push(tokio::spawn(async move {
                                         while let Ok(Some(frame)) =
@@ -834,6 +898,8 @@ async fn run_connection_driver(
                                 s.frames_sent += 1;
                                 s.bytes_sent += payload.len() as u64;
                             }
+                        } else {
+                            schema_send = None;
                         }
                         let _ = ack_tx.send(res.map_err(Into::into));
                     }
@@ -848,8 +914,31 @@ async fn run_connection_driver(
                         }
                         let _ = ack_tx.send(res.map_err(Into::into));
                     }
-                    Some(PeerCmd::Flush(ack_tx)) => {
-                        let _ = ack_tx.send(Ok(()));
+                    Some(PeerCmd::Flush(timeout, ack_tx)) => {
+                        if let Some(mut send) = schema_send.take() {
+                            let finish_res = send.finish();
+                            flush_tasks.retain(|handle| !handle.is_finished());
+                            flush_tasks.push(tokio::spawn(async move {
+                                let res = match finish_res {
+                                    Ok(()) => match tokio::time::timeout(timeout, send.stopped()).await {
+                                        Ok(Ok(None)) => Ok(()),
+                                        Ok(Ok(Some(code))) => Err(anyhow!(
+                                            "QUIC reliable stream stopped by peer with code {code}"
+                                        )),
+                                        Ok(Err(error)) => {
+                                            Err(anyhow!("QUIC reliable stream flush failed: {error}"))
+                                        }
+                                        Err(_) => Err(anyhow!("QUIC reliable flush timed out")),
+                                    },
+                                    Err(error) => {
+                                        Err(anyhow!("QUIC reliable stream finish failed: {error}"))
+                                    }
+                                };
+                                let _ = ack_tx.send(res);
+                            }));
+                        } else {
+                            let _ = ack_tx.send(Ok(()));
+                        }
                     }
                     Some(PeerCmd::Close(reason, ack_tx)) => {
                         conn.close(0, &reason);
@@ -859,11 +948,10 @@ async fn run_connection_driver(
                     None => break b"closed".to_vec(),
                 }
             }
-            accepted = conn.accept_bi() => {
-                if let Ok((send, mut recv)) = accepted {
-                    if schema_send.is_none() {
-                        schema_send = Some(send);
-                    }
+            err = conn.closed() => {
+                while let Ok((send, mut recv)) = conn.accept_bi().await {
+                    drop(send);
+                    reader_tasks.retain(|handle| !handle.is_finished());
                     let tx = stream_frame_tx.clone();
                     reader_tasks.push(tokio::spawn(async move {
                         while let Ok(Some(frame)) = read_framed(&mut recv, max_frame_bytes).await {
@@ -873,19 +961,15 @@ async fn run_connection_driver(
                         }
                     }));
                 }
-            }
-            datagram = conn.recv_datagram() => {
-                if let Ok(bytes) = datagram {
-                    record_received_frame(&stats, GAMECULT_MEDIA_CHANNEL, bytes.to_vec(), &mut on_frame);
-                }
-            }
-            err = conn.closed() => {
                 break err.to_string().into_bytes();
             }
         }
     };
 
     drop(stream_frame_tx);
+    for handle in flush_tasks {
+        handle.abort();
+    }
     for handle in reader_tasks {
         let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
     }
