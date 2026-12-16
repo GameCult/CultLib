@@ -1062,6 +1062,7 @@ namespace GameCult.Mesh
             }
             finally
             {
+                CancelShutdown();
                 try
                 {
                     await Task.WhenAll(_streamReaders.Values).ConfigureAwait(false);
@@ -1078,7 +1079,6 @@ namespace GameCult.Mesh
 
                 _received.Complete(acceptError);
                 _outbound.Complete();
-                CancelShutdown();
             }
         }
 

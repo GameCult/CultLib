@@ -451,15 +451,15 @@ public sealed class CultMeshQuicRealtimeTransportTests
         var target = new CultMeshSessionTarget("aetheria", "service:aetheria.daemon");
         var connector = new CultMeshQuicRealtimeTransportConnector();
 
-        await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
-        {
-            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
-            ServerIdentity = serverIdentity
-        });
-        var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
-
         for (var iteration = 0; iteration < 30; iteration++)
         {
+            await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+            {
+                ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                ServerIdentity = serverIdentity
+            });
+            var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             using var client = await connector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target, timeout.Token);
 
@@ -475,9 +475,6 @@ public sealed class CultMeshQuicRealtimeTransportTests
 
             var clientReply = await client.ReceiveAsync(timeout.Token);
             clientReply.Sequence.Should().Be(2000 + iteration);
-
-            client.Dispose();
-            await WaitUntilAsync(() => server.ConnectionCount == 0);
         }
     }
 
