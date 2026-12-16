@@ -191,6 +191,7 @@ namespace GameCult.Mesh
                 connection = null;
                 endpoint = null;
                 runtimeLease = null;
+                transport.Start();
                 return transport;
             }
             finally
@@ -707,12 +708,20 @@ namespace GameCult.Mesh
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             _shutdown.Cancel();
-            foreach (var client in _clients.Keys) client.Dispose();
-            _clients.Clear();
             _endpoint.Dispose();
             _received.Complete();
             try { await _acceptLoop.ConfigureAwait(false); }
             catch (OperationCanceledException) { }
+
+            var clients = _clients.Keys.ToArray();
+            _clients.Clear();
+            foreach (var client in clients) client.Dispose();
+            if (clients.Length > 0)
+            {
+                try { await Task.WhenAll(clients.Select(static c => c.Completion)).ConfigureAwait(false); }
+                catch { }
+            }
+
             _runtime.Dispose();
             _shutdown.Dispose();
         }
@@ -732,19 +741,26 @@ namespace GameCult.Mesh
                         ownedEndpoint: null,
                         runtimeLease: null,
                         observer: frame => _received.Publish(frame));
+                    var registered = false;
                     lock (_retainedGate)
                     {
-                        if (Volatile.Read(ref _disposed) != 0)
+                        if (Volatile.Read(ref _disposed) == 0)
                         {
-                            transport.Dispose();
-                            break;
+                            _clients.TryAdd(transport, 0);
+                            foreach (var retainedFrame in _retained.Values) transport.TryPublishLatest(retainedFrame);
+                            registered = true;
                         }
-                        _clients.TryAdd(transport, 0);
-                        foreach (var retainedFrame in _retained.Values) transport.TryPublishLatest(retainedFrame);
                     }
+                    if (!registered)
+                    {
+                        transport.Dispose();
+                        break;
+                    }
+                    transport.Start();
                     _ = transport.Completion.ContinueWith(
                         completed =>
                         {
+                            _ = completed.Exception;
                             _clients.TryRemove(transport, out _);
                             transport.Dispose();
                         },
@@ -772,6 +788,7 @@ namespace GameCult.Mesh
         private readonly QuicEndpoint? _ownedEndpoint;
         private readonly IDisposable? _runtimeLease;
         private readonly CancellationTokenSource _shutdown = new();
+        private readonly object _lifecycleGate = new();
         private readonly CultMeshRealtimeInbox _received = new();
         private readonly ConcurrentDictionary<string, CultMeshGeneration> _latestGenerations = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<int, Task> _streamReaders = new();
@@ -780,13 +797,12 @@ namespace GameCult.Mesh
         private readonly Action<CultMeshRealtimeFrame>? _observer;
         private readonly CultMeshSessionTarget? _target;
         private readonly string _routeGeneration;
-        private readonly Task _acceptLoop;
-        private readonly Task _datagramLoop;
-        private readonly Task _outboundLoop;
-        private readonly Task _completion;
+        private Task _completion = Task.CompletedTask;
         private QuicStream? _reliableOutbound;
         private int _nextReaderId;
         private int _disposed;
+        private bool _started;
+        private bool _shutdownDisposed;
 
         public CultMeshQuicRealtimeTransport(
             string endpoint,
@@ -804,10 +820,36 @@ namespace GameCult.Mesh
             _observer = observer;
             _target = target;
             _routeGeneration = routeGeneration ?? string.Empty;
-            _acceptLoop = AcceptStreamsAsync(_shutdown.Token);
-            _datagramLoop = ReceiveDatagramsAsync(_shutdown.Token);
-            _outboundLoop = SendPublishedFramesAsync(_shutdown.Token);
-            _completion = Task.WhenAll(_acceptLoop, _datagramLoop, _outboundLoop);
+        }
+
+        internal void Start()
+        {
+            CancellationToken token;
+            lock (_lifecycleGate)
+            {
+                if (_started || Volatile.Read(ref _disposed) != 0 || _shutdownDisposed)
+                {
+                    return;
+                }
+                _started = true;
+                token = _shutdown.Token;
+            }
+
+            var acceptLoop = AcceptStreamsAsync(token);
+            var datagramLoop = ReceiveDatagramsAsync(token);
+            var outboundLoop = SendPublishedFramesAsync(token);
+            var completion = Task.WhenAll(acceptLoop, datagramLoop, outboundLoop);
+            _completion = completion;
+            _ = completion.ContinueWith(
+                static (completed, state) =>
+                {
+                    _ = completed.Exception;
+                    ((CultMeshQuicRealtimeTransport)state!).DisposeShutdownSource();
+                },
+                this,
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
 
         public string TransportId => "quinn-quic-realtime";
@@ -904,13 +946,47 @@ namespace GameCult.Mesh
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             _outbound.Complete();
-            _shutdown.Cancel();
+            CancelShutdown();
             _reliableOutbound?.Dispose();
             _connection.Dispose();
             _ownedEndpoint?.Dispose();
             _received.Complete();
             _runtimeLease?.Dispose();
-            _shutdown.Dispose();
+
+            bool started;
+            lock (_lifecycleGate)
+            {
+                started = _started;
+            }
+            if (!started)
+            {
+                DisposeShutdownSource();
+            }
+        }
+
+        private void CancelShutdown()
+        {
+            lock (_lifecycleGate)
+            {
+                if (_shutdownDisposed || _shutdown.IsCancellationRequested)
+                {
+                    return;
+                }
+                _shutdown.Cancel();
+            }
+        }
+
+        private void DisposeShutdownSource()
+        {
+            lock (_lifecycleGate)
+            {
+                if (_shutdownDisposed)
+                {
+                    return;
+                }
+                _shutdownDisposed = true;
+                _shutdown.Dispose();
+            }
         }
 
         private static byte[] BuildStreamPacket(bool includeKind, byte kind, byte[] payload)
@@ -950,7 +1026,7 @@ namespace GameCult.Mesh
                 {
                     _received.Complete(error);
                 }
-                _shutdown.Cancel();
+                CancelShutdown();
             }
         }
 
@@ -1002,7 +1078,7 @@ namespace GameCult.Mesh
 
                 _received.Complete(acceptError);
                 _outbound.Complete();
-                _shutdown.Cancel();
+                CancelShutdown();
             }
         }
 
@@ -1031,7 +1107,7 @@ namespace GameCult.Mesh
             catch (Exception error)
             {
                 _received.Complete(error);
-                _shutdown.Cancel();
+                CancelShutdown();
             }
         }
 
@@ -1047,7 +1123,7 @@ namespace GameCult.Mesh
             catch (Exception error) when (Volatile.Read(ref _disposed) == 0 && error is not OperationCanceledException)
             {
                 _received.Complete(error);
-                _shutdown.Cancel();
+                CancelShutdown();
             }
             finally
             {

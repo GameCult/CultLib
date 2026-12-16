@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -341,6 +342,143 @@ public sealed class CultMeshQuicRealtimeTransportTests
             "peer certificate rejection must surface IOException diagnostics rather than ChannelClosedException");
         ex.Which.Message.Should().Contain("ApplicationVerificationFailure");
         server.ConnectionCount.Should().Be(0);
+    }
+
+    [Test]
+    public async Task Dispose_WithActiveServerClientsAndSharedConnector_DoesNotRaiseUnobservedTaskException()
+    {
+        var unobserved = new List<Exception>();
+        EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) =>
+        {
+            lock (unobserved)
+            {
+                unobserved.Add(e.Exception);
+            }
+            e.SetObserved();
+        };
+
+        TaskScheduler.UnobservedTaskException += handler;
+        try
+        {
+            await RunServerDisposeWithActiveClientsCyclesAsync();
+
+            for (var i = 0; i < 3; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                await Task.Delay(20);
+            }
+
+            lock (unobserved)
+            {
+                unobserved.Should().BeEmpty(
+                    "disposing server with active clients must never dispose _shutdown before transport loops complete");
+            }
+
+            await RunSharedConnectorDisposeCyclesAsync();
+
+            for (var i = 0; i < 3; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                await Task.Delay(20);
+            }
+
+            lock (unobserved)
+            {
+                unobserved.Should().BeEmpty(
+                    "disposing a shared-connector client while another remains open must never dispose _shutdown before loops complete");
+            }
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= handler;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task RunServerDisposeWithActiveClientsCyclesAsync()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        var target = new CultMeshSessionTarget("aetheria", "service:aetheria.daemon");
+        var connector = new CultMeshQuicRealtimeTransportConnector();
+
+        for (var i = 0; i < 5; i++)
+        {
+            var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+            {
+                ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                ServerIdentity = serverIdentity
+            });
+            var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+            using var client = await connector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target);
+            await WaitUntilAsync(() => server.ConnectionCount == 1);
+
+            await server.DisposeAsync();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task RunSharedConnectorDisposeCyclesAsync()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        var target = new CultMeshSessionTarget("aetheria", "service:aetheria.daemon");
+        var connector = new CultMeshQuicRealtimeTransportConnector();
+
+        for (var i = 0; i < 5; i++)
+        {
+            await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+            {
+                ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                ServerIdentity = serverIdentity
+            });
+            var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+            using var client1 = await connector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target);
+            var client2 = await connector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target);
+            await WaitUntilAsync(() => server.ConnectionCount == 2);
+
+            // Disposing client2 while client1 keeps _runtimeRefCount > 0 returns synchronously from _runtimeLease.Dispose().
+            client2.Dispose();
+        }
+    }
+
+    [Test]
+    public async Task ServerAcceptsClient_ImmediateSendReceiveBroadcastReply_Succeeds30Of30()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        var target = new CultMeshSessionTarget("aetheria", "service:aetheria.daemon");
+        var connector = new CultMeshQuicRealtimeTransportConnector();
+
+        await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ServerIdentity = serverIdentity
+        });
+        var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+
+        for (var iteration = 0; iteration < 30; iteration++)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            using var client = await connector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target, timeout.Token);
+
+            await client.SendAsync(Frame(1000 + iteration, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
+
+            var serverReceived = await server.ReceiveAsync(timeout.Token);
+            serverReceived.Sequence.Should().Be(1000 + iteration);
+            server.ConnectionCount.Should().BeGreaterThanOrEqualTo(
+                1,
+                $"accepted client must be registered in _clients before its inbound frames reach ReceiveAsync (iteration {iteration})");
+
+            await server.BroadcastAsync(Frame(2000 + iteration, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
+
+            var clientReply = await client.ReceiveAsync(timeout.Token);
+            clientReply.Sequence.Should().Be(2000 + iteration);
+
+            client.Dispose();
+            await WaitUntilAsync(() => server.ConnectionCount == 0);
+        }
     }
 
     [Test]
