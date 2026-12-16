@@ -4,7 +4,8 @@ use cultmesh_rs::{
     CultMeshQuicDocumentPublishOptions, CultMeshQuicDocumentServer,
     CultMeshQuicDocumentServerOptions, CultMeshQuicPollOutcome, CultMeshQuicRawDocumentReceipt,
     CultMeshQuicRejectionReason, CultMeshQuicSnapshotOptions, CultMeshQuicSnapshotQuery,
-    CultMeshRawDocumentSink, CultMeshSnapshotSource, CultMeshSystemClock, cultmesh_documents,
+    CultMeshQuicSubscriptionClient, CultMeshQuicSubscriptionOptions, CultMeshRawDocumentSink,
+    CultMeshSnapshotSource, CultMeshSystemClock, cultmesh_documents,
     publish_cultnet_message_to_quic_catalog, request_raw_snapshot_from_quic_catalog,
 };
 use cultnet_quic::TrustPolicy;
@@ -464,6 +465,130 @@ fn quic_document_server_service_identity_rpk_snapshot_budget_and_catalog_helpers
     assert!(CultMesh::resolve_quic_endpoint(&endpoint).is_ok());
     assert!(CultMesh::resolve_quic_endpoint("127.0.0.1:17878").is_err());
     assert!(CultMesh::resolve_quic_endpoint("cultnet+quic://127.0.0.1:17878").is_err());
+
+    running.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = bg.join();
+    Ok(())
+}
+
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        unsafe {
+            std::env::set_var(key, value);
+        }
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(prev) = &self.previous {
+                std::env::set_var(self.key, prev);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+}
+
+#[test]
+fn quic_catalog_and_subscription_resolve_cultmesh_uri_with_explicit_trust_policy() -> Result<()> {
+    const ENV_KEY: &str = "CULTMESH_URI_QUIC_TRUST_POLICY_PROBE_4A_QUIC";
+    const CULTMESH_URI: &str = "cultmesh://quic-trust-policy-probe-4a";
+
+    let store: Arc<Mutex<Vec<CultNetRawDocumentRecord>>> = Arc::default();
+    let sink_store = Arc::clone(&store);
+    let source_store = Arc::clone(&store);
+
+    let server = Arc::new(Mutex::new(CultMeshQuicDocumentServer::new(
+        move |receipt: CultMeshQuicRawDocumentReceipt| {
+            sink_store.lock().unwrap().push(receipt.document);
+            Ok(())
+        },
+        move |query: &CultMeshQuicSnapshotQuery| {
+            let docs = source_store.lock().unwrap();
+            Ok(docs
+                .iter()
+                .filter(|d| {
+                    query
+                        .record_keys
+                        .as_ref()
+                        .is_none_or(|keys| keys.contains(&d.record_key))
+                })
+                .cloned()
+                .collect())
+        },
+        CultMeshSystemClock::default(),
+        CultMeshQuicDocumentServerOptions::default(),
+    )?));
+    let pinned_endpoint = server.lock().unwrap().endpoint_uri().to_string();
+    let unpinned_endpoint = pinned_endpoint
+        .split_once('?')
+        .map(|(base, _)| base.to_string())
+        .expect("pinned endpoint has query");
+
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let bg_running = Arc::clone(&running);
+    let bg_server = Arc::clone(&server);
+    let bg = thread::spawn(move || {
+        while bg_running.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = bg_server.lock().unwrap().poll_once();
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    // 1. Pinned cultmesh:// target with explicit TrustPolicy::AllowAnyRpk succeeds for publish, snapshot, and subscription.
+    {
+        let _guard = EnvGuard::set(ENV_KEY, &pinned_endpoint);
+        let msg = CultNetMessage::DocumentPutRaw {
+            message_id: "alias-pinned-1".into(),
+            document: raw_doc("k-alias-1", "2026-12-16T00:00:00Z", vec![0x81, 0xa1, 0x61, 0x01]),
+        };
+        let mut pub_opts = CultMeshQuicDocumentPublishOptions::odin(CULTMESH_URI, "alias-pub");
+        pub_opts.trust_policy = Some(TrustPolicy::AllowAnyRpk);
+        publish_cultnet_message_to_quic_catalog(&msg, pub_opts)?;
+
+        let mut snap_opts = CultMeshQuicSnapshotOptions::odin(CULTMESH_URI, "alias-snap");
+        snap_opts.message_id = "alias-snap-1".into();
+        snap_opts.trust_policy = Some(TrustPolicy::AllowAnyRpk);
+        let snap = request_raw_snapshot_from_quic_catalog(snap_opts)?;
+        let CultNetMessage::SnapshotResponseRaw { documents, .. } = snap else {
+            panic!("expected SnapshotResponseRaw");
+        };
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].record_key, "k-alias-1");
+
+        let mut sub_opts = CultMeshQuicSubscriptionOptions::new(CULTMESH_URI, "alias-sub");
+        sub_opts.trust_policy = Some(TrustPolicy::AllowAnyRpk);
+        let sub = CultMeshQuicSubscriptionClient::connect(sub_opts)?;
+        assert!(sub.close());
+    }
+
+    // 2. Unpinned cultmesh:// target fails closed when trust_policy=None, and succeeds with TrustPolicy::AllowAnyRpk.
+    {
+        let _guard = EnvGuard::set(ENV_KEY, &unpinned_endpoint);
+        let msg = CultNetMessage::DocumentPutRaw {
+            message_id: "alias-unpinned-1".into(),
+            document: raw_doc("k-alias-2", "2026-12-16T00:00:00Z", vec![0x81, 0xa1, 0x61, 0x02]),
+        };
+        assert!(
+            publish_cultnet_message_to_quic_catalog(
+                &msg,
+                CultMeshQuicDocumentPublishOptions::odin(CULTMESH_URI, "alias-pub-fail"),
+            )
+            .is_err()
+        );
+        let mut pub_opts = CultMeshQuicDocumentPublishOptions::odin(CULTMESH_URI, "alias-pub-allow");
+        pub_opts.trust_policy = Some(TrustPolicy::AllowAnyRpk);
+        publish_cultnet_message_to_quic_catalog(&msg, pub_opts)?;
+    }
 
     running.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = bg.join();

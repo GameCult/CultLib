@@ -14,7 +14,7 @@ use crate::subscription_core::{
 use anyhow::{Result, anyhow};
 use cultnet_quic::{PeerId, RpkIdentity, TrustPolicy};
 use cultnet_rs::{
-    CultNetMessage, CultNetQuicClientOptions, CultNetQuicEndpoint, CultNetQuicServerEvent,
+    CultNetMessage, CultNetQuicClientOptions, CultNetQuicReliableFlush, CultNetQuicServerEvent,
     CultNetQuicServerHub, CultNetQuicServerHubOptions, CultNetQuicServerSessionContext,
     CultNetQuicSocketOptions, CultNetQuicTransportConnection, CultNetTransportFrame,
     CultNetWireContract, Selection, decode_cultnet_message_from_slice,
@@ -829,11 +829,12 @@ impl CultMeshQuicSubscriptionClient {
 struct QuicSubscriptionTransport {
     conn: CultNetQuicTransportConnection,
     poll_interval: Duration,
+    flush_timeout: Duration,
     wait_once: bool,
 }
 
 impl SubscriptionTransport for QuicSubscriptionTransport {
-    type Receipt = ();
+    type Receipt = CultNetQuicReliableFlush;
 
     fn poll_resends(&mut self) -> Result<()> {
         self.wait_once = true;
@@ -875,16 +876,23 @@ impl SubscriptionTransport for QuicSubscriptionTransport {
     }
 
     fn send_reliable_schema(&mut self, payload: Vec<u8>) -> Result<Self::Receipt> {
-        self.conn.send("schema", payload)
+        self.conn.send("schema", payload)?;
+        self.conn.begin_flush_reliable(self.flush_timeout)
     }
 
     fn check_receipts(&mut self, receipts: &mut Vec<Self::Receipt>) -> Option<String> {
-        if self.conn.connected() {
-            receipts.clear();
-            None
-        } else {
-            Some("QUIC connection closed before write completed".to_owned())
-        }
+        let mut failure: Option<String> = None;
+        receipts.retain_mut(|receipt| match receipt.try_poll() {
+            None => true,
+            Some(Ok(())) => false,
+            Some(Err(error)) => {
+                if failure.is_none() {
+                    failure = Some(error.to_string());
+                }
+                false
+            }
+        });
+        failure
     }
 
     fn disconnect(&mut self, reason: Vec<u8>) -> Result<()> {
@@ -903,11 +911,8 @@ fn open_quic_subscription(
             options.runtime_id
         ));
     }
-    let endpoint = if options.trust_policy.is_some() {
-        CultNetQuicEndpoint::parse_allow_unpinned(&options.endpoint)?
-    } else {
-        CultNetQuicEndpoint::parse(&options.endpoint)?
-    };
+    let endpoint =
+        crate::resolve_quic_endpoint_inner(&options.endpoint, options.trust_policy.is_some())?;
     let client_options = CultNetQuicClientOptions {
         socket_options: CultNetQuicSocketOptions {
             identity: options.identity.clone(),
@@ -923,6 +928,7 @@ fn open_quic_subscription(
     Ok(QuicSubscriptionTransport {
         conn,
         poll_interval: options.poll_interval,
+        flush_timeout: options.idle_timeout.max(Duration::from_secs(2)),
         wait_once: true,
     })
 }

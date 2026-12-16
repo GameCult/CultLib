@@ -9,7 +9,8 @@ use cultnet_rs::{
     decode_cultnet_message_from_slice,
 };
 use pretty_assertions::assert_eq;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -23,6 +24,7 @@ enum PeerCommand {
 
 struct QuicPeer {
     endpoint: String,
+    server_addr: SocketAddr,
     commands: Sender<PeerCommand>,
     received: Receiver<CultNetMessage>,
     thread: Option<JoinHandle<()>>,
@@ -33,11 +35,13 @@ impl QuicPeer {
         let hub = CultNetQuicServerHub::new(CultNetQuicServerHubOptions::new("quic-sub-peer"))
             .unwrap();
         let endpoint = hub.endpoint_uri().to_string();
+        let server_addr = hub.local_addr().unwrap();
         let (commands, cmd_rx) = mpsc::channel();
         let (rx_tx, received) = mpsc::channel();
         let thread = thread::spawn(move || serve(hub, cmd_rx, rx_tx));
         Self {
             endpoint,
+            server_addr,
             commands,
             received,
             thread: Some(thread),
@@ -360,4 +364,113 @@ fn quic_subscription_delivers_snapshot_commit_member_rows_wake_and_clean_close()
     ));
     assert!(liveness.upgrade().is_none(), "pump thread must exit on close");
     assert!(gate.count.load(Ordering::SeqCst) >= 4);
+}
+
+struct UdpBlackholeProxy {
+    endpoint: String,
+    drop_client_to_server: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl UdpBlackholeProxy {
+    fn start(peer: &QuicPeer) -> Self {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        let proxy_addr = sock.local_addr().unwrap();
+        let server_addr = peer.server_addr;
+        let query = peer
+            .endpoint
+            .split_once('?')
+            .map(|(_, q)| q)
+            .expect("peer endpoint has ?peer-id=");
+        let endpoint = format!("cultnet+quic://{proxy_addr}?{query}");
+        let drop_client_to_server = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let drop_flag = Arc::clone(&drop_client_to_server);
+        let stop_flag = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            let mut buf = [0_u8; 65_536];
+            let mut client_addr: Option<SocketAddr> = None;
+            while !stop_flag.load(Ordering::SeqCst) {
+                if let Ok((len, from)) = sock.recv_from(&mut buf) {
+                    if from == server_addr {
+                        if let Some(cli) = client_addr {
+                            let _ = sock.send_to(&buf[..len], cli);
+                        }
+                    } else {
+                        client_addr = Some(from);
+                        if !drop_flag.load(Ordering::SeqCst) {
+                            let _ = sock.send_to(&buf[..len], server_addr);
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            endpoint,
+            drop_client_to_server,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for UdpBlackholeProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn quic_subscription_blackholed_unsubscribe_returns_acked_false() {
+    let vectors = session_messages();
+    let peer = QuicPeer::start();
+    let proxy = UdpBlackholeProxy::start(&peer);
+    let gate = WakeGate::new();
+    let wake_gate = Arc::clone(&gate);
+
+    let client = CultMeshQuicSubscriptionClient::connect_with_wake(
+        CultMeshQuicSubscriptionOptions::new(&proxy.endpoint, "quic-blackhole-client"),
+        move || wake_gate.signal(),
+    )
+    .unwrap();
+    let liveness = client.pump_liveness();
+
+    client
+        .subscribe("sub-blackhole", vector_selection(&vectors))
+        .unwrap();
+
+    let sub_msg_id = match peer.next() {
+        CultNetMessage::DatabaseSubscribeV1 { message_id, .. } => message_id,
+        other => panic!("expected DatabaseSubscribeV1, got {other:?}"),
+    };
+    let (mut snapshot_msg, _, _) = snapshot_answering(&vectors, &sub_msg_id);
+    if let CultNetMessage::SnapshotResponseRawV1 { documents, .. } = &mut snapshot_msg {
+        if let Some(docs) = documents.as_mut() {
+            for doc in docs.iter_mut() {
+                doc.schema_content_hash = None;
+            }
+        }
+    }
+    peer.send(snapshot_msg);
+    let snap = gate.wait_until(|| client.try_drain().into_iter().next());
+    assert!(matches!(snap, CultMeshSubscriptionEvent::Snapshot { .. }));
+
+    // Blackhole all client -> server UDP packets before closing.
+    proxy.drop_client_to_server.store(true, Ordering::SeqCst);
+
+    let acked = client.close();
+    assert!(
+        !acked,
+        "close() must return acked=false when DatabaseUnsubscribe packets are blackholed"
+    );
+    assert!(liveness.upgrade().is_none(), "pump thread must exit on close");
+    assert!(
+        peer.received.try_recv().is_err(),
+        "server must not have received blackholed DatabaseUnsubscribe"
+    );
 }

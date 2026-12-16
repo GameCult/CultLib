@@ -1233,11 +1233,7 @@ fn connect_quic_catalog_client(
     alpn: Option<Vec<u8>>,
     connect_timeout: Duration,
 ) -> Result<CultNetQuicTransportConnection> {
-    let resolved = if trust_policy.is_some() && !endpoint.contains("?peer-id=") {
-        CultNetQuicEndpoint::parse_allow_unpinned(endpoint)?
-    } else {
-        CultMesh::resolve_quic_endpoint(endpoint)?
-    };
+    let resolved = resolve_quic_endpoint_inner(endpoint, trust_policy.is_some())?;
     CultNetQuicTransportConnection::connect(
         runtime_id,
         &resolved,
@@ -1486,17 +1482,7 @@ impl CultMesh {
     }
 
     pub fn resolve_quic_endpoint(endpoint: &str) -> Result<CultNetQuicEndpoint> {
-        let text = require_non_empty(endpoint.trim().to_string(), "endpoint")?;
-        if text.starts_with("cultnet+quic://") {
-            return CultNetQuicEndpoint::parse(&text);
-        }
-        if text.starts_with("cultmesh://") {
-            let resolved = default_cultmesh_quic_endpoint_resolver(&text)?.ok_or_else(|| {
-                anyhow::anyhow!("CultMesh URI {text} did not resolve to a QUIC endpoint")
-            })?;
-            return CultNetQuicEndpoint::parse(&resolved);
-        }
-        anyhow::bail!("QUIC endpoint must use cultnet+quic:// or cultmesh:// scheme, got {text:?}")
+        resolve_quic_endpoint_inner(endpoint, false)
     }
 
     pub fn create_node<D>(
@@ -1568,6 +1554,27 @@ pub fn create_stream_catalog() -> CultMeshStreamCatalog {
 
 pub fn resolve_rudp_endpoint(endpoint: &str) -> Result<SocketAddr> {
     CultMesh::resolve_rudp_endpoint(endpoint)
+}
+
+pub(crate) fn resolve_quic_endpoint_inner(
+    endpoint: &str,
+    allow_unpinned: bool,
+) -> Result<CultNetQuicEndpoint> {
+    let text = require_non_empty(endpoint.trim().to_string(), "endpoint")?;
+    let resolved = if text.starts_with("cultnet+quic://") {
+        text
+    } else if text.starts_with("cultmesh://") {
+        default_cultmesh_quic_endpoint_resolver(&text)?.ok_or_else(|| {
+            anyhow::anyhow!("CultMesh URI {text} did not resolve to a QUIC endpoint")
+        })?
+    } else {
+        anyhow::bail!("QUIC endpoint must use cultnet+quic:// or cultmesh:// scheme, got {text:?}");
+    };
+    if allow_unpinned {
+        CultNetQuicEndpoint::parse_allow_unpinned(&resolved)
+    } else {
+        CultNetQuicEndpoint::parse(&resolved)
+    }
 }
 
 pub fn resolve_quic_endpoint(endpoint: &str) -> Result<CultNetQuicEndpoint> {
