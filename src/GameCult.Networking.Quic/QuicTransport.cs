@@ -398,6 +398,7 @@ public sealed class QuicEndpoint : IDisposable
         catch
         {
             conn.Dispose();
+            conn.ObserveConnectedFault();
             throw;
         }
     }
@@ -574,6 +575,23 @@ public sealed class QuicConnection : IDisposable
     internal async Task WaitUntilConnectedAsync(CancellationToken cancellationToken)
     {
         await AwaitTaskWithCancellationAsync(_connectedTcs.Task, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal void ObserveConnectedFault()
+    {
+        var task = _connectedTcs.Task;
+        if (task.IsFaulted)
+        {
+            _ = task.Exception;
+        }
+        else if (!task.IsCompleted)
+        {
+            _ = task.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 
     private static async Task AwaitTaskWithCancellationAsync(Task targetTask, CancellationToken cancellationToken)

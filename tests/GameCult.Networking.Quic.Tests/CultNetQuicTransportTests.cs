@@ -601,6 +601,75 @@ public class CultNetQuicTransportTests
         await mismatchConnect.Should().ThrowAsync<IOException>();
     }
 
+    [Test]
+    public async Task CancelledConnect_DoesNotRaiseUnobservedTaskException()
+    {
+        var unobserved = new List<Exception>();
+        EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) =>
+        {
+            lock (unobserved)
+            {
+                unobserved.Add(e.Exception);
+            }
+            e.SetObserved();
+        };
+
+        TaskScheduler.UnobservedTaskException += handler;
+        try
+        {
+            await RunCancelledConnectAttemptsAsync();
+
+            for (var i = 0; i < 3; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                await Task.Delay(20);
+            }
+
+            lock (unobserved)
+            {
+                unobserved.Should().BeEmpty(
+                    "cancelling or timing out ConnectAsync must observe _connectedTcs.Task before Dispose()");
+            }
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= handler;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task RunCancelledConnectAttemptsAsync()
+    {
+        using var runtime = new QuicRuntime();
+        using var clientId = QuicRpkIdentity.Generate();
+        using var serverId = QuicRpkIdentity.Generate();
+        using var client = QuicEndpoint.BindClient(
+            runtime,
+            LoopbackAny,
+            clientId,
+            QuicTrustPolicy.Pinned(serverId.PeerId));
+
+        // Silent UDP socket drops QUIC Initial packets without replying so handshake stalls until timeout.
+        using var silentUdp = new System.Net.Sockets.UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var deadPort = ((IPEndPoint)silentUdp.Client.LocalEndPoint!).Port;
+        var deadTarget = new IPEndPoint(IPAddress.Loopback, deadPort);
+
+        using (var preCancelled = new CancellationTokenSource())
+        {
+            preCancelled.Cancel();
+            Func<Task> cancelledConnect = () => client.ConnectAsync(deadTarget, serverId.PeerId, "localhost", preCancelled.Token);
+            await cancelledConnect.Should().ThrowAsync<OperationCanceledException>();
+        }
+
+        using (var timeoutCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50)))
+        {
+            Func<Task> timedOutConnect = () => client.ConnectAsync(deadTarget, serverId.PeerId, "localhost", timeoutCts.Token);
+            await timedOutConnect.Should().ThrowAsync<OperationCanceledException>();
+        }
+    }
+
     private static void RunSingleDisposeCycle()
     {
         using var rt = new QuicRuntime();
