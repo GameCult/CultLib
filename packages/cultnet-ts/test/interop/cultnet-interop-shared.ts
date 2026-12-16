@@ -237,7 +237,7 @@ export const discoveryTransportProfileSchema = z.object({
   runtimeId: z.string().min(1),
   transports: z.array(z.object({
     transportId: z.string().min(1),
-    protocol: z.enum(["tcp_framed", "litenetlib", "websocket", "rudp"]),
+    protocol: z.enum(["tcp_framed", "litenetlib", "websocket", "rudp", "quic"]),
     host: z.string().min(1).nullable().optional(),
     port: z.number().int().min(1).max(65535).nullable().optional(),
     path: z.string().min(1).nullable().optional(),

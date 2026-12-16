@@ -432,12 +432,13 @@ function decodeExpectedDependencies(value: unknown): ExpectedIncarnation["depend
   });
 }
 
-// The Rust owner (IdunnExpectedRoute::validate) accepts http, tcp and rudp
+// The Rust owner (IdunnExpectedRoute::validate) accepts http, tcp, rudp and cultnet+quic
 // routes; a runtime is not entitled to a narrower admission than Idunn's.
 const ROUTE_SCHEMES: Record<string, { stable: string[]; candidate: string[] }> = {
   http: { stable: ["http://", "https://"], candidate: ["http://"] },
   tcp: { stable: ["tcp://"], candidate: ["tcp://"] },
   rudp: { stable: ["rudp://"], candidate: ["rudp://"] },
+  "cultnet+quic": { stable: ["cultnet+quic://"], candidate: ["cultnet+quic://"] },
 };
 
 function validateRoute(route: NonNullable<ExpectedIncarnation["route"]>): void {
