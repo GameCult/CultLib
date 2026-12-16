@@ -1191,9 +1191,7 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
                     let raw = unsafe {
                         slice::from_raw_parts(allow_list_peer_ids, (allow_list_count as usize) * 32)
                     };
-                    for chunk in raw.chunks_exact(32) {
-                        let mut pid = [0u8; 32];
-                        pid.copy_from_slice(chunk);
+                    for &pid in raw.as_chunks::<32>().0 {
                         peers.push(PeerId::from_bytes(pid));
                     }
                 }
