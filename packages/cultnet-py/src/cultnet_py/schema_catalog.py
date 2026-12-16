@@ -289,7 +289,7 @@ def shared_contract_schema_json(schema_id: str, title: str, schema_version: str)
                     "additionalProperties": False,
                     "properties": {
                         "transportId": {"type": "string", "minLength": 1},
-                        "protocol": {"type": "string", "enum": ["tcp_framed", "litenetlib", "websocket", "rudp"]},
+                        "protocol": {"type": "string", "enum": ["tcp_framed", "litenetlib", "websocket", "rudp", "quic"]},
                         "host": {"type": "string", "minLength": 1},
                         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
                         "path": {"type": "string", "minLength": 1},

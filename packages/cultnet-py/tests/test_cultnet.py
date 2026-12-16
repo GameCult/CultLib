@@ -2440,7 +2440,19 @@ class CultNetTests(unittest.TestCase):
         transport_profile_schema = json.loads(by_version["cultnet.transport_profile.v0"]["schemaJson"])
         self.assertEqual(transport_profile_schema["required"], ["schemaVersion", "runtimeId", "transports"])
         transport = transport_profile_schema["properties"]["transports"]["items"]
-        self.assertEqual(transport["properties"]["protocol"]["enum"], ["tcp_framed", "litenetlib", "websocket", "rudp"])
+        self.assertEqual(transport["properties"]["protocol"]["enum"], ["tcp_framed", "litenetlib", "websocket", "rudp", "quic"])
+        canonical_profile_path = (
+            Path(__file__).resolve().parents[3]
+            / "contracts"
+            / "cultnet"
+            / "cultnet.transport-profile.schema.json"
+        )
+        if canonical_profile_path.is_file():
+            canonical_profile = json.loads(canonical_profile_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                transport["properties"]["protocol"]["enum"],
+                canonical_profile["properties"]["transports"]["items"]["properties"]["protocol"]["enum"],
+            )
         self.assertEqual(
             transport["properties"]["reconnectPolicy"]["properties"]["schemaVersion"]["const"],
             "cultnet.reconnect_policy.v0",
