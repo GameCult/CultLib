@@ -585,6 +585,109 @@ public sealed class CultMeshQuicRealtimeTransportTests
         TestContext.Out.WriteLine($"CULTMESH_GOLDEN_HEX={hex}");
     }
 
+    [Test]
+    public async Task ManagedConnectorReceivesRetainedFrameFromExternalProvider()
+    {
+        var endpoint = Environment.GetEnvironmentVariable("CULTMESH_NATIVE_EXTERNAL_ENDPOINT");
+        if (string.IsNullOrWhiteSpace(endpoint))
+            Assert.Ignore("Set CULTMESH_NATIVE_EXTERNAL_ENDPOINT to exercise cross-process retained-frame parity.");
+
+        var expectedPayload = Environment.GetEnvironmentVariable("CULTMESH_NATIVE_EXTERNAL_EXPECTED_PAYLOAD") ?? "frame-3";
+        var connector = new CultMeshQuicRealtimeTransportConnector();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var transport = await connector.ConnectAsync(
+            new CultMeshTransportCandidate(endpoint!),
+            new CultMeshSessionTarget("interop", "interop.ts-provider"),
+            timeout.Token);
+
+        var frame = await transport.ReceiveAsync(timeout.Token);
+        transport.TransportId.Should().Be("quinn-quic-realtime");
+        frame.Delivery.Should().Be(CultMeshRealtimeDelivery.LatestOnly);
+        System.Text.Encoding.UTF8.GetString(frame.Payload.Span).Should().Be(expectedPayload);
+    }
+
+    [Test]
+    public async Task AcceptStreamsAsync_LatestOnlyBurst_DoesNotLeakCompletedReaders()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ServerIdentity = serverIdentity
+        });
+
+        var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+        var connector = new CultMeshQuicRealtimeTransportConnector();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var client = (CultMeshQuicRealtimeTransport)await connector.ConnectAsync(
+            new CultMeshTransportCandidate(endpoint),
+            new CultMeshSessionTarget("aetheria", "service:aetheria.daemon"),
+            timeout.Token);
+
+        const int burstCount = 150;
+        for (long seq = 1; seq <= burstCount; seq++)
+        {
+            await server.BroadcastAsync(Frame(seq, CultMeshRealtimeDelivery.LatestOnly), timeout.Token);
+        }
+
+        long lastSeen = 0;
+        while (lastSeen < burstCount)
+        {
+            var received = await client.ReceiveAsync(timeout.Token);
+            lastSeen = received.Sequence;
+        }
+
+        await WaitUntilAsync(() => client.ActiveStreamReaderCount == 0);
+        client.ActiveStreamReaderCount.Should().Be(
+            0,
+            "completed fast LatestOnly stream readers must be pruned from _streamReaders without leaking");
+    }
+
+    [Test]
+    public async Task NonDisposedReadStreamOwnedAsync_MalformedStream_PropagatesErrorAndDrainsReaders()
+    {
+        using var runtime = new QuicRuntime();
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        using var clientIdentity = QuicRpkIdentity.Generate();
+        using var serverEndpoint = QuicEndpoint.BindServer(
+            runtime,
+            new IPEndPoint(IPAddress.Loopback, 0),
+            serverIdentity,
+            QuicTrustPolicy.AllowAnyRpkInsecureOptIn(),
+            CultMeshRealtimeWireProtocol.ApplicationProtocolName);
+        using var clientEndpoint = QuicEndpoint.BindClient(
+            runtime,
+            new IPEndPoint(IPAddress.Loopback, 0),
+            clientIdentity,
+            QuicTrustPolicy.Pinned(serverIdentity.PeerId),
+            CultMeshRealtimeWireProtocol.ApplicationProtocolName);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var acceptTask = serverEndpoint.AcceptAsync(timeout.Token);
+        var clientConn = await clientEndpoint.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, serverEndpoint.LocalEndPoint.Port),
+            serverIdentity.PeerId,
+            "127.0.0.1",
+            timeout.Token);
+        using var serverConn = (await acceptTask)!;
+
+        using var transport = new CultMeshQuicRealtimeTransport(
+            $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{serverEndpoint.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}",
+            clientConn);
+        transport.Start();
+
+        using (var badStream = await serverConn.OpenUnidirectionalStreamAsync(timeout.Token))
+        {
+            await badStream.SendAsync(new byte[] { 99, 1, 2, 3 }, fin: true, timeout.Token);
+        }
+
+        Func<Task> receive = () => transport.ReceiveAsync(timeout.Token);
+        await receive.Should().ThrowAsync<InvalidDataException>(
+            "non-disposed ReadStreamOwnedAsync must surface stream framing faults to ReceiveAsync");
+        await WaitUntilAsync(() => transport.ActiveStreamReaderCount == 0);
+        transport.ActiveStreamReaderCount.Should().Be(0);
+    }
+
     private static async Task RunReliableDnsCycleAsync()
     {
         using var serverIdentity = QuicRpkIdentity.Generate();

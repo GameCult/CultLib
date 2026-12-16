@@ -804,6 +804,8 @@ namespace GameCult.Mesh
         private bool _started;
         private bool _shutdownDisposed;
 
+        internal int ActiveStreamReaderCount => _streamReaders.Count;
+
         public CultMeshQuicRealtimeTransport(
             string endpoint,
             QuicConnection connection,
@@ -1043,8 +1045,9 @@ namespace GameCult.Mesh
                     var stream = await _connection.AcceptStreamAsync(cancellationToken).ConfigureAwait(false);
                     if (stream == null) break;
                     var readerId = Interlocked.Increment(ref _nextReaderId);
+                    _streamReaders[readerId] = Task.CompletedTask;
                     var reader = ReadStreamOwnedAsync(readerId, stream, cancellationToken);
-                    _streamReaders.TryAdd(readerId, reader);
+                    _streamReaders.TryUpdate(readerId, reader, Task.CompletedTask);
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
