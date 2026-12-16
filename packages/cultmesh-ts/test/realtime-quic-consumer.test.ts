@@ -1543,7 +1543,15 @@ test("connectAnyAddress returns winning Attempt 2 when Attempt 1 rejects in the 
       target,
     );
     try {
-      assert.equal(winner.isVerifiedFor(target, serverIdentity.peerIdHex), true);
+      assert.equal(
+        winner.isVerifiedFor(
+          target.verseId,
+          target.authorityRuntimeId,
+          CULTMESH_REALTIME_STATE_PROTOCOL_ID,
+          "gen-1",
+        ),
+        true,
+      );
       const loserDeadline = Date.now() + 3_000;
       while (providerV6.connectionCount + providerV4.connectionCount > 1 && Date.now() < loserDeadline) {
         await new Promise((r) => setTimeout(r, 10));
