@@ -134,14 +134,17 @@ static async Task<Result> MeasureQuicAsync(byte[] payload, string expectedHash)
     var server = Task.Run(async () =>
     {
         using var connection = (await serverEndpoint.AcceptAsync())!;
-        using var stream = await connection.OpenUnidirectionalStreamAsync();
-        const int chunkSize = 64 * 1024;
-        for (var offset = 0; offset < payload.Length; offset += chunkSize)
+        using (var stream = await connection.OpenUnidirectionalStreamAsync())
         {
-            var count = Math.Min(chunkSize, payload.Length - offset);
-            var isLast = offset + count >= payload.Length;
-            await stream.SendAsync(payload.AsMemory(offset, count), fin: isLast);
+            const int chunkSize = 64 * 1024;
+            for (var offset = 0; offset < payload.Length; offset += chunkSize)
+            {
+                var count = Math.Min(chunkSize, payload.Length - offset);
+                var isLast = offset + count >= payload.Length;
+                await stream.SendAsync(payload.AsMemory(offset, count), fin: isLast);
+            }
         }
+        await connection.WaitForDisconnectedAsync();
     });
 
     var output = TempPath("quic");
