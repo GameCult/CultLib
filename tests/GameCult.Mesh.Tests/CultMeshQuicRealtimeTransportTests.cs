@@ -445,6 +445,88 @@ public sealed class CultMeshQuicRealtimeTransportTests
     }
 
     [Test]
+    public async Task Dispose_WithActiveReliableOrderedStreams_DoesNotRaiseUnobservedTaskException()
+    {
+        var unobserved = new List<Exception>();
+        EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, e) =>
+        {
+            lock (unobserved)
+            {
+                unobserved.Add(e.Exception);
+            }
+            e.SetObserved();
+        };
+
+        TaskScheduler.UnobservedTaskException += handler;
+        try
+        {
+            await RunActiveReliableStreamDisposeCyclesAsync(iterations: 60);
+
+            for (var i = 0; i < 4; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                await Task.Delay(25);
+            }
+
+            lock (unobserved)
+            {
+                unobserved.Should().BeEmpty(
+                    "tearing down active persistent ReliableOrdered streams concurrently with Dispose/DisposeAsync must never leak an unobserved task exception");
+            }
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= handler;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task RunActiveReliableStreamDisposeCyclesAsync(int iterations)
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        var target = new CultMeshSessionTarget("aetheria", "service:aetheria.daemon");
+        var connector = new CultMeshQuicRealtimeTransportConnector();
+
+        for (var iteration = 0; iteration < iterations; iteration++)
+        {
+            var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+            {
+                ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+                ServerIdentity = serverIdentity
+            });
+            var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var client = await connector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target, timeout.Token);
+
+            // Establish persistent ReliableOrdered streams in both directions so ReadStreamAsync is awaiting ReadFramedAsync.
+            await client.SendAsync(Frame(3000 + iteration, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
+            var serverFrame = await server.ReceiveAsync(timeout.Token);
+            serverFrame.Sequence.Should().Be(3000 + iteration);
+
+            await server.BroadcastAsync(Frame(4000 + iteration, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
+            var clientFrame = await client.ReceiveAsync(timeout.Token);
+            clientFrame.Sequence.Should().Be(4000 + iteration);
+
+            if ((iteration & 1) == 0)
+            {
+                // Race client.Dispose() against server.DisposeAsync() while persistent streams are open.
+                var clientDisposeTask = Task.Run(() => client.Dispose());
+                await server.DisposeAsync();
+                await clientDisposeTask;
+            }
+            else
+            {
+                // Close client immediately before server teardown so peer stream close races local _disposed.
+                client.Dispose();
+                await server.DisposeAsync();
+            }
+        }
+    }
+
+    [Test]
     public async Task ServerAcceptsClient_ImmediateSendReceiveBroadcastReply_Succeeds30Of30()
     {
         using var serverIdentity = QuicRpkIdentity.Generate();

@@ -1120,8 +1120,13 @@ namespace GameCult.Mesh
             {
                 await ReadStreamAsync(stream, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception error) when (Volatile.Read(ref _disposed) == 0 && error is not OperationCanceledException)
+            catch (Exception error)
             {
+                if (error is OperationCanceledException || Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
                 _received.Complete(error);
                 CancelShutdown();
             }
