@@ -49,22 +49,23 @@ jobs:
 
       # The forge runner image (catthehacker/ubuntu:act-latest) carries Node 24 and Python 3.12 on PATH, and these two
       # setup actions downloaded them again from github.com anyway (about 2.7 and 2.8 minutes, run 639) because the
-      # image's tool cache is not the one they read. They run only where the image does not carry the tools (the
-      # workflow_dispatch Windows leg); the check below fails a Linux image that stops carrying them.
+      # image's tool cache is not the one they read. They run on non-Linux legs and on GitHub hosted runners (whose
+      # ubuntu-latest is Ubuntu 26.04 with a newer system Python); on Forgejo Linux runners the check below fails if the
+      # image ever stops carrying Node 24 and Python 3.12.
       - name: Set up Node.js
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' || github.server_url == 'https://github.com'
         uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
 
       - name: Set up Python
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' || github.server_url == 'https://github.com'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Check the image carries Node 24 and Python 3.12
+      - name: Check Node 24 and Python 3.12 are on PATH
         if: runner.os == 'Linux'
         shell: bash
         run: |
