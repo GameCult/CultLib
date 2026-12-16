@@ -759,7 +759,7 @@ impl IdunnRuntimeAuthority {
         let candidate_bind = optional_environment(host, IDUNN_RUNTIME_CANDIDATE_BIND_ENVIRONMENT)?;
         match (&expected.route, &candidate_bind) {
             (Some(route), Some(bind)) => ensure!(
-                route.candidate_endpoint == format!("{}://{bind}", route.transport),
+                route_candidate_endpoint_matches_bind(route, bind),
                 "Idunn candidate bind differs from the Expected route"
             ),
             (None, None) => {}
@@ -840,11 +840,28 @@ impl IdunnRuntimeAuthority {
             .context("Expected has no admitted route")?;
         ensure!(
             self.candidate_bind.as_deref() == Some(bind)
-                && route.candidate_endpoint == format!("{}://{bind}", route.transport),
+                && route_candidate_endpoint_matches_bind(route, bind),
             "candidate bind differs from Idunn's candidate bind and the Expected route"
         );
         Ok(())
     }
+}
+
+fn route_candidate_endpoint_matches_bind(
+    route: &crate::IdunnExpectedRoute,
+    bind: &str,
+) -> bool {
+    let expected_prefix = format!("{}://{bind}", route.transport);
+    if route.candidate_endpoint == expected_prefix {
+        return true;
+    }
+    if route.transport == "cultnet+quic" {
+        if let Some(query) = route.candidate_endpoint.strip_prefix(&expected_prefix) {
+            return query.starts_with('?')
+                && crate::parse_cultnet_quic_endpoint(&route.candidate_endpoint).is_ok();
+        }
+    }
+    false
 }
 
 fn read_authority_record(

@@ -175,14 +175,27 @@ pub struct ServiceIdentityTrustAnchor {
     pub source_identity_record_sha256: String,
 }
 
+impl ServiceIdentityTrustAnchor {
+    /// Derives the QUIC RFC 7250 Raw Public Key `PeerId` from this trust anchor's Ed25519 public key.
+    pub fn quic_peer_id(&self) -> Result<cultnet_quic::PeerId> {
+        let key: [u8; 32] = self
+            .public_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| anyhow!("service identity public key has invalid length"))?;
+        Ok(cultnet_quic::PeerId::from_ed25519_pubkey(&key))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceIdentitySignature {
     pub identity_id: String,
     pub signature: Vec<u8>,
 }
 
-/// The only value holding unprotected key material. It exposes signing, never
-/// seed export or access to the underlying signing key.
+/// The only value holding unprotected key material. It exposes signing and
+/// direct RPK identity construction, never raw seed export or access to the
+/// underlying signing key.
 pub struct ServiceIdentitySigner<P: ServiceIdentityProfile> {
     entry: ServiceIdentityPrivateEntry,
     signing_key: SigningKey,
@@ -206,6 +219,20 @@ impl<P: ServiceIdentityProfile> ServiceIdentitySigner<P> {
                 hex(&Sha256::digest(rmp_serde::to_vec(&self.entry)?))
             ),
         })
+    }
+
+    /// Derives the QUIC RFC 7250 Raw Public Key `PeerId` for this signer's public key.
+    pub fn quic_peer_id(&self) -> Result<cultnet_quic::PeerId> {
+        let key = self.signing_key.verifying_key().to_bytes();
+        Ok(cultnet_quic::PeerId::from_ed25519_pubkey(&key))
+    }
+
+    /// Builds a `cultnet_quic::RpkIdentity` from this signer's Ed25519 key while scrubbing the
+    /// temporary 32-byte key buffer with `zeroize::Zeroizing`.
+    pub fn to_quic_rpk_identity(&self) -> Result<cultnet_quic::RpkIdentity> {
+        let key = Zeroizing::new(self.signing_key.to_bytes());
+        cultnet_quic::RpkIdentity::from_seed(*key)
+            .map_err(|error| anyhow!("building QUIC RPK identity from service identity: {error}"))
     }
 
     pub fn sign<S: ServiceSignaturePurpose<P>>(&self, payload: &[u8]) -> ServiceIdentitySignature {
@@ -1014,6 +1041,19 @@ mod tests {
             >(&anchor, payload, &legacy)
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn service_identity_rpk_bridge_derives_matching_peer_ids() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let signer =
+            enroll_service_identity_at::<IdunnServiceIdentity>(&temp.path().join("rpk.cc"))?;
+        let anchor = signer.trust_anchor()?;
+        let rpk = signer.to_quic_rpk_identity()?;
+        assert_eq!(rpk.peer_id(), signer.quic_peer_id()?);
+        assert_eq!(rpk.peer_id(), anchor.quic_peer_id()?);
+        assert_eq!(rpk.public_key_bytes(), anchor.public_key.as_slice());
         Ok(())
     }
 }

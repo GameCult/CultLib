@@ -269,6 +269,13 @@ impl IdunnExpectedRoute {
                     bail!("RUDP route endpoints use an unsupported scheme");
                 }
             }
+            "cultnet+quic" => {
+                if !self.stable_endpoint.starts_with("cultnet+quic://")
+                    || !self.candidate_endpoint.starts_with("cultnet+quic://")
+                {
+                    bail!("QUIC route endpoints use an unsupported scheme");
+                }
+            }
             _ => bail!("route transport is unsupported"),
         }
         Ok(())
@@ -882,6 +889,21 @@ impl IdunnRuntimeActivationSigner {
     pub fn identity_id(&self) -> String {
         derive_idunn_runtime_activation_identity_id(&self.public_key())
             .expect("an Ed25519 activation signer always has a 32-byte public key")
+    }
+
+    /// Derives the QUIC RFC 7250 Raw Public Key `PeerId` for this activation signer.
+    pub fn quic_peer_id(&self) -> Result<cultnet_quic::PeerId> {
+        let key = self.signing_key.verifying_key().to_bytes();
+        Ok(cultnet_quic::PeerId::from_ed25519_pubkey(&key))
+    }
+
+    /// Builds a `cultnet_quic::RpkIdentity` from this activation signer while scrubbing the
+    /// temporary 32-byte key buffer with `zeroize::Zeroizing`.
+    pub fn to_quic_rpk_identity(&self) -> Result<cultnet_quic::RpkIdentity> {
+        let key = Zeroizing::new(self.signing_key.to_bytes());
+        cultnet_quic::RpkIdentity::from_seed(*key).map_err(|error| {
+            anyhow::anyhow!("building QUIC RPK identity from runtime activation signer: {error}")
+        })
     }
 
     pub fn sign_presence_proof(
@@ -3004,6 +3026,33 @@ mod tests {
         assert!(value.validate().is_err());
 
         value.route.as_mut().unwrap().candidate_endpoint = "udp://127.0.0.1:24171".into();
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn expected_route_keeps_cultnet_quic_distinct_and_scheme_exact() {
+        let mut value = expected_incarnation();
+        value.route = Some(IdunnExpectedRoute {
+            route_id: "odin-rendezvous".into(),
+            transport: "cultnet+quic".into(),
+            stable_endpoint: "cultnet+quic://10.77.0.1:17871".into(),
+            candidate_endpoint: "cultnet+quic://127.0.0.1:24171".into(),
+        });
+        assert!(value.validate().is_ok());
+
+        value.route.as_mut().unwrap().candidate_endpoint =
+            "cultnet+quic://127.0.0.1:24171?peer-id=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into();
+        assert!(value.validate().is_ok());
+
+        value.route.as_mut().unwrap().candidate_endpoint = "quic://127.0.0.1:24171".into();
+        assert!(value.validate().is_err());
+
+        value.route.as_mut().unwrap().candidate_endpoint = "rudp://127.0.0.1:24171".into();
+        assert!(value.validate().is_err());
+
+        value.route.as_mut().unwrap().transport = "quic".into();
+        value.route.as_mut().unwrap().stable_endpoint = "quic://10.77.0.1:17871".into();
+        value.route.as_mut().unwrap().candidate_endpoint = "quic://127.0.0.1:24171".into();
         assert!(value.validate().is_err());
     }
 

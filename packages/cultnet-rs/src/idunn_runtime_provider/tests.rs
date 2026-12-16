@@ -914,6 +914,38 @@ fn candidate_bind_suffix_is_refused_at_open() -> Result<()> {
 }
 
 #[test]
+fn candidate_bind_accepts_cultnet_quic_route_with_peer_id_query() -> Result<()> {
+    let mut rig = Rig::new(false)?;
+    let peer_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let candidate = format!("cultnet+quic://{BIND}?peer-id={peer_hex}");
+    rig.expected.route = Some(IdunnExpectedRoute {
+        route_id: "ghostlight-public".into(),
+        transport: "cultnet+quic".into(),
+        stable_endpoint: format!("cultnet+quic://127.0.0.1:14100?peer-id={peer_hex}"),
+        candidate_endpoint: candidate.clone(),
+    });
+    let (activation, seed) = Rig::issue(&rig.expected, &rig.idunn)?;
+    rig.activation = activation;
+    rig.activation_seed = seed;
+    rig.write_bundle(&rig.expected, &rig.activation)?;
+
+    let authority = rig.open(&rig.host())?;
+    assert_eq!(authority.bound_endpoint(), Some(candidate.as_str()));
+    authority.require_candidate_bind(BIND)?;
+    assert!(authority.require_candidate_bind("127.0.0.1:1410").is_err());
+    assert!(authority.require_candidate_bind("127.0.0.1:14104").is_err());
+
+    let bad_query = format!("cultnet+quic://{BIND}?cert-sha256={peer_hex}");
+    rig.expected.route.as_mut().unwrap().candidate_endpoint = bad_query;
+    let (activation, seed) = Rig::issue(&rig.expected, &rig.idunn)?;
+    rig.activation = activation;
+    rig.activation_seed = seed;
+    rig.write_bundle(&rig.expected, &rig.activation)?;
+    assert!(refusal(rig.open(&rig.host())).contains("candidate bind differs"));
+    Ok(())
+}
+
+#[test]
 fn a_route_less_incarnation_has_no_bind_to_check() -> Result<()> {
     let mut rig = Rig::new(false)?;
     rig.expected.route = None;

@@ -13,6 +13,12 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::CultNetQuicClientOptions;
+use crate::CultNetQuicEndpoint;
+use crate::CultNetQuicServerHub;
+use crate::CultNetQuicServerHubOptions;
+use crate::CultNetQuicSocketOptions;
+use crate::CultNetQuicTransportConnection;
 use crate::CultNetRudpSocketMode;
 use crate::CultNetRudpSocketTransportConnection;
 use crate::CultNetRudpSocketTransportOptions;
@@ -71,6 +77,15 @@ impl CultMeshPeerCard {
             .find(|endpoint| endpoint.to_ascii_lowercase().starts_with("rudp://"))
             .ok_or_else(|| anyhow!("Peer {} does not advertise a RUDP endpoint", self.peer_id))?;
         CultMesh::parse_rudp_endpoint(endpoint)
+    }
+
+    pub fn quic_endpoint(&self) -> Result<CultNetQuicEndpoint> {
+        let endpoint = self
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.to_ascii_lowercase().starts_with("cultnet+quic://"))
+            .ok_or_else(|| anyhow!("Peer {} does not advertise a QUIC endpoint", self.peer_id))?;
+        CultMesh::parse_quic_endpoint(endpoint)
     }
 }
 
@@ -315,6 +330,113 @@ impl CultMesh {
 
     pub fn parse_rudp_endpoint(endpoint: &str) -> Result<CultNetRudpEndpoint> {
         cultnet_rudp_endpoint(endpoint)
+    }
+
+    pub fn parse_quic_endpoint(endpoint: &str) -> Result<CultNetQuicEndpoint> {
+        CultNetQuicEndpoint::parse(endpoint)
+    }
+
+    pub fn create_quic_server(
+        runtime_id: impl Into<String>,
+        options: CultNetQuicSocketOptions,
+    ) -> Result<CultNetQuicServerHub> {
+        CultNetQuicServerHub::new(CultNetQuicServerHubOptions {
+            runtime_id: runtime_id.into(),
+            bind_host: options.bind_host,
+            bind_port: options.bind_port,
+            identity: options.identity,
+            client_trust: options.trust_policy,
+            alpn: options.alpn,
+            max_peers: 256,
+            max_frame_bytes: options.max_frame_bytes,
+            max_idle_timeout: options.max_idle_timeout,
+            keep_alive_interval: options.keep_alive_interval,
+            transport_id: options.transport_id,
+            max_payload_bytes: options.max_payload_bytes,
+            media_delivery: options.media_delivery,
+        })
+    }
+
+    pub fn create_quic_client(
+        runtime_id: impl Into<String>,
+        endpoint: &CultNetQuicEndpoint,
+        options: CultNetQuicClientOptions,
+    ) -> Result<CultNetQuicTransportConnection> {
+        CultNetQuicTransportConnection::connect(runtime_id, endpoint, options)
+    }
+
+    pub fn create_quic_client_for_endpoint(
+        runtime_id: impl Into<String>,
+        endpoint: &str,
+        options: CultNetQuicClientOptions,
+    ) -> Result<CultNetQuicTransportConnection> {
+        CultNetQuicTransportConnection::connect_endpoint_str(runtime_id, endpoint, options)
+    }
+
+    pub fn create_quic_client_for_peer(
+        runtime_id: impl Into<String>,
+        peer: &CultMeshPeerCard,
+        options: CultNetQuicClientOptions,
+    ) -> Result<CultNetQuicTransportConnection> {
+        let endpoint = peer.quic_endpoint()?;
+        Self::create_quic_client(runtime_id, &endpoint, options)
+    }
+
+    pub fn create_quic_client_for_authorized_peer(
+        runtime_id: impl Into<String>,
+        peers: &CultMeshPeerCatalog,
+        leases: &CultMeshAuthorityLeaseCatalog,
+        verse_id: &str,
+        role: &str,
+        shard_id: Option<&str>,
+        at: DateTime<Utc>,
+        options: CultNetQuicClientOptions,
+    ) -> Result<CultNetQuicTransportConnection> {
+        let peer = peers
+            .first_authorized(verse_id, role, leases, shard_id, at)
+            .ok_or_else(|| {
+                anyhow!("No authorized QUIC peer for role {role} in Verse {verse_id}")
+            })?;
+        Self::create_quic_client_for_peer(runtime_id, &peer, options)
+    }
+
+    pub fn connect_quic_client(
+        runtime_id: impl Into<String>,
+        endpoint: &CultNetQuicEndpoint,
+        options: CultNetQuicClientOptions,
+    ) -> Result<CultNetQuicTransportConnection> {
+        Self::create_quic_client(runtime_id, endpoint, options)
+    }
+
+    pub fn connect_quic_client_for_endpoint(
+        runtime_id: impl Into<String>,
+        endpoint: &str,
+        options: CultNetQuicClientOptions,
+    ) -> Result<CultNetQuicTransportConnection> {
+        Self::create_quic_client_for_endpoint(runtime_id, endpoint, options)
+    }
+
+    pub fn connect_quic_client_for_peer(
+        runtime_id: impl Into<String>,
+        peer: &CultMeshPeerCard,
+        options: CultNetQuicClientOptions,
+    ) -> Result<CultNetQuicTransportConnection> {
+        Self::create_quic_client_for_peer(runtime_id, peer, options)
+    }
+
+    pub fn connect_quic_client_for_authorized_peer(
+        runtime_id: impl Into<String>,
+        peers: &CultMeshPeerCatalog,
+        leases: &CultMeshAuthorityLeaseCatalog,
+        verse_id: &str,
+        role: &str,
+        shard_id: Option<&str>,
+        at: DateTime<Utc>,
+        options: CultNetQuicClientOptions,
+    ) -> Result<CultNetQuicTransportConnection> {
+        Self::create_quic_client_for_authorized_peer(
+            runtime_id, peers, leases, verse_id, role, shard_id, at, options,
+        )
     }
 
     pub fn create_rudp_server(

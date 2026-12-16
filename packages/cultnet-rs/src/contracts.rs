@@ -114,6 +114,7 @@ pub enum CultNetTransportProtocol {
     Litenetlib,
     Websocket,
     Rudp,
+    Quic,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

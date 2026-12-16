@@ -113,7 +113,7 @@ export interface CultNetTransportProfile {
 
 export interface CultNetTransportDescriptor {
   transportId: string;
-  protocol: "tcp_framed" | "litenetlib" | "websocket" | "rudp";
+  protocol: "tcp_framed" | "litenetlib" | "websocket" | "rudp" | "quic";
   host?: string;
   port?: number;
   path?: string;

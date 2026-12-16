@@ -30,7 +30,8 @@
               "tcp_framed",
               "litenetlib",
               "websocket",
-              "rudp"
+              "rudp",
+              "quic"
             ]
           },
           "host": { "type": "string", "minLength": 1 },

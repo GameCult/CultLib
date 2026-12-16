@@ -14,8 +14,10 @@ path = "src/lib.rs"
 aes-gcm = "0.10"
 anyhow = "1"
 base64 = "0.22"
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 cultcache-rs = { path = "../cultcache-rs" }
+cultnet-quic = { path = "../cultnet-quic" }
 ed25519-dalek = "2.2"
 hmac = "0.12"
 rand = "0.9"
@@ -25,6 +27,7 @@ serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1"
 sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 zeroize = "1"
 socket2 = "0.5"
 uuid = { version = "1", features = ["v4"] }
