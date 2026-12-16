@@ -1,5 +1,5 @@
 // Regression test for fix 2: CultMeshQuicNativeRuntime.release() must await
-// the pump loop's exit before calling cultmesh_quic_runtime_close, never
+// the pump loop's exit before calling cultnet_quic_runtime_close, never
 // after. Reverting that order (close before awaiting the pump) reliably
 // crashes this test under a saturated libuv thread pool and MALLOC_PERTURB_,
 // at every pool size tried by hand while verifying this batch; restored

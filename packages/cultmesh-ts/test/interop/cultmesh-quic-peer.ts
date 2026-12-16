@@ -23,8 +23,6 @@
 // reverse); this script reaches the provider/connector through its own
 // package's `src/`.
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import process from "node:process";
 
 import { documentPayloadBytes, documentPayloadFromBytes } from "@gamecult/cultcache-ts";
@@ -35,12 +33,6 @@ import {
   type CultMeshRealtimeTarget,
 } from "../../src/realtime-quic";
 import { encodeRealtimeFrame, type CultMeshRealtimeDelivery, type CultMeshRealtimeFrame } from "../../src/realtime-wire";
-
-// `__dirname` at runtime is `dist-test/test/interop`; fixtures are binary and
-// are never compiled/copied there, so they are read from their source
-// location, three levels up. The same self-signed test credential the unit
-// tests use (`test/fixtures/README.md`): not a production credential.
-const FIXTURE_P12 = join(__dirname, "..", "..", "..", "test", "fixtures", "quic-test.p12");
 
 function parseArgs(argv: readonly string[]): Map<string, string> {
   const args = new Map<string, string>();
@@ -88,7 +80,7 @@ function watchStdinCloseAsync(): Promise<void> {
 async function serveAsync(args: Map<string, string>): Promise<void> {
   const frames = optionalIntArg(args, "frames", 5);
   const deliveryArg = args.get("delivery") ?? "latest-only";
-  if (deliveryArg !== "latest-only" && deliveryArg !== "reliable-ordered") {
+  if (deliveryArg !== "latest-only" && deliveryArg !== "reliable-ordered" && deliveryArg !== "unreliable") {
     throw new Error(`Unsupported --delivery '${deliveryArg}'.`);
   }
   const delivery = deliveryArg as CultMeshRealtimeDelivery;
@@ -99,7 +91,6 @@ async function serveAsync(args: Map<string, string>): Promise<void> {
   const provider = await CultMeshQuicRealtimeProvider.listen({
     host: "127.0.0.1",
     port,
-    serverCertificate: { pkcs12: readFileSync(FIXTURE_P12), password: "" },
   });
   writeJsonLine({ status: "ready", endpoint: provider.advertisedEndpoint });
 

@@ -560,3 +560,36 @@ const handler = createContentChunkHandler(createDirectoryChunkStore("/srv/conten
 createServer({ key: readFileSync("key.pem"), cert: readFileSync("cert.pem") }, toNodeListener(handler))
   .listen(8443, "127.0.0.1");
 ```
+
+## Realtime State over QUIC (`cultnet_quic`)
+
+`@gamecult/cultmesh-ts` transports realtime state frames over the unified Rust `cultnet_quic` runtime (`quinn` + TLS 1.3 RFC 7250 Ed25519 Raw Public Keys + RFC 9221 unreliable datagrams) using ALPN `cultmesh-state-v1`.
+
+- **Endpoints**: `cultmesh-state+quic://<host>:<port>?peer-id=<64-hex>` (`?cert-sha256=` is refused).
+- **Identities & Trust**: `generateQuicRpkIdentity()` / `quicRpkIdentityFromSeed(seed)` derive a `CultMeshQuicRpkIdentity` (32-byte Ed25519 seed, 32-byte SHA-256 SPKI peer id, 44-byte SPKI DER). Connectors default to `"require-peer-id"` unless `?peer-id=`, `trustPolicy`, or `validateRemotePeer` is configured; providers generate an ephemeral RPK identity when `serverIdentity` is omitted and default `clientTrust` to `"allow-any-rpk"` (with `"allow-list"` + `allowedClientPeerIds` opt-in).
+- **Deliveries**: `"reliable-ordered"` on one persistent unidirectional stream (`1`), `"latest-only"` coalesced per `(channelId, bodyId)` on one stream + `FIN` (`2`), and `"unreliable"` over RFC 9221 QUIC datagrams (never retained, failing closed above `MaxDatagramSize`).
+
+```ts
+import {
+  CultMeshQuicRealtimeConnector,
+  CultMeshQuicRealtimeProvider,
+  generateQuicRpkIdentity,
+} from "@gamecult/cultmesh-ts";
+
+const provider = await CultMeshQuicRealtimeProvider.listen({
+  host: "127.0.0.1",
+  port: 0,
+  serverIdentity: generateQuicRpkIdentity(),
+});
+
+const connector = new CultMeshQuicRealtimeConnector();
+const transport = await connector.connect(
+  {
+    endpoint: provider.advertisedEndpoint,
+    authorityRuntimeId: "service:example",
+    priority: 0,
+    generation: "1",
+  },
+  { verseId: "example", authorityRuntimeId: "service:example" },
+);
+```

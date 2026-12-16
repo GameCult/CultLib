@@ -62,9 +62,29 @@ import {
   type CultMeshQuicRealtimeProviderOptions,
   type CultMeshQuicRealtimeSessionManagerOptions,
 } from "./realtime-quic";
+import {
+  CultMeshQuicNativeRuntime,
+  generateQuicRpkIdentity,
+  parsePeerIdHex,
+  peerIdToHex,
+  quicRpkIdentityFromSeed,
+  type CultMeshQuicNativeEvent,
+  type CultMeshQuicNativeHandle,
+  type CultMeshQuicRpkIdentity,
+} from "./realtime-quic-native";
 
 export * from "./realtime-wire";
 export * from "./realtime-quic";
+export {
+  CultMeshQuicNativeRuntime,
+  generateQuicRpkIdentity,
+  parsePeerIdHex,
+  peerIdToHex,
+  quicRpkIdentityFromSeed,
+  type CultMeshQuicNativeEvent,
+  type CultMeshQuicNativeHandle,
+  type CultMeshQuicRpkIdentity,
+};
 export * from "./provider-session";
 export * from "./provider-session-wire";
 export * from "./provider-rudp-transport";

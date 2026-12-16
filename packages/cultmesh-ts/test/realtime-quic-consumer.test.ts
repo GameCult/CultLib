@@ -9,9 +9,7 @@
 // `realtime-quic-native.test.ts` for why.
 
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, sign as cryptoSign, type KeyObject } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { generateKeyPairSync, sign as cryptoSign, type KeyObject } from "node:crypto";
 import test from "node:test";
 
 import { documentPayloadFromBytes } from "@gamecult/cultcache-ts";
@@ -26,9 +24,12 @@ import type { CultMeshAuthorityRouteMessage, CultMeshVerseDescriptorMessage } fr
 
 import {
   CultMeshQuicNativeRuntime,
-  CULTMESH_QUIC_EVENT_LISTENER_NEW_CONNECTION,
-  CULTMESH_QUIC_STREAM_LATEST_ONLY,
-  CULTMESH_QUIC_STREAM_RELIABLE,
+  CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+  CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED,
+  CULTNET_QUIC_OK,
+  CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+  generateQuicRpkIdentity,
+  type CultMeshQuicRpkIdentity,
 } from "../src/realtime-quic-native";
 import {
   CultMeshQuicRealtimeConnector,
@@ -41,38 +42,54 @@ import {
   type CultMeshRealtimeTransport,
   type CultMeshRealtimeTransportConnector,
 } from "../src/realtime-quic";
-import { encodeRealtimeFrame, type CultMeshRealtimeFrame } from "../src/realtime-wire";
+import {
+  CULTMESH_REALTIME_ALPN,
+  CULTMESH_REALTIME_LATEST_ONLY_STREAM,
+  CULTMESH_REALTIME_RELIABLE_STREAM,
+  encodeRealtimeFrame,
+  type CultMeshRealtimeFrame,
+} from "../src/realtime-wire";
 import { nativeBridgeAvailable } from "./support/native-bridge";
 
-// __dirname at runtime is dist-test/test; fixtures are binary and are never
-// compiled/copied there, so they are read from their source location, two
-// levels up.
-const FIXTURE_P12 = join(__dirname, "..", "..", "test", "fixtures", "quic-test.p12");
-const FIXTURE_DER = join(__dirname, "..", "..", "test", "fixtures", "quic-test-cert.der");
-
-function fixturePinHex(): string {
-  return createHash("sha256").update(readFileSync(FIXTURE_DER)).digest("hex");
+function packetizeFrame(kind: number, encoded: Uint8Array): Uint8Array {
+  const packet = Buffer.allocUnsafe(5 + encoded.length);
+  packet[0] = kind;
+  packet.writeInt32LE(encoded.length, 1);
+  Buffer.from(encoded.buffer, encoded.byteOffset, encoded.byteLength).copy(packet, 5);
+  return packet;
 }
 
 /** A bare loopback listener over the raw native runtime, no provider semantics. */
 class RawQuicListener {
   private constructor(
     private readonly runtime: CultMeshQuicNativeRuntime,
-    private readonly listenerId: bigint,
+    private readonly endpointId: bigint,
     readonly boundPort: number,
+    readonly identity: CultMeshQuicRpkIdentity,
   ) {}
 
-  static async open(): Promise<RawQuicListener> {
+  get peerIdHex(): string {
+    return this.identity.peerIdHex;
+  }
+
+  endpoint(host = "127.0.0.1"): string {
+    return `cultmesh-state+quic://${host}:${this.boundPort}?peer-id=${this.identity.peerIdHex}`;
+  }
+
+  static async open(applicationProtocol = CULTMESH_REALTIME_ALPN): Promise<RawQuicListener> {
     const runtime = await CultMeshQuicNativeRuntime.open();
     try {
-      const pkcs12 = readFileSync(FIXTURE_P12);
-      const { listenerId, boundPort } = runtime.listenerOpen("127.0.0.1", 0, pkcs12, "");
-      return new RawQuicListener(runtime, listenerId, boundPort);
+      const identity = generateQuicRpkIdentity();
+      const { endpointId, boundPort } = runtime.endpointOpen(
+        "127.0.0.1:0",
+        identity.seed,
+        CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+        CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+        [],
+        applicationProtocol,
+      );
+      return new RawQuicListener(runtime, endpointId, boundPort, identity);
     } catch (error) {
-      // A runtime opened above and never handed to a caller would otherwise
-      // leak: the shared runtime's refcount never reaches zero, its MsQuic
-      // registration and worker threads never tear down, and a process that
-      // hits this on every one of several tests never exits on its own.
       await runtime.release();
       throw error;
     }
@@ -81,31 +98,45 @@ class RawQuicListener {
   /** Waits for one inbound connection and returns its native connection id. */
   async acceptOnce(): Promise<bigint> {
     return await new Promise<bigint>((resolve) => {
-      this.runtime.onListenerEvent(this.listenerId, (event) => {
-        if (event.type === CULTMESH_QUIC_EVENT_LISTENER_NEW_CONNECTION) resolve(event.connectionId);
+      this.runtime.onEndpointEvent(this.endpointId, (event) => {
+        if (event.type === CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED) resolve(event.connectionId);
       });
     });
   }
 
-  /** Sends one frame to an accepted connection on a fresh stream of `kind`. */
+  /** Sends one frame to an accepted connection on a fresh uni stream of `kind`. */
   sendFrame(connectionId: bigint, frame: CultMeshRealtimeFrame, kind: number): void {
-    const streamId = this.runtime.streamOpen(connectionId, kind);
-    this.runtime.streamSendFrame(streamId, encodeRealtimeFrame(frame), true);
+    const streamId = this.runtime.streamOpen(connectionId, false);
+    const packet = packetizeFrame(kind, encodeRealtimeFrame(frame));
+    const status = this.runtime.streamSend(streamId, packet, true);
+    assert.equal(status, CULTNET_QUIC_OK);
   }
 
-  /** Sends arbitrary bytes (not necessarily a valid encoded frame) on a fresh stream of `kind`. */
-  sendRaw(connectionId: bigint, bytes: Uint8Array, kind: number): void {
-    const streamId = this.runtime.streamOpen(connectionId, kind);
-    this.runtime.streamSendFrame(streamId, bytes, true);
+  /** Sends arbitrary raw bytes on a fresh uni stream. */
+  sendRaw(connectionId: bigint, bytes: Uint8Array, fin = true): bigint {
+    const streamId = this.runtime.streamOpen(connectionId, false);
+    const status = this.runtime.streamSend(streamId, bytes, fin);
+    assert.equal(status, CULTNET_QUIC_OK);
+    return streamId;
+  }
+
+  /** Aborts/closes an open stream with `code`. */
+  closeStream(streamId: bigint, code = 0n): void {
+    this.runtime.streamClose(streamId, code);
+  }
+
+  /** Sends an RFC 9221 datagram to an accepted connection. */
+  sendDatagram(connectionId: bigint, bytes: Uint8Array): void {
+    this.runtime.connectionSendDatagram(connectionId, bytes);
   }
 
   /** Shuts down one accepted connection from this side, as a peer disconnect. */
   shutdownConnection(connectionId: bigint, code = 0n): void {
-    this.runtime.connectionShutdown(connectionId, code);
+    this.runtime.connectionClose(connectionId, code, "peer shutdown");
   }
 
   async close(): Promise<void> {
-    this.runtime.listenerClose(this.listenerId);
+    this.runtime.endpointClose(this.endpointId);
     await this.runtime.release();
   }
 }
@@ -161,13 +192,13 @@ function testFrame(overrides: Partial<CultMeshRealtimeFrame> = {}): CultMeshReal
   };
 }
 
-test("connect with the correct pin succeeds and receives a frame", async (t) => {
+test("connect with the correct peer-id succeeds and receives a frame", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const listener = await RawQuicListener.open();
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`,
+      endpoint: listener.endpoint(),
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "gen-1",
@@ -176,9 +207,10 @@ test("connect with the correct pin succeeds and receives a frame", async (t) => 
     const accepted = listener.acceptOnce();
     const transport = await connector.connect(candidate, target);
     try {
-      assert.equal(transport.transportId, "msquic-realtime");
+      assert.equal(connector.connectorId, "quinn-quic-realtime");
+      assert.equal(transport.transportId, "quinn-quic-realtime");
       const connectionId = await accepted;
-      listener.sendFrame(connectionId, testFrame(), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionId, testFrame(), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       const received = await transport.receiveFrame();
       assert.equal(received.bodyId, "body:aetheria:entities");
       assert.equal(received.sequence, 1n);
@@ -190,25 +222,53 @@ test("connect with the correct pin succeeds and receives a frame", async (t) => 
   }
 });
 
-test("connect refuses a wrong advertised pin", async (t) => {
+test("connect refuses a wrong advertised peer-id", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const listener = await RawQuicListener.open();
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${"0".repeat(64)}`,
+      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?peer-id=${"0".repeat(64)}`,
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "gen-1",
     };
     const connector = new CultMeshQuicRealtimeConnector();
-    await assertRejectsAndDisposes(connector.connect(candidate, target), /certificate|rejected/i);
+    await assertRejectsAndDisposes(connector.connect(candidate, target), /closed|timed out|peer|rejected/i);
   } finally {
     await listener.close();
   }
 });
 
-test("connect refuses a missing certificate pin when no validator is supplied", async (t) => {
+test("connect fails closed on legacy ?cert-sha256= and malformed ?peer-id=", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const listener = await RawQuicListener.open();
+  try {
+    const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
+    const connector = new CultMeshQuicRealtimeConnector();
+    const legacyCandidate: CultMeshRealtimeCandidate = {
+      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${"a".repeat(64)}`,
+      authorityRuntimeId: target.authorityRuntimeId,
+      priority: 0,
+      generation: "gen-1",
+    };
+    assert.equal(connector.canConnect(legacyCandidate), false);
+    await assertRejectsAndDisposes(connector.connect(legacyCandidate, target), /cert-sha256/i);
+
+    const malformedCandidate: CultMeshRealtimeCandidate = {
+      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?peer-id=not-hex`,
+      authorityRuntimeId: target.authorityRuntimeId,
+      priority: 0,
+      generation: "gen-1",
+    };
+    assert.equal(connector.canConnect(malformedCandidate), false);
+    await assertRejectsAndDisposes(connector.connect(malformedCandidate, target), /Invalid '\?peer-id='/i);
+  } finally {
+    await listener.close();
+  }
+});
+
+test("connect refuses a missing peer-id when trustPolicy defaults to require-peer-id", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const listener = await RawQuicListener.open();
   try {
@@ -220,36 +280,101 @@ test("connect refuses a missing certificate pin when no validator is supplied", 
       generation: "gen-1",
     };
     const connector = new CultMeshQuicRealtimeConnector();
-    await assertRejectsAndDisposes(connector.connect(candidate, target), /certificate|rejected/i);
+    await assertRejectsAndDisposes(connector.connect(candidate, target), /peer-id|require-peer-id/i);
   } finally {
     await listener.close();
   }
 });
 
-test("a caller-supplied validator observes the target identity and the DER bytes", async (t) => {
+test("ALPN mismatch (cultnet-quic-v1 vs cultmesh-state-v1) fails closed", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const listener = await RawQuicListener.open("cultnet-quic-v1");
+  try {
+    const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
+    const candidate: CultMeshRealtimeCandidate = {
+      endpoint: listener.endpoint(),
+      authorityRuntimeId: target.authorityRuntimeId,
+      priority: 0,
+      generation: "gen-1",
+    };
+    const connector = new CultMeshQuicRealtimeConnector();
+    await assertRejectsAndDisposes(connector.connect(candidate, target), /closed|alpn|handshake/i);
+  } finally {
+    await listener.close();
+  }
+});
+
+test("validateRemotePeer and allow-list trustPolicy enforce RPK peer identity", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const listener = await RawQuicListener.open();
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
-    const candidate: CultMeshRealtimeCandidate = {
+    const unpinnedCandidate: CultMeshRealtimeCandidate = {
       endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}`,
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "gen-1",
     };
     let observedTarget: CultMeshRealtimeTarget | undefined;
-    let observedDerLength = 0;
-    const connector = new CultMeshQuicRealtimeConnector({
-      validateProviderCertificate: (validatorTarget, der) => {
+    let observedPeerId = "";
+    const validatorConnector = new CultMeshQuicRealtimeConnector({
+      validateRemotePeer: (validatorTarget, peerIdHex) => {
         observedTarget = validatorTarget;
-        observedDerLength = der.byteLength;
+        observedPeerId = peerIdHex;
         return true;
       },
     });
-    const transport = await connector.connect(candidate, target);
+    const transport = await validatorConnector.connect(unpinnedCandidate, target);
     transport.dispose();
     assert.deepEqual(observedTarget, target);
-    assert.ok(observedDerLength > 0);
+    assert.equal(observedPeerId, listener.peerIdHex);
+
+    const allowListConnector = new CultMeshQuicRealtimeConnector({
+      trustPolicy: "allow-list",
+      allowedPeerIds: [listener.peerIdHex],
+    });
+    const listedTransport = await allowListConnector.connect(unpinnedCandidate, target);
+    listedTransport.dispose();
+
+    const deniedAllowListConnector = new CultMeshQuicRealtimeConnector({
+      trustPolicy: "allow-list",
+      allowedPeerIds: ["f".repeat(64)],
+    });
+    await assertRejectsAndDisposes(
+      deniedAllowListConnector.connect(
+        { ...unpinnedCandidate, endpoint: listener.endpoint() },
+        target,
+      ),
+      /not permitted|trustPolicy/i,
+    );
+  } finally {
+    await listener.close();
+  }
+});
+
+test("RFC 9221 unreliable datagram delivery and DNS localhost connect work end to end", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const listener = await RawQuicListener.open();
+  try {
+    const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
+    const candidate: CultMeshRealtimeCandidate = {
+      endpoint: listener.endpoint("localhost"),
+      authorityRuntimeId: target.authorityRuntimeId,
+      priority: 0,
+      generation: "gen-1",
+    };
+    const connector = new CultMeshQuicRealtimeConnector();
+    const accepted = listener.acceptOnce();
+    const transport = await connector.connect(candidate, target);
+    try {
+      const connectionId = await accepted;
+      listener.sendDatagram(connectionId, encodeRealtimeFrame(testFrame({ delivery: "unreliable", sequence: 42n })));
+      const received = await transport.receiveFrame();
+      assert.equal(received.delivery, "unreliable");
+      assert.equal(received.sequence, 42n);
+    } finally {
+      transport.dispose();
+    }
   } finally {
     await listener.close();
   }
@@ -261,7 +386,7 @@ test("a late older generation is dropped by the receive-side filter", async (t) 
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`,
+      endpoint: listener.endpoint(),
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "gen-1",
@@ -271,12 +396,12 @@ test("a late older generation is dropped by the receive-side filter", async (t) 
     const transport = await connector.connect(candidate, target);
     try {
       const connectionId = await accepted;
-      listener.sendFrame(connectionId, testFrame({ producerEpoch: 8n, sequence: 0n }), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionId, testFrame({ producerEpoch: 8n, sequence: 0n }), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       const latest = await transport.receiveFrame();
       assert.equal(latest.producerEpoch, 8n);
       assert.equal(latest.sequence, 0n);
 
-      listener.sendFrame(connectionId, testFrame({ producerEpoch: 7n, sequence: 999n }), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionId, testFrame({ producerEpoch: 7n, sequence: 999n }), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       const staleTimeout = new AbortController();
       const timer = setTimeout(() => staleTimeout.abort(), 300);
       await assert.rejects(transport.receiveFrame(staleTimeout.signal));
@@ -455,7 +580,7 @@ test("trust negative (c): a route signed by an untrusted Odin root is refused", 
   await assertRejectsAndDisposes(manager.connect(target), /not trusted/i);
 });
 
-test("trust negative (d): a route that verifies but pins the wrong certificate is refused at the transport", async (t) => {
+test("trust negative (d): a route that verifies but pins the wrong peer-id is refused at the transport", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const listener = await RawQuicListener.open();
   try {
@@ -464,7 +589,7 @@ test("trust negative (d): a route that verifies but pins the wrong certificate i
     const route = signRoute({
       verseId: target.verseId,
       authorityRuntimeId: target.authorityRuntimeId,
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${"0".repeat(64)}`,
+      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?peer-id=${"0".repeat(64)}`,
       protocolIds: [CULTMESH_REALTIME_STATE_PROTOCOL_ID],
       privateKey: root.privateKey,
       odinKeyId: root.publicKey.keyId,
@@ -475,7 +600,7 @@ test("trust negative (d): a route that verifies but pins the wrong certificate i
       trust,
       connectors: [new CultMeshQuicRealtimeConnector()],
     });
-    await assertRejectsAndDisposes(manager.connect(target), /certificate|rejected/i);
+    await assertRejectsAndDisposes(manager.connect(target), /closed|timed out|peer|rejected/i);
   } finally {
     await listener.close();
   }
@@ -497,7 +622,7 @@ test("trust negative (e): a transport that fails isVerifiedFor is disposed and r
 
   let disposed = false;
   const staleTransport: CultMeshRealtimeTransport = {
-    transportId: "msquic-realtime",
+    transportId: "quinn-quic-realtime",
     endpoint: route.endpoint,
     async sendFrame() {},
     async receiveFrame() {
@@ -532,7 +657,7 @@ test("M3: a real connected transport's isVerifiedFor rejects a generation other 
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`,
+      endpoint: listener.endpoint(),
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "route-generation-1",
@@ -567,7 +692,7 @@ test("trust negative (e2): a real transport whose generation no longer matches t
     const signedRoute = signRoute({
       verseId: target.verseId,
       authorityRuntimeId: target.authorityRuntimeId,
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`,
+      endpoint: listener.endpoint(),
       protocolIds: [CULTMESH_REALTIME_STATE_PROTOCOL_ID],
       privateKey: root.privateKey,
       odinKeyId: root.publicKey.keyId,
@@ -607,13 +732,13 @@ test("trust negative (e2): a real transport whose generation no longer matches t
   }
 });
 
-test("the advertised certificate pin is matched case-insensitively (M2)", async (t) => {
+test("the advertised peer-id is matched case-insensitively (M2)", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const listener = await RawQuicListener.open();
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex().toUpperCase()}`,
+      endpoint: listener.endpoint().replace(listener.peerIdHex, listener.peerIdHex.toUpperCase()),
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "gen-1",
@@ -636,11 +761,8 @@ test("fix 1 / M4: a stream-kind/delivery mismatch faults only that connection; t
   const listener = await RawQuicListener.open();
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
-    const endpoint = (): string => `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`;
+    const endpoint = (): string => listener.endpoint();
 
-    // A reliable stream carrying a frame whose own delivery byte says
-    // latest-only: `onStreamFrame` throws, which must fault only this
-    // connection.
     const connectorA = new CultMeshQuicRealtimeConnector();
     const acceptedA = listener.acceptOnce();
     const transportA = await connectorA.connect(
@@ -649,21 +771,13 @@ test("fix 1 / M4: a stream-kind/delivery mismatch faults only that connection; t
     );
     try {
       const connectionIdA = await acceptedA;
-      listener.sendFrame(connectionIdA, testFrame({ delivery: "latest-only" }), CULTMESH_QUIC_STREAM_RELIABLE);
-      // Bounded: if the mismatch check regresses (never faults), receiveFrame()
-      // waits forever for a frame that will not arrive, and a bare
-      // `assert.rejects` would hang this test, and the whole file, right along
-      // with it (as M4 did before this bound existed).
+      listener.sendFrame(connectionIdA, testFrame({ delivery: "latest-only" }), CULTMESH_REALTIME_RELIABLE_STREAM);
       await assert.rejects(receiveFrameOrTimeout(transportA), /incompatible delivery semantics/i);
-      // Future receives on the faulted transport reject immediately, with the
-      // same error, rather than hanging.
       await assert.rejects(receiveFrameOrTimeout(transportA), /incompatible delivery semantics/i);
     } finally {
       transportA.dispose();
     }
 
-    // A second, independent connection through the same process-wide runtime
-    // and pump must still work: the fault above did not bring it down.
     const connectorB = new CultMeshQuicRealtimeConnector();
     const acceptedB = listener.acceptOnce();
     const transportB = await connectorB.connect(
@@ -672,7 +786,7 @@ test("fix 1 / M4: a stream-kind/delivery mismatch faults only that connection; t
     );
     try {
       const connectionIdB = await acceptedB;
-      listener.sendFrame(connectionIdB, testFrame(), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionIdB, testFrame(), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       const received = await transportB.receiveFrame();
       assert.equal(received.bodyId, "body:aetheria:entities");
     } finally {
@@ -688,10 +802,8 @@ test("M4b: a latest-only stream carrying a reliable-ordered frame faults only th
   const listener = await RawQuicListener.open();
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
-    const endpoint = (): string => `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`;
+    const endpoint = (): string => listener.endpoint();
 
-    // The mirror image of the M4 test above: a latest-only stream carrying
-    // a frame whose own delivery byte says reliable-ordered.
     const connectorA = new CultMeshQuicRealtimeConnector();
     const acceptedA = listener.acceptOnce();
     const transportA = await connectorA.connect(
@@ -700,13 +812,12 @@ test("M4b: a latest-only stream carrying a reliable-ordered frame faults only th
     );
     try {
       const connectionIdA = await acceptedA;
-      listener.sendFrame(connectionIdA, testFrame({ delivery: "reliable-ordered" }), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionIdA, testFrame({ delivery: "reliable-ordered" }), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       await assert.rejects(receiveFrameOrTimeout(transportA), /incompatible delivery semantics/i);
     } finally {
       transportA.dispose();
     }
 
-    // A second, independent connection still works.
     const connectorB = new CultMeshQuicRealtimeConnector();
     const acceptedB = listener.acceptOnce();
     const transportB = await connectorB.connect(
@@ -715,7 +826,7 @@ test("M4b: a latest-only stream carrying a reliable-ordered frame faults only th
     );
     try {
       const connectionIdB = await acceptedB;
-      listener.sendFrame(connectionIdB, testFrame(), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionIdB, testFrame(), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       const received = await transportB.receiveFrame();
       assert.equal(received.bodyId, "body:aetheria:entities");
     } finally {
@@ -731,7 +842,7 @@ test("fix 1: a throwing onDisposed handler cannot crash the pump when a malforme
   const listener = await RawQuicListener.open();
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
-    const endpoint = (): string => `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`;
+    const endpoint = (): string => listener.endpoint();
 
     const connectorA = new CultMeshQuicRealtimeConnector();
     const acceptedA = listener.acceptOnce();
@@ -739,9 +850,6 @@ test("fix 1: a throwing onDisposed handler cannot crash the pump when a malforme
       { endpoint: endpoint(), authorityRuntimeId: target.authorityRuntimeId, priority: 0, generation: "gen-1" },
       target,
     );
-    // A throwing onDisposed handler, registered before the fault: fix 1
-    // must run it inside its own try/catch so it cannot escape cleanup(),
-    // and must have already released the runtime reference regardless.
     let secondHandlerRan = false;
     transportA.onDisposed?.(() => {
       throw new Error("first onDisposed handler throws on purpose");
@@ -752,21 +860,13 @@ test("fix 1: a throwing onDisposed handler cannot crash the pump when a malforme
 
     try {
       const connectionIdA = await acceptedA;
-      // Random bytes on a reliable stream: not a valid encoded frame, so
-      // decodeRealtimeFrame throws inside onStreamFrame, which native's
-      // dispatch loop (fix 1's native half) catches and faults only this
-      // connection. Bounded: if the fault path regresses and never faults
-      // this connection, receiveFrame() would otherwise wait forever for a
-      // frame that will not arrive.
-      listener.sendRaw(connectionIdA, new Uint8Array([9, 9, 9, 9, 9, 9, 9, 9]), CULTMESH_QUIC_STREAM_RELIABLE);
+      listener.sendRaw(connectionIdA, new Uint8Array([9, 9, 9, 9, 9, 9, 9, 9]), true);
       await assert.rejects(receiveFrameOrTimeout(transportA));
       assert.equal(secondHandlerRan, true, "a throwing handler must not stop the next onDisposed handler from running");
     } finally {
       transportA.dispose();
     }
 
-    // The process (and this test file's pump) survives, and a second,
-    // independent connection through the same runtime still works.
     const connectorB = new CultMeshQuicRealtimeConnector();
     const acceptedB = listener.acceptOnce();
     const transportB = await connectorB.connect(
@@ -775,11 +875,55 @@ test("fix 1: a throwing onDisposed handler cannot crash the pump when a malforme
     );
     try {
       const connectionIdB = await acceptedB;
-      listener.sendFrame(connectionIdB, testFrame(), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionIdB, testFrame(), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       const received = await transportB.receiveFrame();
       assert.equal(received.bodyId, "body:aetheria:entities");
     } finally {
       transportB.dispose();
+    }
+  } finally {
+    await listener.close();
+  }
+});
+
+test("EOF truncation and non-zero STREAM_CLOSED fault only the offending connection", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const listener = await RawQuicListener.open();
+  try {
+    const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
+    const connector = new CultMeshQuicRealtimeConnector();
+
+    const acceptedTruncated = listener.acceptOnce();
+    const transportTruncated = await connector.connect(
+      { endpoint: listener.endpoint(), authorityRuntimeId: target.authorityRuntimeId, priority: 0, generation: "gen-1" },
+      target,
+    );
+    try {
+      const connTruncated = await acceptedTruncated;
+      listener.sendRaw(connTruncated, new Uint8Array([CULTMESH_REALTIME_LATEST_ONLY_STREAM, 12, 0, 0, 0, 1, 2]), true);
+      await assert.rejects(receiveFrameOrTimeout(transportTruncated), /ended before its frame was complete/i);
+    } finally {
+      transportTruncated.dispose();
+    }
+
+    const acceptedReset = listener.acceptOnce();
+    const transportReset = await connector.connect(
+      { endpoint: listener.endpoint(), authorityRuntimeId: target.authorityRuntimeId, priority: 0, generation: "gen-1" },
+      target,
+    );
+    try {
+      const connReset = await acceptedReset;
+      const streamId = listener.sendRaw(connReset, new Uint8Array([CULTMESH_REALTIME_RELIABLE_STREAM]), false);
+      const tracked = transportReset as CultMeshQuicRealtimeTransport;
+      const openDeadline = Date.now() + 2_000;
+      while (tracked.trackedStreamCount === 0 && Date.now() < openDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(tracked.trackedStreamCount, 1, "expected stream to be tracked before sending reset");
+      listener.closeStream(streamId, 42n);
+      await assert.rejects(receiveFrameOrTimeout(transportReset), /error code 42/i);
+    } finally {
+      transportReset.dispose();
     }
   } finally {
     await listener.close();
@@ -792,7 +936,7 @@ test("fix 1: a throwing onDisposed handler on a peer shutdown still releases the
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`,
+      endpoint: listener.endpoint(),
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "gen-1",
@@ -838,7 +982,7 @@ test("M10: an equal generation delivered after the first was already consumed is
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`,
+      endpoint: listener.endpoint(),
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "gen-1",
@@ -856,13 +1000,13 @@ test("M10: an equal generation delivered after the first was already consumed is
       // an unconsumed duplicate would mask a broken filter behind the
       // coalescer overwriting the pending value with an identical one; this
       // sequencing is what M10 needs to be observable at all (Soul's note).
-      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 3n }), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 3n }), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       const first = await transport.receiveFrame();
       assert.equal(first.sequence, 3n);
 
       // The exact same generation, sent again after consumption: the
       // filter must drop it outright rather than deliver it as new.
-      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 3n }), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 3n }), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       await new Promise((resolve) => setTimeout(resolve, 200));
 
       const timeout = new AbortController();
@@ -885,7 +1029,7 @@ test("M10: an equal generation delivered after the first was already consumed is
 // A consumer-level scenario was attempted first: prime the reliable stream,
 // start a second send, and shut the connection down from the peer mid-flight.
 // It proved unreliable on this host regardless of payload size or added
-// delay before the shutdown call — MsQuic here appears to accept and locally
+// delay before the shutdown call — the native stack accepts and locally
 // complete a `StreamSend` (marking it as a plain, non-canceled
 // SEND_COMPLETE) faster than any JS-observable window can reliably land a
 // shutdown ahead of it, and a delay long enough to guarantee the shutdown
@@ -902,7 +1046,7 @@ test("fix 3: a peer-initiated shutdown rejects a pending receive and cleans up e
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`,
+      endpoint: listener.endpoint(),
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "gen-1",
@@ -939,7 +1083,7 @@ test("fix 6: a slow latest-only reader accumulates at most one pending frame per
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`,
+      endpoint: listener.endpoint(),
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "gen-1",
@@ -953,12 +1097,12 @@ test("fix 6: a slow latest-only reader accumulates at most one pending frame per
       // Three increasing-sequence frames for the same (channel, body),
       // published while nothing reads: an unbounded queue would deliver all
       // three in order; the coalescing inbox keeps only the newest.
-      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 1n }), CULTMESH_QUIC_STREAM_LATEST_ONLY);
-      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 2n }), CULTMESH_QUIC_STREAM_LATEST_ONLY);
-      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 3n }), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 1n }), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
+      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 2n }), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
+      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 3n }), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       // An equal generation, sent last: it must be dropped outright, not
       // queued as a fourth pending frame.
-      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 3n }), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionId, testFrame({ producerEpoch: 1n, sequence: 3n }), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
 
       // Give the pump time to process all four sends before reading.
       await new Promise((resolve) => setTimeout(resolve, 200));
@@ -984,7 +1128,7 @@ test("fix 6: a stream shutdown prunes its entry so streamKinds does not grow wit
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`,
+      endpoint: listener.endpoint(),
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "gen-1",
@@ -994,13 +1138,13 @@ test("fix 6: a stream shutdown prunes its entry so streamKinds does not grow wit
     const transport = await connector.connect(candidate, target);
     try {
       const connectionId = await accepted;
-      listener.sendFrame(connectionId, testFrame(), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionId, testFrame(), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       const received = await transport.receiveFrame();
       assert.equal(received.sequence, 1n);
 
       // The server-side stream the frame arrived on is a fresh latest-only
       // stream the listener opened and finished with `fin: true`; the native
-      // bridge emits its own shutdown event once MsQuic completes teardown.
+      // native runtime emits its own shutdown event once teardown completes.
       // Wait for that STREAM_SHUTDOWN to actually land, then assert the
       // internal map was pruned, not just that a second frame still works
       // (F6kinds's removed prune line has no behavioural symptom until a
@@ -1012,7 +1156,7 @@ test("fix 6: a stream shutdown prunes its entry so streamKinds does not grow wit
         "streamKinds must be pruned once the stream shuts down, not accumulate one entry per stream",
       );
 
-      listener.sendFrame(connectionId, testFrame({ sequence: 2n }), CULTMESH_QUIC_STREAM_LATEST_ONLY);
+      listener.sendFrame(connectionId, testFrame({ sequence: 2n }), CULTMESH_REALTIME_LATEST_ONLY_STREAM);
       const second = await transport.receiveFrame();
       assert.equal(second.sequence, 2n);
     } finally {
@@ -1029,7 +1173,7 @@ test("P8: a reliable send still queued behind reliableSendTail rejects instead o
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
-      endpoint: `cultmesh-state+quic://127.0.0.1:${listener.boundPort}?cert-sha256=${fixturePinHex()}`,
+      endpoint: listener.endpoint(),
       authorityRuntimeId: target.authorityRuntimeId,
       priority: 0,
       generation: "gen-1",

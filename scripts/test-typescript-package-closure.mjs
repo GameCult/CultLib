@@ -46,17 +46,21 @@ try {
       // Assert on every host: the tarball carries both platforms, and the
       // host only decides which one loads.
       const requiredNativeFiles = [
-        "native/win32-x64/gamecult_mesh_quic_native.dll",
-        "native/win32-x64/msquic.dll",
-        "native/linux-x64/libgamecult_mesh_quic_native.so",
-        "native/linux-x64/libmsquic.so.2",
+        "native/win32-x64/cultnet_quic.dll",
+        "native/linux-x64/libcultnet_quic.so",
         "native/SHA256SUMS",
         "native/MANIFEST.txt",
-        "native/MSQUIC-LICENSE.txt",
+        "native/CULTNET-QUIC-NOTICES.txt",
       ];
       for (const requiredNativeFile of requiredNativeFiles) {
         assert.ok(files.includes(requiredNativeFile), `cultmesh-ts tarball is missing ${requiredNativeFile}`);
       }
+      const packagedNativeFiles = files.filter(file => file.startsWith("native/")).sort();
+      assert.deepEqual(
+        packagedNativeFiles,
+        [...requiredNativeFiles].sort(),
+        "cultmesh-ts tarball must contain only the expected cultnet_quic native files",
+      );
     }
     tarballs.push(join(tarballRoot, packed[0].filename));
   }
@@ -142,8 +146,25 @@ assert.equal(typeof net.CultNetPeer, "function");
 assert.equal(typeof mesh.CultMesh, "function");
 assert.equal(typeof mesh.CultMeshProviderSession, "function");
 assert.deepEqual(mesh.CultMesh.vec2(3, 4), { x: 3, y: 4 });
+assert.equal(typeof mesh.CultMeshQuicNativeRuntime, "function");
+assert.equal(typeof mesh.generateQuicRpkIdentity, "function");
+const rpkIdentity = mesh.generateQuicRpkIdentity();
+assert.equal(rpkIdentity.seed.length, 32);
+assert.equal(rpkIdentity.peerId.length, 32);
+assert.equal(rpkIdentity.spkiDer.length, 44);
+assert.match(rpkIdentity.peerIdHex, /^[0-9a-f]{64}$/);
+async function smokeNativeRuntime() {
+  const runtime = await mesh.CultMeshQuicNativeRuntime.open();
+  await runtime.release();
+}
+smokeNativeRuntime().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
 `);
-  execFileSync(process.execPath, ["runtime-smoke.cjs"], { cwd: consumerRoot, stdio: "inherit" });
+  const smokeEnv = { ...process.env };
+  delete smokeEnv.CULTMESH_QUIC_NATIVE_DIR;
+  execFileSync(process.execPath, ["runtime-smoke.cjs"], { cwd: consumerRoot, env: smokeEnv, stdio: "inherit" });
 
   writeFileSync(join(consumerRoot, "browser-runtime-smoke.mjs"), `
 import assert from "node:assert/strict";

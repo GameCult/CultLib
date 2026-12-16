@@ -1,10 +1,9 @@
 "use strict";
 // Fix 2 regression probe: CultMeshQuicNativeRuntime.release() must await the
-// pump loop's exit BEFORE calling cultmesh_quic_runtime_close, never after.
-// The bridge header forbids any host call beginning once
-// cultmesh_quic_runtime_close has started; the old order let a queued,
-// not-yet-started nextEvent call begin after close and run against freed
-// memory.
+// pump loop's exit BEFORE calling cultnet_quic_runtime_close, never after.
+// No host call may begin once cultnet_quic_runtime_close has started; the old
+// order let a queued, not-yet-started nextEvent call begin after close and
+// run against freed memory.
 //
 // Plain JS, not TypeScript: this file is spawned directly as a child `node`
 // process (see ../release-uaf.test.ts) so that UV_THREADPOOL_SIZE and

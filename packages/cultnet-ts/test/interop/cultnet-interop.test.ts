@@ -59,8 +59,7 @@ const csharpDllPath = resolve(
 );
 const cultMeshTsRoot = resolve(cultLibRoot, "packages", "cultmesh-ts");
 const cultMeshQuicPeerScript = resolve(cultMeshTsRoot, "dist-test", "test", "interop", "cultmesh-quic-peer.js");
-const quicNativeTestsProject = resolve(cultLibRoot, "tests", "GameCult.Mesh.Quic.Native.Tests", "GameCult.Mesh.Quic.Native.Tests.csproj");
-const quicManagedTestsProject = resolve(cultLibRoot, "tests", "GameCult.Mesh.Quic.Tests", "GameCult.Mesh.Quic.Tests.csproj");
+const meshTestsProject = resolve(cultLibRoot, "tests", "GameCult.Mesh.Tests", "GameCult.Mesh.Tests.csproj");
 
 const discoveryGroup = "239.77.44.11";
 const serveReadyTimeoutMs = 90_000;
@@ -452,10 +451,6 @@ raise SystemExit("timed out waiting for TypeScript RUDP schema-v0 message")
 `;
 
 test("CultMesh QUIC realtime: C# managed provider and TypeScript consumer", async (t) => {
-  if (!process.env.CULTMESH_QUIC_NATIVE_DIR) {
-    t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
-    return;
-  }
   logInteropPhase("quic-realtime", "build peers");
   await buildCSharpInteropPeer();
   await buildCultMeshTsQuicPeer();
@@ -472,7 +467,7 @@ test("CultMesh QUIC realtime: C# managed provider and TypeScript consumer", asyn
     await delay(processCleanupTimeoutMs);
   });
 
-  logInteropPhase("quic-realtime", "start csharp QUIC provider");
+  logInteropPhase("quic-realtime", "start csharp QUIC provider (latest-only)");
   servers.push(await spawnServeProcess("csharp-quic", {
     command: dotnetCommand,
     args: [
@@ -487,94 +482,70 @@ test("CultMesh QUIC realtime: C# managed provider and TypeScript consumer", asyn
   }));
   const ready = (await servers[servers.length - 1].ready) as { status: string; endpoint: string };
   assert.equal(ready.status, "ready");
-  assert.match(ready.endpoint, /^cultmesh-state\+quic:\/\/127\.0\.0\.1:\d+\?cert-sha256=[0-9A-Fa-f]{64}$/);
+  assert.match(ready.endpoint, /^cultmesh-state\+quic:\/\/127\.0\.0\.1:\d+\?peer-id=[0-9a-f]{64}$/);
 
-  logInteropPhase("quic-realtime", "typescript dials the csharp QUIC provider");
+  logInteropPhase("quic-realtime", "typescript dials the csharp QUIC provider (latest-only)");
   const tsDial = await runJsonCommand("ts-quic-dial", process.execPath, [
     cultMeshQuicPeerScript,
     "dial",
     "--endpoint", ready.endpoint,
     "--expect", "5",
-  ], cultMeshTsRoot, { CULTMESH_QUIC_NATIVE_DIR: process.env.CULTMESH_QUIC_NATIVE_DIR ?? "" });
+  ], cultMeshTsRoot);
 
-  assert.equal(tsDial.transportId, "msquic-realtime");
+  assert.equal(tsDial.transportId, "quinn-quic-realtime");
   assert.equal(tsDial.frames.length, 5);
   for (const [index, frame] of tsDial.frames.entries()) {
     assert.equal(frame.delivery, "latest-only");
     assert.equal(frame.bodyId, "interop:quic-realtime:frame");
     assert.equal(Buffer.from(frame.payloadHex, "hex").toString("utf8"), `frame-${index + 1}`);
   }
-});
 
-// ---------------------------------------------------------------------------
-// Cut 5: the TypeScript QUIC realtime provider (the StreamPixels role). Four
-// lanes, spec section 10. Lane 1 is the headline: it proves the Unity
-// overlay's transport, and is gated to Windows because the native connector
-// under test (`CultMeshNativeQuicRealtimeTransportConnector`) is.
-// ---------------------------------------------------------------------------
-
-test("CultMesh QUIC realtime: TypeScript provider and C# native connector (the Unity path)", async (t) => {
-  if (process.platform !== "win32") {
-    t.skip("The native connector is Windows-only; this lane runs on Windows.");
-    return;
-  }
-  if (!process.env.CULTMESH_QUIC_NATIVE_DIR) {
-    t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
-    return;
-  }
-  logInteropPhase("quic-provider-native", "build the typescript quic peer");
-  await buildCultMeshTsQuicPeer();
-
-  const servers: RunningServeProcess[] = [];
-  t.after(async () => {
-    for (const server of servers) {
-      server.child.stdin?.end();
-      server.child.kill();
-    }
-    await delay(processCleanupTimeoutMs);
-  });
-
-  logInteropPhase("quic-provider-native", "start the typescript QUIC provider");
-  servers.push(await spawnServeProcess("ts-quic-provider", {
-    command: process.execPath,
-    args: [cultMeshQuicPeerScript, "serve", "--frames", "5", "--delivery", "latest-only"],
-    cwd: cultMeshTsRoot,
-    env: { CULTMESH_QUIC_NATIVE_DIR: process.env.CULTMESH_QUIC_NATIVE_DIR ?? "" },
+  logInteropPhase("quic-realtime", "start csharp QUIC provider (unreliable RFC 9221)");
+  servers.push(await spawnServeProcess("csharp-quic-unreliable", {
+    command: dotnetCommand,
+    args: [
+      csharpDllPath,
+      "quic-realtime-serve",
+      "--frames", "3",
+      "--delivery", "unreliable",
+      "--interval-ms", "50",
+    ],
+    cwd: cultLibRoot,
     stdin: "pipe",
   }));
-  const ready = (await servers[servers.length - 1].ready) as { status: string; endpoint: string };
-  assert.equal(ready.status, "ready");
-  assert.match(ready.endpoint, /^cultmesh-state\+quic:\/\/127\.0\.0\.1:\d+\?cert-sha256=[0-9A-F]{64}$/);
+  const unreliableReady = (await servers[servers.length - 1].ready) as { status: string; endpoint: string };
+  assert.equal(unreliableReady.status, "ready");
+  assert.match(unreliableReady.endpoint, /^cultmesh-state\+quic:\/\/127\.0\.0\.1:\d+\?peer-id=[0-9a-f]{64}$/);
 
-  logInteropPhase("quic-provider-native", "dotnet test: the native connector dials the typescript provider");
-  const { stdout } = await runDotnetTestFilter(
-    quicNativeTestsProject,
-    "NativeConnectorReceivesFromExternalProvider",
-    { CULTMESH_NATIVE_EXTERNAL_ENDPOINT: ready.endpoint },
-  );
-  // Real output observed from a live run (NUnit3TestExecutor via VSTest, not
-  // Microsoft.Testing.Platform's newer console format): "Test Run
-  // Successful." plus "Passed: N", never the literal word "Passed!".
-  assert.match(stdout, /Test Run Successful\./);
-  assert.match(stdout, /Passed:\s*1/, `expected exactly one passed test.\n${stdout}`);
-  assert.doesNotMatch(stdout, /Skipped:\s*1/, `the env var should have made the test run, not skip.\n${stdout}`);
+  logInteropPhase("quic-realtime", "typescript dials the csharp QUIC provider (unreliable RFC 9221)");
+  const tsUnreliableDial = await runJsonCommand("ts-quic-dial-unreliable", process.execPath, [
+    cultMeshQuicPeerScript,
+    "dial",
+    "--endpoint", unreliableReady.endpoint,
+    "--expect", "3",
+  ], cultMeshTsRoot);
+
+  assert.equal(tsUnreliableDial.transportId, "quinn-quic-realtime");
+  assert.equal(tsUnreliableDial.frames.length, 3);
+  for (const [index, frame] of tsUnreliableDial.frames.entries()) {
+    assert.equal(frame.delivery, "unreliable");
+    assert.equal(frame.bodyId, "interop:quic-realtime:frame");
+    assert.equal(Buffer.from(frame.payloadHex, "hex").toString("utf8"), `frame-${index + 1}`);
+  }
 });
 
-// Cut C headline: a late-joining C# native connector receives the TS
-// provider's retained frame. The TS provider's own trigger peer (a `dial`
-// subprocess, needed only because the provider waits for a first connection
-// before it broadcasts anything) receives every frame and disconnects before
-// the native connector dials, so nothing here is a live retransmission: only
-// Cut C's retained seed can deliver a frame to the late C# connector.
-test("CultMesh QUIC realtime: a late-joining C# native connector receives the retained frame from a TypeScript provider", async (t) => {
-  if (process.platform !== "win32") {
-    t.skip("The native connector is Windows-only; this lane runs on Windows.");
-    return;
-  }
-  if (!process.env.CULTMESH_QUIC_NATIVE_DIR) {
-    t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
-    return;
-  }
+// ---------------------------------------------------------------------------
+// TypeScript QUIC realtime provider (the StreamPixels role) -> C# unified
+// GameCult.Mesh connector and stalled-consumer coalescing.
+// ---------------------------------------------------------------------------
+
+// A late-joining C# connector receives the TS provider's retained frame. The TS
+// provider's own trigger peer (a `dial` subprocess, needed only because the
+// provider waits for a first connection before it broadcasts anything) receives
+// every frame and disconnects before the C# connector dials, so nothing here is
+// a live retransmission: only retained-state seeding can deliver a frame to
+// the late C# connector.
+test("CultMesh QUIC realtime: a late-joining C# connector receives the retained frame from a TypeScript provider", async (t) => {
   logInteropPhase("quic-provider-retention", "build the typescript quic peer");
   await buildCultMeshTsQuicPeer();
 
@@ -599,11 +570,11 @@ test("CultMesh QUIC realtime: a late-joining C# native connector receives the re
       "--linger-ms", "60000",
     ],
     cwd: cultMeshTsRoot,
-    env: { CULTMESH_QUIC_NATIVE_DIR: process.env.CULTMESH_QUIC_NATIVE_DIR ?? "" },
     stdin: "pipe",
   }));
   const ready = (await servers[servers.length - 1].ready) as { status: string; endpoint: string };
   assert.equal(ready.status, "ready");
+  assert.match(ready.endpoint, /^cultmesh-state\+quic:\/\/127\.0\.0\.1:\d+\?peer-id=[0-9a-f]{64}$/);
 
   logInteropPhase("quic-provider-retention", "trigger peer receives every frame, then disconnects");
   const trigger = await runJsonCommand("ts-quic-dial-trigger", process.execPath, [
@@ -611,13 +582,13 @@ test("CultMesh QUIC realtime: a late-joining C# native connector receives the re
     "dial",
     "--endpoint", ready.endpoint,
     "--expect", "3",
-  ], cultMeshTsRoot, { CULTMESH_QUIC_NATIVE_DIR: process.env.CULTMESH_QUIC_NATIVE_DIR ?? "" });
+  ], cultMeshTsRoot);
   assert.equal(trigger.frames.length, 3);
 
-  logInteropPhase("quic-provider-retention", "dotnet test: the native connector dials late, after the trigger peer is gone");
+  logInteropPhase("quic-provider-retention", "dotnet test: the C# connector dials late, after the trigger peer is gone");
   const { stdout } = await runDotnetTestFilter(
-    quicNativeTestsProject,
-    "NativeConnectorReceivesTheRetainedFrameWhenJoiningLate",
+    meshTestsProject,
+    "ManagedConnectorReceivesRetainedFrameFromExternalProvider",
     {
       CULTMESH_NATIVE_EXTERNAL_ENDPOINT: ready.endpoint,
       CULTMESH_NATIVE_EXTERNAL_EXPECTED_PAYLOAD: "frame-3",
@@ -629,10 +600,6 @@ test("CultMesh QUIC realtime: a late-joining C# native connector receives the re
 });
 
 test("CultMesh QUIC realtime: TypeScript provider and C# managed connector, with golden bytes", async (t) => {
-  if (!process.env.CULTMESH_QUIC_NATIVE_DIR) {
-    t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
-    return;
-  }
   logInteropPhase("quic-provider-managed", "build the typescript quic peer");
   await buildCultMeshTsQuicPeer();
 
@@ -650,16 +617,16 @@ test("CultMesh QUIC realtime: TypeScript provider and C# managed connector, with
     command: process.execPath,
     args: [cultMeshQuicPeerScript, "serve", "--frames", "5", "--delivery", "latest-only"],
     cwd: cultMeshTsRoot,
-    env: { CULTMESH_QUIC_NATIVE_DIR: process.env.CULTMESH_QUIC_NATIVE_DIR ?? "" },
     stdin: "pipe",
   }));
   const server = servers[servers.length - 1];
   const ready = (await server.ready) as { status: string; endpoint: string };
   assert.equal(ready.status, "ready");
+  assert.match(ready.endpoint, /^cultmesh-state\+quic:\/\/127\.0\.0\.1:\d+\?peer-id=[0-9a-f]{64}$/);
 
   logInteropPhase("quic-provider-managed", "dotnet test: the managed connector dials the typescript provider");
   const { stdout } = await runDotnetTestFilter(
-    quicManagedTestsProject,
+    meshTestsProject,
     "ManagedConnectorReceivesFromExternalProvider",
     { CULTMESH_NATIVE_EXTERNAL_ENDPOINT: ready.endpoint },
   );
@@ -705,10 +672,6 @@ test("CultMesh QUIC realtime: TypeScript provider and C# managed connector, with
 });
 
 test("CultMesh QUIC realtime: latest-only under a stalled consumer converges without blocking the provider", async (t) => {
-  if (!process.env.CULTMESH_QUIC_NATIVE_DIR) {
-    t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
-    return;
-  }
   logInteropPhase("quic-provider-stalled", "build the typescript quic peer");
   await buildCultMeshTsQuicPeer();
 
@@ -727,13 +690,11 @@ test("CultMesh QUIC realtime: latest-only under a stalled consumer converges wit
     command: process.execPath,
     args: [cultMeshQuicPeerScript, "serve", "--frames", "200", "--delivery", "latest-only", "--interval-ms", "1"],
     cwd: cultMeshTsRoot,
-    env: { CULTMESH_QUIC_NATIVE_DIR: process.env.CULTMESH_QUIC_NATIVE_DIR ?? "" },
     stdin: "pipe",
   }));
   const ready = (await servers[servers.length - 1].ready) as { status: string; endpoint: string };
 
   logInteropPhase("quic-provider-stalled", "dial twice: one healthy, one paused mid-stream");
-  const env = { CULTMESH_QUIC_NATIVE_DIR: process.env.CULTMESH_QUIC_NATIVE_DIR ?? "" };
   const [healthy, paused] = await Promise.all([
     runJsonCommand("ts-quic-dial-healthy", process.execPath, [
       cultMeshQuicPeerScript,
@@ -741,7 +702,7 @@ test("CultMesh QUIC realtime: latest-only under a stalled consumer converges wit
       "--endpoint", ready.endpoint,
       "--expect-sequence", "200",
       "--timeout-ms", "20000",
-    ], cultMeshTsRoot, env),
+    ], cultMeshTsRoot),
     runJsonCommand("ts-quic-dial-paused", process.execPath, [
       cultMeshQuicPeerScript,
       "dial",
@@ -750,7 +711,7 @@ test("CultMesh QUIC realtime: latest-only under a stalled consumer converges wit
       "--pause-after", "5",
       "--pause-ms", "500",
       "--timeout-ms", "20000",
-    ], cultMeshTsRoot, env),
+    ], cultMeshTsRoot),
   ]);
 
   // The provider's 200 broadcasts (bounded per-frame by --interval-ms 1, so

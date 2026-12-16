@@ -9,14 +9,15 @@
 // `realtime-quic-native.test.ts` for why.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import test from "node:test";
 
 import { documentPayloadFromBytes } from "@gamecult/cultcache-ts";
 
 import {
   CultMeshQuicNativeRuntime,
+  CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+  CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+  generateQuicRpkIdentity,
 } from "../src/realtime-quic-native";
 import {
   CultMeshQuicRealtimeConnector,
@@ -27,13 +28,8 @@ import {
   type CultMeshRealtimeTarget,
   type CultMeshRealtimeTransport,
 } from "../src/realtime-quic";
-import type { CultMeshRealtimeFrame } from "../src/realtime-wire";
+import { CULTMESH_REALTIME_ALPN, type CultMeshRealtimeFrame } from "../src/realtime-wire";
 import { nativeBridgeAvailable } from "./support/native-bridge";
-
-// __dirname at runtime is dist-test/test; fixtures are binary and are never
-// compiled/copied there, so they are read from their source location, two
-// levels up.
-const FIXTURE_P12 = join(__dirname, "..", "..", "test", "fixtures", "quic-test.p12");
 
 /**
  * `assert.rejects`, but safe against a mutant or a real regression that
@@ -74,7 +70,7 @@ async function startProvider(): Promise<CultMeshQuicRealtimeProvider> {
   return await CultMeshQuicRealtimeProvider.listen({
     host: "127.0.0.1",
     port: 0,
-    serverCertificate: { pkcs12: readFileSync(FIXTURE_P12), password: "" },
+    serverIdentity: generateQuicRpkIdentity(),
   });
 }
 
@@ -123,20 +119,89 @@ async function waitForRefCountToStabilize(quietMs = 200, timeoutMs = 5_000): Pro
   }
 }
 
-test("the advertised endpoint carries an uppercase cert-sha256 pin the Unity connector requires", async (t) => {
+test("advertisedEndpoint carries lowercase ?peer-id=, ephemeral default works, serverCertificate fails closed, and clientTrust allow-list enforces client identity", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
-  const provider = await startProvider();
+  const serverIdentity = generateQuicRpkIdentity();
+  const provider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+    serverIdentity,
+  });
   try {
     assert.match(
       provider.advertisedEndpoint,
-      /^cultmesh-state\+quic:\/\/127\.0\.0\.1:\d+\?cert-sha256=[0-9A-F]{64}$/,
+      /^cultmesh-state\+quic:\/\/127\.0\.0\.1:\d+\?peer-id=[0-9a-f]{64}$/,
     );
-    // Not merely uppercase-tolerant: it must not contain a lowercase hex digit.
-    const pin = new URL(provider.advertisedEndpoint).searchParams.get("cert-sha256")!;
-    assert.equal(pin, pin.toUpperCase());
-    assert.notEqual(pin, pin.toLowerCase());
+    const peerId = new URL(provider.advertisedEndpoint).searchParams.get("peer-id")!;
+    assert.equal(peerId, serverIdentity.peerIdHex);
+    assert.equal(peerId, peerId.toLowerCase());
   } finally {
     provider.dispose();
+  }
+
+  // Ephemeral default when serverIdentity is omitted.
+  const ephemeralProvider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+  });
+  try {
+    assert.match(
+      ephemeralProvider.advertisedEndpoint,
+      /^cultmesh-state\+quic:\/\/127\.0\.0\.1:\d+\?peer-id=[0-9a-f]{64}$/,
+    );
+    const consumer = await dialProvider(ephemeralProvider);
+    consumer.dispose();
+  } finally {
+    ephemeralProvider.dispose();
+  }
+
+  // Legacy serverCertificate fails closed even for untyped callers without leaking runtime refCount.
+  const beforeRefCount = await waitForRefCountToStabilize();
+  await assert.rejects(
+    CultMeshQuicRealtimeProvider.listen({
+      host: "127.0.0.1",
+      port: 0,
+      serverCertificate: { pkcs12: new Uint8Array([1, 2, 3]), password: "" },
+    } as unknown as Parameters<typeof CultMeshQuicRealtimeProvider.listen>[0]),
+    /serverCertificate/i,
+  );
+  assert.equal(CultMeshQuicNativeRuntime.refCount, beforeRefCount);
+
+  // clientTrust: "allow-list" accepts listed client RPK identity and refuses unlisted ones.
+  const allowedClient = generateQuicRpkIdentity();
+  const deniedClient = generateQuicRpkIdentity();
+  const allowListProvider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [allowedClient.peerIdHex],
+  });
+  try {
+    const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
+    const candidate: CultMeshRealtimeCandidate = {
+      endpoint: allowListProvider.advertisedEndpoint,
+      authorityRuntimeId: target.authorityRuntimeId,
+      priority: 0,
+      generation: "gen-1",
+    };
+    const allowedConnector = new CultMeshQuicRealtimeConnector({ clientIdentity: allowedClient });
+    const allowedTransport = await allowedConnector.connect(candidate, target);
+    allowedTransport.dispose();
+
+    const deniedConnector = new CultMeshQuicRealtimeConnector({ clientIdentity: deniedClient, handshakeTimeoutMs: 1_500 });
+    try {
+      const deniedTransport = await deniedConnector.connect(candidate, target);
+      try {
+        await assert.rejects(deniedTransport.receiveFrame(), /closed|ApplicationVerificationFailure|rejected/i);
+      } finally {
+        deniedTransport.dispose();
+      }
+    } catch (error) {
+      assert.match(error instanceof Error ? error.message : String(error), /closed|timed out|rejected/i);
+    }
+    assert.equal(allowListProvider.connectionCount, 0);
+  } finally {
+    allowListProvider.dispose();
   }
 });
 
@@ -280,10 +345,15 @@ test(
           sends.push(consumer.sendFrame(testFrame({ delivery: "latest-only", sequence: BigInt(sequence) })));
         }
         await Promise.all(sends);
-        await waitUntil(() => provider.receiveQueueSize > 0, 30_000);
-        // Let any trailing send_complete events land before asserting the
-        // queue has settled, so this isn't racing the last few deliveries.
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        await waitUntil(
+          () =>
+            (
+              provider as unknown as {
+                received: { pending: Map<string, CultMeshRealtimeFrame> };
+              }
+            ).received.pending.get("aetheria.entities\u001fbody:aetheria:entities")?.sequence === BigInt(total),
+          60_000,
+        );
 
         assert.equal(
           provider.receiveQueueSize,
@@ -329,8 +399,8 @@ test(
           }
         }
         await Promise.all(sends);
-        await waitUntil(() => provider.receiveQueueSize > 0, 10_000);
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        await waitUntil(() => provider.receiveQueueSize === keyCount, 30_000);
+        await new Promise((resolve) => setTimeout(resolve, 100));
 
         assert.equal(
           provider.receiveQueueSize,
@@ -400,16 +470,43 @@ test("frames already queued in the provider's receive queue drain before dispose
   }
 });
 
-test("unreliable broadcast fails closed", async (t) => {
+test("unreliable broadcast delivers RFC 9221 datagrams, fails closed above MaxDatagramSize, and is never retained", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const provider = await startProvider();
   try {
     const consumer = await dialProvider(provider);
     try {
       await waitUntil(() => provider.connectionCount === 1);
-      await assert.rejects(provider.broadcast(testFrame({ delivery: "unreliable" })), /datagrams/i);
+      await provider.broadcast(testFrame({ delivery: "unreliable", sequence: 11n }));
+      const received = await consumer.receiveFrame();
+      assert.equal(received.delivery, "unreliable");
+      assert.equal(received.sequence, 11n);
+
+      // Oversized datagram fails closed without silently dropping or retaining.
+      await assert.rejects(
+        provider.broadcast(
+          testFrame({
+            delivery: "unreliable",
+            sequence: 12n,
+            payload: documentPayloadFromBytes(new Uint8Array(64 * 1024)),
+          }),
+        ),
+        /MaxDatagramSize/i,
+      );
     } finally {
       consumer.dispose();
+    }
+    await waitUntil(() => provider.connectionCount === 0);
+
+    // Late joiner must not receive the earlier unreliable frame; seed a latest-only frame to prove it.
+    await provider.broadcast(testFrame({ delivery: "latest-only", sequence: 20n }));
+    const lateJoiner = await dialProvider(provider);
+    try {
+      const seeded = await lateJoiner.receiveFrame();
+      assert.equal(seeded.delivery, "latest-only");
+      assert.equal(seeded.sequence, 20n);
+    } finally {
+      lateJoiner.dispose();
     }
   } finally {
     provider.dispose();
@@ -478,46 +575,23 @@ test("connectionCount reflects accepted peers, and dispose releases the runtime 
   again.dispose();
 });
 
-test("the runtime reference is released when extracting the certificate fails, before any listener opens", async (t) => {
-  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
-  const before = CultMeshQuicNativeRuntime.refCount;
-  await assert.rejects(
-    CultMeshQuicRealtimeProvider.listen({
-      host: "127.0.0.1",
-      port: 0,
-      // Not a PKCS12 credential at all: extractLeafCertificateDer() throws
-      // before CultMeshQuicNativeRuntime.open() is ever called, so there is
-      // no reference to leak on this path; this pins that (trivial but
-      // real) invariant rather than exercising listen()'s own
-      // `catch { await runtime.release(); throw error; }`, which the next
-      // test covers with a listener-level failure instead.
-      serverCertificate: { pkcs12: new Uint8Array([1, 2, 3, 4]), password: "" },
-    }),
-  );
-  assert.equal(CultMeshQuicNativeRuntime.refCount, before, "must not leak a reference that was never opened");
-});
-
 test("the runtime reference is released when the listener itself fails to open", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const holder = await startProvider();
   try {
     const boundPort = new URL(holder.advertisedEndpoint).port;
     const before = CultMeshQuicNativeRuntime.refCount;
-    // A real, valid PKCS12 (so extractLeafCertificateDer succeeds and
-    // CultMeshQuicNativeRuntime.open() actually runs), but the port
-    // `holder` already has bound: listenerOpen() itself must fail, driving
-    // listen()'s `catch { await runtime.release(); throw error; }`.
     await assert.rejects(
       CultMeshQuicRealtimeProvider.listen({
         host: "127.0.0.1",
         port: Number(boundPort),
-        serverCertificate: { pkcs12: readFileSync(FIXTURE_P12), password: "" },
+        serverIdentity: generateQuicRpkIdentity(),
       }),
     );
     assert.equal(
       CultMeshQuicNativeRuntime.refCount,
       before,
-      "a listenerOpen() failure must release the reference listen() had already opened",
+      "a endpointOpen() failure must release the reference listen() had already opened",
     );
   } finally {
     holder.dispose();
@@ -548,54 +622,27 @@ test(
 );
 
 test(
-  "dispose() evicts a connection still mid-handshake, not just fully attached peers",
+  "dispose() releases runtime promptly after rejected wrong-peer-id handshake",
   { timeout: 10_000 },
   async (t) => {
     if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
-    // A long handshake timeout: without dispose() sweeping still-pending
-    // accepts (fixed alongside this test), a connection whose handshake
-    // never reaches CONNECTED — here, the client rejects the provider's
-    // certificate — would sit on its own handshake timer, and once
-    // attachPeer's own CultMeshQuicNativeRuntime.open() resolves, hold a
-    // runtime reference, for up to this long after dispose() returns. Found
-    // this way: mutating the certificate-pin comparison to be
-    // case-sensitive (M2) made every provider test that dials with an
-    // uppercase-pinned endpoint reject during the handshake, and the whole
-    // file then hung for over two minutes past its last visible test.
-    // Earlier tests' dispose() releases fire-and-forget; wait for the
-    // shared refCount to actually settle before treating it as a baseline
-    // (see waitForRefCountToStabilize's own doc comment).
     const before = await waitForRefCountToStabilize();
     const provider = await CultMeshQuicRealtimeProvider.listen({
       host: "127.0.0.1",
       port: 0,
-      serverCertificate: { pkcs12: readFileSync(FIXTURE_P12), password: "" },
       handshakeTimeoutMs: 30_000,
     });
     try {
       const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
       const candidate: CultMeshRealtimeCandidate = {
-        // A pin that can never match this provider's real certificate: the
-        // connector rejects it during CULTMESH_QUIC_EVENT_CONNECTION_CERTIFICATE_RECEIVED,
-        // before the connection ever reaches CONNECTED.
-        endpoint: provider.advertisedEndpoint.replace(/cert-sha256=[0-9A-F]+/, `cert-sha256=${"0".repeat(64)}`),
+        endpoint: provider.advertisedEndpoint.replace(/peer-id=[0-9a-f]+/, `peer-id=${"0".repeat(64)}`),
         authorityRuntimeId: target.authorityRuntimeId,
         priority: 0,
         generation: "gen-1",
       };
-      const connector = new CultMeshQuicRealtimeConnector();
-      // If the certificate check ever regresses into accepting everything
-      // (M1), this resolves into a fully attached peer instead of rejecting;
-      // assertRejectsAndDisposes() disposes the client-side transport either
-      // way, but only the outer `finally` below disposes the provider itself
-      // (and the peer it would then hold), which is what actually closes
-      // the file-hanging gap M1 found here.
-      await assertRejectsAndDisposes(connector.connect(candidate, target), /certificate|rejected/i);
+      const connector = new CultMeshQuicRealtimeConnector({ handshakeTimeoutMs: 1_500 });
+      await assertRejectsAndDisposes(connector.connect(candidate, target), /closed|timed out|peer|rejected/i);
 
-      // The provider's own accept flow is asynchronous (attachPeer awaits a
-      // runtime reference before it can even see the rejection); give it a
-      // moment to actually start before disposing, so this test exercises a
-      // real in-flight pending accept rather than one that never began.
       await new Promise((resolve) => setTimeout(resolve, 100));
 
       const disposedAt = Date.now();
@@ -603,7 +650,7 @@ test(
       await waitUntil(() => CultMeshQuicNativeRuntime.refCount === before, 5_000);
       assert.ok(
         Date.now() - disposedAt < 5_000,
-        "dispose() must evict a mid-handshake connection promptly, not wait out its 30s handshake timeout",
+        "dispose() must release runtime promptly after failed handshakes",
       );
     } finally {
       provider.dispose();
@@ -701,7 +748,6 @@ test(
     const provider = await CultMeshQuicRealtimeProvider.listen({
       host: "127.0.0.1",
       port: 0,
-      serverCertificate: { pkcs12: readFileSync(FIXTURE_P12), password: "" },
       handshakeTimeoutMs,
     });
     try {
@@ -777,41 +823,35 @@ test("fix 3: advertisedHost is used in place of the bind address, and round-trip
   const provider = await CultMeshQuicRealtimeProvider.listen({
     host: "0.0.0.0",
     port: 0,
-    serverCertificate: { pkcs12: readFileSync(FIXTURE_P12), password: "" },
     advertisedHost: "streampixels.gamecult.org",
   });
   try {
     assert.match(
       provider.advertisedEndpoint,
-      /^cultmesh-state\+quic:\/\/streampixels\.gamecult\.org:\d+\?cert-sha256=[0-9A-F]{64}$/,
+      /^cultmesh-state\+quic:\/\/streampixels\.gamecult\.org:\d+\?peer-id=[0-9a-f]{64}$/,
     );
     const parsed = parseQuicRealtimeEndpoint(provider.advertisedEndpoint);
     assert.equal(parsed.host, "streampixels.gamecult.org");
     assert.equal(parsed.port, Number(new URL(provider.advertisedEndpoint).port));
-    assert.ok(parsed.certificateSha256);
+    assert.ok(parsed.peerIdHex);
   } finally {
     provider.dispose();
   }
 });
 
-test("fix 3: an IPv6 bind advertises a bracketed literal that round-trips through the module's parser", async (t) => {
+test("fix 3: an IPv6 bind advertises a bracketed literal that round-trips unbracketed through the module's parser", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const provider = await CultMeshQuicRealtimeProvider.listen({
     host: "::1",
     port: 0,
-    serverCertificate: { pkcs12: readFileSync(FIXTURE_P12), password: "" },
   });
   try {
     assert.match(
       provider.advertisedEndpoint,
-      /^cultmesh-state\+quic:\/\/\[::1\]:\d+\?cert-sha256=[0-9A-F]{64}$/,
+      /^cultmesh-state\+quic:\/\/\[::1\]:\d+\?peer-id=[0-9a-f]{64}$/,
     );
-    // `URL`'s own `hostname` keeps the brackets for an IPv6 literal (unlike
-    // the unbracketed form `formatEndpointHost` accepted as input); the
-    // round trip's job is proving the endpoint parses at all, not stripping
-    // brackets the WHATWG URL parser itself never strips.
     const parsed = parseQuicRealtimeEndpoint(provider.advertisedEndpoint);
-    assert.equal(parsed.host, "[::1]");
+    assert.equal(parsed.host, "::1");
   } finally {
     provider.dispose();
   }
@@ -906,7 +946,7 @@ test("I1: an inbox key keeps its first-arrival position when a newer frame overw
   }
 });
 
-test("L1: the outbox keeps one send in flight per peer; the next frame dequeues only after send_complete", async (t) => {
+test("L1: the outbox keeps one send in flight per peer; the next frame dequeues only after async stream send settles", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const provider = await startProvider();
   try {
@@ -914,18 +954,12 @@ test("L1: the outbox keeps one send in flight per peer; the next frame dequeues 
     try {
       await waitUntil(() => provider.connectionCount === 1);
 
-      // Prototype-patched for the life of this test, restored in `finally`:
-      // the provider builds its peer transport internally, so this is the
-      // only vantage point outside the module from which to observe
-      // concurrency of `sendEncodedFrame` calls, which is what
-      // `CultMeshQuicRealtimeProviderOutbox.pump` serializes one-at-a-time
-      // against `send_complete`.
       const original = CultMeshQuicRealtimeTransportClass.prototype.sendEncodedFrame;
       let active = 0;
       let maxActive = 0;
       CultMeshQuicRealtimeTransportClass.prototype.sendEncodedFrame = function (
         this: InstanceType<typeof CultMeshQuicRealtimeTransportClass>,
-        delivery: "reliable-ordered" | "latest-only",
+        delivery: "reliable-ordered" | "latest-only" | "unreliable",
         encoded: Uint8Array,
       ) {
         active += 1;
@@ -970,26 +1004,26 @@ test("P17: an accept arriving after dispose is refused, not attached as a peer",
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const provider = await startProvider();
   const runtime = await CultMeshQuicNativeRuntime.open();
+  let endpointId: bigint | undefined;
   let connectionId: bigint | undefined;
   try {
-    // A real native connection handle this test owns outright (never dialed
-    // anywhere reachable, so shutting it down is safe): stands in for the
-    // handle a genuine NEW_CONNECTION event would have carried, without
-    // fabricating a bogus native pointer. `acceptConnection` is private;
-    // reaching it directly is what lets this test drive the exact race
-    // (an accept event landing after `dispose()` has already run) without
-    // depending on real listener-close timing to reproduce it.
-    connectionId = runtime.connectionOpen("127.0.0.1", 1);
+    const id = generateQuicRpkIdentity();
+    ({ endpointId } = runtime.endpointOpen(
+      "0.0.0.0:0",
+      id.seed,
+      CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+      CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+      [],
+      CULTMESH_REALTIME_ALPN,
+    ));
+    connectionId = runtime.connectionOpen(endpointId, "127.0.0.1:1", "127.0.0.1", null);
     provider.dispose();
-    // This synthetic connection never reaches CONNECTED either way (it was
-    // never dialed anywhere), so `connectionCount` alone cannot distinguish
-    // "refused" from "attached but still handshaking". `retain()` is
-    // synchronous and only the attach path calls it: a stable `refCount`
-    // across the call proves no transport (and no runtime reference) was
-    // ever allocated for this connection.
     const beforeRefCount = CultMeshQuicNativeRuntime.refCount;
     assert.doesNotThrow(() =>
-      (provider as unknown as { acceptConnection(id: bigint): void }).acceptConnection(connectionId!),
+      (provider as unknown as { acceptConnection(id: bigint, peerId: Uint8Array): void }).acceptConnection(
+        connectionId!,
+        new Uint8Array(32),
+      ),
     );
     assert.equal(
       CultMeshQuicNativeRuntime.refCount,
@@ -1000,44 +1034,49 @@ test("P17: an accept arriving after dispose is refused, not attached as a peer",
   } finally {
     if (connectionId !== undefined) {
       try {
-        runtime.connectionShutdown(connectionId, 0n);
+        runtime.connectionClose(connectionId, 0n);
       } catch {
-        // Best-effort: acceptConnection's own disposed-path may already have shut it down.
+        // Best-effort.
+      }
+    }
+    if (endpointId !== undefined) {
+      try {
+        runtime.endpointClose(endpointId);
+      } catch {
+        // Best-effort.
       }
     }
     await runtime.release();
   }
 });
 
-test("fix 1: a publish-only provider faults a client that sends to it, and its memory stays empty", async (t) => {
+test("fix 1: a publish-only provider faults a client that sends streams or datagrams to it, and its memory stays empty", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
   const provider = await CultMeshQuicRealtimeProvider.listen({
     host: "127.0.0.1",
     port: 0,
-    serverCertificate: { pkcs12: readFileSync(FIXTURE_P12), password: "" },
     acceptClientFrames: false,
   });
   try {
     const consumer = await dialProvider(provider);
     try {
       await waitUntil(() => provider.connectionCount === 1);
-
-      // receive() itself rejects clearly rather than hanging forever.
       await assert.rejects(provider.receive(), /publish-only/i);
 
-      // Any inbound stream from the client faults that connection. The
-      // client's own `sendFrame` promise settles on its *local* stream
-      // send completing (MsQuic hands the bytes off and reports
-      // send_complete without waiting for the peer to process them), so it
-      // may well resolve even though the server already faulted its side —
-      // the proof this test owns is the server's state, not the client's
-      // send outcome, so the client send is fired and ignored either way.
       void consumer.sendFrame(testFrame({ delivery: "latest-only" })).catch(() => {});
       await waitUntil(() => provider.connectionCount === 0);
-      assert.equal(provider.receiveQueueSize, 0, "no frame from a faulted publish-only client may be queued");
+      assert.equal(provider.receiveQueueSize, 0, "no stream frame from a faulted publish-only client may be queued");
 
-      // The provider itself is otherwise healthy: broadcasting still works
-      // for a freshly attached peer.
+      const datagramClient = await dialProvider(provider);
+      try {
+        await waitUntil(() => provider.connectionCount === 1);
+        void datagramClient.sendFrame(testFrame({ delivery: "unreliable" })).catch(() => {});
+        await waitUntil(() => provider.connectionCount === 0);
+        assert.equal(provider.receiveQueueSize, 0, "no datagram from a faulted publish-only client may be queued");
+      } finally {
+        datagramClient.dispose();
+      }
+
       const second = await dialProvider(provider);
       try {
         await waitUntil(() => provider.connectionCount === 1);
@@ -1059,7 +1098,6 @@ test("fix 2: a connection beyond maxConnections is refused and existing peers ar
   const provider = await CultMeshQuicRealtimeProvider.listen({
     host: "127.0.0.1",
     port: 0,
-    serverCertificate: { pkcs12: readFileSync(FIXTURE_P12), password: "" },
     maxConnections: 1,
   });
   try {
@@ -1067,10 +1105,18 @@ test("fix 2: a connection beyond maxConnections is refused and existing peers ar
     try {
       await waitUntil(() => provider.connectionCount === 1);
 
-      // Refused at accept: never reaches CONNECTED, never becomes a peer.
-      await assertRejectsAndDisposes(dialProvider(provider), /certificate|rejected|closed|shut|timed out/i);
-      // Give the refusal a moment to be visible either way, then prove the
-      // existing peer was never touched.
+      // Quinn may complete TLS before acceptConnection immediately closes the connection.
+      try {
+        const extra = await dialProvider(provider);
+        try {
+          await assert.rejects(extra.receiveFrame(), /closed|disposed/i);
+        } finally {
+          extra.dispose();
+        }
+      } catch (error) {
+        assert.match(error instanceof Error ? error.message : String(error), /closed|rejected|shut|timed out/i);
+      }
+
       await new Promise((resolve) => setTimeout(resolve, 200));
       assert.equal(provider.connectionCount, 1, "the existing peer must be unaffected by a refused connection");
 

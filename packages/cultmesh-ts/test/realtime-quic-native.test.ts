@@ -1,14 +1,11 @@
-// The Cut 3 FFI smoke, now run against `CultMeshQuicNativeRuntime` instead of
-// raw koffi calls: open a runtime, open a listener with a real credential,
-// connect a real loopback connection, exchange one frame's worth of raw
-// bytes, and close everything down. This proves the binding's declared ABI
-// matches the shipped bridge; frame semantics (delivery, generation) are
-// `realtime-quic-consumer.test.ts`'s job.
+// FFI smoke tests for `CultMeshQuicNativeRuntime` over `cultnet_quic`:
+// open/release runtime, generate RFC 7250 RPK seeds/peer ids, open endpoints
+// with ALPN `cultmesh-state-v1`, establish RPK loopback connections, exchange
+// stream bytes and RFC 9221 datagrams, enforce ALPN mismatch fail-closed,
+// verify 64-bit code round-trips, P10b fault isolation, and RSS leak bounds.
 //
-// Skips instead of failing when no native bridge is available: set
-// CULTMESH_QUIC_NATIVE_DIR to a directory `scripts/build-quic-native.ps1` or
-// `scripts/build-quic-native.sh` built, or run from the committed
-// `packages/cultmesh-ts/native/<platform>` tree once a later cut lands it.
+// Runs directly against the packaged `packages/cultmesh-ts/native/<platform>-<arch>`
+// binary (or `CULTMESH_QUIC_NATIVE_DIR` when overridden).
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -18,21 +15,23 @@ import test from "node:test";
 
 import {
   CultMeshQuicNativeRuntime,
-  CULTMESH_QUIC_EVENT_LISTENER_NEW_CONNECTION,
-  CULTMESH_QUIC_EVENT_CONNECTION_CERTIFICATE_RECEIVED,
-  CULTMESH_QUIC_EVENT_CONNECTION_CONNECTED,
-  CULTMESH_QUIC_EVENT_CONNECTION_SHUTDOWN,
-  CULTMESH_QUIC_EVENT_STREAM_STARTED,
-  CULTMESH_QUIC_EVENT_STREAM_FRAME,
-  CULTMESH_QUIC_EVENT_STREAM_SEND_COMPLETE,
-  CULTMESH_QUIC_STREAM_RELIABLE,
+  CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+  CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+  CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED,
+  CULTNET_QUIC_EVENT_CONNECTION_CONNECTED,
+  CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN,
+  CULTNET_QUIC_EVENT_DATAGRAM_RECEIVED,
+  CULTNET_QUIC_EVENT_STREAM_DATA,
+  CULTNET_QUIC_EVENT_STREAM_OPENED,
+  CULTNET_QUIC_FLAG_UNIDIRECTIONAL,
+  CULTNET_QUIC_OK,
+  CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+  CULTNET_QUIC_TRUST_ALLOW_LIST,
+  generateQuicRpkIdentity,
+  peerIdToHex,
 } from "../src/realtime-quic-native";
+import { CULTMESH_REALTIME_ALPN } from "../src/realtime-wire";
 import { nativeBridgeAvailable } from "./support/native-bridge";
-
-// __dirname at runtime is dist-test/test; fixtures are binary and are never
-// compiled/copied there, so they are read from their source location, two
-// levels up.
-const FIXTURE_P12 = join(__dirname, "..", "..", "test", "fixtures", "quic-test.p12");
 
 async function waitFor<T>(collect: (resolve: (value: T) => void) => void, timeoutMs = 5_000): Promise<T> {
   return await new Promise<T>((resolve, reject) => {
@@ -44,85 +43,191 @@ async function waitFor<T>(collect: (resolve: (value: T) => void) => void, timeou
   });
 }
 
-test("CultMeshQuicNativeRuntime opens and closes with no listener or connection", async (t) => {
+test("CultMeshQuicNativeRuntime opens and closes with no endpoint or connection", async (t) => {
   if (!nativeBridgeAvailable()) {
-    t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
+    t.skip("No native cultnet_quic binary is available.");
     return;
   }
   const runtime = await CultMeshQuicNativeRuntime.open();
   await runtime.release();
 });
 
-test("CultMeshQuicNativeRuntime opens and closes a listener with a real PKCS12 credential", async (t) => {
+test("generateSeed and peerIdFromSeed produce deterministic 32B peerId and 44B SPKI DER", (t) => {
   if (!nativeBridgeAvailable()) {
-    t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
+    t.skip("No native cultnet_quic binary is available.");
+    return;
+  }
+  const seed = CultMeshQuicNativeRuntime.generateSeed();
+  assert.equal(seed.length, 32);
+  const first = CultMeshQuicNativeRuntime.peerIdFromSeed(seed);
+  const second = CultMeshQuicNativeRuntime.peerIdFromSeed(seed);
+  assert.equal(first.peerId.length, 32);
+  assert.equal(first.spkiDer.length, 44);
+  assert.match(first.peerIdHex, /^[0-9a-f]{64}$/);
+  assert.deepEqual(first.peerId, second.peerId);
+  assert.deepEqual(first.spkiDer, second.spkiDer);
+});
+
+test("CultMeshQuicNativeRuntime opens and closes an RPK endpoint with ALPN cultmesh-state-v1", async (t) => {
+  if (!nativeBridgeAvailable()) {
+    t.skip("No native cultnet_quic binary is available.");
     return;
   }
   const runtime = await CultMeshQuicNativeRuntime.open();
   try {
-    const pkcs12 = readFileSync(FIXTURE_P12);
-    const { listenerId, boundPort } = runtime.listenerOpen("127.0.0.1", 0, pkcs12, "");
+    const identity = generateQuicRpkIdentity();
+    const { endpointId, boundPort } = runtime.endpointOpen(
+      "127.0.0.1:0",
+      identity.seed,
+      CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+      CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+      [],
+      CULTMESH_REALTIME_ALPN,
+    );
     assert.ok(boundPort > 0);
-    runtime.listenerClose(listenerId);
+    runtime.endpointClose(endpointId);
   } finally {
     await runtime.release();
   }
 });
 
-test("a full loopback connection delivers one raw frame end to end", async (t) => {
+test("loopback RPK connection delivers stream bytes and RFC 9221 datagrams end to end", async (t) => {
   if (!nativeBridgeAvailable()) {
-    t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
+    t.skip("No native cultnet_quic binary is available.");
     return;
   }
   const runtime = await CultMeshQuicNativeRuntime.open();
   try {
-    const pkcs12 = readFileSync(FIXTURE_P12);
-    const { listenerId, boundPort } = runtime.listenerOpen("127.0.0.1", 0, pkcs12, "");
+    const serverId = generateQuicRpkIdentity();
+    const clientId = generateQuicRpkIdentity();
+    const { endpointId: serverEndpoint, boundPort } = runtime.endpointOpen(
+      "127.0.0.1:0",
+      serverId.seed,
+      CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+      CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+      [],
+      CULTMESH_REALTIME_ALPN,
+    );
+    const { endpointId: clientEndpoint } = runtime.endpointOpen(
+      "0.0.0.0:0",
+      clientId.seed,
+      CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+      CULTNET_QUIC_TRUST_ALLOW_LIST,
+      [serverId.peerId],
+      CULTMESH_REALTIME_ALPN,
+    );
 
-    const accepted = waitFor<bigint>((resolve) => {
-      runtime.onListenerEvent(listenerId, (event) => {
-        if (event.type === CULTMESH_QUIC_EVENT_LISTENER_NEW_CONNECTION) resolve(event.connectionId);
+    const accepted = waitFor<{ connectionId: bigint; peerId: Uint8Array }>((resolve) => {
+      runtime.onEndpointEvent(serverEndpoint, (event) => {
+        if (event.type === CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED) {
+          resolve({ connectionId: event.connectionId, peerId: event.peerId });
+        }
       });
     });
 
-    const clientConnectionId = runtime.connectionOpen("127.0.0.1", boundPort);
-    const clientConnected = waitFor<void>((resolve) => {
-      runtime.onConnectionEvent(clientConnectionId, (event) => {
-        if (event.type === CULTMESH_QUIC_EVENT_CONNECTION_CERTIFICATE_RECEIVED) {
-          runtime.connectionCertificateComplete(clientConnectionId, true);
+    const clientConn = runtime.connectionOpen(
+      clientEndpoint,
+      `127.0.0.1:${boundPort}`,
+      "127.0.0.1",
+      serverId.peerId,
+    );
+    const clientConnected = waitFor<Uint8Array>((resolve) => {
+      runtime.onConnectionEvent(clientConn, (event) => {
+        if (event.type === CULTNET_QUIC_EVENT_CONNECTION_CONNECTED) resolve(event.peerId);
+      });
+    });
+
+    const { connectionId: serverConn, peerId: acceptedPeerId } = await accepted;
+    const connectedPeerId = await clientConnected;
+    assert.equal(peerIdToHex(acceptedPeerId), clientId.peerIdHex);
+    assert.equal(peerIdToHex(connectedPeerId), serverId.peerIdHex);
+
+    const serverChunks: Uint8Array[] = [];
+    let openedFlags = 0;
+    const serverStreamDone = waitFor<Uint8Array>((resolve) => {
+      runtime.onConnectionEvent(serverConn, (event) => {
+        if (event.type === CULTNET_QUIC_EVENT_STREAM_OPENED) {
+          openedFlags = event.flags;
           return;
         }
-        if (event.type === CULTMESH_QUIC_EVENT_CONNECTION_CONNECTED) resolve();
-      });
-    });
-
-    const serverConnectionId = await accepted;
-    const serverFrame = waitFor<Uint8Array>((resolve) => {
-      runtime.onConnectionEvent(serverConnectionId, (event) => {
-        if (event.type === CULTMESH_QUIC_EVENT_STREAM_STARTED) {
-          assert.equal(event.streamKind, CULTMESH_QUIC_STREAM_RELIABLE);
-          return;
+        if (event.type === CULTNET_QUIC_EVENT_STREAM_DATA) {
+          if (event.payload.length > 0) serverChunks.push(event.payload);
+          if (serverChunks.reduce((n, b) => n + b.length, 0) >= 4) {
+            resolve(Buffer.concat(serverChunks));
+          }
         }
-        if (event.type === CULTMESH_QUIC_EVENT_STREAM_FRAME) resolve(event.payload);
       });
     });
 
-    await clientConnected;
-    const streamId = runtime.streamOpen(clientConnectionId, CULTMESH_QUIC_STREAM_RELIABLE);
-    const sendComplete = waitFor<void>((resolve) => {
-      runtime.onConnectionEvent(clientConnectionId, (event) => {
-        if (event.type === CULTMESH_QUIC_EVENT_STREAM_SEND_COMPLETE) resolve();
+    const streamId = runtime.streamOpen(clientConn, false);
+    assert.equal(runtime.streamSend(streamId, new Uint8Array([1, 2, 3, 4]), true), CULTNET_QUIC_OK);
+
+    const receivedStream = await serverStreamDone;
+    assert.notEqual(openedFlags & CULTNET_QUIC_FLAG_UNIDIRECTIONAL, 0);
+    assert.deepEqual(Array.from(receivedStream), [1, 2, 3, 4]);
+
+    // RFC 9221 datagram round-trip
+    const maxDatagramSize = runtime.connectionMaxDatagramSize(clientConn);
+    assert.ok(maxDatagramSize > 0, `expected positive MaxDatagramSize, got ${maxDatagramSize}`);
+    const serverDatagram = waitFor<Uint8Array>((resolve) => {
+      runtime.onConnectionEvent(serverConn, (event) => {
+        if (event.type === CULTNET_QUIC_EVENT_DATAGRAM_RECEIVED) resolve(event.payload);
       });
     });
-    runtime.streamSendFrame(streamId, new Uint8Array([1, 2, 3, 4]), true);
-    await sendComplete;
+    runtime.connectionSendDatagram(clientConn, new Uint8Array([9, 8, 7]));
+    assert.deepEqual(Array.from(await serverDatagram), [9, 8, 7]);
 
-    const payload = await serverFrame;
-    assert.deepEqual(Array.from(payload), [1, 2, 3, 4]);
+    runtime.connectionClose(clientConn, 0n);
+    runtime.connectionClose(serverConn, 0n);
+    runtime.endpointClose(clientEndpoint);
+    runtime.endpointClose(serverEndpoint);
+  } finally {
+    await runtime.release();
+  }
+});
 
-    runtime.connectionShutdown(clientConnectionId, 0n);
-    runtime.connectionShutdown(serverConnectionId, 0n);
-    runtime.listenerClose(listenerId);
+test("ALPN mismatch (cultnet-quic-v1 vs cultmesh-state-v1) fails closed during handshake", async (t) => {
+  if (!nativeBridgeAvailable()) {
+    t.skip("No native cultnet_quic binary is available.");
+    return;
+  }
+  const runtime = await CultMeshQuicNativeRuntime.open();
+  try {
+    const serverId = generateQuicRpkIdentity();
+    const clientId = generateQuicRpkIdentity();
+    const { endpointId: serverEndpoint, boundPort } = runtime.endpointOpen(
+      "127.0.0.1:0",
+      serverId.seed,
+      CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+      CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+      [],
+      CULTMESH_REALTIME_ALPN,
+    );
+    const { endpointId: clientEndpoint } = runtime.endpointOpen(
+      "0.0.0.0:0",
+      clientId.seed,
+      CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+      CULTNET_QUIC_TRUST_ALLOW_LIST,
+      [serverId.peerId],
+      "cultnet-quic-v1",
+    );
+
+    const clientConn = runtime.connectionOpen(
+      clientEndpoint,
+      `127.0.0.1:${boundPort}`,
+      "127.0.0.1",
+      serverId.peerId,
+    );
+    const outcome = await waitFor<string>((resolve) => {
+      runtime.onConnectionEvent(clientConn, (event) => {
+        if (event.type === CULTNET_QUIC_EVENT_CONNECTION_CONNECTED) resolve("connected");
+        if (event.type === CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN) resolve("shutdown");
+      });
+    });
+    assert.equal(outcome, "shutdown", "mismatched ALPN must fail closed with CONNECTION_SHUTDOWN");
+
+    runtime.endpointClose(clientEndpoint);
+    runtime.endpointClose(serverEndpoint);
   } finally {
     await runtime.release();
   }
@@ -130,52 +235,63 @@ test("a full loopback connection delivers one raw frame end to end", async (t) =
 
 test("F7: a 64-bit event code round-trips exactly through the struct decode", async (t) => {
   if (!nativeBridgeAvailable()) {
-    t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
+    t.skip("No native cultnet_quic binary is available.");
     return;
   }
   const runtime = await CultMeshQuicNativeRuntime.open();
   try {
-    const pkcs12 = readFileSync(FIXTURE_P12);
-    const { listenerId, boundPort } = runtime.listenerOpen("127.0.0.1", 0, pkcs12, "");
+    const serverId = generateQuicRpkIdentity();
+    const clientId = generateQuicRpkIdentity();
+    const { endpointId: serverEndpoint, boundPort } = runtime.endpointOpen(
+      "127.0.0.1:0",
+      serverId.seed,
+      CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+      CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+      [],
+      CULTMESH_REALTIME_ALPN,
+    );
+    const { endpointId: clientEndpoint } = runtime.endpointOpen(
+      "0.0.0.0:0",
+      clientId.seed,
+      CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+      CULTNET_QUIC_TRUST_ALLOW_LIST,
+      [serverId.peerId],
+      CULTMESH_REALTIME_ALPN,
+    );
 
-    // `code` (a `uint64_t`, the same field `CULTMESH_QUIC_SEND_CANCELED` is
-    // compared against on the stream-send path) is exercised here through
-    // CONNECTION_SHUTDOWN instead, whose code is an application-chosen value
-    // this test fully controls: two values above 2^53 (where koffi's decode
-    // stops being a plain safe-integer `number`) prove the whole
-    // encode-native-decode-coerce path is exact, deterministically, with no
-    // dependency on MsQuic's own send-completion timing.
     for (const code of [(1n << 53n) + 1n, (1n << 62n) - 1n]) {
       const accepted = waitFor<bigint>((resolve) => {
-        runtime.onListenerEvent(listenerId, (event) => {
-          if (event.type === CULTMESH_QUIC_EVENT_LISTENER_NEW_CONNECTION) resolve(event.connectionId);
+        runtime.onEndpointEvent(serverEndpoint, (event) => {
+          if (event.type === CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED) resolve(event.connectionId);
         });
       });
-      const clientConnectionId = runtime.connectionOpen("127.0.0.1", boundPort);
+      const clientConn = runtime.connectionOpen(
+        clientEndpoint,
+        `127.0.0.1:${boundPort}`,
+        "127.0.0.1",
+        serverId.peerId,
+      );
       const clientConnected = waitFor<void>((resolve) => {
-        runtime.onConnectionEvent(clientConnectionId, (event) => {
-          if (event.type === CULTMESH_QUIC_EVENT_CONNECTION_CERTIFICATE_RECEIVED) {
-            runtime.connectionCertificateComplete(clientConnectionId, true);
-            return;
-          }
-          if (event.type === CULTMESH_QUIC_EVENT_CONNECTION_CONNECTED) resolve();
+        runtime.onConnectionEvent(clientConn, (event) => {
+          if (event.type === CULTNET_QUIC_EVENT_CONNECTION_CONNECTED) resolve();
         });
       });
-      const serverConnectionId = await accepted;
+      const serverConn = await accepted;
       await clientConnected;
 
       const seenOnClient = waitFor<bigint>((resolve) => {
-        runtime.onConnectionEvent(clientConnectionId, (event) => {
-          if (event.type === CULTMESH_QUIC_EVENT_CONNECTION_SHUTDOWN) resolve(event.code);
+        runtime.onConnectionEvent(clientConn, (event) => {
+          if (event.type === CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN) resolve(event.code);
         });
       });
-      runtime.connectionShutdown(serverConnectionId, code);
+      runtime.connectionClose(serverConn, code, "f7");
       const seen = await seenOnClient;
       assert.equal(typeof seen, "bigint", "a decoded event code must always be bigint, never number");
       assert.equal(seen, code, `shutdown code ${code} must round-trip exactly through the struct decode`);
     }
 
-    runtime.listenerClose(listenerId);
+    runtime.endpointClose(clientEndpoint);
+    runtime.endpointClose(serverEndpoint);
   } finally {
     await runtime.release();
   }
@@ -186,59 +302,61 @@ test(
   { timeout: 10_000 },
   async (t) => {
     if (!nativeBridgeAvailable()) {
-      t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
+      t.skip("No native cultnet_quic binary is available.");
       return;
     }
     const runtime = await CultMeshQuicNativeRuntime.open();
     try {
-      const pkcs12 = readFileSync(FIXTURE_P12);
-      const { listenerId, boundPort } = runtime.listenerOpen("127.0.0.1", 0, pkcs12, "");
+      const serverId = generateQuicRpkIdentity();
+      const clientId = generateQuicRpkIdentity();
+      const { endpointId: serverEndpoint, boundPort } = runtime.endpointOpen(
+        "127.0.0.1:0",
+        serverId.seed,
+        CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+        CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+        [],
+        CULTMESH_REALTIME_ALPN,
+      );
+      const { endpointId: clientEndpoint } = runtime.endpointOpen(
+        "0.0.0.0:0",
+        clientId.seed,
+        CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+        CULTNET_QUIC_TRUST_ALLOW_LIST,
+        [serverId.peerId],
+        CULTMESH_REALTIME_ALPN,
+      );
 
-      // Connection B: a normal, fully connected loopback pair, established
-      // before A ever faults — so proving B still works afterward exercises
-      // an already-running connection's handler, not a second accept cycle
-      // racing whatever state A's fault left behind.
+      // Connection B: established before A faults.
       const acceptedB = waitFor<bigint>((resolve) => {
-        runtime.onListenerEvent(listenerId, (event) => {
-          if (event.type === CULTMESH_QUIC_EVENT_LISTENER_NEW_CONNECTION) resolve(event.connectionId);
+        runtime.onEndpointEvent(serverEndpoint, (event) => {
+          if (event.type === CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED) resolve(event.connectionId);
         });
       });
-      const clientB = runtime.connectionOpen("127.0.0.1", boundPort);
+      const clientB = runtime.connectionOpen(
+        clientEndpoint,
+        `127.0.0.1:${boundPort}`,
+        "127.0.0.1",
+        serverId.peerId,
+      );
       const clientBConnected = waitFor<void>((resolve) => {
         runtime.onConnectionEvent(clientB, (event) => {
-          if (event.type === CULTMESH_QUIC_EVENT_CONNECTION_CERTIFICATE_RECEIVED) {
-            runtime.connectionCertificateComplete(clientB, true);
-            return;
-          }
-          if (event.type === CULTMESH_QUIC_EVENT_CONNECTION_CONNECTED) resolve();
+          if (event.type === CULTNET_QUIC_EVENT_CONNECTION_CONNECTED) resolve();
         });
       });
-      const serverBId = await acceptedB;
-      const serverBFrame = waitFor<Uint8Array>((resolve) => {
-        runtime.onConnectionEvent(serverBId, (event) => {
-          if (event.type === CULTMESH_QUIC_EVENT_STREAM_FRAME) resolve(event.payload);
+      const serverB = await acceptedB;
+      const serverBData = waitFor<Uint8Array>((resolve) => {
+        runtime.onConnectionEvent(serverB, (event) => {
+          if (event.type === CULTNET_QUIC_EVENT_STREAM_DATA && event.payload.length > 0) {
+            resolve(event.payload);
+          }
         });
       });
       await clientBConnected;
 
-      // Connection A, opened only after B is fully connected: both its
-      // listener and its onFault handler throw on the first event delivered
-      // to it. Without `faultConnection`'s own try/catch isolating a
-      // throwing `onFault` (P10b's target), that throw would escape the
-      // pump's dispatch loop and take every other connection — including
-      // the already-live B — down with it, instead of staying scoped to A.
-      //
-      // The server-side connection listener is registered synchronously,
-      // inside the LISTENER_NEW_CONNECTION callback itself, rather than
-      // after an `await`: the native bridge can dispatch a connection's next
-      // event (CERTIFICATE_RECEIVED, or CONNECTED) before a later `await`'s
-      // continuation ever runs, and an event with no listener registered for
-      // its connection id is silently dropped (`dispatch`'s own
-      // `if (!entry) return`) — the same async-registration gap fix 1 closed
-      // for the provider's own accept path.
+      // Connection A: both its connection listener and its onFault throw on first event.
       const serverAFaulted = waitFor<void>((resolve) => {
-        runtime.onListenerEvent(listenerId, (event) => {
-          if (event.type !== CULTMESH_QUIC_EVENT_LISTENER_NEW_CONNECTION) return;
+        runtime.onEndpointEvent(serverEndpoint, (event) => {
+          if (event.type !== CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED) return;
           runtime.onConnectionEvent(
             event.connectionId,
             () => {
@@ -251,29 +369,37 @@ test(
           );
         });
       });
-      const clientA = runtime.connectionOpen("127.0.0.1", boundPort);
-      runtime.onConnectionEvent(clientA, (event) => {
-        if (event.type === CULTMESH_QUIC_EVENT_CONNECTION_CERTIFICATE_RECEIVED) {
-          runtime.connectionCertificateComplete(clientA, true);
-        }
+      const clientA = runtime.connectionOpen(
+        clientEndpoint,
+        `127.0.0.1:${boundPort}`,
+        "127.0.0.1",
+        serverId.peerId,
+      );
+      const clientAConnected = waitFor<void>((resolve) => {
+        runtime.onConnectionEvent(clientA, (event) => {
+          if (event.type === CULTNET_QUIC_EVENT_CONNECTION_CONNECTED) resolve();
+        });
       });
+      await clientAConnected;
+      const streamA = runtime.streamOpen(clientA, false);
+      runtime.streamSend(streamA, new Uint8Array([1]), true);
       await serverAFaulted;
 
-      // Prove B's handler is still live after A's onFault threw: send a
-      // frame on B and confirm the server side still receives it.
-      const streamId = runtime.streamOpen(clientB, CULTMESH_QUIC_STREAM_RELIABLE);
-      runtime.streamSendFrame(streamId, new Uint8Array([9, 9, 9]), true);
-      const payload = await serverBFrame;
+      // Prove B's handler is still live after A's onFault threw.
+      const streamB = runtime.streamOpen(clientB, false);
+      runtime.streamSend(streamB, new Uint8Array([9, 9, 9]), true);
+      const payload = await serverBData;
       assert.deepEqual(
         Array.from(payload),
         [9, 9, 9],
         "connection B must still deliver frames after A's onFault threw",
       );
 
-      runtime.connectionShutdown(clientA, 0n);
-      runtime.connectionShutdown(clientB, 0n);
-      runtime.connectionShutdown(serverBId, 0n);
-      runtime.listenerClose(listenerId);
+      runtime.connectionClose(clientA, 0n);
+      runtime.connectionClose(clientB, 0n);
+      runtime.connectionClose(serverB, 0n);
+      runtime.endpointClose(clientEndpoint);
+      runtime.endpointClose(serverEndpoint);
     } finally {
       await runtime.release();
     }
@@ -282,7 +408,7 @@ test(
 
 test("fix 2: release() refuses a call with no outstanding reference", async (t) => {
   if (!nativeBridgeAvailable()) {
-    t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
+    t.skip("No native cultnet_quic binary is available.");
     return;
   }
   const runtime = await CultMeshQuicNativeRuntime.open();
@@ -291,12 +417,7 @@ test("fix 2: release() refuses a call with no outstanding reference", async (t) 
 });
 
 test("negative grep: no koffi callbacks, .async only on nextEvent", () => {
-  // __dirname at runtime is dist-test/test; the source lives two levels up,
-  // in src/, since only .js output is mirrored under dist-test.
   const source = readFileSync(join(__dirname, "..", "..", "src", "realtime-quic-native.ts"), "utf8");
-  // `.async` is referenced (not necessarily called with a literal "(" at the
-  // reference site: it is handed to `promisify`, which calls it) only for
-  // `nextEvent`, the ABI's single blocking export.
   const asyncUses = [...source.matchAll(/\.async\b/g)];
   assert.ok(asyncUses.length > 0, "expected at least one .async use for nextEvent");
   for (const match of asyncUses) {
@@ -306,15 +427,6 @@ test("negative grep: no koffi callbacks, .async only on nextEvent", () => {
   assert.doesNotMatch(source, /koffi\.register/, "no koffi callbacks");
 });
 
-// The measurement below runs in its own `node --expose-gc` child process
-// instead of in this test's own process: by the time this test would run,
-// ~150 earlier tests in the suite have already grown and partly freed the
-// glibc heap, so a real per-call native leak can land in already-mapped free
-// space and never show up as RSS growth in *this* process (confirmed by hand:
-// the in-process version of this test passed even with `nextEvent` mutated
-// back to allocating fresh koffi buffers every call). A freshly spawned
-// process has no such history, matching the ~8 MiB (fixed) vs ~30 MiB
-// (pre-fix) split measured in isolation.
 const MEMORY_PROBE_SCRIPT = `
 const { CultMeshQuicNativeRuntime } = require(process.argv[1]);
 (async () => {
@@ -343,13 +455,10 @@ test(
   { timeout: 60_000 },
   (t) => {
     if (!nativeBridgeAvailable()) {
-      t.skip("CULTMESH_QUIC_NATIVE_DIR is not set to a built native bridge.");
+      t.skip("No native cultnet_quic binary is available.");
       return;
     }
 
-    // `nextEvent` is private; the compiled module path is resolved the same
-    // way this file's own `import` resolves it, and handed to the child by
-    // argv so the child needs no path logic of its own.
     const modulePath = require.resolve("../src/realtime-quic-native");
     const result = spawnSync(process.execPath, ["--expose-gc", "-e", MEMORY_PROBE_SCRIPT, modulePath], {
       encoding: "utf8",
@@ -371,12 +480,6 @@ test(
       growthBytes: number;
       ITERATIONS: number;
     };
-    // Measured on Yggdrasil, same build and host, in a dedicated process:
-    // fixed code (0 `koffi.alloc` calls in the loop): ~8.0 MiB RSS growth.
-    // pre-fix code (400k `koffi.alloc` calls, never freed): ~29.9 MiB.
-    // 18 MiB sits well above the fixed baseline and well below the leaking
-    // one, so the bound stays robust to ordinary run-to-run noise while
-    // still catching the regression.
     const BOUND_BYTES = 18 * 1024 * 1024;
     assert.ok(
       growthBytes < BOUND_BYTES,
