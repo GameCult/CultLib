@@ -1,6 +1,21 @@
-Copyright (c) Microsoft Corporation.
+CultNet QUIC Native Runtime (cultnet_quic.dll) - Third-Party Notices
 
-MIT License
+This native binary is compiled from packages/cultnet-quic (MIT License)
+and statically links the following Rust crates:
+
+- cultnet-quic (MIT)
+- quinn, quinn-proto, quinn-udp (Apache-2.0 OR MIT)
+- rustls, rustls-pki-types (Apache-2.0 OR ISC OR MIT)
+- rustls-webpki (ISC)
+- ring (ISC-style / BoringSSL / OpenSSL heritage; see ring LICENSE)
+- untrusted (ISC)
+- tokio, tokio-macros (MIT)
+- bytes (MIT)
+- thiserror (MIT OR Apache-2.0)
+- zeroize (Apache-2.0 OR MIT)
+- mio, socket2, libc, futures-core, futures-task, futures-util (MIT OR Apache-2.0)
+
+MIT License (cultnet-quic and MIT-licensed dependencies):
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -12,7 +27,7 @@ furnished to do so, subject to the following conditions:
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
 
-THE SOFTWARE IS PROVIDED *AS IS*, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
 AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER

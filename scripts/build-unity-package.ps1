@@ -2,6 +2,7 @@ param(
   [string] $Configuration = "Release",
   [string] $OutputDirectory = "artifacts\unity\org.gamecult.cultlib",
   [string] $NuGetConfig = "",
+  [string] $PrebuiltQuicNativeDirectory = "",
   [switch] $NoRestore,
   [switch] $UpdateTemplate
 )
@@ -29,13 +30,12 @@ $templateRoot = Join-Path $repoRoot "unity\org.gamecult.cultlib"
 # lookup, the CultMath byte gate and the semver check's --api-refs all read it.
 $managedPublishes = @(
   @{ Project = "src\GameCult.Mesh\GameCult.Mesh.csproj"; Root = "artifacts\unity-publish"; Extra = @(); Label = "CultLib" },
-  @{ Project = "src\GameCult.Mesh.Quic.Native\GameCult.Mesh.Quic.Native.csproj"; Root = "artifacts\unity-quic-publish"; Extra = @(); Label = "CultLib native QUIC managed" },
   @{ Project = "src\GameCult.Networking.WebSockets\GameCult.Networking.WebSockets.csproj"; Root = "artifacts\unity-websocket-publish"; Extra = @("-f", "netstandard2.1"); Label = "CultLib WebSocket" }
 )
 foreach ($publish in $managedPublishes) {
   $publish.Root = Join-Path $repoRoot $publish.Root
 }
-$quicNativeRoot = Join-Path $repoRoot "artifacts\unity-quic-native"
+$quicNativeRoot = Join-Path $repoRoot "artifacts\cultnet-quic-native\win-x64"
 $outputRoot = if ([System.IO.Path]::IsPathRooted($OutputDirectory)) {
   $OutputDirectory
 } else {
@@ -115,9 +115,21 @@ if ($cultMathComparedRoots.Count -eq 0) {
   throw "No managed publish produced CultMath.dll, so the CultMath byte gate measured nothing."
 }
 Write-Host "CultMath byte gate: CultMath.dll in $($cultMathComparedRoots -join ', ') equals org.gamecult.cultmath $cultMathAvailable's tracked DLL."
-& (Join-Path $PSScriptRoot "build-quic-native.ps1") `
-  -Configuration $Configuration `
-  -OutputDirectory $quicNativeRoot
+if (-not [string]::IsNullOrWhiteSpace($PrebuiltQuicNativeDirectory)) {
+  $prebuiltDll = Join-Path $PrebuiltQuicNativeDirectory "cultnet_quic.dll"
+  if (-not (Test-Path -LiteralPath $prebuiltDll -PathType Leaf)) {
+    throw "Expected prebuilt cultnet_quic.dll not found at $prebuiltDll"
+  }
+  New-Item -ItemType Directory -Force -Path $quicNativeRoot | Out-Null
+  Copy-Item -LiteralPath $prebuiltDll -Destination (Join-Path $quicNativeRoot "cultnet_quic.dll") -Force
+} else {
+  & (Join-Path $PSScriptRoot "build-cultnet-quic-native.ps1") `
+    -Configuration $Configuration `
+    -OutputDirectory $quicNativeRoot
+  if ($LASTEXITCODE -ne 0) {
+    throw "build-cultnet-quic-native.ps1 failed with exit code $LASTEXITCODE"
+  }
+}
 
 New-Item -ItemType Directory -Force -Path $pluginRoot | Out-Null
 Copy-Item -LiteralPath (Join-Path $templateRoot "package.json") -Destination $outputRoot
@@ -130,8 +142,8 @@ $expectedAssemblies = @(
   "GameCult.Caching.MessagePack.dll",
   "GameCult.Logging.dll",
   "GameCult.Mesh.dll",
-  "GameCult.Mesh.Quic.Native.dll",
   "GameCult.Networking.dll",
+  "GameCult.Networking.Quic.dll",
   "GameCult.Networking.WebSockets.dll",
   "Isopoh.Cryptography.Argon2.dll",
   "Isopoh.Cryptography.Blake2b.dll",
@@ -143,13 +155,16 @@ $expectedAssemblies = @(
   "Microsoft.Bcl.TimeProvider.dll",
   "Microsoft.NET.StringTools.dll",
   "R3.dll",
+  "System.Buffers.dll",
   "System.Collections.Immutable.dll",
   "System.ComponentModel.Annotations.dll",
-  "System.IO.Pipelines.dll",
+  "System.Memory.dll",
+  "System.Numerics.Vectors.dll",
   "System.Runtime.CompilerServices.Unsafe.dll",
   "System.Text.Encodings.Web.dll",
   "System.Text.Json.dll",
-  "System.Threading.Channels.dll"
+  "System.Threading.Channels.dll",
+  "System.Threading.Tasks.Extensions.dll"
 )
 # Assemblies the package references but never ships: org.gamecult.cultmath owns CultMath.dll, and the
 # package.json dependency delivers it. A second copy in Runtime\Plugins would be a duplicate assembly.
@@ -211,13 +226,10 @@ foreach ($assemblyName in $expectedAssemblies) {
 }
 $nativePluginRoot = Join-Path $pluginRoot "x86_64"
 New-Item -ItemType Directory -Force -Path $nativePluginRoot | Out-Null
-Copy-Item -LiteralPath (Join-Path $quicNativeRoot "gamecult_mesh_quic_native.dll") -Destination $nativePluginRoot
-Copy-Item -LiteralPath (Join-Path $quicNativeRoot "msquic.dll") -Destination $nativePluginRoot
+Copy-Item -LiteralPath (Join-Path $quicNativeRoot "cultnet_quic.dll") -Destination $nativePluginRoot
 New-Item -ItemType Directory -Force -Path (Join-Path $outputRoot "Third Party Notices") | Out-Null
-Copy-Item -LiteralPath (Join-Path $quicNativeRoot "MSQUIC-LICENSE.txt") `
-  -Destination (Join-Path $outputRoot "Third Party Notices\MSQUIC-LICENSE.txt")
-Copy-Item -LiteralPath (Join-Path $quicNativeRoot "OPENSSL-NOTICE.txt") `
-  -Destination (Join-Path $outputRoot "Third Party Notices\OPENSSL-NOTICE.txt")
+Copy-Item -LiteralPath (Join-Path $templateRoot "Third Party Notices\CULTNET-QUIC-NOTICES.txt") `
+  -Destination (Join-Path $outputRoot "Third Party Notices\CULTNET-QUIC-NOTICES.txt")
 
 $meshPackagePath = Join-Path $pluginRoot "GameCult.Mesh.dll"
 $meshPackageVersion = [Reflection.AssemblyName]::GetAssemblyName($meshPackagePath).Version.ToString()
@@ -228,10 +240,16 @@ $meshPackageMetadata = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($
 foreach ($requiredType in @(
   "GameCult.Mesh.CultMeshAuthorityTrustPolicy",
   "GameCult.Mesh.CultMeshRouteCertificate",
-  "GameCult.Mesh.CultMeshHttpsContentTransportConnector")) {
+  "GameCult.Mesh.CultMeshHttpsContentTransportConnector",
+  "GameCult.Mesh.CultMeshQuicRealtimeTransportConnector")) {
   if (-not $meshPackageMetadata.Contains($requiredType.Split('.')[-1])) {
     throw "Packaged GameCult.Mesh.dll is missing required API '$requiredType'."
   }
+}
+$quicPackageMetadata = [Text.Encoding]::UTF8.GetString(
+  [IO.File]::ReadAllBytes((Join-Path $pluginRoot "GameCult.Networking.Quic.dll")))
+if (-not $quicPackageMetadata.Contains("QuicEndpoint")) {
+  throw "Packaged QUIC assembly is missing GameCult.Networking.Quic.QuicEndpoint."
 }
 $webSocketPackageMetadata = [Text.Encoding]::UTF8.GetString(
   [IO.File]::ReadAllBytes((Join-Path $pluginRoot "GameCult.Networking.WebSockets.dll")))
@@ -251,15 +269,11 @@ if ($UpdateTemplate) {
   }
   $templateNativePluginRoot = Join-Path $templatePluginRoot "x86_64"
   New-Item -ItemType Directory -Force -Path $templateNativePluginRoot | Out-Null
-  Copy-Item -LiteralPath (Join-Path $nativePluginRoot "gamecult_mesh_quic_native.dll") `
-    -Destination $templateNativePluginRoot -Force
-  Copy-Item -LiteralPath (Join-Path $nativePluginRoot "msquic.dll") `
+  Copy-Item -LiteralPath (Join-Path $nativePluginRoot "cultnet_quic.dll") `
     -Destination $templateNativePluginRoot -Force
   $templateNoticesRoot = Join-Path $templateRoot "Third Party Notices"
   New-Item -ItemType Directory -Force -Path $templateNoticesRoot | Out-Null
-  Copy-Item -LiteralPath (Join-Path $outputRoot "Third Party Notices\MSQUIC-LICENSE.txt") `
-    -Destination $templateNoticesRoot -Force
-  Copy-Item -LiteralPath (Join-Path $outputRoot "Third Party Notices\OPENSSL-NOTICE.txt") `
+  Copy-Item -LiteralPath (Join-Path $outputRoot "Third Party Notices\CULTNET-QUIC-NOTICES.txt") `
     -Destination $templateNoticesRoot -Force
   Write-Host "Updated tracked Unity package assemblies: $templatePluginRoot"
 }
@@ -268,4 +282,4 @@ $manifest = Get-Content -LiteralPath (Join-Path $outputRoot "package.json") -Raw
 Write-Host "CultLib Unity package: $outputRoot"
 Write-Host "Package: $($manifest.name)@$($manifest.version)"
 Write-Host "Managed assemblies: $($expectedAssemblies.Count)"
-Write-Host "Native realtime: MsQuic OpenSSL 2.5.9 (Windows x64)"
+Write-Host "Native realtime: cultnet_quic (quinn + RFC 7250 RPK, Windows x64)"

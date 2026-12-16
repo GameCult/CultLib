@@ -2,9 +2,11 @@
 
 All notable changes to this package are documented in this file.
 
-## Unreleased
+## [4.0.0] - 2026-12-16
 
 ### Breaking
+
+- Removed `GameCult.Mesh.Quic.Native.dll` (`CultMeshNativeQuicRealtimeTransportConnector`), `gamecult_mesh_quic_native.dll`, and `msquic.dll` (MsQuic OpenSSL 2.5.9) along with legacy `?cert-sha256=` X.509 certificate pinning. Consumers now use `GameCult.Mesh.CultMeshQuicRealtimeTransportConnector` over `GameCult.Networking.Quic.dll` and `cultnet_quic.dll` with RFC 7250 Ed25519 Raw Public Key endpoints (`cultmesh-state+quic://host:port?peer-id=<64-hex>`).
 
 - `CacheBackingStore.PushAll()` is no longer abstract: it is a non-virtual convenience over the new abstract `PushAll(bool soft)`. A store kind that overrides `PushAll()` no longer compiles; override `PushAll(bool soft)` instead. A soft flush writes only where nothing is at the path: over a store the reader reads, empty included, it returns without writing and leaves the staged writes staged and dirty for a later plain flush; over a file the reader cannot read it refuses. `CultCache.FlushAsync(bool soft = false)`, `CultCache.FlushAllBackingStores(bool soft = false)`, `CultMeshNode.FlushAsync(soft)` and `CultNetHost.FlushAsync(soft)` pass the flag to the stores; `soft: true` was accepted and ignored before, so a caller that passed it now stops landing writes on an existing store. Semver: breaking for C# consumers with their own store kind.
 - A document payload with bytes after its first MessagePack value is refused on read and on write (`MessagePackSerializationException` naming the type and the count of bytes after the value, never the bytes); the tail is not walked, so a tail nested past the limit is refused as bytes after the value, not as depth. Before, the tail was ignored on read and dropped on the next write. A payload that ends early is still the deserializer's to refuse. A CDN manifest is a record payload and follows the same rule: the acceptance vectors `trailing_nil`, `trailing_reserved_code` and `trailing_truncated_array` in `contracts/cultmesh/content-acceptance-vectors.json` are now refusals. `CultMeshProviderSessionWire.DecodeCommandDocument` refuses a command record whose payload has bytes after its first value (`MessagePackSerializationException` with the count); before, the tail was ignored. Semver: breaking for C# consumers, a major bump.
@@ -19,6 +21,7 @@ All notable changes to this package are documented in this file.
 - `CultCache.Clock` is public: the clock behind every `storedAt` the cache and its attached stores mint (default `DateTimeOffset.UtcNow`; null throws). Pin it to write reproducible stores. Byte-identity also needs consumer-set keys and element ids, because a cache write mints an unset element id and a keyless add's key at random.
 - `CultCache.IsWritable(CultRecordKey)`: whether a removal of the key, or a write of the record's own type, would be let through, answered by the write's own decision: false for a foreign record, undeclared drift that drops slots, unread slots, a read-only home store, or a record no attached store is home to; true for a key the cache does not hold unless a store lists it foreign. It does not predict a `Flatten` refused for its base chain. Live and advisory: the write still decides.
 - `CultUnreadSlots` (`TypeName`, `SlotCount`, `DeclaredCount`, `Occurrences`, `Explained`), `CultStoredDocument.UnreadSlots`, and `CultSchemaConflictException.UnreadSlots` with its constructor overload: what a load found past the reader's slots, holding no slot value. The refusal message names the type and both counts, never a value.
+- Added `GameCult.Networking.Quic.dll` and Windows x64 `cultnet_quic.dll` (Rust `quinn` + `rustls` RFC 7250 RPK + RFC 9221 unreliable datagrams) with configurable per-endpoint ALPN (`cultnet-quic-v1` default, `cultmesh-state-v1` for CultMesh), unifying `CultMeshQuicRealtimeTransportConnector` and `CultMeshQuicRealtimeServer` in `GameCult.Mesh` across .NET and Unity (`ReliableOrdered`, `LatestOnly`, and `Unreliable` datagrams).
 
 ## [3.0.0] - 2026-11-11
 

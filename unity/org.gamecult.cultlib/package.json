@@ -1,12 +1,12 @@
 {
   "name": "org.gamecult.cultlib",
   "displayName": "CultLib",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "unity": "2021.3",
   "dependencies": {
     "org.gamecult.cultmath": "0.5.1"
   },
-  "description": "CultCache, CultNet, and CultMesh managed runtime assemblies for Unity.",
+  "description": "CultCache, CultNet, CultMesh, and unified quinn/RPK QUIC managed and native assemblies for Unity.",
   "license": "MIT",
   "author": {
     "name": "GameCult"

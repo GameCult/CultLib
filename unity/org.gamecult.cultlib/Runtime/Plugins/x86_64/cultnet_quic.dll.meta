@@ -1,5 +1,5 @@
 fileFormatVersion: 2
-guid: 401ec45df4724af1bca3e78fd39f44de
+guid: 5bd238f169e44f2e9bd9968dcc264041
 PluginImporter:
   externalObjects: {}
   serializedVersion: 2
@@ -12,7 +12,7 @@ PluginImporter:
   validateReferences: 1
   platformData:
   - first:
-      Any:
+      Any: 
     second:
       enabled: 0
       settings: {}
@@ -35,6 +35,6 @@ PluginImporter:
       enabled: 1
       settings:
         CPU: x86_64
-  userData:
-  assetBundleName:
+  userData: 
+  assetBundleName: 
   assetBundleVariant:

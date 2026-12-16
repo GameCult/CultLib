@@ -3,18 +3,18 @@
 This package is generated from the CultLib .NET projects. It carries the same
 CultCache, CultNet, and CultMesh assemblies consumed through NuGet by normal
 .NET applications, staged as Unity-compatible managed plugins. Windows x64
-builds also receive the native MsQuic realtime connector, built against
-OpenSSL (`Microsoft.Native.Quic.MsQuic.OpenSSL` 2.5.9, not Schannel — Schannel's
-MsQuic refuses the PKCS12 credential type both platforms share); the Microsoft
-and OpenSSL license notices are included under `Third Party Notices`.
+builds also receive `GameCult.Networking.Quic.dll` and `cultnet_quic.dll`
+(built from `packages/cultnet-quic` over Rust `quinn`, `rustls` RFC 7250
+Ed25519 Raw Public Keys, and RFC 9221 unreliable datagrams); third-party crate
+notices are included under `Third Party Notices/CULTNET-QUIC-NOTICES.txt`.
 
 Build it with `scripts/build-unity-package.ps1`. Do not edit generated plugin
 assemblies in the package output.
 
-Install version `3.0.0` through Unity Package Manager with:
+Install version `4.0.0` through Unity Package Manager with:
 
 ```text
-https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.cultlib#cultlib-unity-v3.0.0
+https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.cultlib#cultlib-unity-v4.0.0
 ```
 
 The package depends on `org.gamecult.cultmath` (exactly 0.5.1) and does not
@@ -27,7 +27,7 @@ from the project manifest, so add CultMath beside CultLib in
 ```
 
 CultMesh chooses mapped memory for reachable same-machine bodies and advertised
-QUIC for remote realtime state. Applications register the packaged
-`CultMeshNativeQuicRealtimeTransportConnector`; they do not load or configure
-MsQuic directly. Schemas, commands, receipts, and immutable content remain on
-their typed control/content planes.
+QUIC (`cultmesh-state+quic://host:port?peer-id=<64-hex>`) for remote realtime
+state. Applications register `GameCult.Mesh.CultMeshQuicRealtimeTransportConnector`;
+they do not load or configure native QUIC runtimes directly. Schemas, commands,
+receipts, and immutable content remain on their typed control/content planes.

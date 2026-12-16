@@ -1165,7 +1165,7 @@ test("isManagedAssembly: bytes that are not a PE image throw", () => {
 
 test("isManagedAssembly: the shipped QUIC bridge is native and the shipped managed assemblies are managed", () => {
   const plugins = join(repoRoot, "unity", "org.gamecult.cultlib", "Runtime", "Plugins");
-  assert.equal(isManagedAssembly(readFileSync(join(plugins, "x86_64", "gamecult_mesh_quic_native.dll"))), false);
+  assert.equal(isManagedAssembly(readFileSync(join(plugins, "x86_64", "cultnet_quic.dll"))), false);
   assert.equal(isManagedAssembly(readFileSync(join(plugins, "GameCult.Caching.dll"))), true);
 });
 
