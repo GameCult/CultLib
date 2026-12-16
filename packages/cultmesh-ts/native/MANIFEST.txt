@@ -1,7 +1,7 @@
 stack=cultnet_quic (Rust quinn + rustls RFC 7250 Ed25519 RPK + RFC 9221 unreliable datagrams)
-cultnet_quic.commit=43d6ecc1a292abeb3c33e2cca81b046d368994ee
-build.win32-x64.source=unity/org.gamecult.cultlib/Runtime/Plugins/x86_64/cultnet_quic.dll (43d6ecc1 Starfire ALPN-enabled static-CRT build)
-build.win32-x64.sha256=2253c07010832c1f0a1cd9cd1aacb50c915be7935764ae19796c528a00ed9051
+cultnet_quic.commit=298f6b3e42eb03901401bf947767d9cbb764198d
+build.win32-x64.source=unity/org.gamecult.cultlib/Runtime/Plugins/x86_64/cultnet_quic.dll (298f6b3e Starfire static-CRT Release build)
+build.win32-x64.sha256=0f23c17dae4cae29e1271ea1b53dc3b28604250e53f994054459bef8346f9522
 build.linux-x64.host=yggdrasil, container rust:1.95-bookworm (glibc max GLIBC_2.34 <= 2.36)
-build.linux-x64.sha256=745aa994cac6924902cf35a3f93e62f88caf0d4cff33bb6003cc17aba0f81407
-date=2026-12-16T18:59:00Z
+build.linux-x64.sha256=70e869dd97f59a66a18e7bcde04d73d432f5dee9a4409f01d489ef0c06d0e837
+date=2026-12-16T20:25:17Z
