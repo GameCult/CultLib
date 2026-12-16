@@ -11,6 +11,7 @@
     <ProjectReference Include="..\GameCult.Caching\GameCult.Caching.csproj" />
     <ProjectReference Include="..\GameCult.Caching.MessagePack\GameCult.Caching.MessagePack.csproj" />
     <ProjectReference Include="..\GameCult.Networking\GameCult.Networking.csproj" />
+    <ProjectReference Include="..\GameCult.Networking.Quic\GameCult.Networking.Quic.csproj" />
   </ItemGroup>
 
   <ItemGroup>

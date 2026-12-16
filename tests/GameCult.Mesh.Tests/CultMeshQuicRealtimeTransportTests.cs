@@ -1,0 +1,410 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using FluentAssertions;
+using GameCult.Networking.Quic;
+using NUnit.Framework;
+
+namespace GameCult.Mesh.Tests;
+
+[TestFixture]
+public sealed class CultMeshQuicRealtimeTransportTests
+{
+    [Test]
+    public async Task AdvertisedPeerIdPinAuthenticatesServer_AndWrongOrLegacyCertShaPinFailsClosed()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        using var wrongIdentity = QuicRpkIdentity.Generate();
+        await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ServerIdentity = serverIdentity
+        });
+
+        var target = new CultMeshSessionTarget("aetheria", "service:aetheria.daemon");
+        var validEndpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+        var connector = new CultMeshQuicRealtimeTransportConnector();
+
+        // 1. Valid ?peer-id=<64-hex> connects over loopback with ALPN cultmesh-state-v1.
+        using (var client = await connector.ConnectAsync(new CultMeshTransportCandidate(validEndpoint), target))
+        {
+            client.TransportId.Should().Be("quinn-quic-realtime");
+            await WaitUntilAsync(() => server.ConnectionCount == 1);
+        }
+
+        // 2. Mismatched ?peer-id= fails closed.
+        var wrongEndpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={wrongIdentity.PeerId.ToHex()}";
+        Func<Task> wrongPinConnect = () => connector.ConnectAsync(new CultMeshTransportCandidate(wrongEndpoint), target);
+        await wrongPinConnect.Should().ThrowAsync<IOException>();
+
+        // 3. Missing ?peer-id= without TrustPolicy or ValidateRemotePeer fails closed.
+        var unpinnedEndpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}";
+        Func<Task> unpinnedConnect = () => connector.ConnectAsync(new CultMeshTransportCandidate(unpinnedEndpoint), target);
+        await unpinnedConnect.Should().ThrowAsync<IOException>();
+
+        // 4. Legacy ?cert-sha256= fails closed both in CanConnect and ConnectAsync.
+        var legacyCertCandidate = new CultMeshTransportCandidate(
+            $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?cert-sha256={new string('a', 64)}");
+        connector.CanConnect(legacyCertCandidate).Should().BeFalse();
+        Func<Task> legacyConnect = () => connector.ConnectAsync(legacyCertCandidate, target);
+        await legacyConnect.Should().ThrowAsync<NotSupportedException>().WithMessage("*cert-sha256*");
+
+        // 5. Raw cultnet-quic-v1 server (ALPN mismatch against cultmesh-state-v1) fails closed.
+        using var rawRuntime = new QuicRuntime();
+        using var rawServer = QuicEndpoint.BindServer(
+            rawRuntime,
+            new IPEndPoint(IPAddress.Loopback, 0),
+            serverIdentity,
+            QuicTrustPolicy.AllowAnyRpkInsecureOptIn());
+        var rawMismatchEndpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{rawServer.BoundPort}?peer-id={serverIdentity.PeerId.ToHex()}";
+        Func<Task> alpnMismatchConnect = () => connector.ConnectAsync(new CultMeshTransportCandidate(rawMismatchEndpoint), target);
+        await alpnMismatchConnect.Should().ThrowAsync<IOException>();
+
+        // 6. Explicit TrustPolicy and ValidateRemotePeer opt-ins authenticate unpinned URI and can reject peers.
+        var trustConnector = new CultMeshQuicRealtimeTransportConnector(new CultMeshQuicRealtimeConnectorOptions
+        {
+            TrustPolicy = QuicTrustPolicy.Pinned(serverIdentity.PeerId)
+        });
+        using (var trustedClient = await trustConnector.ConnectAsync(new CultMeshTransportCandidate(unpinnedEndpoint), target))
+        {
+            trustedClient.TransportId.Should().Be("quinn-quic-realtime");
+        }
+
+        QuicPeerId? observedPeer = null;
+        var validatorConnector = new CultMeshQuicRealtimeTransportConnector(new CultMeshQuicRealtimeConnectorOptions
+        {
+            ValidateRemotePeer = (_, peerId) =>
+            {
+                observedPeer = peerId;
+                return peerId == serverIdentity.PeerId;
+            }
+        });
+        using (var validatedClient = await validatorConnector.ConnectAsync(new CultMeshTransportCandidate(unpinnedEndpoint), target))
+        {
+            validatedClient.TransportId.Should().Be("quinn-quic-realtime");
+            observedPeer.Should().Be(serverIdentity.PeerId);
+        }
+
+        var rejectingConnector = new CultMeshQuicRealtimeTransportConnector(new CultMeshQuicRealtimeConnectorOptions
+        {
+            ValidateRemotePeer = (_, _) => false
+        });
+        Func<Task> rejectedConnect = () => rejectingConnector.ConnectAsync(new CultMeshTransportCandidate(unpinnedEndpoint), target);
+        await rejectedConnect.Should().ThrowAsync<IOException>();
+    }
+
+    [Test]
+    public async Task UnreliableFramesRideRfc9221Datagrams_OversizedFailsClosed_AndNotRetained()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ServerIdentity = serverIdentity
+        });
+
+        var runtimeId = CultMeshRuntimeId.Parse("service:aetheria.daemon");
+        var target = new CultMeshSessionTarget("aetheria", runtimeId.Value);
+        using var sessions = CreateSessions(server, serverIdentity.PeerId);
+        var session = await sessions.ConnectRealtimeAsync(target);
+        await WaitUntilAsync(() => server.ConnectionCount == 1);
+
+        // 1. Bidirectional RFC 9221 unreliable datagram round-trip.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await session.SendAsync(Frame(11, CultMeshRealtimeDelivery.Unreliable), timeout.Token);
+        var serverReceived = await server.ReceiveAsync(timeout.Token);
+        serverReceived.Delivery.Should().Be(CultMeshRealtimeDelivery.Unreliable);
+        serverReceived.Sequence.Should().Be(11);
+
+        await server.BroadcastAsync(Frame(22, CultMeshRealtimeDelivery.Unreliable), timeout.Token);
+        var clientReceived = await session.ReceiveAsync(timeout.Token);
+        clientReceived.Delivery.Should().Be(CultMeshRealtimeDelivery.Unreliable);
+        clientReceived.Sequence.Should().Be(22);
+
+        // 2. Oversized Unreliable frame throws synchronously/fails closed above MaxDatagramSize.
+        var oversizedFrame = new CultMeshRealtimeFrame
+        {
+            ChannelId = "aetheria.entities",
+            SchemaId = "eve.entity_soa.v1",
+            BodyId = "body:aetheria:entities",
+            ProducerEpoch = 7,
+            Sequence = 23,
+            Delivery = CultMeshRealtimeDelivery.Unreliable,
+            Payload = new byte[64 * 1024]
+        };
+        var directConnector = new CultMeshQuicRealtimeTransportConnector();
+        var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+        using var directTransport = await directConnector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target, timeout.Token);
+        Action syncSendOversized = () => directTransport.SendAsync(oversizedFrame);
+        syncSendOversized.Should().Throw<ArgumentOutOfRangeException>();
+
+        Func<Task> serverBroadcastOversized = () => server.BroadcastAsync(oversizedFrame, timeout.Token);
+        await serverBroadcastOversized.Should().ThrowAsync<ArgumentOutOfRangeException>();
+
+        Func<Task> sessionSendOversized = () => session.SendAsync(oversizedFrame, timeout.Token);
+        await sessionSendOversized.Should().ThrowAsync<ArgumentOutOfRangeException>();
+
+        // 3. Unreliable frames are never retained for late joiners; subsequent LatestOnly is seeded.
+        await server.BroadcastAsync(Frame(99, CultMeshRealtimeDelivery.Unreliable), timeout.Token);
+        await server.BroadcastAsync(Frame(100, CultMeshRealtimeDelivery.LatestOnly), timeout.Token);
+
+        using var lateSessions = CreateSessions(server, serverIdentity.PeerId);
+        var lateSession = await lateSessions.ConnectRealtimeAsync(target);
+        var seeded = await lateSession.ReceiveAsync(timeout.Token);
+        seeded.Delivery.Should().Be(CultMeshRealtimeDelivery.LatestOnly);
+        seeded.Sequence.Should().Be(100);
+
+        using var noExtraCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        Func<Task> receiveExtra = () => lateSession.ReceiveAsync(noExtraCts.Token);
+        await receiveExtra.Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    [Test]
+    public async Task LatestOnlyCoalescingStalledConsumerAndRetainedSeed()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ServerIdentity = serverIdentity
+        });
+
+        var target = new CultMeshSessionTarget("aetheria", "service:aetheria.daemon");
+        var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+        var connector = new CultMeshQuicRealtimeTransportConnector();
+
+        // 1. Out-of-order stale generation drops on consumer and coalesces per (channelId, bodyId).
+        using var sessions = CreateSessions(server, serverIdentity.PeerId);
+        var session = await sessions.ConnectRealtimeAsync(target);
+        await WaitUntilAsync(() => server.ConnectionCount == 1);
+
+        await server.BroadcastAsync(Frame(100, CultMeshRealtimeDelivery.LatestOnly, producerEpoch: 7));
+        await server.BroadcastAsync(Frame(0, CultMeshRealtimeDelivery.LatestOnly, producerEpoch: 8));
+        await Task.Delay(100);
+        using var rxTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var latest = await session.ReceiveAsync(rxTimeout.Token);
+        latest.ProducerEpoch.Should().Be(8);
+        latest.Sequence.Should().Be(0);
+
+        await server.BroadcastAsync(Frame(999, CultMeshRealtimeDelivery.LatestOnly, producerEpoch: 7));
+        using (var staleDeadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(250)))
+        {
+            Func<Task> receiveStale = () => session.ReceiveAsync(staleDeadline.Token);
+            await receiveStale.Should().ThrowAsync<OperationCanceledException>(
+                "a late older generation must not twitch the consumer backwards");
+        }
+
+        // 2. Stalled/departed consumer never backpressures publisher; healthy consumer receives newest generation.
+        var stalledOrDeparted = await connector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target);
+        using var healthyClient = await connector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target);
+        await WaitUntilAsync(() => server.ConnectionCount == 3);
+        stalledOrDeparted.Dispose();
+
+        var publishSw = Stopwatch.StartNew();
+        for (var sequence = 1; sequence <= 200; sequence++)
+        {
+            await server.BroadcastAsync(Frame(sequence, CultMeshRealtimeDelivery.LatestOnly, producerEpoch: 9))
+                .WaitAsync(TimeSpan.FromSeconds(1));
+        }
+        publishSw.Stop();
+        publishSw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
+
+        CultMeshRealtimeFrame received;
+        do
+        {
+            received = await healthyClient.ReceiveAsync(rxTimeout.Token);
+        }
+        while (received.ProducerEpoch < 9 || received.Sequence < 200);
+        received.Sequence.Should().Be(200);
+
+        // 3. Older generation broadcast afterward must not overwrite retained newer generation;
+        //    ReliableOrdered is never retained; late joiner receives newest retained LatestOnly.
+        await server.BroadcastAsync(Frame(3, CultMeshRealtimeDelivery.LatestOnly, producerEpoch: 7));
+        await server.BroadcastAsync(Frame(777, CultMeshRealtimeDelivery.ReliableOrdered, producerEpoch: 99));
+
+        using var lateSessions = CreateSessions(server, serverIdentity.PeerId);
+        var lateSession = await lateSessions.ConnectRealtimeAsync(target);
+        var seeded = await lateSession.ReceiveAsync(rxTimeout.Token);
+        seeded.Delivery.Should().Be(CultMeshRealtimeDelivery.LatestOnly);
+        seeded.ProducerEpoch.Should().Be(9);
+        seeded.Sequence.Should().Be(200);
+    }
+
+    [Test]
+    public async Task ReliableOrderedStreams_DnsLocalhost_AndDisposeLifecycleNoLeaks()
+    {
+        // Warm up once before measuring baseline process thread count.
+        await RunReliableDnsCycleAsync();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        await Task.Delay(50);
+
+        var baselineThreads = Process.GetCurrentProcess().Threads.Count;
+
+        for (var i = 0; i < 8; i++)
+        {
+            await RunReliableDnsCycleAsync();
+        }
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        await Task.Delay(100);
+
+        var finalThreads = Process.GetCurrentProcess().Threads.Count;
+        finalThreads.Should().BeLessThanOrEqualTo(
+            baselineThreads + 4,
+            "repeated server and connector cycles must dispose QuicRuntime cleanly without leaking GameCult.Quic.Pump threads");
+    }
+
+    [Test]
+    public async Task ManagedConnectorReceivesFromExternalProvider()
+    {
+        var endpoint = Environment.GetEnvironmentVariable("CULTMESH_NATIVE_EXTERNAL_ENDPOINT");
+        if (string.IsNullOrWhiteSpace(endpoint))
+            Assert.Ignore("Set CULTMESH_NATIVE_EXTERNAL_ENDPOINT to exercise cross-process managed/external-provider parity.");
+
+        var connector = new CultMeshQuicRealtimeTransportConnector();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var transport = await connector.ConnectAsync(
+            new CultMeshTransportCandidate(endpoint!),
+            new CultMeshSessionTarget("interop", "interop.ts-provider"),
+            timeout.Token);
+
+        var frame = await transport.ReceiveAsync(timeout.Token);
+        transport.TransportId.Should().Be("quinn-quic-realtime");
+        frame.SchemaId.Should().NotBeNullOrWhiteSpace();
+        frame.BodyId.Should().NotBeNullOrWhiteSpace();
+        frame.Payload.Should().NotBeEmpty();
+
+        var hex = Convert.ToHexString(CultMeshRealtimeWireProtocol.EncodeFrame(frame));
+        TestContext.Out.WriteLine($"CULTMESH_GOLDEN_SEQUENCE={frame.Sequence}");
+        TestContext.Out.WriteLine($"CULTMESH_GOLDEN_HEX={hex}");
+    }
+
+    private static async Task RunReliableDnsCycleAsync()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ServerIdentity = serverIdentity
+        });
+
+        var runtimeId = CultMeshRuntimeId.Parse("service:aetheria.daemon");
+        var target = new CultMeshSessionTarget("aetheria", runtimeId.Value);
+        var dnsEndpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://localhost:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+        using var discovery = new CultMeshDiscoveryService(new[] { new RouteSource(dnsEndpoint) });
+        using var sessions = new CultMeshSessionManager(
+            discovery,
+            Array.Empty<ICultMeshTransportConnector>(),
+            Array.Empty<ICultMeshContentTransportConnector>(),
+            new ICultMeshRealtimeTransportConnector[] { new CultMeshQuicRealtimeTransportConnector() },
+            new CultMeshSessionManagerOptions
+            {
+                Trust = new CultMeshAuthorityTrustPolicy(CultMeshAuthorityTrustMode.LocalDevelopment)
+            });
+
+        using var session = await sessions.ConnectRealtimeAsync(target);
+        await WaitUntilAsync(() => server.ConnectionCount == 1);
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        for (long seq = 1; seq <= 4; seq++)
+        {
+            await session.SendAsync(Frame(seq, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
+        }
+        var serverSeqs = new List<long>(4);
+        for (var i = 0; i < 4; i++)
+        {
+            serverSeqs.Add((await server.ReceiveAsync(timeout.Token)).Sequence);
+        }
+        serverSeqs.Should().Equal(1, 2, 3, 4);
+
+        for (long seq = 10; seq <= 13; seq++)
+        {
+            await server.BroadcastAsync(Frame(seq, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
+        }
+        var clientSeqs = new List<long>(4);
+        for (var i = 0; i < 4; i++)
+        {
+            clientSeqs.Add((await session.ReceiveAsync(timeout.Token)).Sequence);
+        }
+        clientSeqs.Should().Equal(10, 11, 12, 13);
+    }
+
+    private static CultMeshSessionManager CreateSessions(
+        CultMeshQuicRealtimeServer server,
+        QuicPeerId serverPeerId)
+    {
+        var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverPeerId.ToHex()}";
+        var discovery = new CultMeshDiscoveryService(new[] { new RouteSource(endpoint) });
+        var connector = new CultMeshQuicRealtimeTransportConnector();
+        return new CultMeshSessionManager(
+            discovery,
+            Array.Empty<ICultMeshTransportConnector>(),
+            Array.Empty<ICultMeshContentTransportConnector>(),
+            new ICultMeshRealtimeTransportConnector[] { connector },
+            new CultMeshSessionManagerOptions
+            {
+                Trust = new CultMeshAuthorityTrustPolicy(CultMeshAuthorityTrustMode.LocalDevelopment)
+            });
+    }
+
+    private static CultMeshRealtimeFrame Frame(
+        long sequence,
+        CultMeshRealtimeDelivery delivery,
+        long producerEpoch = 7) => new()
+    {
+        ChannelId = "aetheria.entities",
+        SchemaId = "eve.entity_soa.v1",
+        BodyId = "body:aetheria:entities",
+        ProducerEpoch = producerEpoch,
+        Sequence = sequence,
+        Delivery = delivery,
+        Payload = new byte[] { 3, 4, 5 }
+    };
+
+    private static async Task WaitUntilAsync(Func<bool> predicate)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!predicate())
+        {
+            if (DateTime.UtcNow >= deadline) throw new TimeoutException("Timed out waiting for QUIC connection state.");
+            await Task.Delay(10);
+        }
+    }
+
+    private sealed class RouteSource(string endpoint) : ICultMeshLookupSource
+    {
+        public string SourceId => "quic-test";
+
+        public Task<IReadOnlyList<CultMeshDiscoveryObservation>> LookupAsync(
+            CultMeshDiscoveryQuery query,
+            CancellationToken cancellationToken = default)
+        {
+            var now = DateTimeOffset.UtcNow;
+            IReadOnlyList<CultMeshDiscoveryObservation> result = new[]
+            {
+                new CultMeshDiscoveryObservation(
+                    new CultMeshVerseDescriptor(
+                        "aetheria",
+                        "Aetheria",
+                        CultMeshVerseAuthorityModel.OperatorCluster,
+                        new CultMeshVerseCompatibility("cultmesh.v1", "test"),
+                        new[] { endpoint },
+                        new[] { "service:aetheria.daemon" }),
+                    SourceId,
+                    now,
+                    now.AddMinutes(1),
+                    CultMeshDiscoveryTrust.Signed)
+            };
+            return Task.FromResult(result);
+        }
+    }
+}

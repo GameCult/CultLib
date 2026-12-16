@@ -31,19 +31,17 @@ and atomic promotion regardless of the selected content connector.
 Passing explicit connector lists replaces those defaults.
 
 Realtime frames declare whether they require reliable ordered delivery,
-latest-only delivery, or unreliable delivery. The optional
-`GameCult.Mesh.Quic` package provides the .NET 10/MsQuic connector and server.
-It maps reliable ordered frames to one persistent stream and latest-only frames
-to independent streams with keyed `(producer epoch, sequence)` pending-state
-replacement. Its
-`System.Net.Quic` adapter fails closed for unreliable frames because that API
-does not expose QUIC datagrams. `GameCult.Mesh.Quic.Native` owns the generic
-Unity/client boundary through the MsQuic C API. The Unity package carries its
-managed connector and the pinned Windows x64 Schannel runtime; consumers
-register `CultMeshNativeQuicRealtimeTransportConnector`, then ask CultMesh for
-the advertised realtime route. The connector currently receives provider state
-and fails closed if used to send; commands and receipts remain on the typed TCP
-control plane. No RUDP implementation is installed implicitly in its place.
+latest-only delivery, or unreliable delivery. `GameCult.Mesh` owns the unified
+`netstandard2.1` QUIC realtime connector and server (`CultMeshQuicRealtimeTransportConnector`
+and `CultMeshQuicRealtimeServer`) over `GameCult.Networking.Quic` (`cultnet_quic`
+backed by Rust `quinn`, `rustls` RFC 7250 Ed25519 Raw Public Keys, and RFC 9221
+datagrams, negotiating ALPN `cultmesh-state-v1`). It maps reliable ordered frames
+to one persistent unidirectional stream (kind `1`), latest-only frames to
+independent unidirectional streams (kind `2`) with keyed `(producer epoch, sequence)`
+pending-state replacement and late-join retention, and unreliable frames directly
+to RFC 9221 QUIC datagrams (failing closed above `MaxDatagramSize` and never
+retained). Both .NET applications and Unity consume this single managed and
+native stack; no `System.Net.Quic`, MsQuic, or implicit RUDP fallback exists.
 
 Local mapped bodies remain the first state plane. A consumer opens the
 advertised mapping when it is actually reachable; otherwise it connects to the
@@ -118,23 +116,22 @@ remote session. Adding TLS must not move
 discovery, authorization, content verification, or application semantics into
 the TCP adapter.
 
-The QUIC adapter always uses TLS 1.3. Its certificate validation callback is
-given the advertised endpoint identity so the consumer can bind transport
-authentication to provider authorization. Test-only trust-all callbacks are not
-a release configuration. A trusted discovery record may carry
-`cert-sha256=<fingerprint>` on its QUIC route; absent a caller validator, the
-connector accepts a self-signed provider certificate only when that pin matches.
-The native client uses MsQuic's deferred-certificate contract: it completes the
-pin decision through `ConnectionCertificateValidationComplete` and returns
-`QUIC_STATUS_PENDING` from the certificate event. Transport failures report the
-MsQuic status, wire error, loaded runtime path, and pre-connect event sequence.
+The QUIC adapter always uses TLS 1.3 with RFC 7250 Ed25519 Raw Public Keys
+(verified in `rustls` `RpkVerifier` inside `cultnet_quic`). A trusted discovery
+record advertises `cultmesh-state+quic://host:port?peer-id=<64-hex>` (SHA-256 of
+the peer's 44-byte Ed25519 SPKI DER); legacy `?cert-sha256=` endpoints are
+refused fail-closed. Absent a `?peer-id=` pin, `CultMeshQuicRealtimeConnectorOptions`
+requires an explicit `TrustPolicy` or `ValidateRemotePeer` callback or fails
+closed. Clients default to an ephemeral `QuicRpkIdentity` when omitted, and
+`CultMeshQuicRealtimeServerOptions.ClientTrust` defaults to `AllowAnyRpk` when
+omitted. Transport failures surface `cultnet_quic` connection/stream diagnostics
+without any MsQuic or X.509 dependency.
 
 ## Local parity evidence
 
-The native suite can also connect to an independently running managed provider
-by setting `CULTMESH_NATIVE_EXTERNAL_ENDPOINT` to its advertised pinned QUIC
-route. This keeps the managed server and native client in separate processes,
-so one process-local MsQuic DLL cannot counterfeit cross-runtime parity.
+The `GameCult.Mesh` suite and `GameCult.Networking.InteropPeer` exercise
+loopback and cross-process QUIC parity using `cultnet_quic` over `quinn`,
+eliminating any process-local MsQuic DLL dependency.
 
 On 2026-07-19, the parity harness moved a 13 MiB payload on loopback using
 1 MiB content chunks. Raw TCP reached 127.4 MiB/s, verified CultMesh TCP content
