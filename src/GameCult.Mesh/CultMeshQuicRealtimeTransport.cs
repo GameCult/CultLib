@@ -138,10 +138,10 @@ namespace GameCult.Mesh
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(_options.HandshakeTimeout);
 
-            IPEndPoint remoteEndPoint;
+            IReadOnlyList<IPEndPoint> remoteEndPoints;
             try
             {
-                remoteEndPoint = await ResolveRemoteEndPointAsync(host, port, timeoutCts.Token).ConfigureAwait(false);
+                remoteEndPoints = await ResolveRemoteEndPointsAsync(host, port, timeoutCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
             {
@@ -149,35 +149,19 @@ namespace GameCult.Mesh
                     $"CultMesh QUIC DNS resolution for '{candidate.Endpoint}' timed out after {_options.HandshakeTimeout}.");
             }
 
-            var bindAddress = remoteEndPoint.AddressFamily == AddressFamily.InterNetworkV6
-                ? IPAddress.IPv6Any
-                : IPAddress.Any;
             var runtimeLease = AcquireRuntimeLease();
             QuicEndpoint? endpoint = null;
             QuicConnection? connection = null;
             try
             {
-                var ephemeralIdentity = _options.ClientIdentity == null ? QuicRpkIdentity.Generate() : null;
                 try
                 {
-                    endpoint = QuicEndpoint.BindClient(
-                        runtimeLease.Runtime,
-                        new IPEndPoint(bindAddress, 0),
-                        _options.ClientIdentity ?? ephemeralIdentity!,
-                        effectiveTrust,
-                        _options.ApplicationProtocol);
-                }
-                finally
-                {
-                    ephemeralIdentity?.Dispose();
-                }
-
-                try
-                {
-                    connection = await endpoint.ConnectAsync(
-                        remoteEndPoint,
-                        expectedPeerId,
+                    (endpoint, connection) = await ConnectAnyAddressAsync(
+                        remoteEndPoints,
                         host,
+                        expectedPeerId,
+                        effectiveTrust,
+                        runtimeLease.Runtime,
                         timeoutCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
@@ -249,14 +233,198 @@ namespace GameCult.Mesh
             toDispose?.Dispose();
         }
 
-        private static async Task<IPEndPoint> ResolveRemoteEndPointAsync(
+        private async Task<(QuicEndpoint Endpoint, QuicConnection Connection)> ConnectAnyAddressAsync(
+            IReadOnlyList<IPEndPoint> remoteEndPoints,
+            string serverName,
+            QuicPeerId? expectedPeerId,
+            QuicTrustPolicy effectiveTrust,
+            QuicRuntime runtime,
+            CancellationToken cancellationToken)
+        {
+            if (remoteEndPoints.Count == 1)
+            {
+                return await ConnectSingleAsync(
+                    remoteEndPoints[0],
+                    serverName,
+                    expectedPeerId,
+                    effectiveTrust,
+                    runtime,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var inFlight = new List<Task<(QuicEndpoint Endpoint, QuicConnection Connection)>>(remoteEndPoints.Count);
+            var nextIndex = 0;
+            Exception? lastError = null;
+            (QuicEndpoint Endpoint, QuicConnection Connection)? winner = null;
+
+            inFlight.Add(ConnectSingleAsync(
+                remoteEndPoints[nextIndex++],
+                serverName,
+                expectedPeerId,
+                effectiveTrust,
+                runtime,
+                attemptCts.Token));
+
+            try
+            {
+                while (inFlight.Count > 0)
+                {
+                    Task completed;
+                    if (nextIndex < remoteEndPoints.Count && !attemptCts.IsCancellationRequested)
+                    {
+                        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(attemptCts.Token);
+                        var delayTask = Task.Delay(TimeSpan.FromMilliseconds(200), delayCts.Token);
+                        var waitList = new Task[inFlight.Count + 1];
+                        for (var i = 0; i < inFlight.Count; i++) waitList[i] = inFlight[i];
+                        waitList[inFlight.Count] = delayTask;
+                        completed = await Task.WhenAny(waitList).ConfigureAwait(false);
+                        if (completed == delayTask)
+                        {
+                            if (!attemptCts.IsCancellationRequested)
+                            {
+                                inFlight.Add(ConnectSingleAsync(
+                                    remoteEndPoints[nextIndex++],
+                                    serverName,
+                                    expectedPeerId,
+                                    effectiveTrust,
+                                    runtime,
+                                    attemptCts.Token));
+                            }
+                            continue;
+                        }
+                        delayCts.Cancel();
+                        try { await delayTask.ConfigureAwait(false); }
+                        catch (OperationCanceledException) { }
+                    }
+                    else
+                    {
+                        completed = await Task.WhenAny(inFlight).ConfigureAwait(false);
+                    }
+
+                    var attemptTask = (Task<(QuicEndpoint Endpoint, QuicConnection Connection)>)completed;
+                    inFlight.Remove(attemptTask);
+
+                    try
+                    {
+                        winner = await attemptTask.ConfigureAwait(false);
+                        break;
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        lastError ??= new OperationCanceledException(cancellationToken);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (ex is IOException || lastError == null)
+                        {
+                            lastError = ex;
+                        }
+                        if (nextIndex < remoteEndPoints.Count && !attemptCts.IsCancellationRequested)
+                        {
+                            inFlight.Add(ConnectSingleAsync(
+                                remoteEndPoints[nextIndex++],
+                                serverName,
+                                expectedPeerId,
+                                effectiveTrust,
+                                runtime,
+                                attemptCts.Token));
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                attemptCts.Cancel();
+                foreach (var remaining in inFlight)
+                {
+                    try
+                    {
+                        var (extraEndpoint, extraConnection) = await remaining.ConfigureAwait(false);
+                        extraConnection.Dispose();
+                        extraEndpoint.Dispose();
+                    }
+                    catch
+                    {
+                        // Losing attempt failures/cancellations are expected and observed here.
+                    }
+                }
+            }
+
+            if (winner.HasValue)
+            {
+                return winner.Value;
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+
+            if (lastError != null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(lastError).Throw();
+            }
+
+            throw new SocketException((int)SocketError.HostNotFound);
+        }
+
+        private async Task<(QuicEndpoint Endpoint, QuicConnection Connection)> ConnectSingleAsync(
+            IPEndPoint remoteEndPoint,
+            string serverName,
+            QuicPeerId? expectedPeerId,
+            QuicTrustPolicy effectiveTrust,
+            QuicRuntime runtime,
+            CancellationToken cancellationToken)
+        {
+            QuicEndpoint? endpoint = null;
+            QuicConnection? connection = null;
+            try
+            {
+                var bindAddress = remoteEndPoint.AddressFamily == AddressFamily.InterNetworkV6
+                    ? IPAddress.IPv6Any
+                    : IPAddress.Any;
+                var ephemeralIdentity = _options.ClientIdentity == null ? QuicRpkIdentity.Generate() : null;
+                try
+                {
+                    endpoint = QuicEndpoint.BindClient(
+                        runtime,
+                        new IPEndPoint(bindAddress, 0),
+                        _options.ClientIdentity ?? ephemeralIdentity!,
+                        effectiveTrust,
+                        _options.ApplicationProtocol);
+                }
+                finally
+                {
+                    ephemeralIdentity?.Dispose();
+                }
+
+                connection = await endpoint.ConnectAsync(
+                    remoteEndPoint,
+                    expectedPeerId,
+                    serverName,
+                    cancellationToken).ConfigureAwait(false);
+
+                var result = (endpoint, connection);
+                endpoint = null;
+                connection = null;
+                return result;
+            }
+            finally
+            {
+                connection?.Dispose();
+                endpoint?.Dispose();
+            }
+        }
+
+        private static async Task<IReadOnlyList<IPEndPoint>> ResolveRemoteEndPointsAsync(
             string host,
             int port,
             CancellationToken cancellationToken)
         {
             if (IPAddress.TryParse(host, out var parsed))
             {
-                return new IPEndPoint(parsed, port);
+                return new[] { new IPEndPoint(parsed, port) };
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -267,10 +435,22 @@ namespace GameCult.Mesh
                 throw new SocketException((int)SocketError.HostNotFound);
             }
 
-            var selected = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
-                ?? addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetworkV6)
-                ?? addresses[0];
-            return new IPEndPoint(selected, port);
+            var endpoints = new List<IPEndPoint>(addresses.Length);
+            var seen = new HashSet<IPAddress>();
+            foreach (var address in addresses)
+            {
+                if ((address.AddressFamily == AddressFamily.InterNetwork ||
+                     address.AddressFamily == AddressFamily.InterNetworkV6) &&
+                    seen.Add(address))
+                {
+                    endpoints.Add(new IPEndPoint(address, port));
+                }
+            }
+            if (endpoints.Count == 0)
+            {
+                throw new SocketException((int)SocketError.HostNotFound);
+            }
+            return endpoints;
         }
 
         private static bool TryParseEndpoint(
@@ -289,13 +469,13 @@ namespace GameCult.Mesh
 
             if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) ||
                 !string.Equals(uri.Scheme, Scheme, StringComparison.OrdinalIgnoreCase) ||
-                string.IsNullOrWhiteSpace(uri.Host) ||
+                string.IsNullOrWhiteSpace(uri.DnsSafeHost) ||
                 uri.Port <= 0)
             {
                 return false;
             }
 
-            host = uri.Host;
+            host = uri.DnsSafeHost;
             port = uri.Port;
 
             var certPin = ParseQueryValue(uri.Query, "cert-sha256");
@@ -764,14 +944,22 @@ namespace GameCult.Mesh
             catch (ChannelClosedException)
             {
             }
-            catch
+            catch (Exception error)
             {
+                if (Volatile.Read(ref _disposed) == 0)
+                {
+                    _received.Complete(error);
+                }
                 _shutdown.Cancel();
             }
         }
 
+        private IOException CreateConnectionClosedException() =>
+            new IOException($"QUIC connection closed ({_connection.CloseCode ?? 0}): {_connection.CloseReason ?? "closed"}.");
+
         private async Task AcceptStreamsAsync(CancellationToken cancellationToken)
         {
+            Exception? acceptError = null;
             try
             {
                 while (!cancellationToken.IsCancellationRequested)
@@ -789,20 +977,30 @@ namespace GameCult.Mesh
             catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
             {
             }
-            catch (IOException) when (Volatile.Read(ref _disposed) != 0 || _connection.IsClosed)
+            catch (IOException) when (Volatile.Read(ref _disposed) != 0)
             {
+            }
+            catch (Exception error)
+            {
+                acceptError = error;
             }
             finally
             {
                 try
                 {
                     await Task.WhenAll(_streamReaders.Values).ConfigureAwait(false);
-                    _received.Complete();
                 }
                 catch (Exception error)
                 {
-                    _received.Complete(error);
+                    acceptError ??= error;
                 }
+
+                if (acceptError == null && Volatile.Read(ref _disposed) == 0 && _connection.IsClosed)
+                {
+                    acceptError = CreateConnectionClosedException();
+                }
+
+                _received.Complete(acceptError);
                 _outbound.Complete();
                 _shutdown.Cancel();
             }
@@ -827,7 +1025,7 @@ namespace GameCult.Mesh
             catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
             {
             }
-            catch (IOException) when (Volatile.Read(ref _disposed) != 0 || _connection.IsClosed)
+            catch (IOException) when (Volatile.Read(ref _disposed) != 0)
             {
             }
             catch (Exception error)
@@ -890,7 +1088,7 @@ namespace GameCult.Mesh
                 catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
                 {
                 }
-                catch (IOException) when (Volatile.Read(ref _disposed) != 0 || _connection.IsClosed)
+                catch (IOException) when (Volatile.Read(ref _disposed) != 0)
                 {
                 }
             }
@@ -1047,12 +1245,20 @@ namespace GameCult.Mesh
         {
             while (true)
             {
-                var token = await _ready.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-                if (token.Frame != null) return token.Frame;
-                lock (_gate)
+                try
                 {
-                    if (token.LatestKey != null && _latest.Remove(token.LatestKey, out var latest))
-                        return latest;
+                    var token = await _ready.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    if (token.Frame != null) return token.Frame;
+                    lock (_gate)
+                    {
+                        if (token.LatestKey != null && _latest.Remove(token.LatestKey, out var latest))
+                            return latest;
+                    }
+                }
+                catch (ChannelClosedException ex) when (ex.InnerException != null)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+                    throw;
                 }
             }
         }

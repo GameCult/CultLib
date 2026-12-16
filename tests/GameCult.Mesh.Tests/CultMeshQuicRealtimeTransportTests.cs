@@ -264,6 +264,86 @@ public sealed class CultMeshQuicRealtimeTransportTests
     }
 
     [Test]
+    public async Task Ipv6LiteralUriAndDualStackDnsLocalhostConnectCleanly()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.IPv6Loopback, 0),
+            ServerIdentity = serverIdentity
+        });
+
+        var target = new CultMeshSessionTarget("aetheria", "service:aetheria.daemon");
+        var connector = new CultMeshQuicRealtimeTransportConnector(new CultMeshQuicRealtimeConnectorOptions
+        {
+            HandshakeTimeout = TimeSpan.FromSeconds(4)
+        });
+
+        // 1. Bracketed IPv6 literal URI ([::1]) strips brackets for TLS SNI (::1) and connects cleanly.
+        var ipv6LiteralEndpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://[::1]:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+        var ipv6Candidate = new CultMeshTransportCandidate(ipv6LiteralEndpoint);
+        connector.CanConnect(ipv6Candidate).Should().BeTrue();
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using (var ipv6Client = await connector.ConnectAsync(ipv6Candidate, target, timeout.Token))
+        {
+            ipv6Client.TransportId.Should().Be("quinn-quic-realtime");
+            await WaitUntilAsync(() => server.ConnectionCount == 1);
+
+            await ipv6Client.SendAsync(Frame(41, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
+            (await server.ReceiveAsync(timeout.Token)).Sequence.Should().Be(41);
+
+            await server.BroadcastAsync(Frame(42, CultMeshRealtimeDelivery.Unreliable), timeout.Token);
+            (await ipv6Client.ReceiveAsync(timeout.Token)).Sequence.Should().Be(42);
+        }
+
+        // 2. Dual-stack DNS ('localhost') resolves both IPv4 and IPv6 and connects to an IPv6-only listener.
+        var localhostAddresses = await Dns.GetHostAddressesAsync("localhost");
+        if (Array.Exists(localhostAddresses, static a => a.Equals(IPAddress.IPv6Loopback)))
+        {
+            var dnsEndpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://localhost:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+            using var dnsClient = await connector.ConnectAsync(new CultMeshTransportCandidate(dnsEndpoint), target, timeout.Token);
+            dnsClient.TransportId.Should().Be("quinn-quic-realtime");
+            await dnsClient.SendAsync(Frame(43, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
+            (await server.ReceiveAsync(timeout.Token)).Sequence.Should().Be(43);
+        }
+    }
+
+    [Test]
+    public async Task ServerClientTrustAllowListRejection_SurfacesIOExceptionOnClientReceiveAsync()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        using var allowedIdentity = QuicRpkIdentity.Generate();
+        using var rogueIdentity = QuicRpkIdentity.Generate();
+        await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ServerIdentity = serverIdentity,
+            ClientTrust = QuicTrustPolicy.AllowList(new[] { allowedIdentity.PeerId })
+        });
+
+        var target = new CultMeshSessionTarget("aetheria", "service:aetheria.daemon");
+        var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+        var rogueConnector = new CultMeshQuicRealtimeTransportConnector(new CultMeshQuicRealtimeConnectorOptions
+        {
+            ClientIdentity = rogueIdentity,
+            HandshakeTimeout = TimeSpan.FromSeconds(4)
+        });
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var client = await rogueConnector.ConnectAsync(
+            new CultMeshTransportCandidate(endpoint),
+            target,
+            timeout.Token);
+
+        Func<Task> receive = () => client.ReceiveAsync(timeout.Token);
+        var ex = await receive.Should().ThrowAsync<IOException>(
+            "peer certificate rejection must surface IOException diagnostics rather than ChannelClosedException");
+        ex.Which.Message.Should().Contain("ApplicationVerificationFailure");
+        server.ConnectionCount.Should().Be(0);
+    }
+
+    [Test]
     public async Task ManagedConnectorReceivesFromExternalProvider()
     {
         var endpoint = Environment.GetEnvironmentVariable("CULTMESH_NATIVE_EXTERNAL_ENDPOINT");
