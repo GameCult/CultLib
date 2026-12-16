@@ -688,7 +688,15 @@ test("CultMesh QUIC realtime: latest-only under a stalled consumer converges wit
   const started = Date.now();
   servers.push(await spawnServeProcess("ts-quic-provider-stalled", {
     command: process.execPath,
-    args: [cultMeshQuicPeerScript, "serve", "--frames", "200", "--delivery", "latest-only", "--interval-ms", "1"],
+    args: [
+      cultMeshQuicPeerScript,
+      "serve",
+      "--frames", "200",
+      "--delivery", "latest-only",
+      "--interval-ms", "1",
+      "--expect-peers", "2",
+      "--linger-ms", "2000",
+    ],
     cwd: cultMeshTsRoot,
     stdin: "pipe",
   }));

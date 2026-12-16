@@ -409,7 +409,7 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
 
     const runtime = await CultMeshQuicNativeRuntime.open();
     try {
-      const transport = await this.connectAnyAddress(
+      return await this.connectAnyAddress(
         runtime,
         candidate.endpoint,
         host,
@@ -422,10 +422,8 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
         candidate.generation,
         signal,
       );
-      return transport;
-    } catch (error) {
+    } finally {
       await runtime.release();
-      throw error;
     }
   }
 
@@ -444,7 +442,7 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
   ): Promise<CultMeshQuicRealtimeTransport> {
     if (addresses.length === 1) {
       return await this.connectSingleAddress(
-        runtime,
+        runtime.retain(),
         endpointUri,
         serverName,
         port,
@@ -464,7 +462,9 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
     signal?.addEventListener("abort", onParentAbort, { once: true });
 
     const deadlineTimer = setTimeout(() => attemptAbort.abort(), this.handshakeTimeoutMs);
-    const inFlight = new Set<Promise<{ ok: true; transport: CultMeshQuicRealtimeTransport } | { ok: false; error: Error }>>();
+    type AttemptOutcome = { ok: true; transport: CultMeshQuicRealtimeTransport } | { ok: false; error: Error };
+    const inFlight = new Set<Promise<AttemptOutcome>>();
+    const allAttempts: Promise<AttemptOutcome>[] = [];
     let nextIndex = 0;
     let lastError: Error | undefined;
     let winner: CultMeshQuicRealtimeTransport | undefined;
@@ -473,7 +473,7 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
       const addr = addresses[nextIndex];
       nextIndex += 1;
       const attempt = this.connectSingleAddress(
-        runtime,
+        runtime.retain(),
         endpointUri,
         serverName,
         port,
@@ -490,6 +490,7 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
       ).finally(() => {
         inFlight.delete(attempt);
       });
+      allAttempts.push(attempt);
       inFlight.add(attempt);
     };
 
@@ -498,7 +499,7 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
       while (inFlight.size > 0) {
         let raceResult:
           | { kind: "stagger" }
-          | { kind: "attempt"; outcome: { ok: true; transport: CultMeshQuicRealtimeTransport } | { ok: false; error: Error } };
+          | { kind: "attempt"; outcome: AttemptOutcome };
         if (nextIndex < addresses.length && !attemptAbort.signal.aborted) {
           raceResult = await new Promise((resolve) => {
             const stagger = setTimeout(() => resolve({ kind: "stagger" }), 200);
@@ -533,9 +534,9 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
       clearTimeout(deadlineTimer);
       signal?.removeEventListener("abort", onParentAbort);
       attemptAbort.abort();
-      for (const remaining of [...inFlight]) {
-        const outcome = await remaining;
-        if (outcome.ok) {
+      for (const attempt of allAttempts) {
+        const outcome = await attempt;
+        if (outcome.ok && outcome.transport !== winner) {
           outcome.transport.dispose();
         }
       }
@@ -562,6 +563,7 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
     signal?: AbortSignal,
   ): Promise<CultMeshQuicRealtimeTransport> {
     if (signal?.aborted) {
+      void runtime.release();
       return Promise.reject(new Error("CultMesh QUIC connect aborted."));
     }
     const bindAddr = resolved.family === 6 ? "[::]:0" : "0.0.0.0:0";
@@ -580,6 +582,7 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
         this.applicationProtocol,
       ));
     } catch (error) {
+      void runtime.release();
       return Promise.reject(error instanceof Error ? error : new Error(String(error)));
     }
 
@@ -587,6 +590,7 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
       connectionId = runtime.connectionOpen(endpointId, remoteAddr, serverName, expectedPeerId);
     } catch (error) {
       runtime.endpointClose(endpointId);
+      void runtime.release();
       return Promise.reject(error instanceof Error ? error : new Error(String(error)));
     }
 
@@ -604,6 +608,7 @@ export class CultMeshQuicRealtimeConnector implements CultMeshRealtimeTransportC
         runtime.offConnectionEvent(connectionId);
         runtime.connectionClose(connectionId, CULTMESH_REALTIME_CONNECTION_CLOSE_CODE, "connect failed");
         runtime.endpointClose(endpointId);
+        void runtime.release();
         reject(error);
       };
 
@@ -806,10 +811,12 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
           try {
             await this.sendOnStream(streamId, packet, false);
           } catch (error) {
-            try {
-              this.runtime.streamClose(streamId, CULTMESH_REALTIME_STREAM_ABORT_CODE);
-            } catch {
-              // Best-effort cleanup.
+            if (!this.disposed && !this.runtime.isClosed) {
+              try {
+                this.runtime.streamClose(streamId, CULTMESH_REALTIME_STREAM_ABORT_CODE);
+              } catch {
+                // Best-effort cleanup.
+              }
             }
             throw error;
           }
@@ -830,10 +837,12 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
     try {
       await this.sendOnStream(streamId, packet, true);
     } catch (error) {
-      try {
-        this.runtime.streamClose(streamId, CULTMESH_REALTIME_STREAM_ABORT_CODE);
-      } catch {
-        // Best-effort cleanup.
+      if (!this.disposed && !this.runtime.isClosed) {
+        try {
+          this.runtime.streamClose(streamId, CULTMESH_REALTIME_STREAM_ABORT_CODE);
+        } catch {
+          // Best-effort cleanup.
+        }
       }
       throw error;
     }
@@ -841,7 +850,7 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
 
   private async sendOnStream(streamId: bigint, packet: Uint8Array, fin: boolean): Promise<void> {
     for (;;) {
-      if (this.disposed) {
+      if (this.disposed || this.runtime.isClosed) {
         throw this.terminalError ?? new Error("CultMesh QUIC realtime transport is disposed.");
       }
       const status = this.runtime.streamSend(streamId, packet, fin);
@@ -869,17 +878,19 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
 
   dispose(): void {
     if (this.disposed) return;
-    if (this.reliableOutboundStreamId !== undefined) {
-      try {
-        this.runtime.streamClose(this.reliableOutboundStreamId, 0n);
-      } catch {
-        // Best-effort: the stream or connection may already be gone.
+    if (!this.runtime.isClosed) {
+      if (this.reliableOutboundStreamId !== undefined) {
+        try {
+          this.runtime.streamClose(this.reliableOutboundStreamId, 0n);
+        } catch {
+          // Best-effort: the stream or connection may already be gone.
+        }
       }
-    }
-    try {
-      this.runtime.connectionClose(this.connectionId, CULTMESH_REALTIME_CONNECTION_CLOSE_CODE, "disposed");
-    } catch {
-      // Best-effort: the connection may already be gone.
+      try {
+        this.runtime.connectionClose(this.connectionId, CULTMESH_REALTIME_CONNECTION_CLOSE_CODE, "disposed");
+      } catch {
+        // Best-effort: the connection may already be gone.
+      }
     }
     this.cleanup();
   }
@@ -899,7 +910,7 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
     this.terminalError = error;
     this.runtime.offConnectionEvent(this.connectionId);
     this.streams.clear();
-    if (this.ownedEndpointId !== undefined) {
+    if (this.ownedEndpointId !== undefined && !this.runtime.isClosed) {
       try {
         this.runtime.endpointClose(this.ownedEndpointId);
       } catch {
@@ -993,10 +1004,12 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
 
           if (state.kind === CULTMESH_REALTIME_LATEST_ONLY_STREAM) {
             state.finished = true;
-            try {
-              this.runtime.streamClose(event.streamId, 0n);
-            } catch {
-              // Best-effort: peer may have already sent FIN.
+            if (!this.disposed && !this.runtime.isClosed) {
+              try {
+                this.runtime.streamClose(event.streamId, 0n);
+              } catch {
+                // Best-effort: peer may have already sent FIN.
+              }
             }
             break;
           }

@@ -85,7 +85,9 @@ async function serveAsync(args: Map<string, string>): Promise<void> {
   }
   const delivery = deliveryArg as CultMeshRealtimeDelivery;
   const intervalMs = optionalIntArg(args, "interval-ms", 50);
-  const lingerMs = optionalIntArg(args, "linger-ms", 0);
+  const lingerMs = optionalIntArg(args, "linger-ms", 250);
+  const expectPeers = optionalIntArg(args, "expect-peers", 1);
+  if (expectPeers < 1) throw new Error("--expect-peers must be at least 1.");
   const port = optionalIntArg(args, "port", 0);
 
   const provider = await CultMeshQuicRealtimeProvider.listen({
@@ -96,11 +98,15 @@ async function serveAsync(args: Map<string, string>): Promise<void> {
 
   try {
     // A broadcast to zero peers is not an error, but it sends nothing:
-    // matching the C# `quic-realtime-serve` peer, wait for a first
-    // connection, bounded, so a peer that never shows up still exits.
+    // matching the C# `quic-realtime-serve` peer, wait for the expected
+    // peer count, bounded, so a peer that never shows up still exits.
     const connectDeadline = Date.now() + 30_000;
-    while (provider.connectionCount === 0) {
-      if (Date.now() >= connectDeadline) throw new Error("quic-realtime-serve: no client connected within 30000ms.");
+    while (provider.connectionCount < expectPeers) {
+      if (Date.now() >= connectDeadline) {
+        throw new Error(
+          `quic-realtime-serve: expected ${expectPeers} peer(s) within 30000ms (got ${provider.connectionCount}).`,
+        );
+      }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
 
@@ -126,7 +132,15 @@ async function serveAsync(args: Map<string, string>): Promise<void> {
       writeLog("quic-realtime-serve", { sent: sequence, hex: Buffer.from(encodeRealtimeFrame(frame)).toString("hex") });
       if (intervalMs > 0) await new Promise((resolve) => setTimeout(resolve, intervalMs));
     }
-    if (lingerMs > 0 && !stopped) await new Promise((resolve) => setTimeout(resolve, lingerMs));
+    if (lingerMs > 0 && !stopped) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, lingerMs);
+        void stdinClosed.then(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
   } finally {
     provider.dispose();
     // Mirrors the C# peer returning from `QuicRealtimeServeAsync`: once

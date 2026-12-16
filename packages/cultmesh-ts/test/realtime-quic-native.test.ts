@@ -17,6 +17,7 @@ import {
   CultMeshQuicNativeRuntime,
   CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
   CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+  CULTNET_QUIC_ERR_BAD_CALL,
   CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED,
   CULTNET_QUIC_EVENT_CONNECTION_CONNECTED,
   CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN,
@@ -414,6 +415,63 @@ test("fix 2: release() refuses a call with no outstanding reference", async (t) 
   const runtime = await CultMeshQuicNativeRuntime.open();
   await runtime.release();
   await assert.rejects(runtime.release(), /no outstanding reference/i);
+});
+
+test("post-release FFI guard: all host FFI methods refuse or safely no-op after release() closes the handle", async (t) => {
+  if (!nativeBridgeAvailable()) {
+    t.skip("No native cultnet_quic binary is available.");
+    return;
+  }
+  const id = generateQuicRpkIdentity();
+  const runtime = await CultMeshQuicNativeRuntime.open();
+  assert.equal(runtime.isClosed, false);
+  await runtime.release();
+  assert.equal(runtime.isClosed, true);
+  assert.equal(CultMeshQuicNativeRuntime.refCount, 0);
+
+  // Retain and all non-close host FFI methods must reject/throw without touching the freed handle.
+  assert.throws(() => runtime.retain(), /closed/i);
+  assert.throws(
+    () =>
+      runtime.endpointOpen(
+        "127.0.0.1:0",
+        id.seed,
+        CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+        CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+        [],
+        CULTMESH_REALTIME_ALPN,
+      ),
+    /closed/i,
+  );
+  assert.throws(() => runtime.endpointSetPeerAllowed(1n, id.peerId, true), /closed/i);
+  assert.throws(() => runtime.connectionOpen(1n, "127.0.0.1:1234", "localhost", id.peerId), /closed/i);
+  assert.throws(() => runtime.connectionMaxDatagramSize(1n), /closed/i);
+  assert.throws(() => runtime.connectionSendDatagram(1n, new Uint8Array([1, 2, 3])), /closed/i);
+  assert.throws(() => runtime.streamOpen(1n, false), /closed/i);
+  assert.throws(() => runtime.streamSend(1n, new Uint8Array([1, 2, 3]), false), /closed/i);
+
+  // Close methods must safely no-op instead of passing a freed handle to koffi.
+  assert.doesNotThrow(() => runtime.endpointClose(1n));
+  assert.doesNotThrow(() => runtime.connectionClose(1n, 0n));
+  assert.doesNotThrow(() => runtime.streamClose(1n, 42n));
+
+  // nextEvent must also refuse to call koffi after close.
+  const next = await (
+    runtime as unknown as {
+      nextEvent(timeoutMs: number, payload: Uint8Array | null, capacity: number): Promise<{ status: number }>;
+    }
+  ).nextEvent(0, null, 0);
+  assert.equal(next.status, CULTNET_QUIC_ERR_BAD_CALL);
+
+  // Shared runtime remains cleanly reopenable afterwards.
+  const reopened = await CultMeshQuicNativeRuntime.open();
+  try {
+    assert.equal(reopened.isClosed, false);
+    assert.equal(CultMeshQuicNativeRuntime.refCount, 1);
+  } finally {
+    await reopened.release();
+    assert.equal(CultMeshQuicNativeRuntime.refCount, 0);
+  }
 });
 
 test("negative grep: no koffi callbacks, .async only on nextEvent", () => {

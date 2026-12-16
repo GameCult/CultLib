@@ -349,6 +349,11 @@ export class CultMeshQuicNativeRuntime {
   private closed = false;
   private pumpLoop: Promise<void>;
 
+  /** Whether `release()` has begun closing the native runtime handle. */
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   /**
    * `nextEvent` buffers allocated once and reused across pump iterations: the
    * pump is single-threaded with at most one `nextEvent` in flight
@@ -393,6 +398,9 @@ export class CultMeshQuicNativeRuntime {
    * already holding a live instance can attach it in the same synchronous turn.
    */
   retain(): CultMeshQuicNativeRuntime {
+    if (this.closed) {
+      throw new Error("CultMeshQuicNativeRuntime is closed.");
+    }
     CultMeshQuicNativeRuntime.refCountValue += 1;
     return this;
   }
@@ -406,6 +414,9 @@ export class CultMeshQuicNativeRuntime {
   async release(): Promise<void> {
     if (CultMeshQuicNativeRuntime.refCountValue === 0) {
       throw new Error("CultMeshQuicNativeRuntime.release called with no outstanding reference.");
+    }
+    if (this.closed) {
+      throw new Error("CultMeshQuicNativeRuntime.release called on an already-closed runtime.");
     }
     CultMeshQuicNativeRuntime.refCountValue -= 1;
     if (CultMeshQuicNativeRuntime.refCountValue > 0) return;
@@ -448,6 +459,9 @@ export class CultMeshQuicNativeRuntime {
     allowListPeerIds: readonly Uint8Array[] = [],
     alpn: string | null = null,
   ): { endpointId: bigint; boundPort: number } {
+    if (this.closed) {
+      throw new Error("CultMeshQuicNativeRuntime is closed.");
+    }
     if (seed32.length !== SEED_BYTES) {
       throw new Error(`Expected a ${SEED_BYTES}-byte Ed25519 seed, got ${seed32.length} bytes.`);
     }
@@ -492,6 +506,9 @@ export class CultMeshQuicNativeRuntime {
   }
 
   endpointSetPeerAllowed(endpointId: bigint, peerId32: Uint8Array, allowed: boolean): void {
+    if (this.closed) {
+      throw new Error("CultMeshQuicNativeRuntime is closed.");
+    }
     if (peerId32.length !== PEER_ID_BYTES) {
       throw new Error(`Expected a ${PEER_ID_BYTES}-byte peerId, got ${peerId32.length} bytes.`);
     }
@@ -502,8 +519,9 @@ export class CultMeshQuicNativeRuntime {
   }
 
   endpointClose(endpointId: bigint): void {
-    this.lib.endpointCloseFn(this.handle, endpointId);
     this.offEndpointEvent(endpointId);
+    if (this.closed) return;
+    this.lib.endpointCloseFn(this.handle, endpointId);
   }
 
   connectionOpen(
@@ -512,6 +530,9 @@ export class CultMeshQuicNativeRuntime {
     serverName: string | null = null,
     expectedPeerId32: Uint8Array | null = null,
   ): bigint {
+    if (this.closed) {
+      throw new Error("CultMeshQuicNativeRuntime is closed.");
+    }
     if (expectedPeerId32 && expectedPeerId32.length !== PEER_ID_BYTES) {
       throw new Error(`Expected a ${PEER_ID_BYTES}-byte expectedPeerId, got ${expectedPeerId32.length} bytes.`);
     }
@@ -535,10 +556,14 @@ export class CultMeshQuicNativeRuntime {
   }
 
   connectionClose(connectionId: bigint, errorCode: bigint, reason = "closed"): void {
+    if (this.closed) return;
     this.lib.connectionCloseFn(this.handle, connectionId, errorCode, reason);
   }
 
   connectionMaxDatagramSize(connectionId: bigint): number {
+    if (this.closed) {
+      throw new Error("CultMeshQuicNativeRuntime is closed.");
+    }
     const out = this.lib.koffi.alloc("int32_t", 1);
     try {
       const status = this.lib.connectionMaxDatagramSizeFn(this.handle, connectionId, out);
@@ -554,6 +579,9 @@ export class CultMeshQuicNativeRuntime {
   }
 
   connectionSendDatagram(connectionId: bigint, payload: Uint8Array): void {
+    if (this.closed) {
+      throw new Error("CultMeshQuicNativeRuntime is closed.");
+    }
     const status = this.lib.connectionSendDatagramFn(this.handle, connectionId, payload, payload.length);
     if (status !== CULTNET_QUIC_OK) {
       throw new Error(`cultnet_quic_connection_send_datagram failed: ${readLastError(this.lib, this.handle)}`);
@@ -561,6 +589,9 @@ export class CultMeshQuicNativeRuntime {
   }
 
   streamOpen(connectionId: bigint, bidirectional: boolean): bigint {
+    if (this.closed) {
+      throw new Error("CultMeshQuicNativeRuntime is closed.");
+    }
     const out = this.lib.koffi.alloc("uint64_t", 1);
     try {
       const status = this.lib.streamOpenFn(this.handle, connectionId, bidirectional ? 1 : 0, out);
@@ -579,6 +610,9 @@ export class CultMeshQuicNativeRuntime {
    * full; throws on any other failure.
    */
   streamSend(streamId: bigint, payload: Uint8Array, fin: boolean): number {
+    if (this.closed) {
+      throw new Error("CultMeshQuicNativeRuntime is closed.");
+    }
     const status = this.lib.streamSendFn(this.handle, streamId, payload, payload.length, fin ? 1 : 0);
     if (status === CULTNET_QUIC_OK || status === CULTNET_QUIC_ERR_BACKPRESSURE) {
       return status;
@@ -587,6 +621,7 @@ export class CultMeshQuicNativeRuntime {
   }
 
   streamClose(streamId: bigint, errorCode: bigint): void {
+    if (this.closed) return;
     this.lib.streamCloseFn(this.handle, streamId, errorCode);
   }
 
@@ -628,10 +663,12 @@ export class CultMeshQuicNativeRuntime {
 
   private faultConnection(connectionId: bigint, error: Error, onFault: NativeFaultHandler | undefined): void {
     this.connectionListeners.delete(connectionId);
-    try {
-      this.lib.connectionCloseFn(this.handle, connectionId, 0n, "faulted");
-    } catch {
-      // Best-effort: the connection may already be gone.
+    if (!this.closed) {
+      try {
+        this.lib.connectionCloseFn(this.handle, connectionId, 0n, "faulted");
+      } catch {
+        // Best-effort: the connection may already be gone.
+      }
     }
     if (onFault) {
       try {
@@ -654,6 +691,9 @@ export class CultMeshQuicNativeRuntime {
     payload: Uint8Array | null,
     payloadCapacity: number,
   ): Promise<{ status: number; event: NativeEventStruct | null; required: number }> {
+    if (this.closed) {
+      return { status: CULTNET_QUIC_ERR_BAD_CALL, event: null, required: 0 };
+    }
     const status = await this.lib.nextEventAsync(
       this.handle,
       timeoutMs,
