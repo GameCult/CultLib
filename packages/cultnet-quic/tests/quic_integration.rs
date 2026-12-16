@@ -1640,3 +1640,134 @@ fn ffi_custom_alpn_connects_and_rejects_mismatch() {
         cultnet_quic_runtime_close(rt);
     }
 }
+
+#[test]
+fn ffi_stream_close_nonzero_always_delivers_reset_never_fin() {
+    unsafe {
+        let mut rt: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(cultnet_quic_runtime_open(&mut rt), CULTNET_QUIC_OK);
+
+        let mut srv_seed = [0u8; 32];
+        let mut cli_seed = [0u8; 32];
+        assert_eq!(cultnet_quic_generate_seed(srv_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        assert_eq!(cultnet_quic_generate_seed(cli_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+
+        let mut srv_pid = [0u8; 32];
+        let mut srv_spki = [0u8; 44];
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(srv_seed.as_mut_ptr(), srv_pid.as_mut_ptr(), srv_spki.as_mut_ptr()),
+            CULTNET_QUIC_OK
+        );
+
+        let bind_addr = CString::new("127.0.0.1:0").unwrap();
+        let alpn = CString::new("cultmesh-state-v1").unwrap();
+        let mut srv_ep = 0u64;
+        let mut srv_port = 0u16;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                srv_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+                cultnet_quic::ffi::CULTNET_QUIC_TRUST_ALLOW_ANY_RPK,
+                std::ptr::null(),
+                0,
+                &mut srv_ep,
+                &mut srv_port,
+                alpn.as_ptr(),
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let mut cli_ep = 0u64;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                cli_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                srv_pid.as_ptr(),
+                1,
+                &mut cli_ep,
+                std::ptr::null_mut(),
+                alpn.as_ptr(),
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let remote_addr = CString::new(format!("127.0.0.1:{srv_port}")).unwrap();
+        let sni = CString::new("localhost").unwrap();
+        let mut cli_conn = 0u64;
+        assert_eq!(
+            cultnet_quic_connection_open(rt, cli_ep, remote_addr.as_ptr(), sni.as_ptr(), srv_pid.as_ptr(), &mut cli_conn),
+            CULTNET_QUIC_OK
+        );
+
+        let mut srv_conn = 0u64;
+        let mut cli_connected = false;
+        poll_until(rt, Duration::from_secs(3), |e, _| {
+            if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED && e.endpoint_id == srv_ep {
+                srv_conn = e.connection_id;
+            } else if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_CONNECTED && e.connection_id == cli_conn {
+                cli_connected = true;
+            }
+            srv_conn != 0 && cli_connected
+        });
+
+        for iter in 0..40 {
+            let mut send_stream = 0u64;
+            assert_eq!(
+                cultnet_quic_stream_open(rt, srv_conn, 0, &mut send_stream),
+                CULTNET_QUIC_OK
+            );
+            let byte = [1u8];
+            assert_eq!(
+                cultnet_quic_stream_send(rt, send_stream, byte.as_ptr(), 1, 0),
+                CULTNET_QUIC_OK
+            );
+
+            // Wait until the receiver has opened the peer stream (same precondition as the TS test).
+            let mut recv_stream = 0u64;
+            let mut saw_fin = false;
+            poll_until(rt, Duration::from_secs(3), |e, _| {
+                if e.connection_id == cli_conn {
+                    if e.event_type == CULTNET_QUIC_EVENT_STREAM_OPENED {
+                        recv_stream = e.stream_id;
+                    } else if e.event_type == CULTNET_QUIC_EVENT_STREAM_DATA
+                        && (e.flags & CULTNET_QUIC_FLAG_FIN) != 0
+                    {
+                        saw_fin = true;
+                    }
+                }
+                recv_stream != 0
+            });
+            assert!(!saw_fin, "iteration {iter}: unexpected FIN before stream_close(42)");
+
+            cultnet_quic_stream_close(rt, send_stream, 42);
+
+            let mut closed_code: Option<u64> = None;
+            poll_until(rt, Duration::from_secs(3), |e, _| {
+                if e.connection_id == cli_conn && e.stream_id == recv_stream {
+                    if e.event_type == CULTNET_QUIC_EVENT_STREAM_DATA
+                        && (e.flags & CULTNET_QUIC_FLAG_FIN) != 0
+                    {
+                        saw_fin = true;
+                    } else if e.event_type == CULTNET_QUIC_EVENT_STREAM_CLOSED {
+                        closed_code = Some(e.code);
+                        return true;
+                    }
+                }
+                false
+            });
+            assert!(!saw_fin, "iteration {iter}: stream_close(42) emitted clean FIN instead of RESET(42)");
+            assert_eq!(
+                closed_code,
+                Some(42),
+                "iteration {iter}: expected RESET code 42, got {closed_code:?}"
+            );
+        }
+
+        cultnet_quic_runtime_close(rt);
+    }
+}

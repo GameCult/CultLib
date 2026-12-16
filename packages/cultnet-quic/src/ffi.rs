@@ -327,10 +327,10 @@ fn emit_stream_closed_once(inner: &RuntimeInner, entry: &StreamEntry, code: u64)
     if let Ok(mut streams) = inner.streams.lock() {
         streams.remove(&entry.stream_id);
     }
+    let _ = entry.cancel_tx.send(true);
     if let Ok(mut tx_guard) = entry.tx.lock() {
         *tx_guard = None;
     }
-    let _ = entry.cancel_tx.send(true);
     if !conn_state.shutdown_emitted {
         inner.push_lifecycle_event(
             CultNetQuicEvent {
@@ -369,11 +369,11 @@ fn emit_connection_shutdown_internal(
                 streams.remove(&sid);
             }
             if !se.closed_emitted.swap(true, Ordering::AcqRel) {
+                se.abort_code.store(wire_code, Ordering::Release);
+                let _ = se.cancel_tx.send(true);
                 if let Ok(mut tx_guard) = se.tx.lock() {
                     *tx_guard = None;
                 }
-                se.abort_code.store(wire_code, Ordering::Release);
-                let _ = se.cancel_tx.send(true);
                 inner.push_lifecycle_event(
                     CultNetQuicEvent {
                         event_type: CULTNET_QUIC_EVENT_STREAM_CLOSED,
@@ -606,8 +606,18 @@ async fn drive_stream_send(
             cmd = rx.recv() => {
                 match cmd {
                     Some(StreamOutboundWrite { data, fin }) => {
+                        if *cancel_rx.borrow() {
+                            let code = entry.abort_code.load(Ordering::Acquire);
+                            let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                            return SendOutcome::Cancelled;
+                        }
                         if !data.is_empty() && send.write_all(&data).await.is_err() {
                             return SendOutcome::Error(1);
+                        }
+                        if *cancel_rx.borrow() {
+                            let code = entry.abort_code.load(Ordering::Acquire);
+                            let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                            return SendOutcome::Cancelled;
                         }
                         if fin {
                             let _ = send.finish();
@@ -615,6 +625,11 @@ async fn drive_stream_send(
                         }
                     }
                     None => {
+                        if *cancel_rx.borrow() {
+                            let code = entry.abort_code.load(Ordering::Acquire);
+                            let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                            return SendOutcome::Cancelled;
+                        }
                         // Graceful close: all queued writes drained; ensure FIN is sent.
                         let _ = send.finish();
                         return SendOutcome::Finished;
@@ -1836,6 +1851,7 @@ pub unsafe extern "C" fn cultnet_quic_stream_close(
             } else {
                 let wire_code = VarInt::from_u64(error_code).unwrap_or(VarInt::MAX).into_inner();
                 entry.abort_code.store(wire_code, Ordering::Release);
+                let _ = entry.cancel_tx.send(true);
                 if let Ok(mut tx_guard) = entry.tx.lock() {
                     *tx_guard = None;
                 }
