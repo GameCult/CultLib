@@ -162,17 +162,26 @@ internal sealed class AsyncQueue<T>
 /// </summary>
 public sealed class QuicEndpoint : IDisposable
 {
+    /// <summary>Default ALPN identifier negotiated by CultNet QUIC endpoints.</summary>
+    public const string DefaultApplicationProtocol = "cultnet-quic-v1";
+
     private readonly QuicRuntime _runtime;
     private readonly ulong _endpointId;
     private readonly AsyncQueue<QuicConnection> _acceptQueue = new AsyncQueue<QuicConnection>();
     private int _closed;
 
-    private QuicEndpoint(QuicRuntime runtime, ulong endpointId, IPEndPoint localEndPoint, QuicPeerId localPeerId)
+    private QuicEndpoint(
+        QuicRuntime runtime,
+        ulong endpointId,
+        IPEndPoint localEndPoint,
+        QuicPeerId localPeerId,
+        string applicationProtocol)
     {
         _runtime = runtime;
         _endpointId = endpointId;
         LocalEndPoint = localEndPoint;
         LocalPeerId = localPeerId;
+        ApplicationProtocol = applicationProtocol;
     }
 
     /// <summary>Binds a server-capable QUIC endpoint.</summary>
@@ -181,7 +190,16 @@ public sealed class QuicEndpoint : IDisposable
         IPEndPoint bindEndPoint,
         QuicRpkIdentity identity,
         QuicTrustPolicy? clientTrust = null)
-        => BindInternal(runtime, bindEndPoint, identity, enableServer: true, clientTrust ?? QuicTrustPolicy.Default);
+        => BindInternal(runtime, bindEndPoint, identity, enableServer: true, clientTrust ?? QuicTrustPolicy.Default, applicationProtocol: null);
+
+    /// <summary>Binds a server-capable QUIC endpoint negotiating <paramref name="applicationProtocol"/>.</summary>
+    public static QuicEndpoint BindServer(
+        QuicRuntime runtime,
+        IPEndPoint bindEndPoint,
+        QuicRpkIdentity identity,
+        QuicTrustPolicy? clientTrust,
+        string? applicationProtocol)
+        => BindInternal(runtime, bindEndPoint, identity, enableServer: true, clientTrust ?? QuicTrustPolicy.Default, applicationProtocol);
 
     /// <summary>Binds a client-only QUIC endpoint.</summary>
     public static QuicEndpoint BindClient(
@@ -189,7 +207,16 @@ public sealed class QuicEndpoint : IDisposable
         IPEndPoint bindEndPoint,
         QuicRpkIdentity identity,
         QuicTrustPolicy? serverTrust = null)
-        => BindInternal(runtime, bindEndPoint, identity, enableServer: false, serverTrust ?? QuicTrustPolicy.Default);
+        => BindInternal(runtime, bindEndPoint, identity, enableServer: false, serverTrust ?? QuicTrustPolicy.Default, applicationProtocol: null);
+
+    /// <summary>Binds a client-only QUIC endpoint negotiating <paramref name="applicationProtocol"/>.</summary>
+    public static QuicEndpoint BindClient(
+        QuicRuntime runtime,
+        IPEndPoint bindEndPoint,
+        QuicRpkIdentity identity,
+        QuicTrustPolicy? serverTrust,
+        string? applicationProtocol)
+        => BindInternal(runtime, bindEndPoint, identity, enableServer: false, serverTrust ?? QuicTrustPolicy.Default, applicationProtocol);
 
     /// <summary>Binds a dual-peer QUIC endpoint capable of both accepting and initiating connections.</summary>
     public static QuicEndpoint BindDual(
@@ -197,19 +224,47 @@ public sealed class QuicEndpoint : IDisposable
         IPEndPoint bindEndPoint,
         QuicRpkIdentity identity,
         QuicTrustPolicy? trust = null)
-        => BindInternal(runtime, bindEndPoint, identity, enableServer: true, trust ?? QuicTrustPolicy.Default);
+        => BindInternal(runtime, bindEndPoint, identity, enableServer: true, trust ?? QuicTrustPolicy.Default, applicationProtocol: null);
+
+    /// <summary>Binds a dual-peer QUIC endpoint negotiating <paramref name="applicationProtocol"/>.</summary>
+    public static QuicEndpoint BindDual(
+        QuicRuntime runtime,
+        IPEndPoint bindEndPoint,
+        QuicRpkIdentity identity,
+        QuicTrustPolicy? trust,
+        string? applicationProtocol)
+        => BindInternal(runtime, bindEndPoint, identity, enableServer: true, trust ?? QuicTrustPolicy.Default, applicationProtocol);
 
     private static unsafe QuicEndpoint BindInternal(
         QuicRuntime runtime,
         IPEndPoint bindEndPoint,
         QuicRpkIdentity identity,
         bool enableServer,
-        QuicTrustPolicy trust)
+        QuicTrustPolicy trust,
+        string? applicationProtocol)
     {
         if (runtime == null) throw new ArgumentNullException(nameof(runtime));
         if (bindEndPoint == null) throw new ArgumentNullException(nameof(bindEndPoint));
         if (identity == null) throw new ArgumentNullException(nameof(identity));
         if (trust == null) throw new ArgumentNullException(nameof(trust));
+
+        var trimmedAlpn = string.IsNullOrWhiteSpace(applicationProtocol)
+            ? null
+            : applicationProtocol!.Trim();
+        byte[]? alpnUtf8 = null;
+        if (trimmedAlpn != null)
+        {
+            var alpnByteCount = Encoding.UTF8.GetByteCount(trimmedAlpn);
+            if (alpnByteCount > 255)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(applicationProtocol),
+                    $"ALPN identifier exceeds maximum length of 255 UTF-8 bytes ({alpnByteCount} bytes).");
+            }
+            alpnUtf8 = new byte[alpnByteCount + 1];
+            Encoding.UTF8.GetBytes(trimmedAlpn, 0, trimmedAlpn.Length, alpnUtf8, 0);
+        }
+        var effectiveAlpn = trimmedAlpn ?? DefaultApplicationProtocol;
 
         var bindUtf8 = Encoding.UTF8.GetBytes(bindEndPoint.ToString() + "\0");
         var seed = identity.GetSeedUnsafe();
@@ -228,6 +283,7 @@ public sealed class QuicEndpoint : IDisposable
             fixed (byte* pBind = bindUtf8)
             fixed (byte* pSeed = seed)
             fixed (byte* pAllow = allowBytes)
+            fixed (byte* pAlpn = alpnUtf8)
             {
                 var rc = NativeMethods.EndpointOpen(
                     runtime.Handle,
@@ -238,7 +294,8 @@ public sealed class QuicEndpoint : IDisposable
                     allowCount > 0 ? pAllow : null,
                     allowCount,
                     out endpointId,
-                    out boundPort);
+                    out boundPort,
+                    alpnUtf8 != null ? pAlpn : null);
                 if (rc != NativeMethods.Ok || endpointId == 0)
                 {
                     throw new InvalidOperationException($"cultnet_quic_endpoint_open failed ({rc}): {runtime.ReadLastError()}");
@@ -246,7 +303,7 @@ public sealed class QuicEndpoint : IDisposable
             }
 
             var localEp = new IPEndPoint(bindEndPoint.Address, boundPort);
-            endpoint = new QuicEndpoint(runtime, endpointId, localEp, identity.PeerId);
+            endpoint = new QuicEndpoint(runtime, endpointId, localEp, identity.PeerId, effectiveAlpn);
             runtime.RegisterEndpoint(endpointId, endpoint);
         }
         return endpoint;
@@ -260,6 +317,9 @@ public sealed class QuicEndpoint : IDisposable
 
     /// <summary>Local Ed25519 RPK <see cref="QuicPeerId"/>.</summary>
     public QuicPeerId LocalPeerId { get; }
+
+    /// <summary>Application-Layer Protocol Negotiation identifier configured on this endpoint.</summary>
+    public string ApplicationProtocol { get; }
 
     /// <summary>Dynamically allows or revokes <paramref name="peerId"/> on an AllowList endpoint.</summary>
     public unsafe bool SetPeerAllowed(QuicPeerId peerId, bool allowed)

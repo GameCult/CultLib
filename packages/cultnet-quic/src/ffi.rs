@@ -1119,6 +1119,7 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
     allow_list_count: i32,
     out_endpoint_id: *mut u64,
     out_bound_port: *mut u16,
+    alpn_utf8: *const c_char,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(guard) = (unsafe { enter_runtime(runtime) }) else {
@@ -1155,6 +1156,24 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
             }
         };
 
+        let mut config = QuicConfig::default();
+        if !alpn_utf8.is_null() {
+            let alpn = match cstr_to_str(alpn_utf8) {
+                Ok(s) => s.trim(),
+                Err(code) => {
+                    guard.inner.set_error("invalid UTF-8 ALPN");
+                    return code;
+                }
+            };
+            if !alpn.is_empty() {
+                if alpn.len() > 255 {
+                    guard.inner.set_error("ALPN exceeds maximum length of 255 UTF-8 bytes");
+                    return CULTNET_QUIC_ERR_BAD_ARGUMENT;
+                }
+                config.alpn = alpn.as_bytes().to_vec();
+            }
+        }
+
         let mut seed = [0u8; 32];
         seed.copy_from_slice(unsafe { slice::from_raw_parts(seed_32, 32) });
         let identity = match RpkIdentity::from_seed(seed) {
@@ -1188,7 +1207,6 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
         };
 
         let enable_server = (flags & CULTNET_QUIC_ENDPOINT_ENABLE_SERVER) != 0;
-        let config = QuicConfig::default();
 
         let bind_res = {
             let rt_guard = guard.inner.tokio_rt.lock().unwrap_or_else(|e| e.into_inner());

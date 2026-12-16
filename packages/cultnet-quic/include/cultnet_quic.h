@@ -137,7 +137,8 @@ CULTNET_QUIC_API int32_t cultnet_quic_endpoint_open(
     const uint8_t* allow_list_peer_ids,
     int32_t allow_list_count,
     uint64_t* out_endpoint_id,
-    uint16_t* out_bound_port);
+    uint16_t* out_bound_port,
+    const char* alpn_utf8);
 
 CULTNET_QUIC_API int32_t cultnet_quic_endpoint_set_peer_allowed(
     void* runtime,

@@ -132,7 +132,8 @@ internal static class NativeMethods
         byte* allowListPeerIds,
         int allowListCount,
         out ulong outEndpointId,
-        out ushort outBoundPort);
+        out ushort outBoundPort,
+        byte* alpnUtf8);
 
     [DllImport(Library, EntryPoint = "cultnet_quic_endpoint_set_peer_allowed", CallingConvention = CallingConvention.Cdecl)]
     internal static extern unsafe int EndpointSetPeerAllowed(

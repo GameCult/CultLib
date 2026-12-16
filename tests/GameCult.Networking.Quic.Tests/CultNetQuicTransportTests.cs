@@ -563,6 +563,44 @@ public class CultNetQuicTransportTests
         clientConn.IsClosed.Should().BeTrue();
     }
 
+    [Test]
+    public async Task CustomApplicationProtocolNegotiatesMatchAndRejectsMismatch()
+    {
+        using var rt = new QuicRuntime();
+        using var srvId = QuicRpkIdentity.Generate();
+        using var cliId = QuicRpkIdentity.Generate();
+
+        Action oversized = () => QuicEndpoint.BindServer(rt, LoopbackAny, srvId, QuicTrustPolicy.Default, new string('a', 256));
+        oversized.Should().Throw<ArgumentOutOfRangeException>();
+
+        using var server = QuicEndpoint.BindServer(rt, LoopbackAny, srvId, QuicTrustPolicy.Pinned(cliId.PeerId), "cultmesh-state-v1");
+        server.ApplicationProtocol.Should().Be("cultmesh-state-v1");
+
+        using var matchingClient = QuicEndpoint.BindClient(rt, LoopbackAny, cliId, QuicTrustPolicy.Pinned(srvId.PeerId), "cultmesh-state-v1");
+        matchingClient.ApplicationProtocol.Should().Be("cultmesh-state-v1");
+
+        using var defaultClient = QuicEndpoint.BindClient(rt, LoopbackAny, cliId, QuicTrustPolicy.Pinned(srvId.PeerId));
+        defaultClient.ApplicationProtocol.Should().Be(QuicEndpoint.DefaultApplicationProtocol);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var acceptTask = server.AcceptAsync(cts.Token).AsTask();
+        using var okConn = await matchingClient.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, server.BoundPort),
+            srvId.PeerId,
+            "localhost",
+            cts.Token);
+        using var srvConn = (await acceptTask)!;
+        okConn.IsConnected.Should().BeTrue();
+        srvConn.RemotePeerId.Should().Be(cliId.PeerId);
+
+        Func<Task> mismatchConnect = () => defaultClient.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, server.BoundPort),
+            srvId.PeerId,
+            "localhost",
+            cts.Token);
+        await mismatchConnect.Should().ThrowAsync<IOException>();
+    }
+
     private static void RunSingleDisposeCycle()
     {
         using var rt = new QuicRuntime();

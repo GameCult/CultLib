@@ -379,6 +379,7 @@ fn ffi_quiesce_and_bad_handle_safety() {
             0,
             &mut srv_ep,
             &mut srv_port,
+            std::ptr::null(),
         ),
         CULTNET_QUIC_OK
     );
@@ -403,6 +404,7 @@ fn ffi_quiesce_and_bad_handle_safety() {
             1,
             &mut cli_ep,
             std::ptr::null_mut(),
+            std::ptr::null(),
         ),
         CULTNET_QUIC_OK
     );
@@ -655,6 +657,7 @@ fn ffi_stream_send_fin_and_immediate_graceful_close_delivers_all_chunks() {
                 1,
                 &mut srv_ep,
                 &mut srv_port,
+                std::ptr::null(),
             ),
             CULTNET_QUIC_OK
         );
@@ -670,6 +673,7 @@ fn ffi_stream_send_fin_and_immediate_graceful_close_delivers_all_chunks() {
                 1,
                 &mut cli_ep,
                 std::ptr::null_mut(),
+                std::ptr::null(),
             ),
             CULTNET_QUIC_OK
         );
@@ -767,6 +771,7 @@ fn ffi_high_churn_shutdown_ordering_and_u64_error_code_roundtrip() {
                 1,
                 &mut srv_ep,
                 &mut srv_port,
+                std::ptr::null(),
             ),
             CULTNET_QUIC_OK
         );
@@ -782,6 +787,7 @@ fn ffi_high_churn_shutdown_ordering_and_u64_error_code_roundtrip() {
                 1,
                 &mut cli_ep,
                 std::ptr::null_mut(),
+                std::ptr::null(),
             ),
             CULTNET_QUIC_OK
         );
@@ -926,6 +932,7 @@ fn ffi_burst_datagrams_and_streams_vs_connection_close_zero_data_after_shutdown(
                 1,
                 &mut srv_ep,
                 &mut srv_port,
+                std::ptr::null(),
             ),
             CULTNET_QUIC_OK
         );
@@ -941,6 +948,7 @@ fn ffi_burst_datagrams_and_streams_vs_connection_close_zero_data_after_shutdown(
                 1,
                 &mut cli_ep,
                 std::ptr::null_mut(),
+                std::ptr::null(),
             ),
             CULTNET_QUIC_OK
         );
@@ -1127,6 +1135,7 @@ fn ffi_saturated_queue_local_close_zero_data_after_shutdown_or_stream_closed() {
                 1,
                 &mut srv_ep,
                 &mut srv_port,
+                std::ptr::null(),
             ),
             CULTNET_QUIC_OK
         );
@@ -1142,6 +1151,7 @@ fn ffi_saturated_queue_local_close_zero_data_after_shutdown_or_stream_closed() {
                 1,
                 &mut cli_ep,
                 std::ptr::null_mut(),
+                std::ptr::null(),
             ),
             CULTNET_QUIC_OK
         );
@@ -1386,6 +1396,7 @@ fn ffi_saturated_queue_remote_peer_close_emits_shutdown_promptly_without_stall()
                 1,
                 &mut srv_ep,
                 &mut srv_port,
+                std::ptr::null(),
             ),
             CULTNET_QUIC_OK
         );
@@ -1485,5 +1496,147 @@ fn ffi_saturated_queue_remote_peer_close_emits_shutdown_promptly_without_stall()
         assert_eq!(shutdown_code, Some(77));
 
         cultnet_quic_runtime_close(srv_rt);
+    }
+}
+
+#[test]
+fn ffi_custom_alpn_connects_and_rejects_mismatch() {
+    use cultnet_quic::ffi::{
+        CULTNET_QUIC_ENDPOINT_CLIENT_ONLY, CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+        CULTNET_QUIC_ERR_BAD_ARGUMENT, CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED,
+        CULTNET_QUIC_EVENT_CONNECTION_CONNECTED, CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN,
+        CULTNET_QUIC_OK, CULTNET_QUIC_TRUST_ALLOW_LIST, cultnet_quic_connection_open,
+        cultnet_quic_endpoint_open, cultnet_quic_generate_seed, cultnet_quic_peer_id_from_seed,
+        cultnet_quic_runtime_close, cultnet_quic_runtime_open,
+    };
+    use std::ffi::CString;
+
+    unsafe {
+        let mut rt: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(cultnet_quic_runtime_open(&mut rt), CULTNET_QUIC_OK);
+        assert!(!rt.is_null());
+
+        let mut srv_seed = [0u8; 32];
+        let mut cli_seed = [0u8; 32];
+        assert_eq!(cultnet_quic_generate_seed(srv_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        assert_eq!(cultnet_quic_generate_seed(cli_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        let mut srv_pid = [0u8; 32];
+        let mut cli_pid = [0u8; 32];
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(srv_seed.as_ptr(), srv_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(cli_seed.as_ptr(), cli_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+
+        let bind_addr = CString::new("127.0.0.1:0").unwrap();
+        let oversized_alpn = CString::new("a".repeat(256)).unwrap();
+        let mut bad_ep = 0u64;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                srv_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                cli_pid.as_ptr(),
+                1,
+                &mut bad_ep,
+                std::ptr::null_mut(),
+                oversized_alpn.as_ptr(),
+            ),
+            CULTNET_QUIC_ERR_BAD_ARGUMENT
+        );
+
+        let mesh_alpn = CString::new("cultmesh-state-v1").unwrap();
+        let mut srv_ep = 0u64;
+        let mut srv_port = 0u16;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                srv_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                cli_pid.as_ptr(),
+                1,
+                &mut srv_ep,
+                &mut srv_port,
+                mesh_alpn.as_ptr(),
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let mut cli_match_ep = 0u64;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                cli_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                srv_pid.as_ptr(),
+                1,
+                &mut cli_match_ep,
+                std::ptr::null_mut(),
+                mesh_alpn.as_ptr(),
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let mut cli_default_ep = 0u64;
+        let empty_alpn = CString::new("   ").unwrap();
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                cli_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                srv_pid.as_ptr(),
+                1,
+                &mut cli_default_ep,
+                std::ptr::null_mut(),
+                empty_alpn.as_ptr(),
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let remote_addr = CString::new(format!("127.0.0.1:{srv_port}")).unwrap();
+        let sni = CString::new("localhost").unwrap();
+
+        let mut ok_conn = 0u64;
+        assert_eq!(
+            cultnet_quic_connection_open(rt, cli_match_ep, remote_addr.as_ptr(), sni.as_ptr(), srv_pid.as_ptr(), &mut ok_conn),
+            CULTNET_QUIC_OK
+        );
+        let mut accepted = false;
+        let mut connected = false;
+        poll_until(rt, Duration::from_secs(3), |e, _| {
+            if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED {
+                accepted = true;
+            } else if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_CONNECTED && e.connection_id == ok_conn {
+                connected = true;
+            }
+            accepted && connected
+        });
+
+        let mut mismatch_conn = 0u64;
+        assert_eq!(
+            cultnet_quic_connection_open(rt, cli_default_ep, remote_addr.as_ptr(), sni.as_ptr(), srv_pid.as_ptr(), &mut mismatch_conn),
+            CULTNET_QUIC_OK
+        );
+        let mut mismatch_connected = false;
+        poll_until(rt, Duration::from_secs(3), |e, _| {
+            if e.connection_id == mismatch_conn && e.event_type == CULTNET_QUIC_EVENT_CONNECTION_CONNECTED {
+                mismatch_connected = true;
+            }
+            e.connection_id == mismatch_conn && e.event_type == CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN
+        });
+        assert!(!mismatch_connected, "mismatched ALPN must fail closed");
+
+        cultnet_quic_runtime_close(rt);
     }
 }
