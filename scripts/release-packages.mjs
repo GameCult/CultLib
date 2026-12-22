@@ -15,6 +15,11 @@ export default {
     changelog: "packages/cultmath/unity/org.gamecult.cultmath/CHANGELOG.md",
     assemblies: "packages/cultmath/unity/org.gamecult.cultmath/Runtime/Plugins",
   },
+  "org.gamecult.einherjar": {
+    tagPrefix: "einherjar-unity",
+    changelog: "unity/org.gamecult.einherjar/CHANGELOG.md",
+    assemblies: "unity/org.gamecult.einherjar/Runtime/Plugins",
+  },
   "org.gamecult.caching.unity": {
     tagPrefix: "caching-unity",
     changelog: "src/GameCult.Unity/Assets/Caching/CHANGELOG.md",
