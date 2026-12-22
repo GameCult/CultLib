@@ -46,7 +46,7 @@ Einherjar is the minimum shared contract that eliminates those four failure mode
   │  IEinherjarBrain  ──► BuiltinBrains: GOAP / Utility / BT │
   │  EinherjarSpatialTactics (EQS-style candidate scoring)   │
   │  EinherjarCoordinator    (TTL claims & attack tokens)    │
-  │  EinheriAffordanceCatalog (Aetherlight snake_case -> u64)│
+  │  SmartObjectOntology     (SAS+ StateVar & causal A*)     │
   └──────────────────────────────────────────────────────────┘
 ```
 
@@ -63,17 +63,18 @@ Einherjar is the minimum shared contract that eliminates those four failure mode
    - If you return `null` from `IEinheri.MotionModel`, Einherjar falls back to `KinematicMotionModel` (linear speed, acceleration, and turn-rate estimate).
 
 3. **POMDP-ready contacts (`EinheriContact`)**
-   - Contacts carry explicit sensor truth: `Flags` (`Visible`, `HasLineOfSight`, `CanEngage`, `BearingOnly`, `IsThreatening`, `IsDisabled`, `IsPriority`), `IsLiveSensed`, `PositionUncertaintyM`, `AffordanceMask`, and `ClaimedByActorId`.
+   - Contacts carry explicit sensor truth: `Flags` (`Visible`, `HasLineOfSight`, `CanEngage`, `BearingOnly`, `IsThreatening`, `IsDisabled`, `IsPriority`), `IsLiveSensed`, `PositionUncertaintyM`, `SmartObject` (`SmartObjectSnapshot`), and `ClaimedByActorId`.
    - A bearing-only EW track or stale Last Known Position naturally downgrades affordance confidence instead of letting bots pre-fire through walls.
 
-4. **Aetherlight-unified affordances (`EinheriAffordanceId` & `EinheriAffordanceCatalog`)**
-   - Uses the exact canonical Aetherlight/Ghostlight grammar (`^[a-z][a-z0-9_]{0,47}$`, rejecting reserved role `"actor"`) paired with deterministic 32-bit FNV-1a hashes.
-   - `EinheriAffordanceCatalog` maps up to 64 canonical affordance names to `1UL << slot` bits so hot-loop `TacticalIntent.AffordanceBit` and `EinheriContact.AffordanceMask` checks allocate zero bytes while staying a single source of truth with narrative/storylet systems.
+4. **SAS+ Smart-Object Ontology (`SmartObjectOntology` & `EinheriAffordanceId`)**
+   - Uses the exact canonical Aetherlight/Ghostlight grammar (`^[a-z][a-z0-9_]{0,47}$`, role grammar `^[a-z][a-z0-9_]{0,31}$` rejecting `"actor"`) paired with deterministic 32-bit FNV-1a hashes and no-echo validation.
+   - `SmartObjectOntologyBuilder` packs multi-valued `StateVar<TEnum>` enums by ordinal index (`0..N-1`) into a 12-byte `SmartObjectSnapshot`, compiles `StatePredicate` / `StateAssignment` rules and `SmartObjectWorldEffects` implications, and plans minimum-cost unblock sequences via zero-allocation bounded 64-node stack-allocated A* (`TryPlanClearEffect`).
+   - `GoapEinherjarBrain` automatically chains smart-object affordances to clear `BlocksNavigation` or `BlocksLineOfSight` blockers on any obstructed intent without suppressing the blocker until an unblock attempt actually fails.
 
 5. **Tactical building blocks**
    - `EinherjarSpatialTactics`: EQS/TPS-style candidate generation and scoring around a target (range error, threat-cone avoidance, safe-zone margin, LOS, reachability time/risk, 2D or 3D).
    - `EinherjarCoordinator`: Deterministic, `simTime`-driven TTL claims (`TryClaim`, `ReleaseClaim`, `GetClaimOwner`) and bounded concurrency pools (`TryAcquireToken`) so squads don't dogpile one target or loot pod.
-   - `GoapPlanner`, `UtilityCurves` (IAUS compensation + hysteresis), `BehaviorTreeNodes`, `EinherjarRng`, and `EinherjarRegistry.Default` (`einherjar.goap`, `einherjar.utility`, `einherjar.behaviortree`).
+   - `GoapPlanner`, `UtilityCurves` (IAUS compensation + hysteresis), `BehaviorTreeNodes`, `EinherjarRng`, and typed `EinherjarRegistry.Default` (`EinherjarBrains.Goap`, `EinherjarBrains.Utility`, `EinherjarBrains.BehaviorTree`).
 
 ---
 
@@ -85,7 +86,7 @@ Einherjar is the minimum shared contract that eliminates those four failure mode
   Reference `src/GameCult.Einherjar/GameCult.Einherjar.csproj` (or pack with `dotnet pack`). Targets `netstandard2.1`, `LangVersion 9.0`.
 - **Unity (UPM):**
   ```text
-  https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.1.0
+  https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.2.0
   ```
   Ships a single precompiled `GameCult.Einherjar.dll` with zero third-party dependencies.
 
@@ -156,8 +157,13 @@ public sealed class ShipEinheriAdapter : IEinheri
 ### 3. Drive it with a built-in (or custom) brain
 
 ```csharp
-IEinherjarBrain brain = EinherjarRegistry.Default.Create("einherjar.goap");
+GoapEinherjarBrain brain = EinherjarRegistry.Default.Create(EinherjarBrains.Goap);
 brain.Reset(matchSeed: sim.Seed, actorId: shipId, teamId: teamId);
+
+// Register a custom brain with a typed BrainKey<TBrain> (wire name auto-derived as snake_case):
+var registry = EinherjarRegistry.CreateDefault();
+BrainKey<MyScoutBrain> scoutKey = registry.Register(() => new MyScoutBrain());
+MyScoutBrain scout = registry.Create(scoutKey);
 
 // Inside your fixed simulation tick:
 EinheriObservation obs = adapter.Observe();
@@ -165,27 +171,51 @@ TacticalIntent intent = brain.Decide(in obs);
 EinheriExecutionFeedback feedback = adapter.Execute(in intent);
 ```
 
-### 4. Register shared affordances (optional, Aetherlight-compatible)
+### 4. Define a SAS+ `SmartObjectOntology` (optional, Aetherlight-compatible)
 
 ```csharp
-var catalog = new EinheriAffordanceCatalog();
-int dockSlot = catalog.Register("dock_station");
-int hackSlot = catalog.Register("hack_relay");
-ulong dockBit = 1UL << dockSlot;
+enum GateLock { Unlocked, Locked }
+enum GateOpen { Closed, Open }
+enum GateVerb { UnlockGate, OpenGate }
 
-// Tag contacts with AffordanceMask |= dockBit, then emit:
+var engineerTag = new EinheriActorTags(1u << 0);
+var builder = new SmartObjectOntologyBuilder();
+
+SmartObjectArchetype<GateVerb> gateArch = builder.DefineArchetype<GateVerb>(interactionRange: 4f);
+StateVar<GateLock> lockVar = gateArch.AddStateVar<GateLock>();
+StateVar<GateOpen> openVar = gateArch.AddStateVar<GateOpen>();
+
+gateArch.When(openVar.Is(GateOpen.Closed), SmartObjectWorldEffects.BlocksNavigation);
+
+AffordanceHandle<GateVerb> unlockGate = gateArch.AddAffordance(
+    GateVerb.UnlockGate,
+    when: lockVar.Is(GateLock.Locked),
+    then: lockVar.Set(GateLock.Unlocked),
+    requiredActorTags: engineerTag);
+
+AffordanceHandle<GateVerb> openGate = gateArch.AddAffordance(
+    GateVerb.OpenGate,
+    when: lockVar.Is(GateLock.Unlocked) & openVar.Is(GateOpen.Closed),
+    then: openVar.Set(GateOpen.Open));
+
+SmartObjectOntology ontology = builder.Build();
+SmartObjectSnapshot gateSnap = gateArch.Snapshot(lockVar.Set(GateLock.Locked) | openVar.Set(GateOpen.Closed));
+
+// Attach gateSnap to an EinheriContact via WithSmartObject(gateSnap) and pass ontology in EinheriObservation.
+// Explicit interaction intents carry typed AffordanceHandle values:
 var intent = TacticalIntent.InteractObjective(
-    objectiveHandle: stationHandle,
-    objectivePosition: stationPos,
-    affordanceBit: dockBit);
+    objectiveHandle: gateHandle,
+    objectivePosition: gatePos,
+    affordance: unlockGate,
+    desiredRange: ontology.GetInteractionRange(gateSnap));
 ```
 
 ---
 
 ## Tradeoffs and limits (what you give up)
 
-- **64-affordance ceiling per catalog.** `EinheriAffordanceCatalog` packs into a `ulong` bitmask for zero-allocation hot loops. If a game needs more than 64 simultaneous affordance verbs in one tactical scope, you must partition catalogs by domain.
-- **Coarse intent vocabulary.** `TacticalIntentKind` intentionally has nine verbs (`Hold`, `MoveTo`, `EngageTarget`, `AttackStructure`, `LootNearest`, `RetreatAndRepair`, `OrbitOrFlank`, `InteractObjective`, `RawOverride`). Game-specific interactions go through `InteractObjective` + `AffordanceBit` (or custom `IEinherjarBrain`s); Einherjar will not grow game-specific verbs.
+- **64-affordance ceiling and 32-bit state word per ontology/archetype.** `SmartObjectOntology` caps global affordances at 64 per ontology and packs each archetype's `StateVar<TEnum>` ordinals into 32 bits (`SmartObjectSnapshot` is 12 bytes) for zero-allocation hot loops. Partition ontologies by domain if a game exceeds 64 verbs.
+- **Coarse intent vocabulary.** `TacticalIntentKind` intentionally has nine verbs (`Hold`, `MoveTo`, `EngageTarget`, `AttackStructure`, `LootNearest`, `RetreatAndRepair`, `OrbitOrFlank`, `InteractObjective`, `RawOverride`). Game-specific interactions go through `InteractObjective` + `AffordanceHandle` (or custom `IEinherjarBrain`s); Einherjar will not grow game-specific verbs.
 - **You still write the local controller.** Einherjar decides *what* to do and *where* to position; your adapter still turns `MoveTo(pos)` or `OrbitOrFlank(...)` into steering/thrust/aiming for your physics engine. That is the boundary that keeps it reusable across games.
 
 ---

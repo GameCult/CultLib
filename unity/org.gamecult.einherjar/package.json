@@ -1,9 +1,9 @@
 {
   "name": "org.gamecult.einherjar",
   "displayName": "Einherjar",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "unity": "2021.3",
-  "description": "Game-agnostic deterministic tactical AI substrate (IEinheri, motion reachability, affordances, IAUS/GOAP/BT) for GameCult Unity runtimes.",
+  "description": "Game-agnostic deterministic tactical AI substrate (IEinheri, motion reachability, SAS+ SmartObjectOntology, IAUS/GOAP/BT) for GameCult Unity runtimes.",
   "license": "MIT",
   "author": {
     "name": "GameCult"

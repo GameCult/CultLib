@@ -69,7 +69,7 @@ def main() -> int:
     ap.add_argument("--intent", choices=INTENT_CHOICES, default=None, help="Tactical intent kind")
     ap.add_argument("--target-handle", type=int, default=None, help="Target contact handle (ulong)")
     ap.add_argument("--pos", type=float, nargs="+", default=None, metavar="COORD", help="Target world position: X Y Z (or X Z)")
-    ap.add_argument("--affordance", default=None, help="Canonical affordance name resolved by host catalog")
+    ap.add_argument("--affordance", default=None, help="Canonical affordance wire name resolved by host ontology")
     ap.add_argument("--brain", default=None, help="Registered brain ID or architecture (e.g., goap, utility, behaviortree)")
 
     # Raw physics probe escape hatch

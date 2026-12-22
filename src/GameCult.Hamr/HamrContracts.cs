@@ -115,7 +115,7 @@ namespace GameCult.Hamr
 
     /// <summary>
     /// Serializable DTO mapping 1:1 to <see cref="TacticalIntent"/> with optional
-    /// <see cref="EinheriAffordanceCatalog"/> resolution for <see cref="AffordanceName"/>.
+    /// <see cref="SmartObjectOntology"/> resolution for <see cref="AffordanceName"/>.
     /// </summary>
     public sealed class HamrIntentDto
     {
@@ -179,13 +179,9 @@ namespace GameCult.Hamr
         [JsonPropertyName("fire_policy")]
         public EinheriFirePolicy? FirePolicy { get; set; }
 
-        /// <summary>Canonical snake_case affordance name resolved against <see cref="IHamrHost.Affordances"/>.</summary>
+        /// <summary>Canonical snake_case affordance name resolved against <see cref="IHamrHost.Ontology"/>.</summary>
         [JsonPropertyName("affordance_name")]
         public string? AffordanceName { get; set; }
-
-        /// <summary>Explicit 64-bit affordance bitmask when not resolving by <see cref="AffordanceName"/>.</summary>
-        [JsonPropertyName("affordance_bit")]
-        public ulong? AffordanceBit { get; set; }
 
         /// <summary>Optional diagnostic reason code.</summary>
         [JsonPropertyName("reason_code")]
@@ -193,21 +189,21 @@ namespace GameCult.Hamr
 
         /// <summary>
         /// Materializes a <see cref="TacticalIntent"/>, resolving <see cref="AffordanceName"/> via
-        /// <paramref name="catalog"/> when present.
+        /// <paramref name="ontology"/> when present.
         /// </summary>
         public TacticalIntent ToTacticalIntent(
-            EinheriAffordanceCatalog? catalog,
+            SmartObjectOntology? ontology,
             float preferredRange,
             out string? unresolvedAffordanceName)
         {
             unresolvedAffordanceName = null;
-            ulong affordanceBit = AffordanceBit ?? 0UL;
+            AffordanceHandle affordance = default;
             if (!string.IsNullOrWhiteSpace(AffordanceName))
             {
                 string trimmed = AffordanceName!.Trim();
-                if (catalog != null && catalog.TryGetBit(trimmed, out ulong resolvedBit))
+                if (ontology != null && ontology.TryResolveAffordanceWireName(trimmed, out AffordanceHandle resolved))
                 {
-                    affordanceBit |= resolvedBit;
+                    affordance = resolved;
                 }
                 else
                 {
@@ -250,7 +246,7 @@ namespace GameCult.Hamr
                 firePolicy: firePolicy,
                 lootFilter: lootFilter,
                 rawInput: default,
-                affordanceBit: affordanceBit,
+                affordance: affordance,
                 reasonCode: ReasonCode);
         }
 
@@ -595,33 +591,42 @@ namespace GameCult.Hamr
         [JsonPropertyName("position_uncertainty_m")]
         public float PositionUncertaintyM { get; set; }
 
-        /// <summary>Catalog-backed 64-bit affordance bitmask.</summary>
-        [JsonPropertyName("affordance_mask")]
-        public ulong AffordanceMask { get; set; }
+        /// <summary>Smart-object archetype name when <see cref="EinheriContact.SmartObject"/> has an archetype and an ontology is attached.</summary>
+        [JsonPropertyName("archetype_name")]
+        public string? ArchetypeName { get; set; }
 
-        /// <summary>Resolved canonical affordance names for <see cref="AffordanceMask"/> when a catalog is attached.</summary>
-        [JsonPropertyName("affordance_names")]
-        public List<string>? AffordanceNames { get; set; }
+        /// <summary>Active SAS+ state labels (<c>var=state</c>) when an ontology is attached.</summary>
+        [JsonPropertyName("active_states")]
+        public List<string>? ActiveStates { get; set; }
+
+        /// <summary>Executable canonical affordance wire names for the observing actor when an ontology is attached.</summary>
+        [JsonPropertyName("available_affordances")]
+        public List<string>? AvailableAffordances { get; set; }
 
         /// <summary>Actor ID currently claiming this contact, or 0 if unclaimed.</summary>
         [JsonPropertyName("claimed_by_actor_id")]
         public ulong ClaimedByActorId { get; set; }
 
-        /// <summary>Creates a DTO from an <see cref="EinheriContact"/> and optional catalog.</summary>
-        public static HamrContactDto From(in EinheriContact contact, EinheriAffordanceCatalog? catalog)
+        /// <summary>Creates a DTO from an <see cref="EinheriContact"/> and optional <see cref="SmartObjectOntology"/>.</summary>
+        public static HamrContactDto From(
+            in EinheriContact contact,
+            SmartObjectOntology? ontology,
+            EinheriCapabilities actorCapabilities = EinheriCapabilities.StandardGround,
+            EinheriActorTags actorTags = default)
         {
-            List<string>? names = null;
-            if (catalog != null && contact.AffordanceMask != 0UL)
+            string? archetypeName = null;
+            List<string>? activeStates = null;
+            List<string>? availableAffordances = null;
+
+            if (ontology != null &&
+                contact.SmartObject.HasArchetype &&
+                contact.SmartObject.OntologyId == ontology.OntologyId)
             {
-                names = new List<string>();
-                for (int slot = 0; slot < EinheriAffordanceCatalog.MaxSlots; slot++)
-                {
-                    if ((contact.AffordanceMask & (1UL << slot)) != 0UL &&
-                        catalog.TryGetName(slot, out string name))
-                    {
-                        names.Add(name);
-                    }
-                }
+                archetypeName = ontology.GetArchetypeName(contact.SmartObject.ArchetypeId);
+                activeStates = new List<string>();
+                ontology.GetActiveStateNames(contact.SmartObject, activeStates);
+                availableAffordances = new List<string>();
+                ontology.GetAvailableAffordanceNames(contact.SmartObject, actorCapabilities, actorTags, availableAffordances);
             }
 
             float uncertainty = float.IsFinite(contact.PositionUncertaintyM)
@@ -641,8 +646,9 @@ namespace GameCult.Hamr
                 ValueScore = contact.ValueScore,
                 IsLiveSensed = contact.IsLiveSensed,
                 PositionUncertaintyM = uncertainty,
-                AffordanceMask = contact.AffordanceMask,
-                AffordanceNames = names,
+                ArchetypeName = archetypeName,
+                ActiveStates = activeStates,
+                AvailableAffordances = availableAffordances,
                 ClaimedByActorId = contact.ClaimedByActorId
             };
         }
@@ -724,7 +730,7 @@ namespace GameCult.Hamr
         /// <summary>Builds a bounded DTO from an <see cref="EinheriObservationSummary"/>.</summary>
         public static HamrObservationSummaryDto From(
             EinheriObservationSummary summary,
-            EinheriAffordanceCatalog? catalog,
+            SmartObjectOntology? ontology,
             int maxContacts)
         {
             var indices = new List<int>(summary.Contacts.Count);
@@ -759,12 +765,13 @@ namespace GameCult.Hamr
                 return ca.HandleId.CompareTo(cb.HandleId);
             });
 
+            SmartObjectOntology? resolvedOntology = ontology ?? summary.Ontology;
             int take = maxContacts > 0 ? Math.Min(maxContacts, indices.Count) : 0;
             var contacts = new List<HamrContactDto>(take);
             for (int i = 0; i < take; i++)
             {
                 EinheriContact c = summary.Contacts[indices[i]];
-                contacts.Add(HamrContactDto.From(in c, catalog));
+                contacts.Add(HamrContactDto.From(in c, resolvedOntology, summary.Self.Capabilities, summary.Self.ActorTags));
             }
 
             EinheriSelfState self = summary.Self;
@@ -899,11 +906,11 @@ namespace GameCult.Hamr
         [JsonPropertyName("capture_height")]
         public int CaptureHeight { get; set; }
 
-        /// <summary>Brain IDs available in the configured <see cref="EinherjarRegistry"/>.</summary>
+        /// <summary>Brain wire names available in the configured <see cref="EinherjarRegistry"/>.</summary>
         [JsonPropertyName("registered_brains")]
         public List<string> RegisteredBrains { get; set; } = new List<string>();
 
-        /// <summary>Canonical affordance names registered in <see cref="IHamrHost.Affordances"/>.</summary>
+        /// <summary>Canonical affordance wire names registered in <see cref="IHamrHost.Ontology"/>.</summary>
         [JsonPropertyName("registered_affordances")]
         public List<string> RegisteredAffordances { get; set; } = new List<string>();
     }
@@ -916,8 +923,8 @@ namespace GameCult.Hamr
         /// <summary>Controlled actor exposed through the locomotion-agnostic <see cref="IEinheri"/> contract.</summary>
         IEinheri Actor { get; }
 
-        /// <summary>Optional catalog mapping canonical affordance names to 64-bit masks.</summary>
-        EinheriAffordanceCatalog? Affordances { get; }
+        /// <summary>Optional SAS+ smart-object ontology mapping canonical affordance wire names and states.</summary>
+        SmartObjectOntology? Ontology { get; }
 
         /// <summary>Applies a test-only developer operation outside <see cref="IEinheri"/>.</summary>
         void ApplyDevOp(HamrDevOp op);

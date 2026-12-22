@@ -10,9 +10,6 @@ namespace GameCult.Einherjar.BuiltinBrains
     /// </summary>
     public sealed class UtilityEinherjarBrain : IEinherjarBrain
     {
-        /// <summary>Default registry ID for <see cref="UtilityEinherjarBrain"/>.</summary>
-        public const string DefaultId = "einherjar.utility";
-
         /// <summary>Default commitment inertia bonus applied to the currently active action/target.</summary>
         public const float DefaultCommitmentHysteresis = 0.12f;
 
@@ -32,7 +29,6 @@ namespace GameCult.Einherjar.BuiltinBrains
             Patrol = 11
         }
 
-        private readonly string _id;
         private readonly float _commitmentHysteresis;
         private float _sideSign = 1f;
         private float _strafeTimer;
@@ -42,14 +38,9 @@ namespace GameCult.Einherjar.BuiltinBrains
         private EinherjarRng _rng;
         private BlockedHandleMemory _blocked;
 
-        /// <summary>Creates a <see cref="UtilityEinherjarBrain"/> with configurable ID and commitment hysteresis bonus.</summary>
-        public UtilityEinherjarBrain(string id = DefaultId, float commitmentHysteresis = DefaultCommitmentHysteresis)
+        /// <summary>Creates a <see cref="UtilityEinherjarBrain"/> with configurable commitment hysteresis bonus.</summary>
+        public UtilityEinherjarBrain(float commitmentHysteresis = DefaultCommitmentHysteresis)
         {
-            if (string.IsNullOrWhiteSpace(id))
-            {
-                throw new ArgumentException("Brain ID cannot be empty.", nameof(id));
-            }
-            _id = id;
             _commitmentHysteresis = commitmentHysteresis >= 0f && float.IsFinite(commitmentHysteresis)
                 ? commitmentHysteresis
                 : DefaultCommitmentHysteresis;
@@ -60,7 +51,7 @@ namespace GameCult.Einherjar.BuiltinBrains
         public float CommitmentHysteresis => _commitmentHysteresis;
 
         /// <inheritdoc />
-        public string Id => _id;
+        public BrainKey Key => EinherjarBrains.Utility;
 
         /// <inheritdoc />
         public void Reset(int matchSeed, uint actorId, uint teamId)
@@ -317,13 +308,17 @@ namespace GameCult.Einherjar.BuiltinBrains
                         reasonCode: (uint)ActionKind.LootNearest);
 
                 case ActionKind.InteractObjective when sensed.HasObjective:
+                {
+                    BuiltinBrainHelpers.ResolveObjectiveAffordance(in obs, in sensed.Objective, out AffordanceHandle affordance, out float desiredRange);
                     return TacticalIntent.InteractObjective(
                         sensed.Objective.HandleId,
                         sensed.Objective.Position,
                         speedScale: 1f,
                         firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in obs.Self, opportunistic: true),
-                        affordanceBit: sensed.Objective.AffordanceMask,
-                        reasonCode: (uint)ActionKind.InteractObjective);
+                        affordance: affordance,
+                        reasonCode: (uint)ActionKind.InteractObjective,
+                        desiredRange: desiredRange);
+                }
 
                 case ActionKind.InvestigateBearing when sensed.HasBearingTrack:
                     return TacticalIntent.MoveTo(

@@ -9,9 +9,6 @@ namespace GameCult.Einherjar.BuiltinBrains
     /// </summary>
     public sealed class GoapEinherjarBrain : IEinherjarBrain
     {
-        /// <summary>Default registry ID for <see cref="GoapEinherjarBrain"/>.</summary>
-        public const string DefaultId = "einherjar.goap";
-
         private const uint FactInsideSafeZone = 1u << 0;
         private const uint FactHealthyHull = 1u << 1;
         private const uint FactThermalReady = 1u << 2;
@@ -102,7 +99,6 @@ namespace GameCult.Einherjar.BuiltinBrains
                 cost: 3.5f)
         };
 
-        private readonly string _id;
         private readonly byte[] _plan = new byte[16];
         private int _planLength;
         private float _replanTimer;
@@ -111,20 +107,21 @@ namespace GameCult.Einherjar.BuiltinBrains
         private float _patrolAngle;
         private EinherjarRng _rng;
         private BlockedHandleMemory _blocked;
+        private bool _hasUnblockSubPlan;
+        private ulong _unblockBlockerHandle;
+        private SmartObjectWorldEffects _unblockEffect;
+        private TacticalIntent _savedObstructedIntent;
+        private bool _hasLastEmittedIntent;
+        private TacticalIntent _lastEmittedIntent;
 
-        /// <summary>Creates a <see cref="GoapEinherjarBrain"/> with the default or custom ID.</summary>
-        public GoapEinherjarBrain(string id = DefaultId)
+        /// <summary>Creates a <see cref="GoapEinherjarBrain"/>.</summary>
+        public GoapEinherjarBrain()
         {
-            if (string.IsNullOrWhiteSpace(id))
-            {
-                throw new ArgumentException("Brain ID cannot be empty.", nameof(id));
-            }
-            _id = id;
             Reset(0, 0, 0);
         }
 
         /// <inheritdoc />
-        public string Id => _id;
+        public BrainKey Key => EinherjarBrains.Goap;
 
         /// <inheritdoc />
         public void Reset(int matchSeed, uint actorId, uint teamId)
@@ -136,6 +133,12 @@ namespace GameCult.Einherjar.BuiltinBrains
             _replanTimer = 0f;
             _lastWorldState = 0u;
             _blocked.Reset();
+            _hasUnblockSubPlan = false;
+            _unblockBlockerHandle = 0;
+            _unblockEffect = SmartObjectWorldEffects.None;
+            _savedObstructedIntent = default;
+            _hasLastEmittedIntent = false;
+            _lastEmittedIntent = default;
             Array.Clear(_plan, 0, _plan.Length);
         }
 
@@ -143,13 +146,153 @@ namespace GameCult.Einherjar.BuiltinBrains
         public TacticalIntent Decide(in EinheriObservation obs)
         {
             float dt = obs.Tick.Dt > 0f && float.IsFinite(obs.Tick.Dt) ? obs.Tick.Dt : 0f;
-            bool wasBlocked = _blocked.Update(dt, in obs.LastFeedback);
-            if (wasBlocked)
-            {
-                _sideSign = -_sideSign;
-                _replanTimer = 0f;
-            }
+            _blocked.TickTimers(dt);
             _patrolAngle += dt * 0.35f * _sideSign;
+
+            bool urgentPreempt = IsZoneOrOrdnanceUrgent(in obs, in _blocked);
+            if (urgentPreempt)
+            {
+                _hasUnblockSubPlan = false;
+                _unblockBlockerHandle = 0;
+                _unblockEffect = SmartObjectWorldEffects.None;
+                if (obs.LastFeedback.Status == EinheriIntentStatus.InvalidHandle ||
+                    obs.LastFeedback.Status == EinheriIntentStatus.Unsupported)
+                {
+                    _blocked.RecordFeedback(in obs.LastFeedback);
+                }
+            }
+            else if (_hasUnblockSubPlan)
+            {
+                bool feedbackFailedOnBlocker =
+                    (obs.LastFeedback.Status == EinheriIntentStatus.Blocked ||
+                     obs.LastFeedback.Status == EinheriIntentStatus.InvalidHandle ||
+                     obs.LastFeedback.Status == EinheriIntentStatus.Unsupported) &&
+                    obs.LastFeedback.TargetHandle == _unblockBlockerHandle;
+
+                if (feedbackFailedOnBlocker)
+                {
+                    _hasUnblockSubPlan = false;
+                    float duration = obs.LastFeedback.IsTerminal || obs.LastFeedback.Status == EinheriIntentStatus.InvalidHandle
+                        ? 8.0f
+                        : 2.0f;
+                    _blocked.RecordBlocked(_unblockBlockerHandle, duration);
+                    if (_savedObstructedIntent.TargetHandle != 0 && _savedObstructedIntent.TargetHandle != _unblockBlockerHandle)
+                    {
+                        _blocked.RecordBlocked(_savedObstructedIntent.TargetHandle, 2.0f);
+                    }
+                    _sideSign = -_sideSign;
+                    _replanTimer = 0f;
+                }
+                else
+                {
+                    bool blockerFound = BuiltinBrainHelpers.TryFindContact(obs.Contacts, _unblockBlockerHandle, out EinheriContact blocker);
+                    bool cleared = !blockerFound ||
+                        blocker.IsDisabled ||
+                        blocker.IsClaimedByOther(obs.Tick.ActorId) ||
+                        obs.Ontology == null ||
+                        !blocker.SmartObject.HasArchetype ||
+                        blocker.SmartObject.OntologyId != obs.Ontology.OntologyId ||
+                        (obs.Ontology.GetWorldEffects(blocker.SmartObject) & _unblockEffect) == 0;
+
+                    if (cleared)
+                    {
+                        _hasUnblockSubPlan = false;
+                        _unblockBlockerHandle = 0;
+                        _unblockEffect = SmartObjectWorldEffects.None;
+                        _replanTimer = 0f;
+                        if (_savedObstructedIntent.Kind == TacticalIntentKind.MoveTo)
+                        {
+                            _lastEmittedIntent = _savedObstructedIntent;
+                            _hasLastEmittedIntent = true;
+                            return _savedObstructedIntent;
+                        }
+                    }
+                    else
+                    {
+                        Span<AffordanceHandle> planBuf = stackalloc AffordanceHandle[16];
+                        if (obs.Ontology!.TryPlanClearEffect(
+                                blocker.SmartObject,
+                                _unblockEffect,
+                                obs.Self.Capabilities,
+                                obs.Self.ActorTags,
+                                planBuf,
+                                out int planLen) &&
+                            planLen > 0)
+                        {
+                            TacticalIntent unblockIntent = TacticalIntent.InteractObjective(
+                                blocker.HandleId,
+                                blocker.Position,
+                                desiredRange: obs.Ontology.GetInteractionRange(blocker.SmartObject),
+                                affordance: planBuf[0]);
+                            _lastEmittedIntent = unblockIntent;
+                            _hasLastEmittedIntent = true;
+                            return unblockIntent;
+                        }
+
+                        _hasUnblockSubPlan = false;
+                        _blocked.RecordBlocked(_unblockBlockerHandle, 8.0f);
+                        if (_savedObstructedIntent.TargetHandle != 0 && _savedObstructedIntent.TargetHandle != _unblockBlockerHandle)
+                        {
+                            _blocked.RecordBlocked(_savedObstructedIntent.TargetHandle, 2.0f);
+                        }
+                        _sideSign = -_sideSign;
+                        _replanTimer = 0f;
+                    }
+                }
+            }
+            else
+            {
+                bool enteredUnblock = false;
+                if (obs.LastFeedback.Status == EinheriIntentStatus.Blocked &&
+                    obs.LastFeedback.BlockerHandle != 0 &&
+                    (obs.LastFeedback.FailureReason == EinheriFailureReason.Obstructed ||
+                     obs.LastFeedback.FailureReason == EinheriFailureReason.Unreachable ||
+                     obs.LastFeedback.FailureReason == EinheriFailureReason.NoLineOfSight) &&
+                    !_blocked.IsSuppressed(obs.LastFeedback.BlockerHandle) &&
+                    obs.Ontology != null &&
+                    BuiltinBrainHelpers.TryFindContact(obs.Contacts, obs.LastFeedback.BlockerHandle, out EinheriContact blocker) &&
+                    !blocker.IsDisabled &&
+                    !blocker.IsClaimedByOther(obs.Tick.ActorId) &&
+                    blocker.SmartObject.HasArchetype &&
+                    blocker.SmartObject.OntologyId == obs.Ontology.OntologyId)
+                {
+                    SmartObjectWorldEffects effect = obs.LastFeedback.FailureReason == EinheriFailureReason.NoLineOfSight
+                        ? SmartObjectWorldEffects.BlocksLineOfSight
+                        : SmartObjectWorldEffects.BlocksNavigation;
+                    Span<AffordanceHandle> planBuf = stackalloc AffordanceHandle[16];
+                    if (obs.Ontology.TryPlanClearEffect(
+                            blocker.SmartObject,
+                            effect,
+                            obs.Self.Capabilities,
+                            obs.Self.ActorTags,
+                            planBuf,
+                            out int planLen) &&
+                        planLen > 0)
+                    {
+                        _hasUnblockSubPlan = true;
+                        _unblockBlockerHandle = blocker.HandleId;
+                        _unblockEffect = effect;
+                        _savedObstructedIntent = _hasLastEmittedIntent
+                            ? _lastEmittedIntent
+                            : SynthesizeFallbackIntent(in obs.LastFeedback, blocker.Position);
+                        TacticalIntent unblockIntent = TacticalIntent.InteractObjective(
+                            blocker.HandleId,
+                            blocker.Position,
+                            desiredRange: obs.Ontology.GetInteractionRange(blocker.SmartObject),
+                            affordance: planBuf[0]);
+                        _lastEmittedIntent = unblockIntent;
+                        _hasLastEmittedIntent = true;
+                        enteredUnblock = true;
+                        return unblockIntent;
+                    }
+                }
+
+                if (!enteredUnblock && _blocked.RecordFeedback(in obs.LastFeedback))
+                {
+                    _sideSign = -_sideSign;
+                    _replanTimer = 0f;
+                }
+            }
 
             SensedTargets sensed = BuiltinBrainHelpers.Sense(in obs, in _blocked);
 
@@ -172,7 +315,44 @@ namespace GameCult.Einherjar.BuiltinBrains
                 action = ActInvestigateBearing;
             }
 
-            return ExecuteAction(action, in obs, in sensed);
+            TacticalIntent intent = ExecuteAction(action, in obs, in sensed);
+            _lastEmittedIntent = intent;
+            _hasLastEmittedIntent = true;
+            return intent;
+        }
+
+        private static bool IsZoneOrOrdnanceUrgent(in EinheriObservation obs, in BlockedHandleMemory blocked)
+        {
+            if (obs.Zone.HasActiveZone && (obs.Zone.SignedDistanceToEdge <= 4f || obs.Zone.Urgency >= 0.7f))
+            {
+                return true;
+            }
+
+            Vector3 selfPos = obs.Self.Position;
+            for (int i = 0; i < obs.Contacts.Length; i++)
+            {
+                ref readonly EinheriContact c = ref obs.Contacts[i];
+                if (c.Kind == EinheriContactKind.OrdnanceThreat &&
+                    !c.IsDisabled &&
+                    !blocked.IsSuppressed(c.HandleId) &&
+                    Vector3.DistanceSquared(selfPos, c.Position) <= 625f)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static TacticalIntent SynthesizeFallbackIntent(in EinheriExecutionFeedback feedback, Vector3 blockerPosition)
+        {
+            if (feedback.LastIntentKind == TacticalIntentKind.MoveTo)
+            {
+                Vector3 dir = feedback.BlockerDirection.LengthSquared() > 1e-4f
+                    ? Vector3.Normalize(feedback.BlockerDirection)
+                    : Vector3.UnitX;
+                return TacticalIntent.MoveTo(blockerPosition + dir * 10f, targetHandle: feedback.TargetHandle);
+            }
+            return new TacticalIntent(feedback.LastIntentKind, targetHandle: feedback.TargetHandle);
         }
 
         private static uint BuildWorldState(in EinheriObservation obs, in SensedTargets sensed)
@@ -264,13 +444,17 @@ namespace GameCult.Einherjar.BuiltinBrains
                         reasonCode: ActAttackStructure);
 
                 case ActInteractObjective when sensed.HasObjective:
+                {
+                    BuiltinBrainHelpers.ResolveObjectiveAffordance(in obs, in sensed.Objective, out AffordanceHandle affordance, out float desiredRange);
                     return TacticalIntent.InteractObjective(
                         sensed.Objective.HandleId,
                         sensed.Objective.Position,
                         speedScale: 1f,
                         firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in obs.Self, opportunistic: true),
-                        affordanceBit: sensed.Objective.AffordanceMask,
-                        reasonCode: ActInteractObjective);
+                        affordance: affordance,
+                        reasonCode: ActInteractObjective,
+                        desiredRange: desiredRange);
+                }
 
                 case ActInvestigateBearing when sensed.HasBearingTrack:
                 {

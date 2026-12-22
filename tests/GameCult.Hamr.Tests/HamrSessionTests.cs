@@ -37,17 +37,37 @@ namespace GameCult.Hamr.Tests
             }
         }
 
+        private enum HamrDockState { Undocked, Docked }
+        private enum HamrDockVerb { Dock }
+        private enum HamrBarrierState { Closed, Open }
+        private enum HamrBarrierVerb { Repair }
+        private enum HamrTerminalVerb { HackTerminal }
+
         [Test]
         public void EndToEnd_HeadlessSession_DrivesIntentAffordanceBrainRawDevOpAndQuit()
         {
-            var catalog = new EinheriAffordanceCatalog();
-            int dockSlot = catalog.Register("dock");
-            int repairSlot = catalog.Register("repair");
-            ulong dockBit = 1UL << dockSlot;
-            ulong repairBit = 1UL << repairSlot;
+            var builder = new SmartObjectOntologyBuilder();
+            SmartObjectArchetype<HamrDockVerb> dockArch = builder.DefineArchetype<HamrDockVerb>(interactionRange: 25f);
+            StateVar<HamrDockState> dockVar = dockArch.AddStateVar<HamrDockState>();
+            AffordanceHandle<HamrDockVerb> dockHandle = dockArch.AddAffordance(
+                HamrDockVerb.Dock,
+                when: dockVar.Is(HamrDockState.Undocked),
+                then: dockVar.Set(HamrDockState.Docked));
 
-            var actor = new FakeEinheriActor(catalog, dockBit, repairBit);
-            var host = new FakeHamrHost(actor, catalog);
+            SmartObjectArchetype<HamrBarrierVerb> barrierArch = builder.DefineArchetype<HamrBarrierVerb>(interactionRange: 5f);
+            StateVar<HamrBarrierState> barrierVar = barrierArch.AddStateVar<HamrBarrierState>();
+            barrierArch.When(barrierVar.Is(HamrBarrierState.Closed), SmartObjectWorldEffects.BlocksNavigation);
+            barrierArch.AddAffordance(
+                HamrBarrierVerb.Repair,
+                when: barrierVar.Is(HamrBarrierState.Closed),
+                then: barrierVar.Set(HamrBarrierState.Open));
+
+            SmartObjectOntology ontology = builder.Build();
+            SmartObjectSnapshot dockSnap = dockArch.Snapshot(dockVar.Set(HamrDockState.Undocked));
+            SmartObjectSnapshot barrierSnap = barrierArch.Snapshot(barrierVar.Set(HamrBarrierState.Closed));
+
+            var actor = new FakeEinheriActor(ontology, dockHandle, dockSnap, barrierSnap);
+            var host = new FakeHamrHost(actor, ontology);
 
             var options = new HamrSessionOptions(_tempDir)
             {
@@ -78,7 +98,7 @@ namespace GameCult.Hamr.Tests
                 HamrJson.SerializerOptions)!;
             ready.Step.Should().Be(0);
             ready.ActorId.Should().Be(101u);
-            ready.RegisteredBrains.Should().Contain(GoapEinherjarBrain.DefaultId);
+            ready.RegisteredBrains.Should().Contain(EinherjarBrains.Goap.WireName);
             ready.RegisteredAffordances.Should().Contain(new[] { "dock", "repair" });
 
             // Step 1: Intent(MoveTo) -> verify movement, AffordanceEstimate, and structured blocker feedback
@@ -116,7 +136,7 @@ namespace GameCult.Hamr.Tests
             state1.ClipPath.Should().BeNull();
             state1.LastFramePath.Should().BeNull();
 
-            // Step 2: Intent(InteractObjective w/ canonical affordance "dock") -> verify AffordanceBit resolution
+            // Step 2: Intent(InteractObjective w/ canonical affordance "dock") -> verify AffordanceHandle & HamrContactDto projection
             WriteStepCommand(2, new HamrStepCommand
             {
                 DurationS = 0.25,
@@ -133,14 +153,20 @@ namespace GameCult.Hamr.Tests
             HamrStepState state2 = RunStepAndReadState(session, host, 2, simDt: 1.0 / 60.0);
             state2.ActiveIntentKind.Should().Be(TacticalIntentKind.InteractObjective);
             state2.IsRawProbe.Should().BeFalse();
-            actor.LastExecutedIntent.AffordanceBit.Should().Be(dockBit);
+            actor.LastExecutedIntent.Affordance.Should().Be((AffordanceHandle)dockHandle);
             state2.ExecutionFeedback!.Status.Should().Be(EinheriIntentStatus.Completed);
             var dockContact = state2.ObservationSummary!.Contacts.Should().ContainSingle(c => c.HandleId == 2001UL).Subject;
             dockContact.IsLiveSensed.Should().BeTrue();
             dockContact.PositionUncertaintyM.Should().Be(0f);
-            dockContact.AffordanceMask.Should().Be(dockBit);
-            dockContact.AffordanceNames.Should().Contain("dock");
+            dockContact.ArchetypeName.Should().Be(nameof(HamrDockVerb));
+            dockContact.ActiveStates.Should().Contain("hamr_dock_state=undocked");
+            dockContact.AvailableAffordances.Should().Contain("dock");
             dockContact.ClaimedByActorId.Should().Be(0UL);
+
+            string state2Json = File.ReadAllText(Path.Combine(_tempDir, "state_0002.json"));
+            state2Json.Should().Contain("\"archetype_name\"");
+            state2Json.Should().Contain("\"active_states\"");
+            state2Json.Should().Contain("\"available_affordances\"");
 
             // Step 3: Brain("goap", duration=2.0s) -> verify GoapEinherjarBrain drives ticks
             WriteStepCommand(3, new HamrStepCommand
@@ -153,7 +179,7 @@ namespace GameCult.Hamr.Tests
             HamrStepState state3 = RunStepAndReadState(session, host, 3, simDt: 1.0 / 30.0);
             state3.Mode.Should().Be(HamrMode.Brain);
             state3.IsRawProbe.Should().BeFalse();
-            state3.ActiveBrainId.Should().Be(GoapEinherjarBrain.DefaultId);
+            state3.ActiveBrainId.Should().Be(EinherjarBrains.Goap.WireName);
             state3.SimTimeS.Should().BeGreaterThanOrEqualTo(2.7);
             actor.ExecutedIntents.Count.Should().BeGreaterThan(50);
             // Enemy contact 2002 is live, engageable, and has LOS, so GOAP should engage or flank/attack it.
@@ -251,20 +277,22 @@ namespace GameCult.Hamr.Tests
             cmd.Intent.Should().NotBeNull();
             cmd.Intent!.Kind.Should().Be(TacticalIntentKind.InteractObjective);
 
-            var catalog = new EinheriAffordanceCatalog();
-            int slot = catalog.Register("hack_terminal");
+            var builder = new SmartObjectOntologyBuilder();
+            SmartObjectArchetype<HamrTerminalVerb> termArch = builder.DefineArchetype<HamrTerminalVerb>(interactionRange: 3f);
+            AffordanceHandle<HamrTerminalVerb> hackHandle = termArch.AddAffordance(HamrTerminalVerb.HackTerminal);
+            SmartObjectOntology ontology = builder.Build();
 
-            TacticalIntent intent = cmd.Intent.ToTacticalIntent(catalog, preferredRange: 50f, out string? unresolved);
+            TacticalIntent intent = cmd.Intent.ToTacticalIntent(ontology, preferredRange: 50f, out string? unresolved);
             unresolved.Should().BeNull();
             intent.TargetHandle.Should().Be(42UL);
             intent.TargetPosition.Should().Be(new Vector3(10f, 2f, -5f));
-            intent.AffordanceBit.Should().Be(1UL << slot);
+            intent.Affordance.Should().Be((AffordanceHandle)hackHandle);
             intent.FirePolicy.Should().Be(EinheriFirePolicy.Burst);
 
             cmd.Intent.AffordanceName = "unknown_action";
-            TacticalIntent intentMissing = cmd.Intent.ToTacticalIntent(catalog, preferredRange: 50f, out string? unresolvedMissing);
+            TacticalIntent intentMissing = cmd.Intent.ToTacticalIntent(ontology, preferredRange: 50f, out string? unresolvedMissing);
             unresolvedMissing.Should().Be("unknown_action");
-            intentMissing.AffordanceBit.Should().Be(0UL);
+            intentMissing.Affordance.IsValid.Should().BeFalse();
         }
 
         [Test]
@@ -283,22 +311,27 @@ namespace GameCult.Hamr.Tests
         [Test]
         public void ConsecutiveBrainAliasSteps_ReuseLiveBrainInstanceAndResetOnlyOnce()
         {
-            var catalog = new EinheriAffordanceCatalog();
-            var actor = new FakeEinheriActor(catalog, dockBit: 1UL, repairBit: 2UL);
-            var host = new FakeHamrHost(actor, catalog);
+            var builder = new SmartObjectOntologyBuilder();
+            SmartObjectArchetype<HamrDockVerb> dockArch = builder.DefineArchetype<HamrDockVerb>();
+            AffordanceHandle<HamrDockVerb> dockHandle = dockArch.AddAffordance(HamrDockVerb.Dock);
+            SmartObjectOntology ontology = builder.Build();
+            SmartObjectSnapshot dockSnap = dockArch.Snapshot();
 
-            var spyBrain = new SpyEinherjarBrain(GoapEinherjarBrain.DefaultId);
+            var actor = new FakeEinheriActor(ontology, dockHandle, dockSnap, dockSnap);
+            var host = new FakeHamrHost(actor, ontology);
+
+            var spyBrain = new SpyEinherjarBrain(EinherjarBrains.Goap);
             int factoryCalls = 0;
             var registry = new EinherjarRegistry();
-            registry.Register(new EinherjarBrainDescriptor(
-                GoapEinherjarBrain.DefaultId,
-                "goap",
-                "Spy GOAP brain",
+            registry.Register(
                 () =>
                 {
                     factoryCalls++;
                     return spyBrain;
-                }));
+                },
+                EinherjarBrainArchitecture.Goap,
+                wireName: EinherjarBrains.Goap.WireName,
+                description: "Spy GOAP brain");
 
             var options = new HamrSessionOptions(_tempDir)
             {
@@ -312,7 +345,7 @@ namespace GameCult.Hamr.Tests
             // Step 1: brain "goap" (alias) -> constructs brain and calls Reset once
             WriteStepCommand(1, new HamrStepCommand { DurationS = 0.2, Mode = HamrMode.Brain, BrainId = "goap" });
             HamrStepState s1 = RunStepAndReadState(session, host, 1, simDt: 1.0 / 30.0);
-            s1.ActiveBrainId.Should().Be(GoapEinherjarBrain.DefaultId);
+            s1.ActiveBrainId.Should().Be(EinherjarBrains.Goap.WireName);
             factoryCalls.Should().Be(1);
             spyBrain.ResetCount.Should().Be(1);
             int decideCountAfterStep1 = spyBrain.DecideCount;
@@ -321,7 +354,7 @@ namespace GameCult.Hamr.Tests
             // Step 2: consecutive brain "goap" -> reuses same instance, no second Reset
             WriteStepCommand(2, new HamrStepCommand { DurationS = 0.2, Mode = HamrMode.Brain, BrainId = "goap" });
             HamrStepState s2 = RunStepAndReadState(session, host, 2, simDt: 1.0 / 30.0);
-            s2.ActiveBrainId.Should().Be(GoapEinherjarBrain.DefaultId);
+            s2.ActiveBrainId.Should().Be(EinherjarBrains.Goap.WireName);
             factoryCalls.Should().Be(1);
             spyBrain.ResetCount.Should().Be(1);
             spyBrain.DecideCount.Should().BeGreaterThan(decideCountAfterStep1);
@@ -352,9 +385,9 @@ namespace GameCult.Hamr.Tests
         [Test]
         public void MalformedCommand_15ErrorBailout_PreservesDiagnosticInStateEvents()
         {
-            var catalog = new EinheriAffordanceCatalog();
-            var actor = new FakeEinheriActor(catalog, dockBit: 1UL, repairBit: 2UL);
-            var host = new FakeHamrHost(actor, catalog);
+            var ontology = new SmartObjectOntologyBuilder().Build();
+            var actor = new FakeEinheriActor(ontology, default, default, default);
+            var host = new FakeHamrHost(actor, ontology);
             var options = new HamrSessionOptions(_tempDir)
             {
                 InitialSettleFrames = 0,
@@ -404,11 +437,11 @@ namespace GameCult.Hamr.Tests
 
         private sealed class SpyEinherjarBrain : IEinherjarBrain
         {
-            public string Id { get; }
+            public BrainKey Key { get; }
             public int ResetCount { get; private set; }
             public int DecideCount { get; private set; }
 
-            public SpyEinherjarBrain(string id) => Id = id;
+            public SpyEinherjarBrain(BrainKey key) => Key = key;
 
             public void Reset(int matchSeed, uint actorId, uint teamId)
             {
@@ -469,8 +502,8 @@ namespace GameCult.Hamr.Tests
 
         private sealed class FakeEinheriActor : IEinheri
         {
-            private readonly ulong _dockBit;
-            private readonly ulong _repairBit;
+            private readonly SmartObjectOntology _ontology;
+            private readonly AffordanceHandle _dockHandle;
             private readonly List<EinheriContact> _contacts = new List<EinheriContact>();
 
             public uint TickCounter { get; private set; }
@@ -481,18 +514,21 @@ namespace GameCult.Hamr.Tests
             public List<TacticalIntent> ExecutedIntents { get; } = new List<TacticalIntent>();
             private EinheriExecutionFeedback _lastFeedback = EinheriExecutionFeedback.None;
 
-            public FakeEinheriActor(EinheriAffordanceCatalog catalog, ulong dockBit, ulong repairBit)
+            public FakeEinheriActor(
+                SmartObjectOntology ontology,
+                AffordanceHandle dockHandle,
+                SmartObjectSnapshot dockSnap,
+                SmartObjectSnapshot barrierSnap)
             {
-                _ = catalog;
-                _dockBit = dockBit;
-                _repairBit = repairBit;
+                _ontology = ontology;
+                _dockHandle = dockHandle;
 
                 _contacts.Add(new EinheriContact(
                     handleId: 2001UL,
                     kind: EinheriContactKind.Objective,
                     flags: EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.IsPriority,
                     position: new Vector3(15f, 0f, 0f),
-                    affordanceMask: _dockBit,
+                    smartObject: dockSnap,
                     claimedByActorId: 0UL,
                     positionUncertaintyM: 0f,
                     isLiveSensed: true));
@@ -512,7 +548,7 @@ namespace GameCult.Hamr.Tests
                     kind: EinheriContactKind.Obstacle,
                     flags: EinheriContactFlags.Visible,
                     position: new Vector3(4.5f, 0f, 0f),
-                    affordanceMask: _repairBit,
+                    smartObject: barrierSnap,
                     claimedByActorId: 77UL,
                     positionUncertaintyM: 0.5f,
                     isLiveSensed: false));
@@ -551,7 +587,8 @@ namespace GameCult.Hamr.Tests
                     System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_contacts),
                     EinheriZonePressure.None,
                     _lastFeedback,
-                    MotionModel);
+                    MotionModel,
+                    _ontology);
             }
 
             public EinheriAffordanceEstimate EstimateAffordance(in TacticalIntent intent)
@@ -581,7 +618,7 @@ namespace GameCult.Hamr.Tests
                 }
 
                 if (intent.Kind == TacticalIntentKind.InteractObjective &&
-                    (intent.AffordanceBit & _dockBit) != 0UL)
+                    intent.Affordance == _dockHandle)
                 {
                     _lastFeedback = EinheriExecutionFeedback.Completed(intent.Kind, intent.TargetHandle);
                     return _lastFeedback;
@@ -606,15 +643,15 @@ namespace GameCult.Hamr.Tests
             public int? QuitExitCode { get; private set; }
             public bool IsPaused { get; private set; } = true;
 
-            public FakeHamrHost(FakeEinheriActor actor, EinheriAffordanceCatalog affordances)
+            public FakeHamrHost(FakeEinheriActor actor, SmartObjectOntology ontology)
             {
                 _actor = actor;
-                Affordances = affordances;
+                Ontology = ontology;
             }
 
             public FakeEinheriActor ActorImpl => _actor;
             public IEinheri Actor => _actor;
-            public EinheriAffordanceCatalog? Affordances { get; }
+            public SmartObjectOntology? Ontology { get; }
 
             public void ApplyDevOp(HamrDevOp op)
             {

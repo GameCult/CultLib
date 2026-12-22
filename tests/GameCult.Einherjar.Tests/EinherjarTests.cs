@@ -71,13 +71,13 @@ namespace GameCult.Einherjar.Tests
             }
         }
 
-        [TestCase(GoapEinherjarBrain.DefaultId, 60f)]
-        [TestCase(GoapEinherjarBrain.DefaultId, 30f)]
-        [TestCase(UtilityEinherjarBrain.DefaultId, 60f)]
-        [TestCase(UtilityEinherjarBrain.DefaultId, 30f)]
-        [TestCase(BehaviorTreeEinherjarBrain.DefaultId, 60f)]
-        [TestCase(BehaviorTreeEinherjarBrain.DefaultId, 30f)]
-        public void Determinism_10000Ticks_ProducesByteIdenticalIntentSequences(string brainId, float hz)
+        [TestCase("einherjar.goap", 60f)]
+        [TestCase("einherjar.goap", 30f)]
+        [TestCase("einherjar.utility", 60f)]
+        [TestCase("einherjar.utility", 30f)]
+        [TestCase("einherjar.behaviortree", 60f)]
+        [TestCase("einherjar.behaviortree", 30f)]
+        public void Determinism_10000Ticks_ProducesByteIdenticalIntentSequences(string brainWireName, float hz)
         {
             const int ticks = 10000;
             const int matchSeed = 133742;
@@ -85,19 +85,22 @@ namespace GameCult.Einherjar.Tests
             const uint teamId = 2;
             float dt = 1f / hz;
 
-            byte[] runA = RunBrainScenario(brainId, matchSeed, actorId, teamId, ticks, dt);
-            byte[] runB = RunBrainScenario(brainId, matchSeed, actorId, teamId, ticks, dt);
+            EinherjarRegistry.Default.TryResolveWireName(brainWireName, out EinherjarBrainDescriptor? desc).Should().BeTrue();
+            BrainKey key = desc!.Key;
+
+            byte[] runA = RunBrainScenario(key, matchSeed, actorId, teamId, ticks, dt);
+            byte[] runB = RunBrainScenario(key, matchSeed, actorId, teamId, ticks, dt);
 
             runA.Should().Equal(runB);
 
             // Different seed should alter trajectory/intents when orbit/patrol choices engage.
-            byte[] runDiffSeed = RunBrainScenario(brainId, matchSeed + 1, actorId, teamId, 600, dt);
+            byte[] runDiffSeed = RunBrainScenario(key, matchSeed + 1, actorId, teamId, 600, dt);
             runA.Take(runDiffSeed.Length).ToArray().Should().NotEqual(runDiffSeed);
         }
 
-        private static byte[] RunBrainScenario(string brainId, int matchSeed, uint actorId, uint teamId, int ticks, float dt)
+        private static byte[] RunBrainScenario(BrainKey brainKey, int matchSeed, uint actorId, uint teamId, int ticks, float dt)
         {
-            IEinherjarBrain brain = EinherjarRegistry.Default.Create(brainId);
+            IEinherjarBrain brain = EinherjarRegistry.Default.Create(brainKey);
             brain.Reset(matchSeed, actorId, teamId);
 
             using var ms = new MemoryStream(ticks * 64);
@@ -226,7 +229,9 @@ namespace GameCult.Einherjar.Tests
             bw.Write(intent.RawInput.SecondaryFire);
             bw.Write(intent.RawInput.ActionMask);
             bw.Write(intent.RawInput.HasAimDirection);
-            bw.Write(intent.AffordanceBit);
+            bw.Write(intent.Affordance.OntologyId);
+            bw.Write(intent.Affordance.ArchetypeId);
+            bw.Write(intent.Affordance.AffordanceIndex);
             bw.Write(intent.ReasonCode);
         }
 
@@ -483,8 +488,8 @@ namespace GameCult.Einherjar.Tests
                 // 1. Bearing-only !CanEngage must NEVER trigger EngageTarget or weapons fire.
                 var obsBearing = new EinheriObservation(tick, self, new[] { bearingOnlyContact });
                 TacticalIntent bearingIntent = brain.Decide(in obsBearing);
-                bearingIntent.Kind.Should().NotBe(TacticalIntentKind.EngageTarget, $"brain {desc.Id} must not engage !CanEngage track");
-                bearingIntent.Kind.Should().NotBe(TacticalIntentKind.OrbitOrFlank, $"brain {desc.Id} must not orbit/fire on !CanEngage track");
+                bearingIntent.Kind.Should().NotBe(TacticalIntentKind.EngageTarget, $"brain {desc.WireName} must not engage !CanEngage track");
+                bearingIntent.Kind.Should().NotBe(TacticalIntentKind.OrbitOrFlank, $"brain {desc.WireName} must not orbit/fire on !CanEngage track");
                 bearingIntent.FirePolicy.Should().Be(EinheriFirePolicy.HoldFire);
 
                 // 2. When engageable enemy 888 is reported InvalidHandle/Blocked, brain suppresses 888 and falls back to 999.
@@ -494,7 +499,7 @@ namespace GameCult.Einherjar.Tests
                     new[] { engageableEnemy, backupObjective },
                     lastFeedback: EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.EngageTarget, 888UL));
                 TacticalIntent fallbackIntent = brain.Decide(in obsBlocked);
-                fallbackIntent.TargetHandle.Should().NotBe(888UL, $"brain {desc.Id} should suppress invalidated handle 888");
+                fallbackIntent.TargetHandle.Should().NotBe(888UL, $"brain {desc.WireName} should suppress invalidated handle 888");
                 fallbackIntent.Kind.Should().Be(TacticalIntentKind.InteractObjective);
             }
         }
@@ -606,16 +611,21 @@ namespace GameCult.Einherjar.Tests
             estToward.EstimatedTimeSec.Should().BeLessThan(estAway.EstimatedTimeSec);
         }
 
+        private enum LootVerb { LootSalvage }
+        private enum DockVerb { DockRepair }
+
         [Test]
         public void SayCanAffordance_SmartObjectClaims_AndBeliefStateLkpSeparation_WorkAsExpected()
         {
-            var catalog = new EinheriAffordanceCatalog();
-            int lootSlot = catalog.Register("loot_salvage");
-            int dockSlot = catalog.Register("dock_repair");
-            catalog.TryGetBit("loot_salvage", out ulong smartTagLoot).Should().BeTrue();
-            catalog.TryGetBit("dock_repair", out ulong smartTagDock).Should().BeTrue();
-            smartTagLoot.Should().Be(1UL << lootSlot);
-            smartTagDock.Should().Be(1UL << dockSlot);
+            var builder = new SmartObjectOntologyBuilder();
+            SmartObjectArchetype<LootVerb> lootArch = builder.DefineArchetype<LootVerb>(interactionRange: 5f);
+            AffordanceHandle<LootVerb> lootHandle = lootArch.AddAffordance(LootVerb.LootSalvage, requiredCapabilities: EinheriCapabilities.Loot);
+            SmartObjectArchetype<DockVerb> dockArch = builder.DefineArchetype<DockVerb>(interactionRange: 60f);
+            AffordanceHandle<DockVerb> dockHandle = dockArch.AddAffordance(DockVerb.DockRepair);
+            SmartObjectOntology ontology = builder.Build();
+
+            SmartObjectSnapshot lootSnap = lootArch.Snapshot();
+            SmartObjectSnapshot dockSnap = dockArch.Snapshot();
 
             var claimedLoot = new EinheriContact(
                 101UL,
@@ -624,7 +634,7 @@ namespace GameCult.Einherjar.Tests
                 new Vector3(15f, 0f, 0f),
                 valueScore: 1.0f,
                 lootCategory: EinheriLootFilter.Weapon,
-                affordanceMask: smartTagLoot,
+                smartObject: lootSnap,
                 claimedByActorId: 99UL);
 
             var unclaimedObjective = new EinheriContact(
@@ -633,7 +643,7 @@ namespace GameCult.Einherjar.Tests
                 EinheriContactFlags.Visible,
                 new Vector3(40f, 0f, 0f),
                 valueScore: 0.7f,
-                affordanceMask: smartTagDock,
+                smartObject: dockSnap,
                 claimedByActorId: 0UL);
 
             // Last Known Position (IsLiveSensed = false, PositionUncertaintyM = 35f) even if CanEngage was set
@@ -645,7 +655,7 @@ namespace GameCult.Einherjar.Tests
                 positionUncertaintyM: 35f,
                 isLiveSensed: false);
 
-            claimedLoot.AffordanceMask.Should().Be(smartTagLoot);
+            claimedLoot.SmartObject.Should().Be(lootSnap);
             claimedLoot.IsClaimed.Should().BeTrue();
             claimedLoot.IsClaimedByOther(actorId: 1).Should().BeTrue();
             claimedLoot.IsClaimedByOther(actorId: 99).Should().BeFalse();
@@ -654,7 +664,7 @@ namespace GameCult.Einherjar.Tests
             var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX);
 
             // Affordance gating rejects loot claimed by another actor and reduces confidence on LKP uncertainty.
-            var obs = new EinheriObservation(tick, self, new[] { claimedLoot, unclaimedObjective, lkpEnemy });
+            var obs = new EinheriObservation(tick, self, new[] { claimedLoot, unclaimedObjective, lkpEnemy }, ontology: ontology);
             EinheriAffordance.Estimate(EinheriCapabilities.StandardGround, TacticalIntent.LootNearest(EinheriLootFilter.Weapon, 101UL), in obs)
                 .Should().Be(EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.ClaimedByOther));
 
@@ -664,65 +674,29 @@ namespace GameCult.Einherjar.Tests
                 in obs);
             lkpAff.Confidence.Should().BeLessThan(0.5f);
 
-            // All built-in brains ignore loot claimed by actor 99, forward AffordanceBit on InteractObjective,
+            // All built-in brains ignore loot claimed by actor 99, forward Affordance on InteractObjective,
             // and do not wall-hack fire at LKP enemy 103.
             foreach (EinherjarBrainDescriptor desc in EinherjarRegistry.Default.GetDescriptors())
             {
                 IEinherjarBrain brain = desc.Factory();
                 brain.Reset(7, 1, 1);
 
-                var lkpOnlyObs = new EinheriObservation(tick, self, new[] { lkpEnemy });
+                var lkpOnlyObs = new EinheriObservation(tick, self, new[] { lkpEnemy }, ontology: ontology);
                 TacticalIntent lkpIntent = brain.Decide(in lkpOnlyObs);
-                lkpIntent.Kind.Should().NotBe(TacticalIntentKind.EngageTarget, $"brain {desc.Id} must not direct-fire at non-live LKP contact");
+                lkpIntent.Kind.Should().NotBe(TacticalIntentKind.EngageTarget, $"brain {desc.WireName} must not direct-fire at non-live LKP contact");
                 lkpIntent.FirePolicy.Should().Be(EinheriFirePolicy.HoldFire);
 
                 TacticalIntent claimObsIntent = brain.Decide(in obs);
-                claimObsIntent.TargetHandle.Should().NotBe(101UL, $"brain {desc.Id} must skip smart object claimed by another actor");
+                claimObsIntent.TargetHandle.Should().NotBe(101UL, $"brain {desc.WireName} must skip smart object claimed by another actor");
                 claimObsIntent.Kind.Should().Be(TacticalIntentKind.InteractObjective);
-                claimObsIntent.AffordanceBit.Should().Be(smartTagDock);
+                claimObsIntent.Affordance.Should().Be((AffordanceHandle)dockHandle);
+                claimObsIntent.DesiredRange.Should().Be(60f);
             }
         }
 
         [Test]
-        public void AffordanceCatalog_CanonicalGrammar_And_SpatialTacticsFiniteGuards_WorkCleanly()
+        public void SpatialTacticsFiniteGuards_WorkCleanly()
         {
-            // Canonical Aetherlight/Ghostlight grammar: ^[a-z][a-z0-9_]{0,47}$
-            EinheriAffordanceId.IsCanonical("a").Should().BeTrue();
-            EinheriAffordanceId.IsCanonical("open_docking_bay_2").Should().BeTrue();
-            EinheriAffordanceId.IsCanonical(new string('a', 48)).Should().BeTrue();
-            EinheriAffordanceId.IsValidRoleName("salvage_drone").Should().BeTrue();
-            EinheriAffordanceId.IsValidRoleName("actor").Should().BeFalse();
-
-            EinheriAffordanceId.IsCanonical(null).Should().BeFalse();
-            EinheriAffordanceId.IsCanonical("").Should().BeFalse();
-            EinheriAffordanceId.IsCanonical("Uppercase").Should().BeFalse();
-            EinheriAffordanceId.IsCanonical("has space").Should().BeFalse();
-            EinheriAffordanceId.IsCanonical("9starts_digit").Should().BeFalse();
-            EinheriAffordanceId.IsCanonical("_leading_underscore").Should().BeFalse();
-            EinheriAffordanceId.IsCanonical("dash-invalid").Should().BeFalse();
-            EinheriAffordanceId.IsCanonical(new string('a', 49)).Should().BeFalse();
-
-            var idA = new EinheriAffordanceId("dock_repair");
-            var idB = new EinheriAffordanceId("dock_repair");
-            idA.Hash.Should().Be(idB.Hash);
-            idA.Hash.Should().NotBe(0u);
-            idA.Should().Be(idB);
-
-            var catalog = new EinheriAffordanceCatalog();
-            int slot0 = catalog.Register("dock_repair");
-            int slot0Again = catalog.Register("dock_repair");
-            int slot1 = catalog.Register("hack_relay");
-            slot0.Should().Be(0);
-            slot0Again.Should().Be(0);
-            slot1.Should().Be(1);
-            catalog.Count.Should().Be(2);
-            catalog.Contains("dock_repair").Should().BeTrue();
-            catalog.TryGetBit("hack_relay", out ulong bit1).Should().BeTrue();
-            bit1.Should().Be(1UL << 1);
-            catalog.TryGetName(1, out string name1).Should().BeTrue();
-            name1.Should().Be("hack_relay");
-            catalog.TryGetName(99, out _).Should().BeFalse();
-
             // NaN / Infinity safety in EvaluateTacticalCandidates & ClampGoalToZone
             var motion = new KinematicMotionModel(20f);
             var validZone = new EinheriZonePressure(true, Vector3.Zero, 100f, 50f, 0.2f);
@@ -752,8 +726,8 @@ namespace GameCult.Einherjar.Tests
             UtilityCurves.CombineCompensated(new[] { 0.5f, 0.5f, 0.5f }).Should().BeApproximately(UtilityCurves.Compensate(0.125f, 3), 1e-6f);
 
             // Two near-tied options (Loot vs Objective) oscillate slightly every tick.
-            var brainNoHyst = new UtilityEinherjarBrain("test.no_hyst", commitmentHysteresis: 0f);
-            var brainWithHyst = new UtilityEinherjarBrain("test.with_hyst", commitmentHysteresis: 0.25f);
+            var brainNoHyst = new UtilityEinherjarBrain(commitmentHysteresis: 0f);
+            var brainWithHyst = new UtilityEinherjarBrain(commitmentHysteresis: 0.25f);
             brainNoHyst.Reset(1, 1, 1);
             brainWithHyst.Reset(1, 1, 1);
 
@@ -826,6 +800,644 @@ namespace GameCult.Einherjar.Tests
 
             coord.ReleaseToken(poolId, actorId: 10).Should().BeTrue();
             coord.GetActiveTokenCount(poolId, simTime: 5.6).Should().Be(1);
+        }
+
+        [Flags]
+        private enum BadFlagsEnum { None = 0, A = 1 }
+        private enum TooSmallEnum { OnlyOne = 0 }
+        private enum DuplicateValueEnum { First = 0, Second = 0 }
+        private enum NegativeNonContigEnum { Off = -10, Standby = 5, Active = 100 }
+        private enum BinarySwitchEnum { Alpha, Beta }
+        private enum FourValEnum { V0, V1, V2, V3 }
+        private enum ConflictTestVerb { DoA, DoB }
+        private enum DupVerbA { SharedAction }
+        private enum DupVerbB { SharedAction }
+        private enum OverflowVerb { Ping }
+        private enum StatelessPodVerb { CollectPod, KickBall }
+
+        [Test]
+        public void SmartObjectOntology_SasPacking_AndLifecycleInvariants()
+        {
+            // 1. Struct layout size is 12 bytes
+            System.Runtime.InteropServices.Marshal.SizeOf<SmartObjectSnapshot>().Should().Be(12);
+
+            // 2. Reject Flags, <2 values, duplicate underlying values
+            var bInvalid = new SmartObjectOntologyBuilder();
+            var archInvalid = bInvalid.DefineArchetype<ConflictTestVerb>();
+            Action addFlags = () => archInvalid.AddStateVar<BadFlagsEnum>();
+            addFlags.Should().Throw<ArgumentException>();
+            Action addSmall = () => archInvalid.AddStateVar<TooSmallEnum>();
+            addSmall.Should().Throw<ArgumentException>();
+            Action addDup = () => archInvalid.AddStateVar<DuplicateValueEnum>();
+            addDup.Should().Throw<ArgumentException>();
+
+            // 3. Overflow > 32 packed bits throws InvalidOperationException
+            var bOverflow = new SmartObjectOntologyBuilder();
+            var archOverflow = bOverflow.DefineArchetype<OverflowVerb>();
+            for (int i = 0; i < 16; i++)
+            {
+                archOverflow.AddStateVar<FourValEnum>(); // 16 * 2 = 32 bits
+            }
+            Action add33rd = () => archOverflow.AddStateVar<BinarySwitchEnum>();
+            add33rd.Should().Throw<InvalidOperationException>();
+
+            // 4. Non-contiguous & negative enums pack by ordinal 0..N-1; Snapshot before Build throws
+            var b1 = new SmartObjectOntologyBuilder();
+            b1.OntologyId.Should().NotBe(0u);
+            var a1 = b1.DefineArchetype<ConflictTestVerb>(interactionRange: 4f);
+            StateVar<NegativeNonContigEnum> power = a1.AddStateVar<NegativeNonContigEnum>();
+            StateVar<FourValEnum> mode = a1.AddStateVar<FourValEnum>();
+            power.BitWidth.Should().Be(2);
+            mode.BitWidth.Should().Be(2);
+            mode.BitOffset.Should().Be(2);
+
+            Action snapBeforeBuild = () => a1.Snapshot();
+            snapBeforeBuild.Should().Throw<InvalidOperationException>();
+
+            // StatePredicate & and StateAssignment | invariants
+            StatePredicate pActive = power.Is(NegativeNonContigEnum.Active);
+            StatePredicate pStandby = power.Is(NegativeNonContigEnum.Standby);
+            StatePredicate pMode2 = mode.Is(FourValEnum.V2);
+            (StatePredicate.Empty & pActive).Should().Be(pActive);
+            (pActive & StatePredicate.Empty).Should().Be(pActive);
+            (pActive & pActive).Should().Be(pActive);
+            StatePredicate combinedPred = pActive & pMode2;
+            Action conflictPred = () => _ = pActive & pStandby;
+            conflictPred.Should().Throw<ArgumentException>();
+
+            StateAssignment sActive = power.Set(NegativeNonContigEnum.Active);
+            StateAssignment sStandby = power.Set(NegativeNonContigEnum.Standby);
+            StateAssignment sMode2 = mode.Set(FourValEnum.V2);
+            (StateAssignment.Empty | sActive).Should().Be(sActive);
+            (sActive | StateAssignment.Empty).Should().Be(sActive);
+            (sActive | sActive).Should().Be(sActive);
+            StateAssignment combinedAssign = sActive | sMode2;
+            Action conflictAssign = () => _ = sActive | sStandby;
+            conflictAssign.Should().Throw<ArgumentException>();
+
+            a1.When(pActive, SmartObjectWorldEffects.Hazardous);
+            a1.When(pMode2, SmartObjectWorldEffects.ProvidesCover);
+            AffordanceHandle<ConflictTestVerb> hA = a1.AddAffordance(ConflictTestVerb.DoA, when: combinedPred, then: sStandby);
+
+            // Stateless 0-var archetype works cleanly
+            SmartObjectArchetype<StatelessPodVerb> podArch = b1.DefineArchetype<StatelessPodVerb>(interactionRange: 2.5f);
+            podArch.AddAffordance(StatelessPodVerb.CollectPod);
+            podArch.AddAffordance(StatelessPodVerb.KickBall);
+
+            SmartObjectOntology ont1 = b1.Build();
+
+            // Builder is frozen after Build()
+            Action rebuild = () => b1.Build();
+            rebuild.Should().Throw<InvalidOperationException>();
+            Action defineAfter = () => b1.DefineArchetype<StatelessPodVerb>();
+            defineAfter.Should().Throw<InvalidOperationException>();
+            Action addVarAfter = () => a1.AddStateVar<BinarySwitchEnum>();
+            addVarAfter.Should().Throw<InvalidOperationException>();
+            Action whenAfter = () => a1.When(pActive, SmartObjectWorldEffects.None);
+            whenAfter.Should().Throw<InvalidOperationException>();
+            Action affAfter = () => a1.AddAffordance(ConflictTestVerb.DoB);
+            affAfter.Should().Throw<InvalidOperationException>();
+
+            // Default snapshot has ordinal 0 for omitted vars
+            SmartObjectSnapshot defaultSnap = a1.Snapshot();
+            defaultSnap.StateBits.Should().Be(0u);
+            ont1.GetWorldEffects(defaultSnap).Should().Be(SmartObjectWorldEffects.None);
+            SmartObjectSnapshot activeSnap = a1.Snapshot(combinedAssign);
+            power.Read(activeSnap).Should().Be(NegativeNonContigEnum.Active);
+            mode.Read(activeSnap).Should().Be(FourValEnum.V2);
+            ont1.GetWorldEffects(activeSnap).Should().Be(SmartObjectWorldEffects.Hazardous | SmartObjectWorldEffects.ProvidesCover);
+            ont1.CanExecute(activeSnap, hA, EinheriCapabilities.StandardGround, EinheriActorTags.None, out _).Should().BeTrue();
+
+            SmartObjectSnapshot standbySnap = activeSnap.With(sStandby);
+            power.Read(standbySnap).Should().Be(NegativeNonContigEnum.Standby);
+            mode.Read(standbySnap).Should().Be(FourValEnum.V2); // untouched variable preserved
+
+            SmartObjectSnapshot podSnap = podArch.Snapshot();
+            ont1.GetWorldEffects(podSnap).Should().Be(SmartObjectWorldEffects.None);
+            ont1.GetInteractionRange(podSnap).Should().Be(2.5f);
+
+            // Cross-ontology isolation
+            var b2 = new SmartObjectOntologyBuilder();
+            b2.OntologyId.Should().NotBe(b1.OntologyId);
+            var a2 = b2.DefineArchetype<ConflictTestVerb>();
+            var p2 = a2.AddStateVar<BinarySwitchEnum>();
+            SmartObjectOntology ont2 = b2.Build();
+            Action crossPred = () => _ = pActive & p2.Is(BinarySwitchEnum.Beta);
+            crossPred.Should().Throw<ArgumentException>();
+            Action crossWith = () => _ = activeSnap.With(p2.Set(BinarySwitchEnum.Beta));
+            crossWith.Should().Throw<ArgumentException>();
+            Action crossEffects = () => ont2.GetWorldEffects(activeSnap);
+            crossEffects.Should().Throw<ArgumentException>();
+
+            // Global verb uniqueness enforced in Build()
+            var bDup = new SmartObjectOntologyBuilder();
+            bDup.DefineArchetype<DupVerbA>().AddAffordance(DupVerbA.SharedAction);
+            bDup.DefineArchetype<DupVerbB>().AddAffordance(DupVerbB.SharedAction);
+            Action dupBuild = () => bDup.Build();
+            dupBuild.Should().Throw<InvalidOperationException>();
+
+            // Max 64 global affordances enforced
+            var bCap = new SmartObjectOntologyBuilder();
+            var aCap = bCap.DefineArchetype<OverflowVerb>();
+            for (int i = 0; i < SmartObjectOntologyBuilder.MaxGlobalAffordances; i++)
+            {
+                aCap.AddAffordance(OverflowVerb.Ping);
+            }
+            Action exceed64 = () => aCap.AddAffordance(OverflowVerb.Ping);
+            exceed64.Should().Throw<InvalidOperationException>();
+        }
+
+        private enum DoorLockState { Unlocked, Locked }
+        private enum DoorOpenState { Closed, Open }
+        private enum DoorVerb { UnlockDoor, OpenDoor }
+
+        [Test]
+        public void GoapBrain_CausalBlockerReplanning_2AspectDoorChaining_AndNoKeyFallback()
+        {
+            var keyTag = new EinheriActorTags(1u << 0);
+            var builder = new SmartObjectOntologyBuilder();
+            SmartObjectArchetype<DoorVerb> doorArch = builder.DefineArchetype<DoorVerb>(interactionRange: 3.5f);
+            StateVar<DoorLockState> lockVar = doorArch.AddStateVar<DoorLockState>();
+            StateVar<DoorOpenState> openVar = doorArch.AddStateVar<DoorOpenState>();
+            doorArch.When(openVar.Is(DoorOpenState.Closed), SmartObjectWorldEffects.BlocksNavigation);
+            AffordanceHandle<DoorVerb> unlockHandle = doorArch.AddAffordance(
+                DoorVerb.UnlockDoor,
+                when: lockVar.Is(DoorLockState.Locked),
+                then: lockVar.Set(DoorLockState.Unlocked),
+                requiredActorTags: keyTag,
+                cost: 1.0f);
+            AffordanceHandle<DoorVerb> openHandle = doorArch.AddAffordance(
+                DoorVerb.OpenDoor,
+                when: lockVar.Is(DoorLockState.Unlocked) & openVar.Is(DoorOpenState.Closed),
+                then: openVar.Set(DoorOpenState.Open),
+                cost: 1.0f);
+            SmartObjectOntology ontology = builder.Build();
+
+            SmartObjectSnapshot doorSnap = doorArch.Snapshot(lockVar.Set(DoorLockState.Locked) | openVar.Set(DoorOpenState.Closed));
+            var doorContact = new EinheriContact(
+                500UL,
+                EinheriContactKind.Obstacle,
+                EinheriContactFlags.Visible,
+                new Vector3(10f, 0f, 0f),
+                smartObject: doorSnap);
+            var backupObjective = new EinheriContact(
+                600UL,
+                EinheriContactKind.Objective,
+                EinheriContactFlags.Visible,
+                new Vector3(0f, 0f, 40f),
+                valueScore: 0.9f);
+            var lootBehindDoor = new EinheriContact(
+                700UL,
+                EinheriContactKind.LootDrop,
+                EinheriContactFlags.Visible,
+                new Vector3(25f, 0f, 0f),
+                valueScore: 1.0f,
+                lootCategory: EinheriLootFilter.Weapon);
+
+            // 1. Actor WITH keyTag: LootNearest blocked by Locked+Closed Door -> UnlockDoor -> OpenDoor -> resumes LootNearest!
+            var brain = new GoapEinherjarBrain();
+            brain.Reset(11, 1, 1);
+
+            var selfWithKey = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, actorTags: keyTag);
+            var obs1 = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 30f, 0.033f, 1, 1, 11),
+                selfWithKey,
+                new[] { doorContact, lootBehindDoor },
+                ontology: ontology);
+            TacticalIntent intent1 = brain.Decide(in obs1);
+            intent1.Kind.Should().Be(TacticalIntentKind.LootNearest);
+            intent1.TargetHandle.Should().Be(700UL);
+
+            // Physics reports Blocked by door 500
+            var obs2 = new EinheriObservation(
+                new EinheriTickContext(2, 1f / 30f, 0.066f, 1, 1, 11),
+                selfWithKey,
+                new[] { doorContact, lootBehindDoor },
+                lastFeedback: EinheriExecutionFeedback.Blocked(
+                    TacticalIntentKind.LootNearest,
+                    targetHandle: 700UL,
+                    failureReason: EinheriFailureReason.Obstructed,
+                    blockerHandle: 500UL),
+                ontology: ontology);
+            TacticalIntent intent2 = brain.Decide(in obs2);
+            intent2.Kind.Should().Be(TacticalIntentKind.InteractObjective);
+            intent2.TargetHandle.Should().Be(500UL);
+            intent2.Affordance.Should().Be((AffordanceHandle)unlockHandle);
+            intent2.DesiredRange.Should().Be(3.5f);
+
+            // Door unlocks (still Closed -> still BlocksNavigation)
+            doorContact = doorContact.WithSmartObject(doorContact.SmartObject.With(lockVar.Set(DoorLockState.Unlocked)));
+            var obs3 = new EinheriObservation(
+                new EinheriTickContext(3, 1f / 30f, 0.100f, 1, 1, 11),
+                selfWithKey,
+                new[] { doorContact, lootBehindDoor },
+                lastFeedback: EinheriExecutionFeedback.Completed(TacticalIntentKind.InteractObjective, 500UL),
+                ontology: ontology);
+            TacticalIntent intent3 = brain.Decide(in obs3);
+            intent3.Kind.Should().Be(TacticalIntentKind.InteractObjective);
+            intent3.TargetHandle.Should().Be(500UL);
+            intent3.Affordance.Should().Be((AffordanceHandle)openHandle);
+
+            // Door opens (BlocksNavigation cleared!) -> brain resumes LootNearest 700 (not suppressed!)
+            doorContact = doorContact.WithSmartObject(doorContact.SmartObject.With(openVar.Set(DoorOpenState.Open)));
+            var obs4 = new EinheriObservation(
+                new EinheriTickContext(4, 1f / 30f, 0.133f, 1, 1, 11),
+                selfWithKey,
+                new[] { doorContact, lootBehindDoor },
+                lastFeedback: EinheriExecutionFeedback.Completed(TacticalIntentKind.InteractObjective, 500UL),
+                ontology: ontology);
+            TacticalIntent intent4 = brain.Decide(in obs4);
+            intent4.Kind.Should().Be(TacticalIntentKind.LootNearest);
+            intent4.TargetHandle.Should().Be(700UL);
+
+            // 2. Actor WITHOUT keyTag: TryPlanClearEffect fails -> falls back to backupObjective 600 without looping
+            var brainNoKey = new GoapEinherjarBrain();
+            brainNoKey.Reset(11, 2, 1);
+            var selfNoKey = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, actorTags: EinheriActorTags.None);
+            var lockedDoorContact = doorContact.WithSmartObject(doorSnap);
+            var obsNoKey = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 30f, 0.033f, 2, 1, 11),
+                selfNoKey,
+                new[] { lockedDoorContact, lootBehindDoor, backupObjective },
+                lastFeedback: EinheriExecutionFeedback.Blocked(
+                    TacticalIntentKind.LootNearest,
+                    targetHandle: 700UL,
+                    failureReason: EinheriFailureReason.Obstructed,
+                    blockerHandle: 500UL),
+                ontology: ontology);
+            TacticalIntent fallback = brainNoKey.Decide(in obsNoKey);
+            fallback.Kind.Should().Be(TacticalIntentKind.InteractObjective);
+            fallback.TargetHandle.Should().Be(600UL);
+
+            // 3. Failure targeting blocker itself aborts unblock sub-plan cleanly + Zone escape preempts
+            var brainAbort = new GoapEinherjarBrain();
+            brainAbort.Reset(11, 3, 1);
+            TacticalIntent enterUnblock = brainAbort.Decide(in obs2);
+            enterUnblock.TargetHandle.Should().Be(500UL);
+
+            var obsBlockerFailed = new EinheriObservation(
+                new EinheriTickContext(3, 1f / 30f, 0.100f, 3, 1, 11),
+                selfWithKey,
+                new[] { lockedDoorContact, lootBehindDoor, backupObjective },
+                lastFeedback: EinheriExecutionFeedback.Blocked(
+                    TacticalIntentKind.InteractObjective,
+                    targetHandle: 500UL,
+                    failureReason: EinheriFailureReason.Obstructed),
+                ontology: ontology);
+            TacticalIntent afterAbort = brainAbort.Decide(in obsBlockerFailed);
+            afterAbort.TargetHandle.Should().Be(600UL);
+
+            // Zone escape preemption while unblock sub-plan is active
+            var brainPreempt = new GoapEinherjarBrain();
+            brainPreempt.Reset(11, 4, 1);
+            brainPreempt.Decide(in obs2).TargetHandle.Should().Be(500UL);
+            var urgentZone = new EinheriZonePressure(true, new Vector3(-50f, 0f, 0f), 20f, -5f, 1.0f, -Vector3.UnitX);
+            var obsZone = new EinheriObservation(
+                new EinheriTickContext(3, 1f / 30f, 0.100f, 4, 1, 11),
+                selfWithKey,
+                new[] { lockedDoorContact, lootBehindDoor },
+                zone: urgentZone,
+                ontology: ontology);
+            TacticalIntent escapeIntent = brainPreempt.Decide(in obsZone);
+            escapeIntent.Kind.Should().Be(TacticalIntentKind.MoveTo);
+            escapeIntent.TargetHandle.Should().Be(0UL);
+        }
+
+        private enum ShutterState { Shut, Open }
+        private enum ShutterVerb { OpenShutter }
+
+        [Test]
+        public void GoapBrain_MidPlanLiveMutation_AndLosShutterGenericity()
+        {
+            var builder = new SmartObjectOntologyBuilder();
+            SmartObjectArchetype<DoorVerb> doorArch = builder.DefineArchetype<DoorVerb>(interactionRange: 3f);
+            StateVar<DoorLockState> lockVar = doorArch.AddStateVar<DoorLockState>();
+            StateVar<DoorOpenState> openVar = doorArch.AddStateVar<DoorOpenState>();
+            doorArch.When(openVar.Is(DoorOpenState.Closed), SmartObjectWorldEffects.BlocksNavigation);
+            doorArch.AddAffordance(DoorVerb.UnlockDoor, lockVar.Is(DoorLockState.Locked), lockVar.Set(DoorLockState.Unlocked));
+            doorArch.AddAffordance(DoorVerb.OpenDoor, lockVar.Is(DoorLockState.Unlocked) & openVar.Is(DoorOpenState.Closed), openVar.Set(DoorOpenState.Open));
+
+            SmartObjectArchetype<ShutterVerb> shutterArch = builder.DefineArchetype<ShutterVerb>(interactionRange: 4f);
+            StateVar<ShutterState> shutterVar = shutterArch.AddStateVar<ShutterState>();
+            shutterArch.When(shutterVar.Is(ShutterState.Shut), SmartObjectWorldEffects.BlocksLineOfSight);
+            AffordanceHandle<ShutterVerb> openShutter = shutterArch.AddAffordance(
+                ShutterVerb.OpenShutter,
+                when: shutterVar.Is(ShutterState.Shut),
+                then: shutterVar.Set(ShutterState.Open));
+
+            SmartObjectOntology ontology = builder.Build();
+
+            // 1. Mid-plan live state mutation: MoveTo blocked by Locked+Closed door, then external script opens door
+            var brainMove = new GoapEinherjarBrain();
+            brainMove.Reset(5, 1, 1);
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX);
+            var zone = new EinheriZonePressure(true, new Vector3(50f, 0f, 0f), 100f, 50f, 0.1f);
+            var door = new EinheriContact(
+                800UL,
+                EinheriContactKind.Obstacle,
+                EinheriContactFlags.Visible,
+                new Vector3(10f, 0f, 0f),
+                smartObject: doorArch.Snapshot(lockVar.Set(DoorLockState.Locked) | openVar.Set(DoorOpenState.Closed)));
+
+            TacticalIntent patrolMove = brainMove.Decide(new EinheriObservation(
+                new EinheriTickContext(1, 1f / 30f, 0.033f, 1, 1, 5), self, new[] { door }, zone, ontology: ontology));
+            patrolMove.Kind.Should().Be(TacticalIntentKind.MoveTo);
+
+            TacticalIntent unblockStep = brainMove.Decide(new EinheriObservation(
+                new EinheriTickContext(2, 1f / 30f, 0.066f, 1, 1, 5),
+                self,
+                new[] { door },
+                zone,
+                EinheriExecutionFeedback.Blocked(TacticalIntentKind.MoveTo, 0UL, failureReason: EinheriFailureReason.Obstructed, blockerHandle: 800UL),
+                ontology: ontology));
+            unblockStep.Kind.Should().Be(TacticalIntentKind.InteractObjective);
+            unblockStep.TargetHandle.Should().Be(800UL);
+
+            // External agent opens door directly -> brain immediately resumes exact saved MoveTo!
+            door = door.WithSmartObject(door.SmartObject.With(openVar.Set(DoorOpenState.Open)));
+            TacticalIntent resumedMove = brainMove.Decide(new EinheriObservation(
+                new EinheriTickContext(3, 1f / 30f, 0.100f, 1, 1, 5),
+                self,
+                new[] { door },
+                zone,
+                EinheriExecutionFeedback.Accepted(TacticalIntentKind.InteractObjective, 800UL),
+                ontology: ontology));
+            resumedMove.Should().Be(patrolMove);
+
+            // 2. LOS shutter genericity: EngageTarget blocked by NoLineOfSight -> clears BlocksLineOfSight -> resumes combat!
+            var brainLos = new GoapEinherjarBrain();
+            brainLos.Reset(5, 2, 1);
+            var shutter = new EinheriContact(
+                900UL,
+                EinheriContactKind.Obstacle,
+                EinheriContactFlags.Visible,
+                new Vector3(15f, 0f, 0f),
+                smartObject: shutterArch.Snapshot(shutterVar.Set(ShutterState.Shut)));
+            var enemy = new EinheriContact(
+                901UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.CanEngage | EinheriContactFlags.HasLineOfSight,
+                new Vector3(60f, 0f, 0f),
+                threatScore: 0.9f);
+
+            brainLos.Decide(new EinheriObservation(
+                new EinheriTickContext(1, 1f / 30f, 0.033f, 2, 1, 5), self, new[] { shutter, enemy }, ontology: ontology))
+                .TargetHandle.Should().Be(901UL);
+
+            TacticalIntent clearShutter = brainLos.Decide(new EinheriObservation(
+                new EinheriTickContext(2, 1f / 30f, 0.066f, 2, 1, 5),
+                self,
+                new[] { shutter, enemy },
+                lastFeedback: EinheriExecutionFeedback.Blocked(
+                    TacticalIntentKind.EngageTarget,
+                    targetHandle: 901UL,
+                    failureReason: EinheriFailureReason.NoLineOfSight,
+                    blockerHandle: 900UL),
+                ontology: ontology));
+            clearShutter.Kind.Should().Be(TacticalIntentKind.InteractObjective);
+            clearShutter.TargetHandle.Should().Be(900UL);
+            clearShutter.Affordance.Should().Be((AffordanceHandle)openShutter);
+
+            shutter = shutter.WithSmartObject(shutter.SmartObject.With(shutterVar.Set(ShutterState.Open)));
+            TacticalIntent resumeCombat = brainLos.Decide(new EinheriObservation(
+                new EinheriTickContext(3, 1f / 30f, 0.100f, 2, 1, 5),
+                self,
+                new[] { shutter, enemy },
+                lastFeedback: EinheriExecutionFeedback.Completed(TacticalIntentKind.InteractObjective, 900UL),
+                ontology: ontology));
+            resumeCombat.TargetHandle.Should().Be(901UL);
+            resumeCombat.Kind.Should().BeOneOf(TacticalIntentKind.EngageTarget, TacticalIntentKind.OrbitOrFlank);
+        }
+
+        private enum AetheriaRitualVerb { ChannelGate }
+        private enum BadVerbName { _LeadingUnderscore }
+
+        [Test]
+        public void SmartObjectOntology_VerseGrammarParity_NoEchoRule_AndDomainExamples()
+        {
+            // Canonical verb grammar ^[a-z][a-z0-9_]{0,47}$ and role grammar ^[a-z][a-z0-9_]{0,31}$ (rejecting "actor")
+            EinheriAffordanceId.IsCanonical("a").Should().BeTrue();
+            EinheriAffordanceId.IsCanonical("open_docking_bay_2").Should().BeTrue();
+            EinheriAffordanceId.IsCanonical(new string('a', 48)).Should().BeTrue();
+            EinheriAffordanceId.IsCanonical(new string('a', 49)).Should().BeFalse();
+            EinheriAffordanceId.IsCanonical("Uppercase").Should().BeFalse();
+            EinheriAffordanceId.IsCanonical("_bad").Should().BeFalse();
+
+            EinheriAffordanceId.IsValidRoleName("salvage_drone").Should().BeTrue();
+            EinheriAffordanceId.IsValidRoleName("actor").Should().BeFalse();
+            EinheriAffordanceId.IsValidRoleName(new string('r', 33)).Should().BeFalse();
+            EinheriAffordanceId.ToSnakeCase("ChannelGate").Should().Be("channel_gate");
+            EinheriAffordanceId.ToSnakeCase("MyScoutBrain").Should().Be("my_scout_brain");
+
+            var idA = new EinheriAffordanceId("dock_repair");
+            var idB = new EinheriAffordanceId("dock_repair");
+            idA.Hash.Should().Be(idB.Hash).And.NotBe(0u);
+
+            // No-echo rule: invalid author-supplied strings NEVER appear in exception messages
+            const string secretBadVerb = "SECRET_BAD_VERB_99";
+            const string secretBadRole = "SECRET_BAD_ROLE_88";
+            Action badId = () => _ = new EinheriAffordanceId(secretBadVerb);
+            badId.Should().Throw<ArgumentException>().Which.Message.Should().NotContain(secretBadVerb);
+
+            Action badRole = () => _ = new SmartObjectRoleDef(secretBadRole);
+            badRole.Should().Throw<ArgumentException>().Which.Message.Should().NotContain(secretBadRole);
+
+            Action reservedActorRole = () => _ = new SmartObjectRoleDef("actor");
+            reservedActorRole.Should().Throw<ArgumentException>();
+
+            var bBadEnum = new SmartObjectOntologyBuilder();
+            var aBadEnum = bBadEnum.DefineArchetype<BadVerbName>();
+            Action badEnumVerb = () => aBadEnum.AddAffordance(BadVerbName._LeadingUnderscore);
+            badEnumVerb.Should().Throw<ArgumentException>().Which.Message.Should().NotContain("_LeadingUnderscore");
+
+            // Aetheria multi-role & RustToDust affordance setup + duplicate role rejection
+            var engineerTag = new EinheriActorTags(1u << 2);
+            var builder = new SmartObjectOntologyBuilder();
+            SmartObjectArchetype<AetheriaRitualVerb> gateArch = builder.DefineArchetype<AetheriaRitualVerb>(interactionRange: 5f);
+            Action dupRoles = () => gateArch.AddAffordance(
+                AetheriaRitualVerb.ChannelGate,
+                roles: new[]
+                {
+                    new SmartObjectRoleDef("chanter"),
+                    new SmartObjectRoleDef("chanter")
+                });
+            dupRoles.Should().Throw<ArgumentException>();
+
+            AffordanceHandle<AetheriaRitualVerb> channelHandle = gateArch.AddAffordance(
+                AetheriaRitualVerb.ChannelGate,
+                requiredCapabilities: EinheriCapabilities.InteractObjective,
+                requiredActorTags: engineerTag,
+                roles: new[]
+                {
+                    new SmartObjectRoleDef("chanter", EinheriCapabilities.InteractObjective, engineerTag),
+                    new SmartObjectRoleDef("anchor", EinheriCapabilities.Move)
+                });
+            SmartObjectOntology ontology = builder.Build();
+            ontology.TryGetAffordanceRoles(channelHandle, out ReadOnlySpan<SmartObjectRoleDef> roles).Should().BeTrue();
+            roles.Length.Should().Be(2);
+
+            var gateContact = new EinheriContact(
+                333UL,
+                EinheriContactKind.Objective,
+                EinheriContactFlags.Visible,
+                new Vector3(20f, 0f, 0f),
+                smartObject: gateArch.Snapshot());
+            var obsNoTag = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 30f, 0.033f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, actorTags: EinheriActorTags.None),
+                new[] { gateContact },
+                ontology: ontology);
+            EinheriAffordance.Estimate(
+                EinheriCapabilities.StandardGround,
+                TacticalIntent.InteractObjective(333UL, gateContact.Position, affordance: channelHandle),
+                in obsNoTag).Should().Be(EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.PreconditionNotMet));
+
+            var obsOutOfRange = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 30f, 0.033f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, actorTags: engineerTag),
+                new[] { gateContact },
+                ontology: ontology);
+            EinheriAffordance.Estimate(
+                EinheriCapabilities.StandardGround,
+                TacticalIntent.InteractObjective(333UL, gateContact.Position, affordance: channelHandle),
+                in obsOutOfRange).Reason.Should().Be(EinheriFailureReason.OutOfRange);
+        }
+
+        private sealed class MyCustomScoutBrain : IEinherjarBrain
+        {
+            public BrainKey Key { get; }
+
+            public MyCustomScoutBrain(BrainKey key = default)
+            {
+                Key = key;
+            }
+
+            public void Reset(int matchSeed, uint actorId, uint teamId) { }
+            public TacticalIntent Decide(in EinheriObservation obs) => TacticalIntent.Hold();
+        }
+
+        private sealed class SecondGoapBrain : IEinherjarBrain
+        {
+            public BrainKey Key => default;
+            public void Reset(int matchSeed, uint actorId, uint teamId) { }
+            public TacticalIntent Decide(in EinheriObservation obs) => TacticalIntent.Hold();
+        }
+
+        [Test]
+        public void EinherjarRegistry_TypedBrainKeys_AutoSnakeCase_AndWireResolution()
+        {
+            // Typed built-in keys
+            GoapEinherjarBrain goap = EinherjarRegistry.Default.Create(EinherjarBrains.Goap);
+            UtilityEinherjarBrain util = EinherjarRegistry.Default.Create(EinherjarBrains.Utility);
+            BehaviorTreeEinherjarBrain bt = EinherjarRegistry.Default.Create(EinherjarBrains.BehaviorTree);
+            goap.Key.Should().Be((BrainKey)EinherjarBrains.Goap);
+            util.Key.Should().Be((BrainKey)EinherjarBrains.Utility);
+            bt.Key.Should().Be((BrainKey)EinherjarBrains.BehaviorTree);
+
+            // Wire resolution on Default
+            EinherjarRegistry.Default.TryResolveWireName("goap", out EinherjarBrainDescriptor? goapDesc).Should().BeTrue();
+            goapDesc!.Key.Should().Be((BrainKey)EinherjarBrains.Goap);
+            EinherjarRegistry.Default.TryResolveWireName("utility", out EinherjarBrainDescriptor? utilDesc).Should().BeTrue();
+            utilDesc!.WireName.Should().Be("einherjar.utility");
+            EinherjarRegistry.Default.TryResolveWireName("einherjar.behaviortree", out EinherjarBrainDescriptor? btDesc).Should().BeTrue();
+            btDesc!.Architecture.Should().Be(EinherjarBrainArchitecture.BehaviorTree);
+            EinherjarRegistry.Default.TryResolveWireName("nonexistent", out _).Should().BeFalse();
+
+            // Custom registration auto-derives snake_case wire name & typed BrainKey<T>
+            var reg = EinherjarRegistry.CreateDefault();
+            BrainKey<MyCustomScoutBrain> scoutKey = reg.Register(() => new MyCustomScoutBrain());
+            scoutKey.WireName.Should().Be("my_custom_scout_brain");
+            scoutKey.Architecture.Should().Be(EinherjarBrainArchitecture.Custom);
+            MyCustomScoutBrain createdScout = reg.Create(scoutKey);
+            createdScout.Should().NotBeNull();
+            BrainKey untypedKey = scoutKey;
+            reg.Create(untypedKey).Should().BeOfType<MyCustomScoutBrain>();
+
+            // Unique architecture resolution succeeds when only one brain has that architecture,
+            // and returns false when ambiguous across multiple brains of the same architecture.
+            var uniqueArchReg = new EinherjarRegistry();
+            uniqueArchReg.Register(() => new MyCustomScoutBrain(), EinherjarBrainArchitecture.Goap, wireName: "custom.scout");
+            uniqueArchReg.TryResolveWireName("goap", out EinherjarBrainDescriptor? uniqueGoap).Should().BeTrue();
+            uniqueGoap!.WireName.Should().Be("custom.scout");
+
+            uniqueArchReg.Register(() => new SecondGoapBrain(), EinherjarBrainArchitecture.Goap);
+            uniqueArchReg.TryResolveWireName("goap", out _).Should().BeFalse();
+
+            // Colliding wire name with different CLR brain type throws
+            Action collide = () => reg.Register(() => new SecondGoapBrain(), wireName: "my_custom_scout_brain");
+            collide.Should().Throw<ArgumentException>();
+        }
+
+        [Test]
+        public void ZeroAllocation_HotPath_Proof()
+        {
+            var keyTag = new EinheriActorTags(1u << 0);
+            var builder = new SmartObjectOntologyBuilder();
+            SmartObjectArchetype<DoorVerb> doorArch = builder.DefineArchetype<DoorVerb>(interactionRange: 3f);
+            StateVar<DoorLockState> lockVar = doorArch.AddStateVar<DoorLockState>();
+            StateVar<DoorOpenState> openVar = doorArch.AddStateVar<DoorOpenState>();
+            doorArch.When(openVar.Is(DoorOpenState.Closed), SmartObjectWorldEffects.BlocksNavigation);
+            AffordanceHandle<DoorVerb> unlockHandle = doorArch.AddAffordance(
+                DoorVerb.UnlockDoor,
+                lockVar.Is(DoorLockState.Locked),
+                lockVar.Set(DoorLockState.Unlocked),
+                requiredActorTags: keyTag);
+            doorArch.AddAffordance(
+                DoorVerb.OpenDoor,
+                lockVar.Is(DoorLockState.Unlocked) & openVar.Is(DoorOpenState.Closed),
+                openVar.Set(DoorOpenState.Open));
+            SmartObjectOntology ontology = builder.Build();
+
+            SmartObjectSnapshot lockedDoor = doorArch.Snapshot(lockVar.Set(DoorLockState.Locked) | openVar.Set(DoorOpenState.Closed));
+            StateAssignment unlockDelta = lockVar.Set(DoorLockState.Unlocked);
+
+            var contacts = new[]
+            {
+                new EinheriContact(500UL, EinheriContactKind.Obstacle, EinheriContactFlags.Visible, new Vector3(10f, 0f, 0f), smartObject: lockedDoor),
+                new EinheriContact(700UL, EinheriContactKind.LootDrop, EinheriContactFlags.Visible, new Vector3(25f, 0f, 0f), valueScore: 1f, lootCategory: EinheriLootFilter.Weapon)
+            };
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, actorTags: keyTag);
+            var brain = new GoapEinherjarBrain();
+            brain.Reset(1, 1, 1);
+
+            Span<AffordanceHandle> planBuf = stackalloc AffordanceHandle[8];
+            var tick = new EinheriTickContext(1, 1f / 30f, 0.033f, 1, 1, 1);
+            var feedback = EinheriExecutionFeedback.Blocked(
+                TacticalIntentKind.LootNearest,
+                targetHandle: 700UL,
+                failureReason: EinheriFailureReason.Obstructed,
+                blockerHandle: 500UL);
+            var interactIntent = TacticalIntent.InteractObjective(500UL, new Vector3(10f, 0f, 0f), affordance: unlockHandle);
+
+            // Warm up JIT before measuring
+            for (int w = 0; w < 4; w++)
+            {
+                _ = ontology.GetWorldEffects(lockedDoor);
+                _ = ontology.CanExecute(lockedDoor, unlockHandle, EinheriCapabilities.StandardGround, keyTag, out _);
+                _ = lockedDoor.With(unlockDelta);
+                _ = ontology.TryPlanClearEffect(lockedDoor, SmartObjectWorldEffects.BlocksNavigation, EinheriCapabilities.StandardGround, keyTag, planBuf, out _);
+                var warmObs = new EinheriObservation(tick, self, contacts, lastFeedback: feedback, ontology: ontology);
+                _ = EinheriAffordance.Estimate(EinheriCapabilities.StandardGround, in interactIntent, in warmObs);
+                brain.Reset(1, 1, 1);
+                _ = brain.Decide(in warmObs);
+            }
+
+            brain.Reset(1, 1, 1);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+
+            for (int i = 0; i < 100; i++)
+            {
+                _ = ontology.GetWorldEffects(lockedDoor);
+                _ = ontology.CanExecute(lockedDoor, unlockHandle, EinheriCapabilities.StandardGround, keyTag, out _);
+                _ = lockedDoor.With(unlockDelta);
+                _ = ontology.TryPlanClearEffect(lockedDoor, SmartObjectWorldEffects.BlocksNavigation, EinheriCapabilities.StandardGround, keyTag, planBuf, out _);
+                var obs = new EinheriObservation(tick, self, contacts, lastFeedback: feedback, ontology: ontology);
+                _ = EinheriAffordance.Estimate(EinheriCapabilities.StandardGround, in interactIntent, in obs);
+                _ = brain.Decide(in obs);
+            }
+
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            allocated.Should().Be(0L);
         }
 
         private sealed class TestBlackboard : IBtBlackboard

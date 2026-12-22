@@ -2,7 +2,7 @@
 
 This package provides the precompiled `GameCult.Einherjar.dll` (`netstandard2.1`)
 managed plugin for Unity: deterministic tactical AI primitives (`IEinheri`,
-`IEinheriMotionModel`, `EinheriObservation`, `EinheriAffordanceCatalog`,
+`IEinheriMotionModel`, `EinheriObservation`, `SmartObjectOntology`,
 `EinherjarSpatialTactics`, `EinherjarRegistry`, `EinherjarCoordinator`,
 `EinherjarRng`, `GoapPlanner`, `UtilityCurves`, behavior-tree nodes, and
 built-in GOAP, utility, and behavior-tree brains).
@@ -19,8 +19,8 @@ Update the tracked plugin DLL from source with:
 .\scripts\build-unity-package.ps1 -Package einherjar -UpdateTemplate
 ```
 
-Install version `0.1.0` through Unity Package Manager with:
+Install version `0.2.0` through Unity Package Manager with:
 
 ```text
-https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.1.0
+https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.2.0
 ```

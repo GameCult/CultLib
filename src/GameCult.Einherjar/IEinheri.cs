@@ -173,7 +173,10 @@ namespace GameCult.Einherjar
         ClaimedByOther = 8,
 
         /// <summary>Actor lacks the <see cref="EinheriCapabilities"/> required for the intent.</summary>
-        UnsupportedCapability = 9
+        UnsupportedCapability = 9,
+
+        /// <summary>Smart-object state or actor-tag precondition for the requested affordance was not met.</summary>
+        PreconditionNotMet = 10
     }
 
     /// <summary>
@@ -334,8 +337,9 @@ namespace GameCult.Einherjar
                 case TacticalIntentKind.MoveTo:
                 case TacticalIntentKind.RetreatAndRepair:
                 {
-                    IEinheriMotionModel motion = obs.Motion ?? KinematicMotionModel.FromSelf(in obs.Self);
-                    EinheriReachEstimate reach = motion.EstimateReach(obs.Self.Position, intent.TargetPosition);
+                    EinheriReachEstimate reach = obs.Motion != null
+                        ? obs.Motion.EstimateReach(obs.Self.Position, intent.TargetPosition)
+                        : KinematicMotionModel.EstimateReach(in obs.Self, obs.Self.Position, intent.TargetPosition);
                     if (!reach.IsReachable)
                     {
                         return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unreachable);
@@ -391,12 +395,38 @@ namespace GameCult.Einherjar
                         {
                             return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.ClaimedByOther);
                         }
-                        IEinheriMotionModel motion = obs.Motion ?? KinematicMotionModel.FromSelf(in obs.Self);
-                        EinheriReachEstimate reach = motion.EstimateReach(obs.Self.Position, contact.Position);
+
+                        float interactionRange = 0f;
+                        if (intent.Kind == TacticalIntentKind.InteractObjective &&
+                            obs.Ontology != null &&
+                            contact.SmartObject.HasArchetype &&
+                            intent.Affordance.IsValid)
+                        {
+                            if (!obs.Ontology.CanExecute(
+                                    contact.SmartObject,
+                                    intent.Affordance,
+                                    capabilities,
+                                    obs.Self.ActorTags,
+                                    out EinheriFailureReason reason))
+                            {
+                                return EinheriAffordanceEstimate.Unavailable(reason);
+                            }
+                            interactionRange = obs.Ontology.GetInteractionRange(contact.SmartObject);
+                        }
+
+                        EinheriReachEstimate reach = obs.Motion != null
+                            ? obs.Motion.EstimateReach(obs.Self.Position, contact.Position)
+                            : KinematicMotionModel.EstimateReach(in obs.Self, obs.Self.Position, contact.Position);
                         if (!reach.IsReachable)
                         {
                             return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unreachable);
                         }
+
+                        if (interactionRange > 0f && Vector3.Distance(obs.Self.Position, contact.Position) > interactionRange)
+                        {
+                            return EinheriAffordanceEstimate.Of(0.35f, EinheriFailureReason.OutOfRange);
+                        }
+
                         return EinheriAffordanceEstimate.Of(UtilityCurves.Clamp01(1f - MathF.Min(0.75f, reach.RiskCost * 0.5f)));
                     }
 
@@ -555,8 +585,8 @@ namespace GameCult.Einherjar
         /// <summary>Direct raw control payload when <see cref="Kind"/> is <see cref="TacticalIntentKind.RawOverride"/>.</summary>
         public readonly EinheriRawInput RawInput;
 
-        /// <summary>Catalog-backed 64-bit affordance bitmask (<c>1UL &lt;&lt; slot</c>) for smart-object/objective interactions.</summary>
-        public readonly ulong AffordanceBit;
+        /// <summary>Typed smart-object affordance handle for <see cref="TacticalIntentKind.InteractObjective"/> interactions.</summary>
+        public readonly AffordanceHandle Affordance;
 
         /// <summary>Optional diagnostic reason code set by the brain.</summary>
         public readonly uint ReasonCode;
@@ -574,7 +604,7 @@ namespace GameCult.Einherjar
             EinheriFirePolicy firePolicy = EinheriFirePolicy.HoldFire,
             EinheriLootFilter lootFilter = EinheriLootFilter.None,
             EinheriRawInput rawInput = default,
-            ulong affordanceBit = 0,
+            AffordanceHandle affordance = default,
             uint reasonCode = 0)
         {
             Kind = kind;
@@ -586,7 +616,7 @@ namespace GameCult.Einherjar
             FirePolicy = firePolicy;
             LootFilter = lootFilter;
             RawInput = rawInput;
-            AffordanceBit = affordanceBit;
+            Affordance = affordance;
             ReasonCode = reasonCode;
         }
 
@@ -748,20 +778,21 @@ namespace GameCult.Einherjar
             Vector3 objectivePosition,
             float speedScale = 1f,
             EinheriFirePolicy firePolicy = EinheriFirePolicy.Opportunistic,
-            ulong affordanceBit = 0,
-            uint reasonCode = 0)
+            AffordanceHandle affordance = default,
+            uint reasonCode = 0,
+            float desiredRange = 0f)
         {
             return new TacticalIntent(
                 TacticalIntentKind.InteractObjective,
                 targetHandle: objectiveHandle,
                 targetPosition: objectivePosition,
                 secondaryPosition: default,
-                desiredRange: 0f,
+                desiredRange: desiredRange,
                 speedScale: speedScale,
                 firePolicy: firePolicy,
                 lootFilter: EinheriLootFilter.None,
                 rawInput: default,
-                affordanceBit: affordanceBit,
+                affordance: affordance,
                 reasonCode: reasonCode);
         }
 
@@ -793,7 +824,7 @@ namespace GameCult.Einherjar
                 && FirePolicy == other.FirePolicy
                 && LootFilter == other.LootFilter
                 && RawInput.Equals(other.RawInput)
-                && AffordanceBit == other.AffordanceBit
+                && Affordance.Equals(other.Affordance)
                 && ReasonCode == other.ReasonCode;
         }
 
@@ -813,7 +844,7 @@ namespace GameCult.Einherjar
             hc.Add(FirePolicy);
             hc.Add(LootFilter);
             hc.Add(RawInput);
-            hc.Add(AffordanceBit);
+            hc.Add(Affordance);
             hc.Add(ReasonCode);
             return hc.ToHashCode();
         }

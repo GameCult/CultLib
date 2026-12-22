@@ -9,9 +9,6 @@ namespace GameCult.Einherjar.BuiltinBrains
     /// </summary>
     public sealed class BehaviorTreeEinherjarBrain : IEinherjarBrain
     {
-        /// <summary>Default registry ID for <see cref="BehaviorTreeEinherjarBrain"/>.</summary>
-        public const string DefaultId = "einherjar.behaviortree";
-
         private sealed class Blackboard : IBtBlackboard
         {
             public float Dt { get; set; }
@@ -19,17 +16,17 @@ namespace GameCult.Einherjar.BuiltinBrains
             public EinheriZonePressure Zone;
             public SensedTargets Sensed;
             public IEinheriMotionModel? Motion;
+            public SmartObjectOntology? Ontology;
             public float SideSign = 1f;
             public float PatrolAngle;
             public TacticalIntent Result;
 
             public EinheriObservation AsObservation(in EinheriTickContext tick, in EinheriExecutionFeedback feedback)
             {
-                return new EinheriObservation(tick, Self, ReadOnlySpan<EinheriContact>.Empty, Zone, feedback, Motion);
+                return new EinheriObservation(tick, Self, ReadOnlySpan<EinheriContact>.Empty, Zone, feedback, Motion, Ontology);
             }
         }
 
-        private readonly string _id;
         private readonly Blackboard _bb = new Blackboard();
         private readonly BtNode<Blackboard> _root;
         private EinherjarRng _rng;
@@ -37,20 +34,15 @@ namespace GameCult.Einherjar.BuiltinBrains
         private EinheriTickContext _currentTick;
         private EinheriExecutionFeedback _currentFeedback;
 
-        /// <summary>Creates a <see cref="BehaviorTreeEinherjarBrain"/> with the default or custom ID.</summary>
-        public BehaviorTreeEinherjarBrain(string id = DefaultId)
+        /// <summary>Creates a <see cref="BehaviorTreeEinherjarBrain"/>.</summary>
+        public BehaviorTreeEinherjarBrain()
         {
-            if (string.IsNullOrWhiteSpace(id))
-            {
-                throw new ArgumentException("Brain ID cannot be empty.", nameof(id));
-            }
-            _id = id;
             _root = BuildTree();
             Reset(0, 0, 0);
         }
 
         /// <inheritdoc />
-        public string Id => _id;
+        public BrainKey Key => EinherjarBrains.BehaviorTree;
 
         /// <inheritdoc />
         public void Reset(int matchSeed, uint actorId, uint teamId)
@@ -77,6 +69,7 @@ namespace GameCult.Einherjar.BuiltinBrains
             _bb.Self = obs.Self;
             _bb.Zone = obs.Zone;
             _bb.Motion = obs.Motion;
+            _bb.Ontology = obs.Ontology;
             _bb.Sensed = BuiltinBrainHelpers.Sense(in obs, in _blocked);
             _bb.Result = TacticalIntent.Hold(obs.Self.Position + obs.Self.Forward * 20f, EinheriFirePolicy.HoldFire);
             _currentTick = obs.Tick;
@@ -182,13 +175,16 @@ namespace GameCult.Einherjar.BuiltinBrains
                     new BtCondition<Blackboard>(bb => bb.Sensed.HasObjective),
                     new BtAction<Blackboard>(bb =>
                     {
+                        var obs = bb.AsObservation(in _currentTick, in _currentFeedback);
+                        BuiltinBrainHelpers.ResolveObjectiveAffordance(in obs, in bb.Sensed.Objective, out AffordanceHandle affordance, out float desiredRange);
                         bb.Result = TacticalIntent.InteractObjective(
                             bb.Sensed.Objective.HandleId,
                             bb.Sensed.Objective.Position,
                             speedScale: 1f,
                             firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in bb.Self, opportunistic: true),
-                            affordanceBit: bb.Sensed.Objective.AffordanceMask,
-                            reasonCode: 107);
+                            affordance: affordance,
+                            reasonCode: 107,
+                            desiredRange: desiredRange);
                         return BtStatus.Success;
                     })),
 

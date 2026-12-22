@@ -17,7 +17,7 @@ namespace GameCult.Einherjar.BuiltinBrains
             _t0 = _t1 = _t2 = _t3 = 0f;
         }
 
-        public bool Update(float dt, in EinheriExecutionFeedback feedback)
+        public void TickTimers(float dt)
         {
             if (dt > 0f)
             {
@@ -26,7 +26,10 @@ namespace GameCult.Einherjar.BuiltinBrains
                 if (_t2 > 0f) _t2 = MathF.Max(0f, _t2 - dt);
                 if (_t3 > 0f) _t3 = MathF.Max(0f, _t3 - dt);
             }
+        }
 
+        public bool RecordFeedback(in EinheriExecutionFeedback feedback)
+        {
             if (feedback.Status == EinheriIntentStatus.Blocked ||
                 feedback.Status == EinheriIntentStatus.InvalidHandle ||
                 feedback.Status == EinheriIntentStatus.Unsupported)
@@ -46,6 +49,20 @@ namespace GameCult.Einherjar.BuiltinBrains
             }
 
             return false;
+        }
+
+        public void RecordBlocked(ulong handle, float duration)
+        {
+            if (handle != 0 && duration > 0f)
+            {
+                Suppress(handle, duration);
+            }
+        }
+
+        public bool Update(float dt, in EinheriExecutionFeedback feedback)
+        {
+            TickTimers(dt);
+            return RecordFeedback(in feedback);
         }
 
         public bool IsSuppressed(ulong handle)
@@ -120,6 +137,48 @@ namespace GameCult.Einherjar.BuiltinBrains
 
     internal static class BuiltinBrainHelpers
     {
+        public static bool TryFindContact(ReadOnlySpan<EinheriContact> contacts, ulong handleId, out EinheriContact found)
+        {
+            if (handleId == 0)
+            {
+                found = default;
+                return false;
+            }
+            for (int i = 0; i < contacts.Length; i++)
+            {
+                if (contacts[i].HandleId == handleId)
+                {
+                    found = contacts[i];
+                    return true;
+                }
+            }
+            found = default;
+            return false;
+        }
+
+        public static void ResolveObjectiveAffordance(
+            in EinheriObservation obs,
+            in EinheriContact objective,
+            out AffordanceHandle affordance,
+            out float desiredRange)
+        {
+            if (obs.Ontology != null &&
+                objective.SmartObject.HasArchetype &&
+                objective.SmartObject.OntologyId == obs.Ontology.OntologyId)
+            {
+                obs.Ontology.TryGetFirstExecutableAffordance(
+                    objective.SmartObject,
+                    obs.Self.Capabilities,
+                    obs.Self.ActorTags,
+                    out affordance);
+                desiredRange = obs.Ontology.GetInteractionRange(objective.SmartObject);
+                return;
+            }
+
+            affordance = default;
+            desiredRange = 0f;
+        }
+
         public static SensedTargets Sense(in EinheriObservation obs, in BlockedHandleMemory blocked)
         {
             bool hasEnemy = false; EinheriContact bestEnemy = default; float bestEnemyScore = float.NegativeInfinity; float enemyDist = 0f;

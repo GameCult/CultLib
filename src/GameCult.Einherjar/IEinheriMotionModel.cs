@@ -127,6 +127,43 @@ namespace GameCult.Einherjar
         /// <inheritdoc />
         public EinheriReachEstimate EstimateReach(Vector3 from, Vector3 to)
         {
+            return EstimateReachCore(
+                from,
+                to,
+                _maxSpeed,
+                _maxAccel,
+                _turnRateRadPerSec,
+                _currentVelocity,
+                _currentForward,
+                _maxReachDistance);
+        }
+
+        internal static EinheriReachEstimate EstimateReach(in EinheriSelfState self, Vector3 from, Vector3 to)
+        {
+            float maxSpeed = self.MaxSpeed > 0.01f && float.IsFinite(self.MaxSpeed) ? self.MaxSpeed : 20f;
+            float maxAccel = self.MaxAccel >= 0f && float.IsFinite(self.MaxAccel) ? self.MaxAccel : 40f;
+            float turnRate = self.TurnRateRadPerSec >= 0f && float.IsFinite(self.TurnRateRadPerSec) ? self.TurnRateRadPerSec : MathF.PI;
+            return EstimateReachCore(
+                from,
+                to,
+                maxSpeed,
+                maxAccel,
+                turnRate,
+                self.Velocity,
+                self.Forward,
+                float.PositiveInfinity);
+        }
+
+        private static EinheriReachEstimate EstimateReachCore(
+            Vector3 from,
+            Vector3 to,
+            float maxSpeed,
+            float maxAccel,
+            float turnRateRadPerSec,
+            Vector3 currentVelocity,
+            Vector3 currentForward,
+            float maxReachDistance)
+        {
             if (!IsFinite(from) || !IsFinite(to))
             {
                 return EinheriReachEstimate.Unreachable;
@@ -134,7 +171,7 @@ namespace GameCult.Einherjar
 
             Vector3 delta = to - from;
             float dist = delta.Length();
-            if (!float.IsFinite(dist) || dist > _maxReachDistance)
+            if (!float.IsFinite(dist) || dist > maxReachDistance)
             {
                 return EinheriReachEstimate.Unreachable;
             }
@@ -147,46 +184,46 @@ namespace GameCult.Einherjar
             Vector3 dir = delta / dist;
 
             float turnTime = 0f;
-            float fwdLenSq = _currentForward.LengthSquared();
-            if (fwdLenSq > 1e-6f && _turnRateRadPerSec > 1e-4f)
+            float fwdLenSq = currentForward.LengthSquared();
+            if (fwdLenSq > 1e-6f && turnRateRadPerSec > 1e-4f)
             {
-                Vector3 fwdNorm = _currentForward / MathF.Sqrt(fwdLenSq);
+                Vector3 fwdNorm = currentForward / MathF.Sqrt(fwdLenSq);
                 float cosAngle = Math.Clamp(Vector3.Dot(fwdNorm, dir), -1f, 1f);
                 float angle = MathF.Acos(cosAngle);
-                turnTime = angle / _turnRateRadPerSec;
+                turnTime = angle / turnRateRadPerSec;
             }
 
             float moveTime;
-            if (_maxAccel <= 1e-4f)
+            if (maxAccel <= 1e-4f)
             {
-                moveTime = dist / _maxSpeed;
+                moveTime = dist / maxSpeed;
             }
             else
             {
-                float vAlong = Math.Clamp(Vector3.Dot(_currentVelocity, dir), -_maxSpeed, _maxSpeed);
+                float vAlong = Math.Clamp(Vector3.Dot(currentVelocity, dir), -maxSpeed, maxSpeed);
                 float extraTime = 0f;
                 float effectiveDist = dist;
                 float vStart = vAlong;
                 if (vAlong < 0f)
                 {
-                    float brakeTime = -vAlong / _maxAccel;
+                    float brakeTime = -vAlong / maxAccel;
                     float brakeDist = 0.5f * (-vAlong) * brakeTime;
                     extraTime = brakeTime;
                     effectiveDist += brakeDist;
                     vStart = 0f;
                 }
 
-                float tAccel = (_maxSpeed - vStart) / _maxAccel;
-                float dAccel = 0.5f * (vStart + _maxSpeed) * tAccel;
+                float tAccel = (maxSpeed - vStart) / maxAccel;
+                float dAccel = 0.5f * (vStart + maxSpeed) * tAccel;
                 if (effectiveDist <= dAccel)
                 {
-                    float disc = vStart * vStart + 2f * _maxAccel * effectiveDist;
-                    float segTime = (-vStart + MathF.Sqrt(MathF.Max(0f, disc))) / _maxAccel;
+                    float disc = vStart * vStart + 2f * maxAccel * effectiveDist;
+                    float segTime = (-vStart + MathF.Sqrt(MathF.Max(0f, disc))) / maxAccel;
                     moveTime = extraTime + segTime;
                 }
                 else
                 {
-                    moveTime = extraTime + tAccel + (effectiveDist - dAccel) / _maxSpeed;
+                    moveTime = extraTime + tAccel + (effectiveDist - dAccel) / maxSpeed;
                 }
             }
 

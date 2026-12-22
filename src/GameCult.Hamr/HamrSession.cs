@@ -336,19 +336,13 @@ namespace GameCult.Hamr
             IReadOnlyList<EinherjarBrainDescriptor> descriptors = _brains.GetDescriptors();
             for (int i = 0; i < descriptors.Count; i++)
             {
-                registeredBrains.Add(descriptors[i].Id);
+                registeredBrains.Add(descriptors[i].WireName);
             }
 
             var registeredAffordances = new List<string>();
-            if (_host.Affordances != null)
+            if (_host.Ontology != null)
             {
-                for (int slot = 0; slot < _host.Affordances.Count; slot++)
-                {
-                    if (_host.Affordances.TryGetName(slot, out string name))
-                    {
-                        registeredAffordances.Add(name);
-                    }
-                }
+                _host.Ontology.GetAllAffordanceWireNames(registeredAffordances);
             }
 
             var readyObj = new HamrReadyState
@@ -535,14 +529,14 @@ namespace GameCult.Hamr
                 case HamrMode.Brain:
                 {
                     string requestedBrain = string.IsNullOrWhiteSpace(cmd.BrainId)
-                        ? (_activeBrainId ?? "einherjar.goap")
+                        ? (_activeBrainId ?? EinherjarBrains.Goap.WireName)
                         : cmd.BrainId!.Trim();
-                    if (TryResolveBrainDescriptor(requestedBrain, out EinherjarBrainDescriptor? desc) && desc != null)
+                    if (_brains.TryResolveWireName(requestedBrain, out EinherjarBrainDescriptor? desc) && desc != null)
                     {
-                        if (_activeBrain == null || !string.Equals(_activeBrainId, desc.Id, StringComparison.Ordinal))
+                        if (_activeBrain == null || !string.Equals(_activeBrainId, desc.WireName, StringComparison.Ordinal))
                         {
                             _activeBrain = desc.Factory();
-                            _activeBrainId = desc.Id;
+                            _activeBrainId = desc.WireName;
                             _resetBrainOnNextTick = true;
                             _activeIntentKind = TacticalIntentKind.Hold;
                         }
@@ -570,7 +564,7 @@ namespace GameCult.Hamr
                     if (cmd.Intent != null)
                     {
                         _configuredIntent = cmd.Intent.ToTacticalIntent(
-                            _host.Affordances,
+                            _host.Ontology,
                             preferredRange,
                             out string? unresolvedAffordance);
                         if (unresolvedAffordance != null)
@@ -585,38 +579,6 @@ namespace GameCult.Hamr
                     _activeIntentKind = _configuredIntent.Kind;
                     break;
             }
-        }
-
-        private bool TryResolveBrainDescriptor(string requested, out EinherjarBrainDescriptor? descriptor)
-        {
-            if (_brains.TryGetDescriptor(requested, out descriptor) && descriptor != null)
-            {
-                return true;
-            }
-
-            IReadOnlyList<EinherjarBrainDescriptor> all = _brains.GetDescriptors();
-            for (int i = 0; i < all.Count; i++)
-            {
-                if (string.Equals(all[i].Id, requested, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(all[i].Architecture, requested, StringComparison.OrdinalIgnoreCase))
-                {
-                    descriptor = all[i];
-                    return true;
-                }
-            }
-
-            string prefixed = "einherjar." + requested;
-            for (int i = 0; i < all.Count; i++)
-            {
-                if (string.Equals(all[i].Id, prefixed, StringComparison.OrdinalIgnoreCase))
-                {
-                    descriptor = all[i];
-                    return true;
-                }
-            }
-
-            descriptor = null;
-            return false;
         }
 
         private void FinalizeWindow()
@@ -677,7 +639,7 @@ namespace GameCult.Hamr
             bool quit)
         {
             HamrObservationSummaryDto? obsDto = _latestSummary != null
-                ? HamrObservationSummaryDto.From(_latestSummary, _host.Affordances, _options.MaxObservationContacts)
+                ? HamrObservationSummaryDto.From(_latestSummary, _host.Ontology, _options.MaxObservationContacts)
                 : null;
 
             return new HamrStepState

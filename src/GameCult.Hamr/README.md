@@ -58,7 +58,7 @@ Playtests occasionally need to teleport to a landmark, swap vehicles/hulls, or r
 ```
 
 Each `state_NNNN.json` includes:
-- `observation_summary`: actor self-state (`position`, `velocity`, `health_ratio`, `heat_or_resource_load`, etc.), zone pressure, and the top-N sensed `contacts` with their `handle_id`, `kind`, `position`, `is_live_sensed`, `position_uncertainty_m`, and resolved `affordance_names`.
+- `observation_summary`: actor self-state (`position`, `velocity`, `health_ratio`, `heat_or_resource_load`, etc.), zone pressure, and the top-N sensed `contacts` with their `handle_id`, `kind`, `position`, `is_live_sensed`, `position_uncertainty_m`, `archetype_name`, `active_states`, and `available_affordances`.
 - `affordance_estimate`: SayCan confidence and limiting reason for the active intent.
 - `execution_feedback`: PDDLStream-style status (`accepted`, `in_progress`, `completed`, `blocked`, `invalid_handle`, `unsupported`) plus `failure_reason`, `blocker_direction`, `blocker_distance_m`, `blocker_handle`, and `is_terminal`.
 - `collision_events`, `events`, `avg_fps`, `clip_path`, and `last_frame_path`.
@@ -77,7 +77,7 @@ using GameCult.Hamr;
 public sealed class MyGameHamrHost : IHamrHost
 {
     public IEinheri Actor { get; }
-    public EinheriAffordanceCatalog? Affordances { get; }
+    public SmartObjectOntology? Ontology { get; }
 
     public void ApplyDevOp(HamrDevOp op) { /* teleport, swap_archetype, reset, custom_op */ }
     public void SetCamera(float? yawDeg, float? pitchDeg, string? mode) { /* chase / free / orbit */ }

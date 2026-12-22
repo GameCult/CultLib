@@ -115,6 +115,12 @@ namespace GameCult.Einherjar
         /// <summary>Whether weapons are currently able to fire.</summary>
         public readonly bool CanFire;
 
+        /// <summary>Capability flags advertised by the actor.</summary>
+        public readonly EinheriCapabilities Capabilities;
+
+        /// <summary>Actor tags used for smart-object affordance gating.</summary>
+        public readonly EinheriActorTags ActorTags;
+
         /// <summary>
         /// Initializes an <see cref="EinheriSelfState"/>.
         /// </summary>
@@ -132,7 +138,9 @@ namespace GameCult.Einherjar
             float preferredRange = 75f,
             float projectileSpeed = 250f,
             bool is3D = false,
-            bool canFire = true)
+            bool canFire = true,
+            EinheriCapabilities capabilities = EinheriCapabilities.StandardGround,
+            EinheriActorTags actorTags = default)
         {
             Position = position;
             Velocity = velocity;
@@ -148,6 +156,8 @@ namespace GameCult.Einherjar
             ProjectileSpeed = projectileSpeed;
             Is3D = is3D;
             CanFire = canFire;
+            Capabilities = capabilities;
+            ActorTags = actorTags;
         }
 
         /// <inheritdoc />
@@ -166,7 +176,9 @@ namespace GameCult.Einherjar
                 && PreferredRange.Equals(other.PreferredRange)
                 && ProjectileSpeed.Equals(other.ProjectileSpeed)
                 && Is3D == other.Is3D
-                && CanFire == other.CanFire;
+                && CanFire == other.CanFire
+                && Capabilities == other.Capabilities
+                && ActorTags.Equals(other.ActorTags);
         }
 
         /// <inheritdoc />
@@ -190,6 +202,8 @@ namespace GameCult.Einherjar
             hc.Add(ProjectileSpeed);
             hc.Add(Is3D);
             hc.Add(CanFire);
+            hc.Add(Capabilities);
+            hc.Add(ActorTags);
             return hc.ToHashCode();
         }
     }
@@ -230,9 +244,9 @@ namespace GameCult.Einherjar
         public readonly EinheriLootFilter LootCategory;
 
         /// <summary>
-        /// Catalog-backed 64-bit smart-object affordance mask (<c>1UL &lt;&lt; slot</c> from <see cref="EinheriAffordanceCatalog"/>).
+        /// Packed SAS+ smart-object state snapshot for this contact (default empty if not a smart object).
         /// </summary>
-        public readonly ulong AffordanceMask;
+        public readonly SmartObjectSnapshot SmartObject;
 
         /// <summary>Actor ID currently claiming this contact or smart object, or 0 if unclaimed.</summary>
         public readonly ulong ClaimedByActorId;
@@ -284,7 +298,7 @@ namespace GameCult.Einherjar
             float threatScore = 0f,
             float valueScore = 0f,
             EinheriLootFilter lootCategory = EinheriLootFilter.None,
-            ulong affordanceMask = 0,
+            SmartObjectSnapshot smartObject = default,
             ulong claimedByActorId = 0,
             float positionUncertaintyM = 0f,
             bool isLiveSensed = true)
@@ -299,10 +313,30 @@ namespace GameCult.Einherjar
             ThreatScore = threatScore;
             ValueScore = valueScore;
             LootCategory = lootCategory;
-            AffordanceMask = affordanceMask;
+            SmartObject = smartObject;
             ClaimedByActorId = claimedByActorId;
             PositionUncertaintyM = positionUncertaintyM;
             IsLiveSensed = isLiveSensed;
+        }
+
+        /// <summary>Returns a copy of this contact with <see cref="SmartObject"/> replaced.</summary>
+        public EinheriContact WithSmartObject(SmartObjectSnapshot smartObject)
+        {
+            return new EinheriContact(
+                HandleId,
+                Kind,
+                Flags,
+                Position,
+                Velocity,
+                AimPosition,
+                HealthRatio,
+                ThreatScore,
+                ValueScore,
+                LootCategory,
+                smartObject,
+                ClaimedByActorId,
+                PositionUncertaintyM,
+                IsLiveSensed);
         }
 
         /// <inheritdoc />
@@ -318,7 +352,7 @@ namespace GameCult.Einherjar
                 && ThreatScore.Equals(other.ThreatScore)
                 && ValueScore.Equals(other.ValueScore)
                 && LootCategory == other.LootCategory
-                && AffordanceMask == other.AffordanceMask
+                && SmartObject.Equals(other.SmartObject)
                 && ClaimedByActorId == other.ClaimedByActorId
                 && PositionUncertaintyM.Equals(other.PositionUncertaintyM)
                 && IsLiveSensed == other.IsLiveSensed;
@@ -341,7 +375,7 @@ namespace GameCult.Einherjar
             hc.Add(ThreatScore);
             hc.Add(ValueScore);
             hc.Add(LootCategory);
-            hc.Add(AffordanceMask);
+            hc.Add(SmartObject);
             hc.Add(ClaimedByActorId);
             hc.Add(PositionUncertaintyM);
             hc.Add(IsLiveSensed);
@@ -438,6 +472,9 @@ namespace GameCult.Einherjar
         /// <summary>Optional custom reachability and LOS model provided by the host game.</summary>
         public readonly IEinheriMotionModel? Motion;
 
+        /// <summary>Optional SAS+ smart-object ontology shared by the host simulation.</summary>
+        public readonly SmartObjectOntology? Ontology;
+
         /// <summary>
         /// Initializes an <see cref="EinheriObservation"/>.
         /// </summary>
@@ -447,7 +484,8 @@ namespace GameCult.Einherjar
             ReadOnlySpan<EinheriContact> contacts,
             EinheriZonePressure zone = default,
             EinheriExecutionFeedback lastFeedback = default,
-            IEinheriMotionModel? motion = null)
+            IEinheriMotionModel? motion = null,
+            SmartObjectOntology? ontology = null)
         {
             Tick = tick;
             Self = self;
@@ -455,6 +493,7 @@ namespace GameCult.Einherjar
             Zone = zone;
             LastFeedback = lastFeedback;
             Motion = motion;
+            Ontology = ontology;
         }
 
         /// <summary>
@@ -470,7 +509,8 @@ namespace GameCult.Einherjar
                 copied,
                 Zone,
                 LastFeedback,
-                Motion != null);
+                Motion != null,
+                Ontology);
         }
     }
 
@@ -497,6 +537,9 @@ namespace GameCult.Einherjar
         /// <summary>Whether the observation carried a custom <see cref="IEinheriMotionModel"/>.</summary>
         public bool HasCustomMotionModel { get; }
 
+        /// <summary>Optional SAS+ smart-object ontology carried by the observation.</summary>
+        public SmartObjectOntology? Ontology { get; }
+
         /// <summary>
         /// Initializes an <see cref="EinheriObservationSummary"/>.
         /// </summary>
@@ -506,7 +549,8 @@ namespace GameCult.Einherjar
             IReadOnlyList<EinheriContact> contacts,
             EinheriZonePressure zone,
             EinheriExecutionFeedback lastFeedback,
-            bool hasCustomMotionModel)
+            bool hasCustomMotionModel,
+            SmartObjectOntology? ontology = null)
         {
             Tick = tick;
             Self = self;
@@ -514,6 +558,7 @@ namespace GameCult.Einherjar
             Zone = zone;
             LastFeedback = lastFeedback;
             HasCustomMotionModel = hasCustomMotionModel;
+            Ontology = ontology;
         }
     }
 }
