@@ -214,12 +214,12 @@ namespace GameCult.Hamr
                     {
                         return;
                     }
-                    if (!TryLoadCommand(cmdPath, out HamrStepCommand cmd))
+                    if (!TryLoadCommand(cmdPath, out HamrStepCommand cmd, out string? loadError))
                     {
                         return;
                     }
 
-                    BeginCommand(cmd);
+                    BeginCommand(cmd, loadError);
                     break;
                 }
 
@@ -374,8 +374,9 @@ namespace GameCult.Hamr
             Phase = HamrSessionPhase.IdleWaitingForCommand;
         }
 
-        private bool TryLoadCommand(string cmdPath, out HamrStepCommand cmd)
+        private bool TryLoadCommand(string cmdPath, out HamrStepCommand cmd, out string? loadError)
         {
+            loadError = null;
             try
             {
                 string raw = File.ReadAllText(cmdPath, HamrJson.Utf8NoBom);
@@ -389,7 +390,7 @@ namespace GameCult.Hamr
                 _cmdReadErrorCount++;
                 if (_cmdReadErrorCount >= 15)
                 {
-                    _windowEvents.Add($"Failed reading '{cmdPath}': {ex.Message}");
+                    loadError = $"Failed reading '{cmdPath}': {ex.Message}";
                     cmd = new HamrStepCommand { Quit = true, DurationS = 0.0 };
                     return true;
                 }
@@ -398,11 +399,15 @@ namespace GameCult.Hamr
             }
         }
 
-        private void BeginCommand(HamrStepCommand cmd)
+        private void BeginCommand(HamrStepCommand cmd, string? loadError = null)
         {
             _idleElapsedSec = 0.0;
             _windowCollisions.Clear();
             _windowEvents.Clear();
+            if (!string.IsNullOrEmpty(loadError))
+            {
+                _windowEvents.Add(loadError!);
+            }
             _activeQuit = cmd.Quit;
 
             int stepIdx = _nextStepIndex;
@@ -450,6 +455,12 @@ namespace GameCult.Hamr
                     TacticalIntent rawIntent = TacticalIntent.RawOverride(_configuredRawInput);
                     _activeIntentKind = rawIntent.Kind;
                     _lastAffordanceEstimate = _host.Actor.EstimateAffordance(in rawIntent);
+                }
+                else
+                {
+                    TacticalIntent holdIntent = TacticalIntent.Hold();
+                    _activeIntentKind = holdIntent.Kind;
+                    _lastAffordanceEstimate = _host.Actor.EstimateAffordance(in holdIntent);
                 }
 
                 _host.DrainCollisions(_windowCollisions);
@@ -526,20 +537,22 @@ namespace GameCult.Hamr
                     string requestedBrain = string.IsNullOrWhiteSpace(cmd.BrainId)
                         ? (_activeBrainId ?? "einherjar.goap")
                         : cmd.BrainId!.Trim();
-                    if (_activeBrain == null || !string.Equals(_activeBrainId, requestedBrain, StringComparison.Ordinal))
+                    if (TryResolveBrainDescriptor(requestedBrain, out EinherjarBrainDescriptor? desc) && desc != null)
                     {
-                        if (TryResolveBrainDescriptor(requestedBrain, out EinherjarBrainDescriptor? desc) && desc != null)
+                        if (_activeBrain == null || !string.Equals(_activeBrainId, desc.Id, StringComparison.Ordinal))
                         {
                             _activeBrain = desc.Factory();
                             _activeBrainId = desc.Id;
                             _resetBrainOnNextTick = true;
+                            _activeIntentKind = TacticalIntentKind.Hold;
                         }
-                        else
-                        {
-                            _windowEvents.Add($"Unknown brain_id '{requestedBrain}'; falling back to Hold.");
-                            _activeBrain = null;
-                            _activeBrainId = requestedBrain;
-                        }
+                    }
+                    else
+                    {
+                        _windowEvents.Add($"Unknown brain_id '{requestedBrain}'; falling back to Hold.");
+                        _activeBrain = null;
+                        _activeBrainId = requestedBrain;
+                        _activeIntentKind = TacticalIntentKind.Hold;
                     }
                     break;
                 }

@@ -280,6 +280,148 @@ namespace GameCult.Hamr.Tests
             enabled.TryMuxFramesToMp4(emptyDir, 10.0, Path.Combine(_tempDir, "out.mp4"), out _).Should().BeFalse();
         }
 
+        [Test]
+        public void ConsecutiveBrainAliasSteps_ReuseLiveBrainInstanceAndResetOnlyOnce()
+        {
+            var catalog = new EinheriAffordanceCatalog();
+            var actor = new FakeEinheriActor(catalog, dockBit: 1UL, repairBit: 2UL);
+            var host = new FakeHamrHost(actor, catalog);
+
+            var spyBrain = new SpyEinherjarBrain(GoapEinherjarBrain.DefaultId);
+            int factoryCalls = 0;
+            var registry = new EinherjarRegistry();
+            registry.Register(new EinherjarBrainDescriptor(
+                GoapEinherjarBrain.DefaultId,
+                "goap",
+                "Spy GOAP brain",
+                () =>
+                {
+                    factoryCalls++;
+                    return spyBrain;
+                }));
+
+            var options = new HamrSessionOptions(_tempDir)
+            {
+                InitialSettleFrames = 0,
+                WindowEndSettleFrames = 0,
+                EnableVideoEncoding = false
+            };
+            var session = new HamrSession(host, options, registry, new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            // Step 1: brain "goap" (alias) -> constructs brain and calls Reset once
+            WriteStepCommand(1, new HamrStepCommand { DurationS = 0.2, Mode = HamrMode.Brain, BrainId = "goap" });
+            HamrStepState s1 = RunStepAndReadState(session, host, 1, simDt: 1.0 / 30.0);
+            s1.ActiveBrainId.Should().Be(GoapEinherjarBrain.DefaultId);
+            factoryCalls.Should().Be(1);
+            spyBrain.ResetCount.Should().Be(1);
+            int decideCountAfterStep1 = spyBrain.DecideCount;
+            decideCountAfterStep1.Should().BeGreaterThan(0);
+
+            // Step 2: consecutive brain "goap" -> reuses same instance, no second Reset
+            WriteStepCommand(2, new HamrStepCommand { DurationS = 0.2, Mode = HamrMode.Brain, BrainId = "goap" });
+            HamrStepState s2 = RunStepAndReadState(session, host, 2, simDt: 1.0 / 30.0);
+            s2.ActiveBrainId.Should().Be(GoapEinherjarBrain.DefaultId);
+            factoryCalls.Should().Be(1);
+            spyBrain.ResetCount.Should().Be(1);
+            spyBrain.DecideCount.Should().BeGreaterThan(decideCountAfterStep1);
+
+            // Step 3: switch to Raw, then zero-duration Brain -> must not leak RawOverride
+            WriteStepCommand(3, new HamrStepCommand
+            {
+                DurationS = 0.1,
+                Mode = HamrMode.Raw,
+                Raw = new HamrRawInputDto { Throttle = 1f }
+            });
+            HamrStepState s3 = RunStepAndReadState(session, host, 3, simDt: 1.0 / 30.0);
+            s3.IsRawProbe.Should().BeTrue();
+            s3.ActiveIntentKind.Should().Be(TacticalIntentKind.RawOverride);
+
+            WriteStepCommand(4, new HamrStepCommand
+            {
+                DurationS = 0.0,
+                Mode = HamrMode.Brain,
+                BrainId = "goap"
+            });
+            HamrStepState s4 = RunStepAndReadState(session, host, 4, simDt: 1.0 / 30.0);
+            s4.Mode.Should().Be(HamrMode.Brain);
+            s4.IsRawProbe.Should().BeFalse();
+            s4.ActiveIntentKind.Should().Be(TacticalIntentKind.Hold);
+        }
+
+        [Test]
+        public void MalformedCommand_15ErrorBailout_PreservesDiagnosticInStateEvents()
+        {
+            var catalog = new EinheriAffordanceCatalog();
+            var actor = new FakeEinheriActor(catalog, dockBit: 1UL, repairBit: 2UL);
+            var host = new FakeHamrHost(actor, catalog);
+            var options = new HamrSessionOptions(_tempDir)
+            {
+                InitialSettleFrames = 0,
+                WindowEndSettleFrames = 0,
+                EnableVideoEncoding = false
+            };
+            var session = new HamrSession(host, options, EinherjarRegistry.Default, new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            string badCmdPath = Path.Combine(_tempDir, "cmd_0001.json");
+            File.WriteAllText(badCmdPath, "{ not valid json !!!");
+
+            for (int i = 0; i < 20 && session.Phase != HamrSessionPhase.Done; i++)
+            {
+                session.StepProcessFrame(1.0 / 60.0);
+            }
+
+            session.Phase.Should().Be(HamrSessionPhase.Done);
+            host.QuitExitCode.Should().Be(0);
+
+            string statePath = Path.Combine(_tempDir, "state_0001.json");
+            File.Exists(statePath).Should().BeTrue();
+            HamrStepState state = JsonSerializer.Deserialize<HamrStepState>(
+                File.ReadAllText(statePath),
+                HamrJson.SerializerOptions)!;
+            state.Quit.Should().BeTrue();
+            state.Events.Should().ContainSingle(e => e.StartsWith("Failed reading '", StringComparison.Ordinal));
+        }
+
+        [Test]
+        public void WriteJsonAtomic_OverwritesExistingStateFileCleanly()
+        {
+            string statePath = Path.Combine(_tempDir, "state_0001.json");
+            var first = new HamrStepState { Step = 1, SimTimeS = 1.0, ActiveIntentKind = TacticalIntentKind.Hold };
+            var second = new HamrStepState { Step = 1, SimTimeS = 2.5, ActiveIntentKind = TacticalIntentKind.MoveTo };
+
+            HamrSession.WriteJsonAtomic(statePath, first);
+            HamrSession.WriteJsonAtomic(statePath, second);
+
+            Directory.GetFiles(_tempDir, "*.tmp").Should().BeEmpty();
+            HamrStepState loaded = JsonSerializer.Deserialize<HamrStepState>(
+                File.ReadAllText(statePath),
+                HamrJson.SerializerOptions)!;
+            loaded.SimTimeS.Should().BeApproximately(2.5, 1e-6);
+            loaded.ActiveIntentKind.Should().Be(TacticalIntentKind.MoveTo);
+        }
+
+        private sealed class SpyEinherjarBrain : IEinherjarBrain
+        {
+            public string Id { get; }
+            public int ResetCount { get; private set; }
+            public int DecideCount { get; private set; }
+
+            public SpyEinherjarBrain(string id) => Id = id;
+
+            public void Reset(int matchSeed, uint actorId, uint teamId)
+            {
+                ResetCount++;
+            }
+
+            public TacticalIntent Decide(in EinheriObservation obs)
+            {
+                DecideCount++;
+                return TacticalIntent.MoveTo(new Vector3(10f, 0f, 0f));
+            }
+        }
+
         private void WriteStepCommand(int step, HamrStepCommand cmd)
         {
             string cmdPath = Path.Combine(_tempDir, $"cmd_{step:D4}.json");
