@@ -92,12 +92,12 @@ namespace GameCult.Einherjar
         }
 
         /// <summary>
-        /// Applies Dave Mark's utility compensation factor so multi-consideration products
-        /// do not collapse toward zero.
+        /// Applies Dave Mark's IAUS utility compensation factor (<c>mod = 1 - 1/N; final = score + (1 - score) * mod * score</c>)
+        /// so multi-consideration products do not collapse toward zero.
         /// </summary>
-        public static float Compensate(float combinedScore, int considerationCount)
+        public static float Compensate(float productScore, int considerationCount)
         {
-            float score = Clamp01(combinedScore);
+            float score = Clamp01(productScore);
             if (considerationCount <= 1)
             {
                 return score;
@@ -105,6 +105,27 @@ namespace GameCult.Einherjar
             float modFactor = 1f - (1f / considerationCount);
             float makeupValue = (1f - score) * modFactor;
             return Clamp01(score + makeupValue * score);
+        }
+
+        /// <summary>
+        /// Multiplies a span of normalized considerations and applies <see cref="Compensate"/>.
+        /// </summary>
+        public static float CombineCompensated(ReadOnlySpan<float> considerations)
+        {
+            if (considerations.Length == 0)
+            {
+                return 0f;
+            }
+            float product = 1f;
+            for (int i = 0; i < considerations.Length; i++)
+            {
+                product *= Clamp01(considerations[i]);
+                if (product <= 0f)
+                {
+                    return 0f;
+                }
+            }
+            return Compensate(product, considerations.Length);
         }
 
         private static float Sigmoid(float x, float k, float m)

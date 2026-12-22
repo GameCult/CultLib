@@ -141,6 +141,42 @@ namespace GameCult.Einherjar
     }
 
     /// <summary>
+    /// Structured reason classifying why an intent failed, was blocked, or has reduced affordance.
+    /// </summary>
+    public enum EinheriFailureReason : byte
+    {
+        /// <summary>No failure.</summary>
+        None = 0,
+
+        /// <summary>Unspecified failure or blockage.</summary>
+        Unknown = 1,
+
+        /// <summary>Blocked by physical geometry, obstacle, or friendly unit.</summary>
+        Obstructed = 2,
+
+        /// <summary>Destination is unreachable under the actor's motion model.</summary>
+        Unreachable = 3,
+
+        /// <summary>Target is outside effective weapon or interaction range.</summary>
+        OutOfRange = 4,
+
+        /// <summary>Target lacks unobstructed line of sight.</summary>
+        NoLineOfSight = 5,
+
+        /// <summary>Insufficient energy, heat margin, ammo, or cooldown.</summary>
+        InsufficientResource = 6,
+
+        /// <summary>Target handle is missing, expired, or non-engageable.</summary>
+        InvalidTarget = 7,
+
+        /// <summary>Target or smart object is already claimed by another actor.</summary>
+        ClaimedByOther = 8,
+
+        /// <summary>Actor lacks the <see cref="EinheriCapabilities"/> required for the intent.</summary>
+        UnsupportedCapability = 9
+    }
+
+    /// <summary>
     /// High-level locomotion-agnostic tactical intent emitted by an <see cref="IEinherjarBrain"/>.
     /// </summary>
     public enum TacticalIntentKind : byte
@@ -223,6 +259,202 @@ namespace GameCult.Einherjar
 
         /// <summary>Fire only on targets of opportunity while performing another maneuver.</summary>
         Opportunistic = 4
+    }
+
+    /// <summary>
+    /// SayCan-style executability confidence in [0, 1] with a structured <see cref="EinheriFailureReason"/>.
+    /// </summary>
+    public readonly struct EinheriAffordanceEstimate : IEquatable<EinheriAffordanceEstimate>
+    {
+        /// <summary>Estimated probability/confidence in [0, 1] that the intent can succeed right now.</summary>
+        public readonly float Confidence;
+
+        /// <summary>Primary limiting reason when <see cref="Confidence"/> is below 1.</summary>
+        public readonly EinheriFailureReason Reason;
+
+        /// <summary>True when <see cref="Confidence"/> is strictly positive.</summary>
+        public bool IsExecutable => Confidence > 0f;
+
+        /// <summary>Full confidence (1.0) with no failure reason.</summary>
+        public static EinheriAffordanceEstimate Full => new EinheriAffordanceEstimate(1f, EinheriFailureReason.None);
+
+        /// <summary>
+        /// Initializes an <see cref="EinheriAffordanceEstimate"/>.
+        /// </summary>
+        public EinheriAffordanceEstimate(float confidence, EinheriFailureReason reason = EinheriFailureReason.None)
+        {
+            Confidence = UtilityCurves.Clamp01(confidence);
+            Reason = reason;
+        }
+
+        /// <summary>Creates a zero-confidence unavailable estimate with the given reason.</summary>
+        public static EinheriAffordanceEstimate Unavailable(EinheriFailureReason reason)
+            => new EinheriAffordanceEstimate(0f, reason);
+
+        /// <summary>Creates a bounded confidence estimate.</summary>
+        public static EinheriAffordanceEstimate Of(float confidence, EinheriFailureReason reason = EinheriFailureReason.None)
+            => new EinheriAffordanceEstimate(confidence, reason);
+
+        /// <inheritdoc />
+        public bool Equals(EinheriAffordanceEstimate other)
+            => Confidence.Equals(other.Confidence) && Reason == other.Reason;
+
+        /// <inheritdoc />
+        public override bool Equals(object? obj) => obj is EinheriAffordanceEstimate other && Equals(other);
+
+        /// <inheritdoc />
+        public override int GetHashCode() => HashCode.Combine(Confidence, Reason);
+    }
+
+    /// <summary>
+    /// Default capability, motion-reach, and contact-based affordance estimator for <see cref="IEinheri"/> implementations.
+    /// </summary>
+    public static class EinheriAffordance
+    {
+        /// <summary>
+        /// Estimates SayCan-style executability confidence in [0, 1] for <paramref name="intent"/>
+        /// using <paramref name="capabilities"/> and the current <paramref name="obs"/>.
+        /// </summary>
+        public static EinheriAffordanceEstimate Estimate(
+            EinheriCapabilities capabilities,
+            in TacticalIntent intent,
+            in EinheriObservation obs)
+        {
+            if (!HasRequiredCapability(capabilities, intent.Kind))
+            {
+                return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.UnsupportedCapability);
+            }
+
+            switch (intent.Kind)
+            {
+                case TacticalIntentKind.Hold:
+                case TacticalIntentKind.RawOverride:
+                    return EinheriAffordanceEstimate.Full;
+
+                case TacticalIntentKind.MoveTo:
+                case TacticalIntentKind.RetreatAndRepair:
+                {
+                    IEinheriMotionModel motion = obs.Motion ?? KinematicMotionModel.FromSelf(in obs.Self);
+                    EinheriReachEstimate reach = motion.EstimateReach(obs.Self.Position, intent.TargetPosition);
+                    if (!reach.IsReachable)
+                    {
+                        return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unreachable);
+                    }
+                    if (reach.UsesDiscontinuousJump && (capabilities & EinheriCapabilities.DiscontinuousJump) == 0)
+                    {
+                        return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.UnsupportedCapability);
+                    }
+                    float confidence = UtilityCurves.Clamp01(1f - MathF.Min(0.75f, reach.RiskCost * 0.5f));
+                    return EinheriAffordanceEstimate.Of(confidence, EinheriFailureReason.None);
+                }
+
+                case TacticalIntentKind.EngageTarget:
+                case TacticalIntentKind.AttackStructure:
+                case TacticalIntentKind.OrbitOrFlank:
+                {
+                    if (!TryFindContact(obs.Contacts, intent.TargetHandle, out EinheriContact contact) || contact.IsDisabled)
+                    {
+                        return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
+                    }
+                    if (!contact.CanEngage)
+                    {
+                        return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
+                    }
+                    if (!obs.Self.CanFire && intent.FirePolicy != EinheriFirePolicy.HoldFire)
+                    {
+                        return EinheriAffordanceEstimate.Of(0.25f, EinheriFailureReason.InsufficientResource);
+                    }
+
+                    float dist = Vector3.Distance(obs.Self.Position, contact.Position);
+                    float maxRange = MathF.Max(1f, obs.Self.MaxWeaponRange);
+                    if (dist > maxRange * 1.6f && intent.Kind != TacticalIntentKind.OrbitOrFlank)
+                    {
+                        return EinheriAffordanceEstimate.Of(0.35f, EinheriFailureReason.OutOfRange);
+                    }
+                    if (!contact.HasLineOfSight && intent.Kind != TacticalIntentKind.OrbitOrFlank)
+                    {
+                        return EinheriAffordanceEstimate.Of(0.4f, EinheriFailureReason.NoLineOfSight);
+                    }
+
+                    float certaintyFactor = contact.IsLiveSensed
+                        ? 1f
+                        : UtilityCurves.Clamp01(1f - contact.PositionUncertaintyM * 0.02f);
+                    return EinheriAffordanceEstimate.Of(MathF.Max(0.2f, certaintyFactor), EinheriFailureReason.None);
+                }
+
+                case TacticalIntentKind.LootNearest:
+                case TacticalIntentKind.InteractObjective:
+                {
+                    if (intent.TargetHandle != 0 && TryFindContact(obs.Contacts, intent.TargetHandle, out EinheriContact contact))
+                    {
+                        if (contact.IsClaimedByOther(obs.Tick.ActorId))
+                        {
+                            return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.ClaimedByOther);
+                        }
+                        IEinheriMotionModel motion = obs.Motion ?? KinematicMotionModel.FromSelf(in obs.Self);
+                        EinheriReachEstimate reach = motion.EstimateReach(obs.Self.Position, contact.Position);
+                        if (!reach.IsReachable)
+                        {
+                            return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unreachable);
+                        }
+                        return EinheriAffordanceEstimate.Of(UtilityCurves.Clamp01(1f - MathF.Min(0.75f, reach.RiskCost * 0.5f)));
+                    }
+
+                    return intent.TargetHandle == 0 && intent.Kind == TacticalIntentKind.LootNearest
+                        ? EinheriAffordanceEstimate.Of(0.5f, EinheriFailureReason.None)
+                        : EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
+                }
+
+                default:
+                    return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unknown);
+            }
+        }
+
+        private static bool HasRequiredCapability(EinheriCapabilities capabilities, TacticalIntentKind kind)
+        {
+            switch (kind)
+            {
+                case TacticalIntentKind.Hold:
+                    return true;
+                case TacticalIntentKind.MoveTo:
+                    return (capabilities & EinheriCapabilities.Move) != 0;
+                case TacticalIntentKind.EngageTarget:
+                    return (capabilities & EinheriCapabilities.Engage) != 0;
+                case TacticalIntentKind.AttackStructure:
+                    return (capabilities & EinheriCapabilities.AttackStructure) != 0;
+                case TacticalIntentKind.LootNearest:
+                    return (capabilities & EinheriCapabilities.Loot) != 0;
+                case TacticalIntentKind.RetreatAndRepair:
+                    return (capabilities & EinheriCapabilities.Repair) != 0;
+                case TacticalIntentKind.OrbitOrFlank:
+                    return (capabilities & EinheriCapabilities.OrbitOrFlank) != 0;
+                case TacticalIntentKind.InteractObjective:
+                    return (capabilities & EinheriCapabilities.InteractObjective) != 0;
+                case TacticalIntentKind.RawOverride:
+                    return (capabilities & EinheriCapabilities.RawOverride) != 0;
+                default:
+                    return false;
+            }
+        }
+
+        private static bool TryFindContact(ReadOnlySpan<EinheriContact> contacts, ulong handleId, out EinheriContact found)
+        {
+            if (handleId == 0)
+            {
+                found = default;
+                return false;
+            }
+            for (int i = 0; i < contacts.Length; i++)
+            {
+                if (contacts[i].HandleId == handleId)
+                {
+                    found = contacts[i];
+                    return true;
+                }
+            }
+            found = default;
+            return false;
+        }
     }
 
     /// <summary>
@@ -579,7 +811,8 @@ namespace GameCult.Einherjar
     }
 
     /// <summary>
-    /// Execution result returned by <see cref="IEinheri.Execute"/> and surfaced on the next observation.
+    /// Execution result returned by <see cref="IEinheri.Execute"/> and surfaced on the next observation,
+    /// including structured geometric blocker diagnostics to prevent planner thrashing.
     /// </summary>
     public readonly struct EinheriExecutionFeedback : IEquatable<EinheriExecutionFeedback>
     {
@@ -592,11 +825,26 @@ namespace GameCult.Einherjar
         /// <summary>Target handle associated with the feedback, if any.</summary>
         public readonly ulong TargetHandle;
 
-        /// <summary>Game-specific reason or blockage code.</summary>
+        /// <summary>Game-specific reason or diagnostic code.</summary>
         public readonly uint ReasonCode;
 
         /// <summary>Elapsed time in seconds since this intent/status began.</summary>
         public readonly float AgeSec;
+
+        /// <summary>Structured failure classification when <see cref="Status"/> indicates blockage or failure.</summary>
+        public readonly EinheriFailureReason FailureReason;
+
+        /// <summary>Normalized world-space direction from the actor toward the blocker, or zero if none.</summary>
+        public readonly Vector3 BlockerDirection;
+
+        /// <summary>Distance in meters/world units to the blocker, or 0 if not applicable.</summary>
+        public readonly float BlockerDistanceM;
+
+        /// <summary>Handle of the blocking contact/obstacle, or 0 if terrain/static geometry.</summary>
+        public readonly ulong BlockerHandle;
+
+        /// <summary>True when retrying the same intent/target without state change is futile.</summary>
+        public readonly bool IsTerminal;
 
         /// <summary>Empty feedback representing no prior execution.</summary>
         public static EinheriExecutionFeedback None => default;
@@ -609,26 +857,62 @@ namespace GameCult.Einherjar
             EinheriIntentStatus status,
             ulong targetHandle = 0,
             uint reasonCode = 0,
-            float ageSec = 0f)
+            float ageSec = 0f,
+            EinheriFailureReason failureReason = EinheriFailureReason.None,
+            Vector3 blockerDirection = default,
+            float blockerDistanceM = 0f,
+            ulong blockerHandle = 0,
+            bool isTerminal = false)
         {
             LastIntentKind = lastIntentKind;
             Status = status;
             TargetHandle = targetHandle;
             ReasonCode = reasonCode;
             AgeSec = ageSec;
+            FailureReason = failureReason;
+            BlockerDirection = blockerDirection;
+            BlockerDistanceM = blockerDistanceM;
+            BlockerHandle = blockerHandle;
+            IsTerminal = isTerminal;
         }
 
         /// <summary>Creates an <see cref="EinheriIntentStatus.Accepted"/> feedback value.</summary>
         public static EinheriExecutionFeedback Accepted(TacticalIntentKind kind, ulong targetHandle = 0, float ageSec = 0f)
             => new EinheriExecutionFeedback(kind, EinheriIntentStatus.Accepted, targetHandle, 0, ageSec);
 
-        /// <summary>Creates a <see cref="EinheriIntentStatus.Blocked"/> feedback value.</summary>
-        public static EinheriExecutionFeedback Blocked(TacticalIntentKind kind, ulong targetHandle = 0, uint reasonCode = 0, float ageSec = 0f)
-            => new EinheriExecutionFeedback(kind, EinheriIntentStatus.Blocked, targetHandle, reasonCode, ageSec);
+        /// <summary>Creates a <see cref="EinheriIntentStatus.Blocked"/> feedback value with optional structured blocker geometry.</summary>
+        public static EinheriExecutionFeedback Blocked(
+            TacticalIntentKind kind,
+            ulong targetHandle = 0,
+            uint reasonCode = 0,
+            float ageSec = 0f,
+            EinheriFailureReason failureReason = EinheriFailureReason.Obstructed,
+            Vector3 blockerDirection = default,
+            float blockerDistanceM = 0f,
+            ulong blockerHandle = 0,
+            bool isTerminal = false)
+            => new EinheriExecutionFeedback(
+                kind,
+                EinheriIntentStatus.Blocked,
+                targetHandle,
+                reasonCode,
+                ageSec,
+                failureReason,
+                blockerDirection,
+                blockerDistanceM,
+                blockerHandle,
+                isTerminal);
 
-        /// <summary>Creates an <see cref="EinheriIntentStatus.InvalidHandle"/> feedback value.</summary>
+        /// <summary>Creates an <see cref="EinheriIntentStatus.InvalidHandle"/> terminal feedback value.</summary>
         public static EinheriExecutionFeedback InvalidHandle(TacticalIntentKind kind, ulong targetHandle, uint reasonCode = 0)
-            => new EinheriExecutionFeedback(kind, EinheriIntentStatus.InvalidHandle, targetHandle, reasonCode, 0f);
+            => new EinheriExecutionFeedback(
+                kind,
+                EinheriIntentStatus.InvalidHandle,
+                targetHandle,
+                reasonCode,
+                ageSec: 0f,
+                failureReason: EinheriFailureReason.InvalidTarget,
+                isTerminal: true);
 
         /// <summary>Creates a <see cref="EinheriIntentStatus.Completed"/> feedback value.</summary>
         public static EinheriExecutionFeedback Completed(TacticalIntentKind kind, ulong targetHandle = 0, float ageSec = 0f)
@@ -641,7 +925,12 @@ namespace GameCult.Einherjar
                 && Status == other.Status
                 && TargetHandle == other.TargetHandle
                 && ReasonCode == other.ReasonCode
-                && AgeSec.Equals(other.AgeSec);
+                && AgeSec.Equals(other.AgeSec)
+                && FailureReason == other.FailureReason
+                && BlockerDirection.Equals(other.BlockerDirection)
+                && BlockerDistanceM.Equals(other.BlockerDistanceM)
+                && BlockerHandle == other.BlockerHandle
+                && IsTerminal == other.IsTerminal;
         }
 
         /// <inheritdoc />
@@ -650,7 +939,18 @@ namespace GameCult.Einherjar
         /// <inheritdoc />
         public override int GetHashCode()
         {
-            return HashCode.Combine(LastIntentKind, Status, TargetHandle, ReasonCode, AgeSec);
+            var hc = new HashCode();
+            hc.Add(LastIntentKind);
+            hc.Add(Status);
+            hc.Add(TargetHandle);
+            hc.Add(ReasonCode);
+            hc.Add(AgeSec);
+            hc.Add(FailureReason);
+            hc.Add(BlockerDirection);
+            hc.Add(BlockerDistanceM);
+            hc.Add(BlockerHandle);
+            hc.Add(IsTerminal);
+            return hc.ToHashCode();
         }
     }
 
@@ -669,6 +969,12 @@ namespace GameCult.Einherjar
 
         /// <summary>Captures a deterministic observation snapshot for the current simulation tick.</summary>
         EinheriObservation Observe();
+
+        /// <summary>
+        /// Estimates SayCan-style executability confidence in [0, 1] and limiting reason for <paramref name="intent"/>.
+        /// Implementations may delegate to <see cref="EinheriAffordance.Estimate"/>.
+        /// </summary>
+        EinheriAffordanceEstimate EstimateAffordance(in TacticalIntent intent);
 
         /// <summary>Applies a tactical intent to the underlying actor and returns execution feedback.</summary>
         EinheriExecutionFeedback Execute(in TacticalIntent intent);

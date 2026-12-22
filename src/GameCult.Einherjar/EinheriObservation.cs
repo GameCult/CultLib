@@ -195,7 +195,7 @@ namespace GameCult.Einherjar
     }
 
     /// <summary>
-    /// Sensed entity, pickup, hazard, or EW track in an actor's tactical neighborhood.
+    /// Sensed entity, smart object, hazard, or belief-state track in an actor's tactical neighborhood.
     /// </summary>
     public readonly struct EinheriContact : IEquatable<EinheriContact>
     {
@@ -208,7 +208,7 @@ namespace GameCult.Einherjar
         /// <summary>Sensor, visibility, and engagement capability flags.</summary>
         public readonly EinheriContactFlags Flags;
 
-        /// <summary>World position (or estimated bearing projection for bearing-only tracks).</summary>
+        /// <summary>World position (live, Last Known Position, or estimated bearing projection).</summary>
         public readonly Vector3 Position;
 
         /// <summary>World velocity vector (zero if stationary or unknown).</summary>
@@ -229,6 +229,26 @@ namespace GameCult.Einherjar
         /// <summary>Loot category when <see cref="Kind"/> is <see cref="EinheriContactKind.LootDrop"/>.</summary>
         public readonly EinheriLootFilter LootCategory;
 
+        /// <summary>
+        /// Extensible game-defined smart-object affordance bitmask/tags (e.g., loot, repair, cover, docking bay, door).
+        /// </summary>
+        public readonly uint AffordanceTags;
+
+        /// <summary>Actor ID currently claiming this contact or smart object, or 0 if unclaimed.</summary>
+        public readonly ulong ClaimedByActorId;
+
+        /// <summary>
+        /// Spatial position uncertainty in meters (0 for live sight, grows with track age, or
+        /// <see cref="float.PositiveInfinity"/> for bearing-only EW tracks).
+        /// </summary>
+        public readonly float PositionUncertaintyM;
+
+        /// <summary>
+        /// True when the contact is actively sensed right now; false when representing a Last Known Position (LKP)
+        /// or decayed belief-state track.
+        /// </summary>
+        public readonly bool IsLiveSensed;
+
         /// <summary>True if the contact can be directly engaged by weapons or abilities.</summary>
         public bool CanEngage => (Flags & EinheriContactFlags.CanEngage) != 0;
 
@@ -244,6 +264,12 @@ namespace GameCult.Einherjar
         /// <summary>True if the contact is disabled or wrecked.</summary>
         public bool IsDisabled => (Flags & EinheriContactFlags.IsDisabled) != 0;
 
+        /// <summary>True if the contact is claimed by any actor.</summary>
+        public bool IsClaimed => ClaimedByActorId != 0;
+
+        /// <summary>True if the contact is claimed by an actor other than <paramref name="actorId"/>.</summary>
+        public bool IsClaimedByOther(uint actorId) => ClaimedByActorId != 0 && ClaimedByActorId != actorId;
+
         /// <summary>
         /// Initializes an <see cref="EinheriContact"/>.
         /// </summary>
@@ -257,7 +283,11 @@ namespace GameCult.Einherjar
             float healthRatio = 1f,
             float threatScore = 0f,
             float valueScore = 0f,
-            EinheriLootFilter lootCategory = EinheriLootFilter.None)
+            EinheriLootFilter lootCategory = EinheriLootFilter.None,
+            uint affordanceTags = 0,
+            ulong claimedByActorId = 0,
+            float positionUncertaintyM = 0f,
+            bool isLiveSensed = true)
         {
             HandleId = handleId;
             Kind = kind;
@@ -269,6 +299,10 @@ namespace GameCult.Einherjar
             ThreatScore = threatScore;
             ValueScore = valueScore;
             LootCategory = lootCategory;
+            AffordanceTags = affordanceTags;
+            ClaimedByActorId = claimedByActorId;
+            PositionUncertaintyM = positionUncertaintyM;
+            IsLiveSensed = isLiveSensed;
         }
 
         /// <inheritdoc />
@@ -283,7 +317,11 @@ namespace GameCult.Einherjar
                 && HealthRatio.Equals(other.HealthRatio)
                 && ThreatScore.Equals(other.ThreatScore)
                 && ValueScore.Equals(other.ValueScore)
-                && LootCategory == other.LootCategory;
+                && LootCategory == other.LootCategory
+                && AffordanceTags == other.AffordanceTags
+                && ClaimedByActorId == other.ClaimedByActorId
+                && PositionUncertaintyM.Equals(other.PositionUncertaintyM)
+                && IsLiveSensed == other.IsLiveSensed;
         }
 
         /// <inheritdoc />
@@ -303,6 +341,10 @@ namespace GameCult.Einherjar
             hc.Add(ThreatScore);
             hc.Add(ValueScore);
             hc.Add(LootCategory);
+            hc.Add(AffordanceTags);
+            hc.Add(ClaimedByActorId);
+            hc.Add(PositionUncertaintyM);
+            hc.Add(IsLiveSensed);
             return hc.ToHashCode();
         }
     }

@@ -28,12 +28,19 @@ namespace GameCult.Einherjar.BuiltinBrains
             }
 
             if (feedback.Status == EinheriIntentStatus.Blocked ||
-                feedback.Status == EinheriIntentStatus.InvalidHandle)
+                feedback.Status == EinheriIntentStatus.InvalidHandle ||
+                feedback.Status == EinheriIntentStatus.Unsupported)
             {
+                float duration = feedback.IsTerminal || feedback.Status == EinheriIntentStatus.InvalidHandle
+                    ? 8.0f
+                    : 2.0f;
                 if (feedback.TargetHandle != 0)
                 {
-                    float duration = feedback.Status == EinheriIntentStatus.InvalidHandle ? 4.0f : 2.0f;
                     Suppress(feedback.TargetHandle, duration);
+                }
+                if (feedback.BlockerHandle != 0 && feedback.BlockerHandle != feedback.TargetHandle)
+                {
+                    Suppress(feedback.BlockerHandle, 2.0f);
                 }
                 return true;
             }
@@ -139,7 +146,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                 {
                     case EinheriContactKind.HostileCombatant:
                     {
-                        if (!c.CanEngage)
+                        if (!c.CanEngage || !c.IsLiveSensed)
                         {
                             if (dist < bestBearingDist)
                             {
@@ -150,9 +157,13 @@ namespace GameCult.Einherjar.BuiltinBrains
                             break;
                         }
 
+                        float uncertaintyPenalty = float.IsFinite(c.PositionUncertaintyM)
+                            ? MathF.Min(1.5f, c.PositionUncertaintyM * 0.02f)
+                            : 1.5f;
                         float score = c.ThreatScore * 1.6f + (1f - Math.Clamp(c.HealthRatio, 0f, 1f)) * 1.2f
                             + (c.HasLineOfSight ? 0.8f : 0f)
                             + ((c.Flags & EinheriContactFlags.IsPriority) != 0 ? 1.5f : 0f)
+                            - uncertaintyPenalty
                             - dist * 0.008f;
                         if (score > bestEnemyScore)
                         {
@@ -183,6 +194,10 @@ namespace GameCult.Einherjar.BuiltinBrains
 
                     case EinheriContactKind.LootDrop:
                     {
+                        if (c.IsClaimedByOther(obs.Tick.ActorId))
+                        {
+                            break;
+                        }
                         if (motion != null && !motion.EstimateReach(selfPos, c.Position).IsReachable)
                         {
                             break;
@@ -200,6 +215,10 @@ namespace GameCult.Einherjar.BuiltinBrains
 
                     case EinheriContactKind.RepairPickup:
                     {
+                        if (c.IsClaimedByOther(obs.Tick.ActorId))
+                        {
+                            break;
+                        }
                         if (motion != null && !motion.EstimateReach(selfPos, c.Position).IsReachable)
                         {
                             break;
@@ -215,6 +234,10 @@ namespace GameCult.Einherjar.BuiltinBrains
 
                     case EinheriContactKind.Objective:
                     {
+                        if (c.IsClaimedByOther(obs.Tick.ActorId))
+                        {
+                            break;
+                        }
                         if (motion != null && !motion.EstimateReach(selfPos, c.Position).IsReachable)
                         {
                             break;

@@ -5,6 +5,7 @@ namespace GameCult.Einherjar.BuiltinBrains
 {
     /// <summary>
     /// Built-in deterministic utility AI brain scoring actions via <see cref="UtilityCurves"/>
+    /// (with Dave Mark's IAUS compensation and commitment hysteresis)
     /// and selecting positions with <see cref="EinherjarSpatialTactics"/>.
     /// </summary>
     public sealed class UtilityEinherjarBrain : IEinherjarBrain
@@ -12,8 +13,12 @@ namespace GameCult.Einherjar.BuiltinBrains
         /// <summary>Default registry ID for <see cref="UtilityEinherjarBrain"/>.</summary>
         public const string DefaultId = "einherjar.utility";
 
+        /// <summary>Default commitment inertia bonus applied to the currently active action/target.</summary>
+        public const float DefaultCommitmentHysteresis = 0.12f;
+
         private enum ActionKind : uint
         {
+            None = 0,
             Hold = 1,
             EscapeZone = 2,
             EvadeOrdnance = 3,
@@ -28,22 +33,31 @@ namespace GameCult.Einherjar.BuiltinBrains
         }
 
         private readonly string _id;
+        private readonly float _commitmentHysteresis;
         private float _sideSign = 1f;
         private float _strafeTimer;
         private float _patrolAngle;
+        private ActionKind _committedAction;
+        private ulong _committedTargetHandle;
         private EinherjarRng _rng;
         private BlockedHandleMemory _blocked;
 
-        /// <summary>Creates a <see cref="UtilityEinherjarBrain"/> with the default or custom ID.</summary>
-        public UtilityEinherjarBrain(string id = DefaultId)
+        /// <summary>Creates a <see cref="UtilityEinherjarBrain"/> with configurable ID and commitment hysteresis bonus.</summary>
+        public UtilityEinherjarBrain(string id = DefaultId, float commitmentHysteresis = DefaultCommitmentHysteresis)
         {
             if (string.IsNullOrWhiteSpace(id))
             {
                 throw new ArgumentException("Brain ID cannot be empty.", nameof(id));
             }
             _id = id;
+            _commitmentHysteresis = commitmentHysteresis >= 0f && float.IsFinite(commitmentHysteresis)
+                ? commitmentHysteresis
+                : DefaultCommitmentHysteresis;
             Reset(0, 0, 0);
         }
+
+        /// <summary>Configured commitment hysteresis bonus applied to avoid action thrashing.</summary>
+        public float CommitmentHysteresis => _commitmentHysteresis;
 
         /// <inheritdoc />
         public string Id => _id;
@@ -55,6 +69,8 @@ namespace GameCult.Einherjar.BuiltinBrains
             _sideSign = _rng.NextSign();
             _strafeTimer = _rng.NextFloat(1.5f, 3.0f);
             _patrolAngle = _rng.NextFloat(0f, 2f * MathF.PI);
+            _committedAction = ActionKind.None;
+            _committedTargetHandle = 0;
             _blocked.Reset();
         }
 
@@ -62,10 +78,16 @@ namespace GameCult.Einherjar.BuiltinBrains
         public TacticalIntent Decide(in EinheriObservation obs)
         {
             float dt = obs.Tick.Dt > 0f && float.IsFinite(obs.Tick.Dt) ? obs.Tick.Dt : 0f;
-            if (_blocked.Update(dt, in obs.LastFeedback))
+            bool wasBlocked = _blocked.Update(dt, in obs.LastFeedback);
+            if (wasBlocked)
             {
                 _sideSign = -_sideSign;
                 _strafeTimer = 2.0f;
+                if (obs.LastFeedback.IsTerminal || obs.LastFeedback.TargetHandle == _committedTargetHandle)
+                {
+                    _committedAction = ActionKind.None;
+                    _committedTargetHandle = 0;
+                }
             }
             else
             {
@@ -81,7 +103,8 @@ namespace GameCult.Einherjar.BuiltinBrains
             SensedTargets sensed = BuiltinBrainHelpers.Sense(in obs, in _blocked);
 
             ActionKind bestAction = ActionKind.Patrol;
-            float bestScore = 0.08f;
+            ulong bestHandle = 0;
+            float bestScore = 0.08f + (_committedAction == ActionKind.Patrol ? _commitmentHysteresis * 0.5f : 0f);
 
             // 1. Escape contracting zone.
             if (obs.Zone.HasActiveZone)
@@ -90,10 +113,12 @@ namespace GameCult.Einherjar.BuiltinBrains
                     ? 1f
                     : UtilityCurves.Inverse(obs.Zone.SignedDistanceToEdge / 25f);
                 float score = UtilityCurves.Compensate(MathF.Max(obs.Zone.Urgency, edgeRisk), 2) * 1.15f;
+                score += CommitmentBonus(ActionKind.EscapeZone, 0);
                 if (score > bestScore)
                 {
                     bestScore = score;
                     bestAction = ActionKind.EscapeZone;
+                    bestHandle = 0;
                 }
             }
 
@@ -102,10 +127,12 @@ namespace GameCult.Einherjar.BuiltinBrains
             {
                 float prox = UtilityCurves.Inverse(sensed.OrdnanceDist / 30f);
                 float score = UtilityCurves.Logistic(prox, steepness: 8f, midpoint: 0.45f) * 1.05f;
+                score += CommitmentBonus(ActionKind.EvadeOrdnance, sensed.Ordnance.HandleId);
                 if (score > bestScore)
                 {
                     bestScore = score;
                     bestAction = ActionKind.EvadeOrdnance;
+                    bestHandle = sensed.Ordnance.HandleId;
                 }
             }
 
@@ -115,11 +142,14 @@ namespace GameCult.Einherjar.BuiltinBrains
             if (lowHull > 0.35f || highHeat > 0.72f || (sensed.HasRepair && obs.Self.HealthRatio < 0.75f))
             {
                 float repairBonus = sensed.HasRepair ? UtilityCurves.Inverse(sensed.RepairDist / 120f) * 0.25f : 0f;
+                ulong repairHandle = sensed.HasRepair ? sensed.Repair.HandleId : 0;
                 float score = MathF.Max(lowHull * 0.98f, highHeat * 0.75f) + repairBonus;
+                score += CommitmentBonus(ActionKind.RetreatAndRepair, repairHandle);
                 if (score > bestScore)
                 {
                     bestScore = score;
                     bestAction = ActionKind.RetreatAndRepair;
+                    bestHandle = repairHandle;
                 }
             }
 
@@ -131,13 +161,15 @@ namespace GameCult.Einherjar.BuiltinBrains
                 float healthAdv = UtilityCurves.Linear(obs.Self.HealthRatio * 0.6f + (1f - sensed.Enemy.HealthRatio) * 0.4f);
                 float threat = UtilityCurves.Clamp01(0.4f + sensed.Enemy.ThreatScore * 0.4f);
                 float raw = rangeFit * healthAdv * threat;
-                float combatScore = UtilityCurves.Compensate(raw, 3) * 0.92f;
+                bool needFlank = !sensed.Enemy.HasLineOfSight || sensed.EnemyDist < obs.Self.PreferredRange * 0.65f;
+                ActionKind combatKind = needFlank ? ActionKind.OrbitFlank : ActionKind.EngageEnemy;
+                float combatScore = UtilityCurves.Compensate(raw, 3) * 0.92f + CommitmentBonus(combatKind, sensed.Enemy.HandleId);
 
                 if (combatScore > bestScore)
                 {
                     bestScore = combatScore;
-                    bool needFlank = !sensed.Enemy.HasLineOfSight || sensed.EnemyDist < obs.Self.PreferredRange * 0.65f;
-                    bestAction = needFlank ? ActionKind.OrbitFlank : ActionKind.EngageEnemy;
+                    bestAction = combatKind;
+                    bestHandle = sensed.Enemy.HandleId;
                 }
             }
 
@@ -146,11 +178,13 @@ namespace GameCult.Einherjar.BuiltinBrains
             {
                 float maxRange = MathF.Max(10f, obs.Self.MaxWeaponRange);
                 float rangeFit = 1f - UtilityCurves.Normalize(sensed.StructureDist, 0f, maxRange * 1.6f);
-                float structScore = UtilityCurves.Compensate(rangeFit * MathF.Max(0.4f, sensed.Structure.ValueScore), 2) * 0.72f;
+                float structScore = UtilityCurves.Compensate(rangeFit * MathF.Max(0.4f, sensed.Structure.ValueScore), 2) * 0.72f
+                    + CommitmentBonus(ActionKind.AttackStructure, sensed.Structure.HandleId);
                 if (structScore > bestScore)
                 {
                     bestScore = structScore;
                     bestAction = ActionKind.AttackStructure;
+                    bestHandle = sensed.Structure.HandleId;
                 }
             }
 
@@ -159,11 +193,13 @@ namespace GameCult.Einherjar.BuiltinBrains
             {
                 float distFactor = UtilityCurves.Inverse(sensed.LootDist / 120f);
                 float valFactor = UtilityCurves.Clamp01(0.35f + sensed.Loot.ValueScore * 0.5f);
-                float lootScore = UtilityCurves.Compensate(distFactor * valFactor, 2) * 0.68f;
+                float lootScore = UtilityCurves.Compensate(distFactor * valFactor, 2) * 0.68f
+                    + CommitmentBonus(ActionKind.LootNearest, sensed.Loot.HandleId);
                 if (lootScore > bestScore)
                 {
                     bestScore = lootScore;
                     bestAction = ActionKind.LootNearest;
+                    bestHandle = sensed.Loot.HandleId;
                 }
             }
 
@@ -171,25 +207,45 @@ namespace GameCult.Einherjar.BuiltinBrains
             if (sensed.HasObjective)
             {
                 float distFactor = UtilityCurves.Inverse(sensed.ObjectiveDist / 160f);
-                float objScore = UtilityCurves.Compensate(distFactor * UtilityCurves.Clamp01(0.5f + sensed.Objective.ValueScore * 0.4f), 2) * 0.70f;
+                float objScore = UtilityCurves.Compensate(distFactor * UtilityCurves.Clamp01(0.5f + sensed.Objective.ValueScore * 0.4f), 2) * 0.70f
+                    + CommitmentBonus(ActionKind.InteractObjective, sensed.Objective.HandleId);
                 if (objScore > bestScore)
                 {
                     bestScore = objScore;
                     bestAction = ActionKind.InteractObjective;
+                    bestHandle = sensed.Objective.HandleId;
                 }
             }
 
-            // 8. Investigate bearing-only EW track when no higher action won.
+            // 8. Investigate bearing-only / LKP track when no higher action won.
             if (sensed.HasBearingTrack && bestScore < 0.35f)
             {
                 bestAction = ActionKind.InvestigateBearing;
+                bestHandle = sensed.BearingTrack.HandleId;
             }
             else if (!obs.Zone.HasActiveZone && !sensed.HasEnemy && !sensed.HasStructure && !sensed.HasObjective && !sensed.HasLoot && !sensed.HasBearingTrack)
             {
                 bestAction = ActionKind.Hold;
+                bestHandle = 0;
             }
 
+            _committedAction = bestAction;
+            _committedTargetHandle = bestHandle;
+
             return BuildIntent(bestAction, in obs, in sensed);
+        }
+
+        private float CommitmentBonus(ActionKind candidateAction, ulong candidateHandle)
+        {
+            if (_commitmentHysteresis <= 0f || _committedAction != candidateAction)
+            {
+                return 0f;
+            }
+            if (candidateHandle != 0 && _committedTargetHandle != 0 && candidateHandle != _committedTargetHandle)
+            {
+                return 0f;
+            }
+            return _commitmentHysteresis;
         }
 
         private TacticalIntent BuildIntent(ActionKind action, in EinheriObservation obs, in SensedTargets sensed)

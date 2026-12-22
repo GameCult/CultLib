@@ -293,7 +293,18 @@ namespace GameCult.Einherjar.Tests
             public EinheriObservation Observe()
             {
                 _tick++;
-                var tick = new EinheriTickContext(_tick, 1f / 30f, _tick / 30f, actorId: 1, teamId: 1, matchSeed: 99);
+                return BuildObservation(_tick);
+            }
+
+            public EinheriAffordanceEstimate EstimateAffordance(in TacticalIntent intent)
+            {
+                EinheriObservation obs = BuildObservation(_tick == 0 ? 1u : _tick);
+                return EinheriAffordance.Estimate(Capabilities, in intent, in obs);
+            }
+
+            private EinheriObservation BuildObservation(uint tickNumber)
+            {
+                var tick = new EinheriTickContext(tickNumber, 1f / 30f, tickNumber / 30f, actorId: 1, teamId: 1, matchSeed: 99);
                 var self = new EinheriSelfState(
                     position: new Vector3(0f, 0f, 0f),
                     velocity: Vector3.Zero,
@@ -325,7 +336,15 @@ namespace GameCult.Einherjar.Tests
                     }
                     if (_blockedHandles.Contains(intent.TargetHandle))
                     {
-                        _lastFeedback = EinheriExecutionFeedback.Blocked(intent.Kind, intent.TargetHandle, reasonCode: 503);
+                        _lastFeedback = EinheriExecutionFeedback.Blocked(
+                            intent.Kind,
+                            intent.TargetHandle,
+                            reasonCode: 503,
+                            failureReason: EinheriFailureReason.Obstructed,
+                            blockerDirection: Vector3.UnitZ,
+                            blockerDistanceM: 12.5f,
+                            blockerHandle: 7001UL,
+                            isTerminal: true);
                         return _lastFeedback;
                     }
                 }
@@ -333,7 +352,12 @@ namespace GameCult.Einherjar.Tests
                 if (intent.Kind == TacticalIntentKind.MoveTo && MotionModel != null &&
                     !MotionModel.EstimateReach(Vector3.Zero, intent.TargetPosition).IsReachable)
                 {
-                    _lastFeedback = EinheriExecutionFeedback.Blocked(intent.Kind, intent.TargetHandle, reasonCode: 504);
+                    _lastFeedback = EinheriExecutionFeedback.Blocked(
+                        intent.Kind,
+                        intent.TargetHandle,
+                        reasonCode: 504,
+                        failureReason: EinheriFailureReason.Unreachable,
+                        isTerminal: true);
                     return _lastFeedback;
                 }
 
@@ -399,6 +423,16 @@ namespace GameCult.Einherjar.Tests
             EinheriExecutionFeedback fbBlocked = actor.Execute(intents[3]);
             fbBlocked.Status.Should().Be(EinheriIntentStatus.Blocked);
             fbBlocked.TargetHandle.Should().Be(33UL);
+            fbBlocked.FailureReason.Should().Be(EinheriFailureReason.Obstructed);
+            fbBlocked.BlockerDirection.Should().Be(Vector3.UnitZ);
+            fbBlocked.BlockerDistanceM.Should().BeApproximately(12.5f, 1e-4f);
+            fbBlocked.BlockerHandle.Should().Be(7001UL);
+            fbBlocked.IsTerminal.Should().BeTrue();
+
+            // Affordance gating checks on FakeEinheri
+            actor.EstimateAffordance(intents[2]).Confidence.Should().BeGreaterThan(0.5f);
+            actor.EstimateAffordance(TacticalIntent.MoveTo(new Vector3(-300f, 0f, 0f))).Should().Be(EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unreachable));
+            actor.EstimateAffordance(TacticalIntent.EngageTarget(22UL, Vector3.Zero, Vector3.Zero)).Should().Be(EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget));
 
             actor.Execute(intents[4]).Status.Should().Be(EinheriIntentStatus.Accepted);
             actor.Execute(intents[5]).Status.Should().Be(EinheriIntentStatus.Accepted);
@@ -569,6 +603,160 @@ namespace GameCult.Einherjar.Tests
             estToward.IsReachable.Should().BeTrue();
             estAway.IsReachable.Should().BeTrue();
             estToward.EstimatedTimeSec.Should().BeLessThan(estAway.EstimatedTimeSec);
+        }
+
+        [Test]
+        public void SayCanAffordance_SmartObjectClaims_AndBeliefStateLkpSeparation_WorkAsExpected()
+        {
+            const uint smartTagLoot = 1u << 2;
+            const uint smartTagDock = 1u << 5;
+
+            var claimedLoot = new EinheriContact(
+                101UL,
+                EinheriContactKind.LootDrop,
+                EinheriContactFlags.Visible,
+                new Vector3(15f, 0f, 0f),
+                valueScore: 1.0f,
+                lootCategory: EinheriLootFilter.Weapon,
+                affordanceTags: smartTagLoot,
+                claimedByActorId: 99UL);
+
+            var unclaimedObjective = new EinheriContact(
+                102UL,
+                EinheriContactKind.Objective,
+                EinheriContactFlags.Visible,
+                new Vector3(40f, 0f, 0f),
+                valueScore: 0.7f,
+                affordanceTags: smartTagDock,
+                claimedByActorId: 0UL);
+
+            // Last Known Position (IsLiveSensed = false, PositionUncertaintyM = 35f) even if CanEngage was set
+            var lkpEnemy = new EinheriContact(
+                103UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.CanEngage,
+                new Vector3(60f, 0f, 0f),
+                positionUncertaintyM: 35f,
+                isLiveSensed: false);
+
+            claimedLoot.AffordanceTags.Should().Be(smartTagLoot);
+            claimedLoot.IsClaimed.Should().BeTrue();
+            claimedLoot.IsClaimedByOther(actorId: 1).Should().BeTrue();
+            claimedLoot.IsClaimedByOther(actorId: 99).Should().BeFalse();
+
+            var tick = new EinheriTickContext(1, 1f / 30f, 0.033f, actorId: 1, teamId: 1, matchSeed: 7);
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX);
+
+            // Affordance gating rejects loot claimed by another actor and reduces confidence on LKP uncertainty.
+            var obs = new EinheriObservation(tick, self, new[] { claimedLoot, unclaimedObjective, lkpEnemy });
+            EinheriAffordance.Estimate(EinheriCapabilities.StandardGround, TacticalIntent.LootNearest(EinheriLootFilter.Weapon, 101UL), in obs)
+                .Should().Be(EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.ClaimedByOther));
+
+            EinheriAffordanceEstimate lkpAff = EinheriAffordance.Estimate(
+                EinheriCapabilities.StandardGround,
+                TacticalIntent.EngageTarget(103UL, lkpEnemy.Position, lkpEnemy.Position),
+                in obs);
+            lkpAff.Confidence.Should().BeLessThan(0.5f);
+
+            // All built-in brains ignore loot claimed by actor 99 and do not wall-hack fire at LKP enemy 103.
+            foreach (EinherjarBrainDescriptor desc in EinherjarRegistry.Default.GetDescriptors())
+            {
+                IEinherjarBrain brain = desc.Factory();
+                brain.Reset(7, 1, 1);
+
+                var lkpOnlyObs = new EinheriObservation(tick, self, new[] { lkpEnemy });
+                TacticalIntent lkpIntent = brain.Decide(in lkpOnlyObs);
+                lkpIntent.Kind.Should().NotBe(TacticalIntentKind.EngageTarget, $"brain {desc.Id} must not direct-fire at non-live LKP contact");
+                lkpIntent.FirePolicy.Should().Be(EinheriFirePolicy.HoldFire);
+
+                TacticalIntent claimObsIntent = brain.Decide(in obs);
+                claimObsIntent.TargetHandle.Should().NotBe(101UL, $"brain {desc.Id} must skip smart object claimed by another actor");
+                claimObsIntent.Kind.Should().Be(TacticalIntentKind.InteractObjective);
+            }
+        }
+
+        [Test]
+        public void IausCompensation_And_UtilityCommitmentHysteresis_PreventActionThrashing()
+        {
+            // Exact Dave Mark IAUS formula: mod = 1 - 1/4 = 0.75; 0.25 + (0.75 * 0.75 * 0.25) = 0.390625
+            UtilityCurves.Compensate(0.25f, 4).Should().BeApproximately(0.390625f, 1e-6f);
+            UtilityCurves.CombineCompensated(new[] { 0.5f, 0.5f, 0.5f }).Should().BeApproximately(UtilityCurves.Compensate(0.125f, 3), 1e-6f);
+
+            // Two near-tied options (Loot vs Objective) oscillate slightly every tick.
+            var brainNoHyst = new UtilityEinherjarBrain("test.no_hyst", commitmentHysteresis: 0f);
+            var brainWithHyst = new UtilityEinherjarBrain("test.with_hyst", commitmentHysteresis: 0.25f);
+            brainNoHyst.Reset(1, 1, 1);
+            brainWithHyst.Reset(1, 1, 1);
+
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX);
+            int switchesNoHyst = 0;
+            int switchesWithHyst = 0;
+            TacticalIntentKind? prevNoHyst = null;
+            TacticalIntentKind? prevWithHyst = null;
+
+            for (uint t = 0; t < 20; t++)
+            {
+                bool favorLoot = (t % 2) == 0;
+                var contacts = new[]
+                {
+                    new EinheriContact(501UL, EinheriContactKind.LootDrop, EinheriContactFlags.Visible, new Vector3(12f, 0f, 0f), valueScore: favorLoot ? 0.95f : 0.30f, lootCategory: EinheriLootFilter.Weapon),
+                    new EinheriContact(502UL, EinheriContactKind.Objective, EinheriContactFlags.Visible, new Vector3(-35f, 0f, 0f), valueScore: favorLoot ? 0.40f : 0.95f)
+                };
+
+                var obs = new EinheriObservation(new EinheriTickContext(t + 1, 1f / 30f, (t + 1) / 30f, 1, 1, 1), self, contacts);
+                TacticalIntent a = brainNoHyst.Decide(in obs);
+                TacticalIntent b = brainWithHyst.Decide(in obs);
+
+                if (prevNoHyst.HasValue && prevNoHyst.Value != a.Kind) switchesNoHyst++;
+                if (prevWithHyst.HasValue && prevWithHyst.Value != b.Kind) switchesWithHyst++;
+                prevNoHyst = a.Kind;
+                prevWithHyst = b.Kind;
+            }
+
+            switchesNoHyst.Should().BeGreaterThan(5);
+            switchesWithHyst.Should().Be(0);
+        }
+
+        [Test]
+        public void Coordinator_EnforcesResourceClaims_AttackTokenCaps_AndDeterministicTtlExpiry()
+        {
+            var coord = new EinherjarCoordinator();
+
+            // Resource claim exclusivity + refresh + release + TTL expiry
+            coord.TryClaim(resourceHandle: 9001UL, actorId: 1, simTime: 10.0, ttlSec: 5.0).Should().BeTrue();
+            coord.GetClaimOwner(9001UL, simTime: 12.0).Should().Be(1u);
+            coord.TryClaim(resourceHandle: 9001UL, actorId: 2, simTime: 12.0, ttlSec: 5.0).Should().BeFalse();
+
+            // Owner refresh extends TTL to 12 + 5 = 17
+            coord.TryClaim(resourceHandle: 9001UL, actorId: 1, simTime: 12.0, ttlSec: 5.0).Should().BeTrue();
+            coord.TryClaim(resourceHandle: 9001UL, actorId: 2, simTime: 16.9, ttlSec: 5.0).Should().BeFalse();
+
+            // Expired at simTime = 17.0 -> actor 2 acquires
+            coord.GetClaimOwner(9001UL, simTime: 17.0).Should().Be(0u);
+            coord.TryClaim(resourceHandle: 9001UL, actorId: 2, simTime: 17.0, ttlSec: 3.0).Should().BeTrue();
+            coord.ReleaseClaim(9001UL, actorId: 1).Should().BeFalse();
+            coord.ReleaseClaim(9001UL, actorId: 2).Should().BeTrue();
+            coord.GetClaimOwner(9001UL, simTime: 18.0).Should().Be(0u);
+
+            // Attack-token pool with maxConcurrent = 2
+            const uint poolId = 77u;
+            coord.TryAcquireToken(poolId, actorId: 10, maxConcurrent: 2, simTime: 1.0, ttlSec: 4.0).Should().BeTrue();
+            coord.TryAcquireToken(poolId, actorId: 20, maxConcurrent: 2, simTime: 1.5, ttlSec: 4.0).Should().BeTrue();
+            coord.GetActiveTokenCount(poolId, simTime: 2.0).Should().Be(2);
+
+            // 3rd actor blocked while pool is full
+            coord.TryAcquireToken(poolId, actorId: 30, maxConcurrent: 2, simTime: 2.0, ttlSec: 4.0).Should().BeFalse();
+
+            // Existing holder refreshes without consuming another slot
+            coord.TryAcquireToken(poolId, actorId: 10, maxConcurrent: 2, simTime: 2.5, ttlSec: 4.0).Should().BeTrue();
+            coord.GetActiveTokenCount(poolId, simTime: 2.5).Should().Be(2);
+
+            // Actor 20 expires at t = 5.5 -> Actor 30 succeeds
+            coord.TryAcquireToken(poolId, actorId: 30, maxConcurrent: 2, simTime: 5.5, ttlSec: 4.0).Should().BeTrue();
+            coord.GetActiveTokenCount(poolId, simTime: 5.5).Should().Be(2);
+
+            coord.ReleaseToken(poolId, actorId: 10).Should().BeTrue();
+            coord.GetActiveTokenCount(poolId, simTime: 5.6).Should().Be(1);
         }
 
         private sealed class TestBlackboard : IBtBlackboard
