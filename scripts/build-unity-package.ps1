@@ -1,6 +1,8 @@
 param(
+  [ValidateSet("cultlib", "einherjar")]
+  [string] $Package = "cultlib",
   [string] $Configuration = "Release",
-  [string] $OutputDirectory = "artifacts\unity\org.gamecult.cultlib",
+  [string] $OutputDirectory = "",
   [string] $NuGetConfig = "",
   [string] $PrebuiltQuicNativeDirectory = "",
   [switch] $NoRestore,
@@ -8,6 +10,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+  $OutputDirectory = "artifacts\unity\org.gamecult.$Package"
+}
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 # The CultMath byte gate below needs a git checkout: ContinuousIntegrationBuild maps the repo root to /_/
@@ -23,6 +29,123 @@ $isGitTop = $gitExit -eq 0 -and $gitTop -and
   ([System.IO.Path]::GetFullPath("$gitTop").TrimEnd('\', '/') -eq [System.IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/'))
 if (-not $isGitTop) {
   throw "$repoRoot is not the top of a git checkout (git rev-parse --show-toplevel: '$gitTop', exit $gitExit), so CultMath.dll would carry this directory's path and fail the CultMath byte gate. Build from a git clone or worktree, not an archive or source zip."
+}
+
+$deterministicArguments = @("--disable-build-servers", "-p:UseSharedCompilation=false",
+  "-p:ContinuousIntegrationBuild=true", "-p:EnableSourceLink=false",
+  "-p:IncludeSourceRevisionInInformationalVersion=false", "-m:1")
+
+function Invoke-SemverGate([string] $PackageName, [string] $PackageVersion, [string[]] $MeasuredArguments) {
+  # The suite pins the checker's rules and the declared tag prefixes, so it runs first.
+  & node --test (Join-Path $repoRoot "scripts\check-changelog-semver.test.mjs")
+  if ($LASTEXITCODE -ne 0) {
+    throw "The release check suite failed (scripts/check-changelog-semver.test.mjs); not releasing."
+  }
+  & node (Join-Path $repoRoot "scripts\check-changelog-semver.mjs") `
+    --package $PackageName `
+    --version $PackageVersion `
+    --cwd $repoRoot `
+    @MeasuredArguments
+  if ($LASTEXITCODE -ne 0) {
+    throw "$PackageName failed the semver policy check (see docs/semver-policy.md)."
+  }
+}
+
+if ($Package -eq "einherjar") {
+  $templateRoot = Join-Path $repoRoot "unity\org.gamecult.einherjar"
+  $publishRoot = Join-Path $repoRoot "artifacts\einherjar-unity-publish"
+  $outputRoot = if ([System.IO.Path]::IsPathRooted($OutputDirectory)) {
+    $OutputDirectory
+  } else {
+    Join-Path $repoRoot $OutputDirectory
+  }
+  $pluginRoot = Join-Path $outputRoot "Runtime\Plugins"
+
+  foreach ($root in @($publishRoot, $outputRoot)) {
+    if (Test-Path -LiteralPath $root) {
+      Remove-Item -LiteralPath $root -Recurse -Force
+    }
+  }
+
+  $einherjarObjConfig = Join-Path $repoRoot "obj\src\GameCult.Einherjar\$Configuration"
+  if (Test-Path -LiteralPath $einherjarObjConfig) {
+    Remove-Item -LiteralPath $einherjarObjConfig -Recurse -Force
+  }
+
+  $unityPackageVersion = (Get-Content -LiteralPath (Join-Path $templateRoot "package.json") -Raw | ConvertFrom-Json).version
+  if ($unityPackageVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "org.gamecult.einherjar package.json version '$unityPackageVersion' must be MAJOR.MINOR.PATCH."
+  }
+
+  $publishArguments = @("publish", (Join-Path $repoRoot "src\GameCult.Einherjar\GameCult.Einherjar.csproj"),
+    "-c", $Configuration, "-f", "netstandard2.1", "-o", $publishRoot,
+    "-p:CultLibPackageVersion=$unityPackageVersion") + $deterministicArguments
+  if ($NoRestore) { $publishArguments += "--no-restore" }
+  if (-not [string]::IsNullOrWhiteSpace($NuGetConfig)) {
+    $publishArguments += "-p:RestoreConfigFile=$([IO.Path]::GetFullPath($NuGetConfig))"
+  }
+  & dotnet @publishArguments
+  if ($LASTEXITCODE -ne 0) {
+    throw "Einherjar publish failed with exit code $LASTEXITCODE"
+  }
+
+  $builtDlls = @(Get-ChildItem -LiteralPath $publishRoot -Filter "*.dll")
+  if ($builtDlls.Count -ne 1 -or $builtDlls[0].Name -ne "GameCult.Einherjar.dll") {
+    throw "Einherjar Unity package must build only GameCult.Einherjar.dll; found: $($builtDlls.Name -join ', ')"
+  }
+  $builtAssembly = $builtDlls[0]
+
+  Invoke-SemverGate "org.gamecult.einherjar" $unityPackageVersion @("--api-built", $builtAssembly.FullName)
+
+  New-Item -ItemType Directory -Force -Path $pluginRoot | Out-Null
+  Copy-Item -LiteralPath (Join-Path $templateRoot "package.json") -Destination $outputRoot
+  Copy-Item -LiteralPath (Join-Path $templateRoot "README.md") -Destination $outputRoot
+  Copy-Item -LiteralPath (Join-Path $templateRoot "CHANGELOG.md") -Destination $outputRoot
+  Copy-Item -LiteralPath $builtAssembly.FullName -Destination $pluginRoot
+
+  $stagedAssemblyPath = Join-Path $pluginRoot "GameCult.Einherjar.dll"
+  $stagedAssemblyVersion = [Reflection.AssemblyName]::GetAssemblyName($stagedAssemblyPath).Version.ToString()
+  if ($stagedAssemblyVersion -ne "$unityPackageVersion.0") {
+    throw "Packaged GameCult.Einherjar.dll version '$stagedAssemblyVersion' does not match package '$unityPackageVersion'."
+  }
+  $einherjarMetadata = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($stagedAssemblyPath))
+  foreach ($requiredType in @("IEinheri", "EinherjarRegistry", "EinherjarCoordinator", "GoapEinherjarBrain")) {
+    if (-not $einherjarMetadata.Contains($requiredType)) {
+      throw "Packaged GameCult.Einherjar.dll is missing required API '$requiredType'."
+    }
+  }
+  $stagedPluginFiles = @(Get-ChildItem -LiteralPath $pluginRoot -File)
+  if ($stagedPluginFiles.Count -ne 1 -or $stagedPluginFiles[0].Name -ne "GameCult.Einherjar.dll") {
+    throw "Staged Einherjar Runtime\Plugins must contain only GameCult.Einherjar.dll; found: $($stagedPluginFiles.Name -join ', ')"
+  }
+
+  if ($UpdateTemplate) {
+    $templatePluginRoot = Join-Path $templateRoot "Runtime\Plugins"
+    New-Item -ItemType Directory -Force -Path $templatePluginRoot | Out-Null
+    Copy-Item -LiteralPath $stagedAssemblyPath -Destination $templatePluginRoot -Force
+    $trackedPluginFiles = @((Get-ChildItem -LiteralPath $templatePluginRoot -File | Select-Object -ExpandProperty Name | Sort-Object))
+    if (($trackedPluginFiles -join "|") -ne "GameCult.Einherjar.dll|GameCult.Einherjar.dll.meta") {
+      throw "Tracked Einherjar Runtime\Plugins must contain only GameCult.Einherjar.dll and .meta; found: $($trackedPluginFiles -join ', ')"
+    }
+    foreach ($requiredFile in @(
+      "package.json", "package.json.meta",
+      "CHANGELOG.md", "CHANGELOG.md.meta",
+      "README.md", "README.md.meta",
+      "Runtime.meta", "Runtime\Plugins.meta",
+      "Runtime\Plugins\GameCult.Einherjar.dll", "Runtime\Plugins\GameCult.Einherjar.dll.meta"
+    )) {
+      if (-not (Test-Path -LiteralPath (Join-Path $templateRoot $requiredFile) -PathType Leaf)) {
+        throw "Tracked Einherjar Unity package is missing $requiredFile"
+      }
+    }
+    Write-Host "Updated tracked Unity package assembly: $templatePluginRoot\GameCult.Einherjar.dll"
+  }
+
+  $manifest = Get-Content -LiteralPath (Join-Path $outputRoot "package.json") -Raw | ConvertFrom-Json
+  Write-Host "Einherjar Unity package: $outputRoot"
+  Write-Host "Package: $($manifest.name)@$($manifest.version)"
+  Write-Host "Managed assemblies: 1 (GameCult.Einherjar.dll)"
+  return
 }
 $templateRoot = Join-Path $repoRoot "unity\org.gamecult.cultlib"
 # Every managed publish the package is assembled from, in the order $publishedByName fills (last wins).
@@ -85,9 +208,7 @@ if ([version]$cultMathDeclared -ne [version]$cultMathAvailable) {
   ForEach-Object { Join-Path $_.DirectoryName $Configuration } |
   Where-Object { Test-Path -LiteralPath $_ } |
   ForEach-Object { Remove-Item -LiteralPath $_ -Recurse -Force }
-$deterministicArguments = @("--disable-build-servers", "-p:UseSharedCompilation=false",
-  "-p:ContinuousIntegrationBuild=true", "-p:EnableSourceLink=false",
-  "-p:IncludeSourceRevisionInInformationalVersion=false", "-m:1")
+# deterministic build args declared above for both packages
 foreach ($publish in $managedPublishes) {
   $publishArguments = @("publish", (Join-Path $repoRoot $publish.Project), "-c", $Configuration) + $publish.Extra +
     @("-o", $publish.Root, "-p:CultLibPackageVersion=$unityPackageVersion") + $deterministicArguments
@@ -200,19 +321,7 @@ foreach ($assemblyName in $expectedAssemblies) {
 foreach ($publish in $managedPublishes) {
   $measuredArguments += @("--api-refs", $publish.Root)
 }
-# The suite pins the checker's rules and the declared tag prefixes, so it runs first.
-& node --test (Join-Path $repoRoot "scripts\check-changelog-semver.test.mjs")
-if ($LASTEXITCODE -ne 0) {
-  throw "The release check suite failed (scripts/check-changelog-semver.test.mjs); not releasing."
-}
-& node (Join-Path $repoRoot "scripts\check-changelog-semver.mjs") `
-  --package "org.gamecult.cultlib" `
-  --version $unityPackageVersion `
-  --cwd $repoRoot `
-  @measuredArguments
-if ($LASTEXITCODE -ne 0) {
-  throw "CultLib Unity package failed the semver policy check (see docs/semver-policy.md)."
-}
+Invoke-SemverGate "org.gamecult.cultlib" $unityPackageVersion $measuredArguments
 
 Copy-Item -LiteralPath (Join-Path $templateRoot "Runtime\GameCult.CultLib.asmdef") `
   -Destination (Join-Path $outputRoot "Runtime")
