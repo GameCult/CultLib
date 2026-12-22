@@ -1,0 +1,133 @@
+# GameCult.Hamr
+
+Chunked **pause-step-record-act** harness that lets multimodal AI agents (and automated playtest scripts) play, inspect, and audit any game exposing [`GameCult.Einherjar`](../GameCult.Einherjar/README.md)'s `IEinheri` contract.
+
+---
+
+## Why bother? (The skeptical case)
+
+Anyone can wire a script that screenshots a game every few seconds, sends the image to a vision model, and holds `W` + `D` + `Mouse1` for three seconds.
+
+We tried that first in *Rust to Dust*. It fails in predictable ways:
+
+1. **Open-loop steering is drunk.** Holding a raw steer/throttle vector for 2–4 seconds overshoots corners, slams into buildings, and misses moving targets. The model spends 80% of its turns fighting the controls instead of playing the game.
+2. **No structured failure signal.** When the vehicle wedges on a curb or can't fire because a wall blocks LOS, the model only sees a static clip and guesses why.
+3. **Every game rebuilds the same glue.** File IPC, simulation pausing, `ffmpeg` piping, frame pacing, and bespoke steering helpers get copy-pasted per project (our first prototype was ~1,000 lines of game-specific harness code).
+
+### Hamr's thesis
+
+**Let the vision model make human-level tactical decisions and judge what it sees on screen; let `IEinheri` execute those decisions closed-loop at 60/30 Hz.**
+
+Because your game already implements `IEinheri` for its own NPCs (via [`GameCult.Einherjar`](../GameCult.Einherjar/README.md)), Hamr adds a thin ~200-line `IHamrHost` wrapper on top—no duplicate steering, no game-specific `ffmpeg` plumbing, and the exact same tactical vocabulary across every GameCult game.
+
+---
+
+## Three modes in one harness
+
+Every Hamr step (`cmd_NNNN.json`) runs the simulation for `duration_s`, records a video clip (`clip_NNNN.mp4`) plus a final frame (`frame_NNNN.png`), pauses the simulation again, and writes structured telemetry (`state_NNNN.json`).
+
+| Mode | Who drives the actor during the window? | When to use it |
+|---|---|---|
+| **`intent`** | The external agent picks a `TacticalIntent` (`move_to`, `engage_target`, `orbit_or_flank`, `loot_nearest`, `retreat_and_repair`, `interact_objective`, etc.) and `IEinheri.Execute` runs it closed-loop every sim tick. | Active AI playtesting: the vision model reads the clip + contact handles and issues tactical orders without babysitting steering. |
+| **`brain`** | A registered `IEinherjarBrain` (`goap`, `utility`, `behaviortree`, or a game-specific brain) drives the actor autonomously for `duration_s`. | Autonomous combat/traversal sweeps, watching how bots behave in live play, or fast-forwarding between visual inspections. |
+| **`raw`** | Direct `EinheriRawInput` (`throttle`, `steer`, `strafe`, `vertical`, `fire`, `boost`) via `TacticalIntentKind.RawOverride`. Flagged `is_raw_probe: true` in `state_NNNN.json`. | Low-level physics probes (testing reverse speed caps, jump arcs, recoil, or collision edges). |
+
+### Test-only `dev_ops` stay out of `IEinheri`
+
+Playtests occasionally need to teleport to a landmark, swap vehicles/hulls, or reset a match. Those live exclusively on `HamrStepCommand.DevOps` -> `IHamrHost.ApplyDevOp(HamrDevOp)` (`teleport`, `swap_archetype`, `reset`, `custom_op`). They never leak onto `IEinheri`, so production NPC brains can never call cheat operations.
+
+---
+
+## How the loop works
+
+```text
+  External Agent / tools/hamr_step.py           Game Process (HamrSession + IHamrHost)
+  ───────────────────────────────────           ──────────────────────────────────────
+                                         ◄───── writes ready.json + state_0000.json + frame_0000.png
+                                                (simulation paused, waiting for cmd_0001.json)
+
+  writes cmd_0001.json (atomic rename)   ─────► reads cmd_0001.json
+                                                applies dev_ops + camera override
+                                                unpauses sim for duration_s
+                                                every sim tick: Observe() -> Brain/Intent -> Execute()
+                                                captures PNG frames -> pipes to ffmpeg
+                                                pauses sim, flushes clip_0001.mp4 + frame_0001.png
+                                         ◄───── writes state_0001.json (atomic rename)
+  inspects clip_0001.mp4 + state_0001.json
+  decides next step (or sends quit: true)
+```
+
+Each `state_NNNN.json` includes:
+- `observation_summary`: actor self-state (`position`, `velocity`, `health_ratio`, `heat_or_resource_load`, etc.), zone pressure, and the top-N sensed `contacts` with their `handle_id`, `kind`, `position`, `is_live_sensed`, `position_uncertainty_m`, and resolved `affordance_names`.
+- `affordance_estimate`: SayCan confidence and limiting reason for the active intent.
+- `execution_feedback`: PDDLStream-style status (`accepted`, `in_progress`, `completed`, `blocked`, `invalid_handle`, `unsupported`) plus `failure_reason`, `blocker_direction`, `blocker_distance_m`, `blocker_handle`, and `is_terminal`.
+- `collision_events`, `events`, `avg_fps`, `clip_path`, and `last_frame_path`.
+
+---
+
+## How to use it
+
+### 1. Implement `IHamrHost` in your game client
+
+```csharp
+using System.Collections.Generic;
+using GameCult.Einherjar;
+using GameCult.Hamr;
+
+public sealed class MyGameHamrHost : IHamrHost
+{
+    public IEinheri Actor { get; }
+    public EinheriAffordanceCatalog? Affordances { get; }
+
+    public void ApplyDevOp(HamrDevOp op) { /* teleport, swap_archetype, reset, custom_op */ }
+    public void SetCamera(float? yawDeg, float? pitchDeg, string? mode) { /* chase / free / orbit */ }
+    public void SyncPauseState(bool paused) { /* pause/unpause simulation */ }
+    public void FlushRender() { /* sync transforms before viewport readback */ }
+    public string? CaptureFramePng(string outPath) { /* save viewport PNG, or null if headless */ }
+    public void DrainCollisions(List<HamrCollisionEvent> destination) { /* drain step collisions */ }
+    public void DrainEvents(List<string> destination) { /* drain combat/HUD/log events */ }
+    public void RequestQuit(int exitCode) { /* dispose adapter & exit engine cleanly */ }
+}
+```
+
+Wire `HamrSession` into your game's main loop:
+- Construct `new HamrSession(host, new HamrSessionOptions(sessionDir), EinherjarRegistry.Default)` when launched with `--hamr <dir>`.
+- Call `session.BeginSession()` once the match and local actor are initialized (pauses the host, settles initial frames, and writes `ready.json`).
+- Call `session.StepSimulationTick(simDt)` inside your fixed simulation step (only while `!session.IsSimulationPaused`).
+- Call `session.StepProcessFrame(realDt)` each render frame (polls for `cmd_NNNN.json`, captures frames at `capture_fps`, muxes `clip_NNNN.mp4`, and writes `state_NNNN.json`).
+
+### 2. Drive a running game with `tools/hamr_step.py`
+
+```bash
+# Let the built-in GOAP brain drive for 4 simulated seconds and record clip_0001.mp4
+python tools/hamr_step.py --session-dir ./hamr_run --mode brain --brain goap --duration 4.0
+
+# Issue an explicit tactical intent against a contact handle from state_0001.json
+python tools/hamr_step.py --session-dir ./hamr_run --mode intent \
+  --intent engage_target --target-handle 42 --duration 3.0
+
+# Trigger a game-specific affordance by canonical snake_case name
+python tools/hamr_step.py --session-dir ./hamr_run --mode intent \
+  --intent interact_objective --target-handle 99 --affordance dock_station --duration 4.0
+
+# Teleport + inspect a landmark with a camera override (0s = instant snapshot)
+python tools/hamr_step.py --session-dir ./hamr_run --teleport 120 15 -40 \
+  --look-yaw-deg 45 --look-pitch-deg -15 --duration 0
+
+# Low-level physics probe (explicitly flagged is_raw_probe: true)
+python tools/hamr_step.py --session-dir ./hamr_run --mode raw --throttle 1.0 --steer -0.4 --duration 2.0
+
+# Shut the game down cleanly
+python tools/hamr_step.py --session-dir ./hamr_run --quit
+```
+
+Every clip in the session directory (`clip_0001.mp4`, `clip_0002.mp4`, ...) can be concatenated directly with `ffmpeg -f concat` into a full playthrough video.
+
+---
+
+## Tradeoffs and when *not* to use Hamr
+
+- **Don't use Hamr for deterministic unit tests.** Test your `IEinheri` adapter and brains directly in headless .NET tests; Hamr is for live rendered playtesting, visual audits, and agentic exploration.
+- **File-based IPC is not real-time.** Atomic `cmd_NNNN.json` / `state_NNNN.json` handshakes trade sub-millisecond RPC latency for zero socket-lifecycle bugs, trivial debugging, and self-contained replayable session folders.
+- **Video muxing requires `ffmpeg` on `PATH`.** If `ffmpeg` is absent (or `CaptureFramePng` returns `null` in headless mode), `HamrSession` degrades cleanly—`ready.json` reports `"ffmpeg_available": false` and steps still emit `state_NNNN.json` (and `frame_NNNN.png` when rendered).
+- **Dependencies:** `GameCult.Hamr` targets `netstandard2.1` and depends only on `GameCult.Einherjar` and `System.Text.Json 8.0.5`.

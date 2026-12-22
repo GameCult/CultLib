@@ -1,0 +1,199 @@
+# GameCult.Einherjar
+
+Engine-agnostic tactical AI primitives for GameCult games (`netstandard2.1`, zero NuGet dependencies, zero engine references).
+
+Einherjar defines a single narrow seam—`IEinheri`—between **tactical decision-making** (brains, planners, spatial scoring, squad coordination) and **game-specific embodiment** (physics, locomotion, navmeshes, orbital solvers, weapon ballistics).
+
+It stands completely on its own. You do not need LLMs, video harnesses, or `GameCult.Hamr` to use it.
+
+---
+
+## Why bother? (The skeptical case)
+
+Writing a 300-line FSM, behavior tree, or GOAP planner directly inside a game is fast on day one. By month three, every bespoke NPC stack hits the same four walls:
+
+1. **Brains fused to locomotion.** Steering math, turret lead, and navmesh queries leak into planner nodes. The moment you add a second locomotion model—a hovercraft, a VTOL, a mech, or an orbital ship—you fork the whole AI.
+2. **Wall-headbutting planners.** A planner emits "go here" or "shoot that", the physics layer gets wedged on a corner or loses line of sight, and the planner keeps re-emitting the same goal every tick because nothing reports *why* execution failed or *where* the blocker is.
+3. **Omniscience and dogpiling.** Every bot reads global entity lists directly, so adding stealth, electronic warfare, bearing-only tracks, or "don't send four bots to the same crate" means retrofitting every brain by hand.
+4. **Split affordance vocabularies.** Combat/tactical AI uses one set of hardcoded enums while narrative/storylet systems (such as Aetherlight) use another, so an actor can't cleanly reason about world interactions without glue code.
+
+Einherjar is the minimum shared contract that eliminates those four failure modes without taking over your simulation.
+
+### What Einherjar is *not*
+
+- **Not a pathfinder or physics engine.** Your game keeps 100% of its terrain, navmesh, flight controller, and collision authority.
+- **Not a visual node editor or framework runtime.** There is no scene graph, no reflection magic, no `MonoBehaviour` or `Godot.Node` base class, and no GC churn on the hot path (`readonly struct` observations over `ReadOnlySpan<EinheriContact>`).
+- **Not a mandatory brain architecture.** Three deterministic brains ship in the box (`goap`, `utility`, `behaviortree`), or you can plug in your own `IEinherjarBrain` and keep only the seam, spatial tactics, and coordinator.
+
+---
+
+## Architecture at a glance
+
+```text
+  Your Game Simulation (Godot / Unity / Headless .NET)
+  ┌──────────────────────────────────────────────────────────┐
+  │  Physics, Navmesh / Orbital Solver, Sensors, Weapons     │
+  │                          │                               │
+  │              implements IEinheri (+ optional             │
+  │                   IEinheriMotionModel)                   │
+  └──────────────────────────┼───────────────────────────────┘
+                             │  EinheriObservation (readonly structs)
+                             │  EinheriAffordanceEstimate (SayCan)
+                             │  TacticalIntent + EinheriExecutionFeedback
+                             ▼
+  GameCult.Einherjar (netstandard2.1, zero dependencies)
+  ┌──────────────────────────────────────────────────────────┐
+  │  IEinherjarBrain  ──► BuiltinBrains: GOAP / Utility / BT │
+  │  EinherjarSpatialTactics (EQS-style candidate scoring)   │
+  │  EinherjarCoordinator    (TTL claims & attack tokens)    │
+  │  EinheriAffordanceCatalog (Aetherlight snake_case -> u64)│
+  └──────────────────────────────────────────────────────────┘
+```
+
+### The five pieces of the seam
+
+1. **`IEinheri` (Observe / EstimateAffordance / Execute)**
+   - `Observe()` returns a zero-allocation `EinheriObservation`: explicit `EinheriTickContext` (`Tick`, `Dt`, `ActorId`, `TeamId`, `MatchSeed`—no hardcoded 60 Hz assumption), `EinheriSelfState`, `ReadOnlySpan<EinheriContact>`, `EinheriZonePressure`, `EinheriExecutionFeedback`, and an optional `IEinheriMotionModel`.
+   - `EstimateAffordance(in TacticalIntent)` returns a SayCan-style `EinheriAffordanceEstimate` (`Confidence` in `[0, 1]` + `EinheriFailureReason`) before a brain commits. A default `EinheriAffordance.Estimate(...)` helper handles capability, reach, range, LOS, claim, and certainty checks out of the box.
+   - `Execute(in TacticalIntent)` translates a high-level intent (`Hold`, `MoveTo`, `EngageTarget`, `AttackStructure`, `LootNearest`, `RetreatAndRepair`, `OrbitOrFlank`, `InteractObjective`, `RawOverride`) into your game's local controls and returns `EinheriExecutionFeedback`—including PDDLStream-style structured blocker diagnostics (`FailureReason`, `BlockerDirection`, `BlockerDistanceM`, `BlockerHandle`, `IsTerminal`) so planners pivot instead of thrashing.
+
+2. **`IEinheriMotionModel` (Universal reachability without exposing physics)**
+   - Exposes just two queries: `EstimateReach(Vector3 from, Vector3 to)` -> `EinheriReachEstimate(IsReachable, EstimatedTimeSec, RiskCost, UsesDiscontinuousJump)` and `HasLineOfSight(Vector3 from, Vector3 to)`.
+   - Works identically whether your actor is a wheeled tank on a heightmap, a 3D VTOL, or an orbital ship with fuel/delta-v constraints and jump-gate discontinuities.
+   - If you return `null` from `IEinheri.MotionModel`, Einherjar falls back to `KinematicMotionModel` (linear speed, acceleration, and turn-rate estimate).
+
+3. **POMDP-ready contacts (`EinheriContact`)**
+   - Contacts carry explicit sensor truth: `Flags` (`Visible`, `HasLineOfSight`, `CanEngage`, `BearingOnly`, `IsThreatening`, `IsDisabled`, `IsPriority`), `IsLiveSensed`, `PositionUncertaintyM`, `AffordanceMask`, and `ClaimedByActorId`.
+   - A bearing-only EW track or stale Last Known Position naturally downgrades affordance confidence instead of letting bots pre-fire through walls.
+
+4. **Aetherlight-unified affordances (`EinheriAffordanceId` & `EinheriAffordanceCatalog`)**
+   - Uses the exact canonical Aetherlight/Ghostlight grammar (`^[a-z][a-z0-9_]{0,47}$`, rejecting reserved role `"actor"`) paired with deterministic 32-bit FNV-1a hashes.
+   - `EinheriAffordanceCatalog` maps up to 64 canonical affordance names to `1UL << slot` bits so hot-loop `TacticalIntent.AffordanceBit` and `EinheriContact.AffordanceMask` checks allocate zero bytes while staying a single source of truth with narrative/storylet systems.
+
+5. **Tactical building blocks**
+   - `EinherjarSpatialTactics`: EQS/TPS-style candidate generation and scoring around a target (range error, threat-cone avoidance, safe-zone margin, LOS, reachability time/risk, 2D or 3D).
+   - `EinherjarCoordinator`: Deterministic, `simTime`-driven TTL claims (`TryClaim`, `ReleaseClaim`, `GetClaimOwner`) and bounded concurrency pools (`TryAcquireToken`) so squads don't dogpile one target or loot pod.
+   - `GoapPlanner`, `UtilityCurves` (IAUS compensation + hysteresis), `BehaviorTreeNodes`, `EinherjarRng`, and `EinherjarRegistry.Default` (`einherjar.goap`, `einherjar.utility`, `einherjar.behaviortree`).
+
+---
+
+## How to use it
+
+### 1. Install
+
+- **.NET / Godot (`ProjectReference` or NuGet `.nupkg`):**
+  Reference `src/GameCult.Einherjar/GameCult.Einherjar.csproj` (or pack with `dotnet pack`). Targets `netstandard2.1`, `LangVersion 9.0`.
+- **Unity (UPM):**
+  ```text
+  https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.1.0
+  ```
+  Ships a single precompiled `GameCult.Einherjar.dll` with zero third-party dependencies.
+
+### 2. Implement `IEinheri` on your actor adapter
+
+Keep a reusable contact buffer on the adapter so `Observe()` allocates nothing per tick:
+
+```csharp
+using System;
+using System.Numerics;
+using GameCult.Einherjar;
+
+public sealed class ShipEinheriAdapter : IEinheri
+{
+    private readonly ShipSim _sim;
+    private readonly uint _shipId;
+    private readonly EinheriContact[] _contacts = new EinheriContact[64];
+    private EinheriExecutionFeedback _lastFeedback = EinheriExecutionFeedback.None;
+
+    public ShipEinheriAdapter(ShipSim sim, uint shipId, IEinheriMotionModel? motionModel = null)
+    {
+        _sim = sim;
+        _shipId = shipId;
+        MotionModel = motionModel;
+    }
+
+    public EinheriCapabilities Capabilities => EinheriCapabilities.Standard3D;
+    public IEinheriMotionModel? MotionModel { get; }
+
+    public EinheriObservation Observe()
+    {
+        Ship s = _sim.GetShip(_shipId);
+        int count = _sim.FillSensedContacts(_shipId, _contacts);
+
+        var tick = new EinheriTickContext(
+            _sim.Tick, _sim.Dt, _sim.ElapsedSec, _shipId, s.TeamId, _sim.Seed);
+
+        var self = new EinheriSelfState(
+            s.Position, s.Velocity, s.Forward,
+            s.HealthRatio, s.ShieldRatio, s.HeatLoad,
+            s.MaxSpeed, s.MaxAccel, s.TurnRateRadPerSec,
+            s.MaxWeaponRange, s.PreferredRange, s.ProjectileSpeed,
+            is3D: true, canFire: s.WeaponsReady);
+
+        return new EinheriObservation(
+            tick, self, _contacts.AsSpan(0, count),
+            _sim.GetZonePressure(s.Position),
+            _lastFeedback, MotionModel);
+    }
+
+    public EinheriAffordanceEstimate EstimateAffordance(in TacticalIntent intent)
+    {
+        EinheriObservation obs = Observe();
+        return EinheriAffordance.Estimate(Capabilities, in intent, in obs);
+    }
+
+    public EinheriExecutionFeedback Execute(in TacticalIntent intent)
+    {
+        // Translate TacticalIntent into your ship's local helm/fire controller.
+        // Return EinheriExecutionFeedback.Blocked(...) with BlockerDirection / FailureReason
+        // whenever geometry, range, or resources prevent execution.
+        _lastFeedback = _sim.ApplyTacticalIntent(_shipId, in intent);
+        return _lastFeedback;
+    }
+}
+```
+
+### 3. Drive it with a built-in (or custom) brain
+
+```csharp
+IEinherjarBrain brain = EinherjarRegistry.Default.Create("einherjar.goap");
+brain.Reset(matchSeed: sim.Seed, actorId: shipId, teamId: teamId);
+
+// Inside your fixed simulation tick:
+EinheriObservation obs = adapter.Observe();
+TacticalIntent intent = brain.Decide(in obs);
+EinheriExecutionFeedback feedback = adapter.Execute(in intent);
+```
+
+### 4. Register shared affordances (optional, Aetherlight-compatible)
+
+```csharp
+var catalog = new EinheriAffordanceCatalog();
+int dockSlot = catalog.Register("dock_station");
+int hackSlot = catalog.Register("hack_relay");
+ulong dockBit = 1UL << dockSlot;
+
+// Tag contacts with AffordanceMask |= dockBit, then emit:
+var intent = TacticalIntent.InteractObjective(
+    objectiveHandle: stationHandle,
+    objectivePosition: stationPos,
+    affordanceBit: dockBit);
+```
+
+---
+
+## Tradeoffs and limits (what you give up)
+
+- **64-affordance ceiling per catalog.** `EinheriAffordanceCatalog` packs into a `ulong` bitmask for zero-allocation hot loops. If a game needs more than 64 simultaneous affordance verbs in one tactical scope, you must partition catalogs by domain.
+- **Coarse intent vocabulary.** `TacticalIntentKind` intentionally has nine verbs (`Hold`, `MoveTo`, `EngageTarget`, `AttackStructure`, `LootNearest`, `RetreatAndRepair`, `OrbitOrFlank`, `InteractObjective`, `RawOverride`). Game-specific interactions go through `InteractObjective` + `AffordanceBit` (or custom `IEinherjarBrain`s); Einherjar will not grow game-specific verbs.
+- **You still write the local controller.** Einherjar decides *what* to do and *where* to position; your adapter still turns `MoveTo(pos)` or `OrbitOrFlank(...)` into steering/thrust/aiming for your physics engine. That is the boundary that keeps it reusable across games.
+
+---
+
+## Relationship to other GameCult libraries
+
+Einherjar is one composable piece of the GameCult stack:
+
+- **Einherjar** — actor sensing, affordance gating, and tactical brains (`IEinheri`).
+- **Aetherlight** — narrative/storylet simulation sharing the same canonical snake_case affordance grammar.
+- **[GameCult.Hamr](../GameCult.Hamr/README.md)** — optional pause-step-record-act harness that lets multimodal AI agents play and audit any game implementing `IEinheri`.
