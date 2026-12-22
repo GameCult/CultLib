@@ -22,7 +22,7 @@ Because your game already implements `IEinheri` for its own NPCs (via [`GameCult
 
 ---
 
-## Three modes in one harness
+## Four modes in one harness
 
 Every Hamr step (`cmd_NNNN.json`) runs the simulation for `duration_s`, records a video clip (`clip_NNNN.mp4`) plus a final frame (`frame_NNNN.png`), pauses the simulation again, and writes structured telemetry (`state_NNNN.json`).
 
@@ -30,6 +30,7 @@ Every Hamr step (`cmd_NNNN.json`) runs the simulation for `duration_s`, records 
 |---|---|---|
 | **`intent`** | The external agent picks a `TacticalIntent` (`move_to`, `engage_target`, `orbit_or_flank`, `loot_nearest`, `retreat_and_repair`, `interact_objective`, etc.) and `IEinheri.Execute` runs it closed-loop every sim tick. | Active AI playtesting: the vision model reads the clip + contact handles and issues tactical orders without babysitting steering. |
 | **`brain`** | A registered `IEinherjarBrain` (`goap`, `utility`, `behaviortree`, or a game-specific brain) drives the actor autonomously for `duration_s`. | Autonomous combat/traversal sweeps, watching how bots behave in live play, or fast-forwarding between visual inspections. |
+| **`policy`** | An ad-hoc reactive `EinherjarPolicyBrain` compiled from JSON `policy` (`vars`, priority `branches`, `hysteresis`, `min_dwell_s`, `cooldown_s`, `interrupt`). | Rapid NPC/boss iteration, conditional multi-phase behaviors, and reactive playtesting without recompiling game code. |
 | **`raw`** | Direct `EinheriRawInput` (`throttle`, `steer`, `strafe`, `vertical`, `fire`, `boost`) via `TacticalIntentKind.RawOverride`. Flagged `is_raw_probe: true` in `state_NNNN.json`. | Low-level physics probes (testing reverse speed caps, jump arcs, recoil, or collision edges). |
 
 ### Test-only `dev_ops` stay out of `IEinheri`
@@ -61,6 +62,7 @@ Each `state_NNNN.json` includes:
 - `observation_summary`: actor self-state (`position`, `velocity`, `health_ratio`, `heat_or_resource_load`, etc.), zone pressure, and the top-N sensed `contacts` with their `handle_id`, `kind`, `position`, `is_live_sensed`, `position_uncertainty_m`, `archetype_name`, `active_states`, and `available_affordances`.
 - `affordance_estimate`: SayCan confidence and limiting reason for the active intent.
 - `execution_feedback`: PDDLStream-style status (`accepted`, `in_progress`, `completed`, `blocked`, `invalid_handle`, `unsupported`) plus `failure_reason`, `blocker_direction`, `blocker_distance_m`, `blocker_handle`, and `is_terminal`.
+- `window_end_reason` (`duration_elapsed`, `break_when`, `branch_interrupt`, `policy_compile_error`, `zero_duration`), `break_rule_triggered`, `interrupt_branch`, and `policy_telemetry`.
 - `collision_events`, `events`, `avg_fps`, `clip_path`, and `last_frame_path`.
 
 ---
@@ -117,9 +119,19 @@ python tools/hamr_step.py --session-dir ./hamr_run --teleport 120 15 -40 \
 # Low-level physics probe (explicitly flagged is_raw_probe: true)
 python tools/hamr_step.py --session-dir ./hamr_run --mode raw --throttle 1.0 --steer -0.4 --duration 2.0
 
+# Ad-hoc reactive policy with an early-exit break_when interrupt
+python tools/hamr_step.py --session-dir ./hamr_run --policy-file ./boss_policy.json \
+  --break-when '{"name":"low_hp","when":"self.health < 0.25","on_edge":true}' --duration 10.0
+
 # Shut the game down cleanly
 python tools/hamr_step.py --session-dir ./hamr_run --quit
 ```
+
+### 3. Policy mode & cross-mode `break_when` interrupts
+
+- **Transactional compilation:** `cmd.Policy` and `cmd.BreakWhen` compile *before* `ApplyDevOp`, `SetCamera`, `FlushRender`, or unpausing. Invalid expressions or unresolved `affordance_name` values preserve the previous valid policy, keep the host paused, and emit `window_end_reason: "policy_compile_error"` with `policy_telemetry.compile_error`.
+- **Resume vs reset:** Sending `mode: "policy"` without a `policy` payload resumes the live policy brain (preserving hysteresis, dwell, and cooldown timers; `dev_ops` with `reset: true` resets it). Switching to `intent`, `brain`, or `raw` clears it.
+- **Cross-mode `break_when`:** Accepts a single expression string, a rule object (`name`/`label`, `when`, `min_elapsed_s`, `on_edge`), or an array of up to 8 rules across *any* mode (`intent`, `brain`, `raw`, or `policy`). `on_edge: true` samples its baseline on `preObs` *after* `dev_ops` run so teleports, heals, and resets never poison edge detection.
 
 Every clip in the session directory (`clip_0001.mp4`, `clip_0002.mp4`, ...) can be concatenated directly with `ffmpeg -f concat` into a full playthrough video.
 

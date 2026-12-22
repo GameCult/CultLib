@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using GameCult.Einherjar.BuiltinBrains;
+using GameCult.Einherjar.Policy;
 
 namespace GameCult.Einherjar
 {
@@ -19,7 +20,10 @@ namespace GameCult.Einherjar
         BehaviorTree = 2,
 
         /// <summary>Custom game-specific brain implementation.</summary>
-        Custom = 3
+        Custom = 3,
+
+        /// <summary>Reactive priority-branch policy brain (<see cref="EinherjarPolicyBrain"/>).</summary>
+        Policy = 4
     }
 
     /// <summary>
@@ -142,6 +146,10 @@ namespace GameCult.Einherjar
         /// <summary>Typed key for <see cref="BehaviorTreeEinherjarBrain"/> (<c>einherjar.behaviortree</c>).</summary>
         public static readonly BrainKey<BehaviorTreeEinherjarBrain> BehaviorTree =
             new BrainKey<BehaviorTreeEinherjarBrain>("einherjar.behaviortree", EinherjarBrainArchitecture.BehaviorTree);
+
+        /// <summary>Typed key for <see cref="EinherjarPolicyBrain"/> (<c>einherjar.policy</c>).</summary>
+        public static readonly BrainKey<EinherjarPolicyBrain> Policy =
+            new BrainKey<EinherjarPolicyBrain>("einherjar.policy", EinherjarBrainArchitecture.Policy);
     }
 
     /// <summary>

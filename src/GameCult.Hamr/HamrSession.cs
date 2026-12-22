@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using GameCult.Einherjar;
+using GameCult.Einherjar.Policy;
 
 namespace GameCult.Hamr
 {
@@ -95,14 +96,42 @@ namespace GameCult.Hamr
         private double _idleElapsedSec;
         private int _cmdReadErrorCount;
 
+        private readonly struct CompiledBreakRule
+        {
+            public readonly string Name;
+            public readonly CompiledExpression Expr;
+            public readonly float MinElapsedS;
+            public readonly bool OnEdge;
+
+            public CompiledBreakRule(string name, in CompiledExpression expr, float minElapsedS, bool onEdge)
+            {
+                Name = name;
+                Expr = expr;
+                MinElapsedS = minElapsedS;
+                OnEdge = onEdge;
+            }
+        }
+
         private HamrMode _activeMode = HamrMode.Intent;
         private string? _activeBrainId;
         private IEinherjarBrain? _activeBrain;
         private bool _resetBrainOnNextTick;
+        private EinherjarPolicyBrain? _activePolicyBrain;
+        private bool _resetPolicyOnNextTick;
         private TacticalIntent _configuredIntent = TacticalIntent.Hold();
         private EinheriRawInput _configuredRawInput = EinheriRawInput.None;
         private TacticalIntentKind _activeIntentKind = TacticalIntentKind.Hold;
         private bool _activeQuit;
+
+        private readonly List<CompiledBreakRule> _activeBreakRules = new List<CompiledBreakRule>(PolicyExpressionCompiler.MaxBreakRules);
+        private readonly bool[] _prevBreakTruth = new bool[PolicyExpressionCompiler.MaxBreakRules];
+        private HamrWindowEndReason _windowEndReason = HamrWindowEndReason.ZeroDuration;
+        private string? _breakRuleTriggered;
+        private string? _interruptBranch;
+
+        private readonly List<string> _telemetryPathScratch = new List<string>(PolicyExpressionCompiler.MaxBranches);
+        private readonly Dictionary<string, float> _telemetryVarsScratch = new Dictionary<string, float>(PolicyExpressionCompiler.MaxVars);
+        private readonly List<PolicyBranchTelemetry> _telemetryBranchesScratch = new List<PolicyBranchTelemetry>(PolicyExpressionCompiler.MaxBranches);
 
         private double _windowDurationSimSec;
         private double _windowSimElapsedSec;
@@ -291,6 +320,25 @@ namespace GameCult.Hamr
                     intent = TacticalIntent.RawOverride(_configuredRawInput);
                     break;
 
+                case HamrMode.Policy:
+                {
+                    if (_activePolicyBrain == null)
+                    {
+                        intent = TacticalIntent.Hold();
+                        break;
+                    }
+                    if (_resetPolicyOnNextTick)
+                    {
+                        _activePolicyBrain.Reset(obs.Tick.MatchSeed, obs.Tick.ActorId, obs.Tick.TeamId);
+                        _resetPolicyOnNextTick = false;
+                    }
+                    _activePolicyBrain.SetWindowTiming(
+                        (float)_windowSimElapsedSec,
+                        (float)Math.Max(0.0, _windowDurationSimSec - _windowSimElapsedSec));
+                    intent = _activePolicyBrain.Decide(in obs);
+                    break;
+                }
+
                 default:
                     intent = _configuredIntent;
                     break;
@@ -304,13 +352,64 @@ namespace GameCult.Hamr
             _host.DrainEvents(_windowEvents);
 
             _windowSimElapsedSec += dt;
+
+            if (_activeMode == HamrMode.Policy &&
+                _activePolicyBrain != null &&
+                _activePolicyBrain.ConsumePendingInterrupt(out string? interruptBranch))
+            {
+                _windowEndReason = HamrWindowEndReason.BranchInterrupt;
+                _interruptBranch = interruptBranch;
+                PauseForWindowEnd();
+                return;
+            }
+
+            if (_activeBreakRules.Count > 0)
+            {
+                EinheriObservation postObs = _host.Actor.Observe();
+                RefreshObservationMetadata(in postObs);
+                PolicySenseCache postSense = PolicySenseCache.Build(in postObs);
+                float elapsedF = (float)_windowSimElapsedSec;
+                float remainingF = (float)Math.Max(0.0, _windowDurationSimSec - _windowSimElapsedSec);
+                var breakCtx = new PolicyEvalContext(
+                    in postObs,
+                    in postSense,
+                    PolicyContactSlot.Missing,
+                    ReadOnlySpan<float>.Empty,
+                    _activePolicyBrain?.ActiveBranchMask ?? 0UL,
+                    elapsedF,
+                    remainingF);
+
+                for (int i = 0; i < _activeBreakRules.Count; i++)
+                {
+                    CompiledBreakRule rule = _activeBreakRules[i];
+                    bool truth = PolicyExpressionVm.EvaluateBool(in rule.Expr, in breakCtx);
+                    bool prev = _prevBreakTruth[i];
+                    _prevBreakTruth[i] = truth;
+
+                    if (_windowSimElapsedSec + 1e-6 >= rule.MinElapsedS &&
+                        (rule.OnEdge ? (!prev && truth) : truth))
+                    {
+                        _windowEndReason = HamrWindowEndReason.BreakWhen;
+                        _breakRuleTriggered = rule.Name;
+                        PauseForWindowEnd();
+                        return;
+                    }
+                }
+            }
+
             if (_windowSimElapsedSec + 1e-6 >= _windowDurationSimSec)
             {
-                IsSimulationPaused = true;
-                _host.SyncPauseState(paused: true);
-                _settleFramesRemaining = Math.Max(0, _options.WindowEndSettleFrames);
-                Phase = HamrSessionPhase.SettlingWindowEnd;
+                _windowEndReason = HamrWindowEndReason.DurationElapsed;
+                PauseForWindowEnd();
             }
+        }
+
+        private void PauseForWindowEnd()
+        {
+            IsSimulationPaused = true;
+            _host.SyncPauseState(paused: true);
+            _settleFramesRemaining = Math.Max(0, _options.WindowEndSettleFrames);
+            Phase = HamrSessionPhase.SettlingWindowEnd;
         }
 
         private void FinalizeInitialSettle()
@@ -402,12 +501,103 @@ namespace GameCult.Hamr
             {
                 _windowEvents.Add(loadError!);
             }
-            _activeQuit = cmd.Quit;
 
             int stepIdx = _nextStepIndex;
             double durationS = cmd.DurationS.HasValue && double.IsFinite(cmd.DurationS.Value)
                 ? Math.Max(0.0, cmd.DurationS.Value)
                 : (cmd.Quit ? 0.0 : 1.0);
+
+            HamrMode resolvedMode = ResolveTargetMode(cmd);
+
+            // Transactional compilation BEFORE any DevOp, camera, render flush, or unpausing.
+            CompiledPolicy? newlyCompiledPolicy = null;
+            List<CompiledBreakRule>? compiledBreaks = null;
+            string? compileError = null;
+
+            if (resolvedMode == HamrMode.Policy)
+            {
+                if (cmd.Policy != null)
+                {
+                    if (!cmd.Policy.TryToPolicySpec(_host.Ontology, out EinherjarPolicySpec policySpec, out PolicyCompileError specErr))
+                    {
+                        compileError = specErr.ToString();
+                    }
+                    else if (!EinherjarPolicyCompiler.TryCompile(policySpec, out CompiledPolicy compiled, out PolicyCompileError compErr))
+                    {
+                        compileError = compErr.ToString();
+                    }
+                    else
+                    {
+                        newlyCompiledPolicy = compiled;
+                    }
+                }
+                else if (_activePolicyBrain == null)
+                {
+                    compileError = "HamrMode.Policy requested with no active policy; supply 'policy' payload.";
+                }
+            }
+
+            if (compileError == null && cmd.BreakWhen != null && cmd.BreakWhen.Count > 0)
+            {
+                if (cmd.BreakWhen.Count > PolicyExpressionCompiler.MaxBreakRules)
+                {
+                    compileError = $"break_when defines {cmd.BreakWhen.Count} rules, exceeding limit {PolicyExpressionCompiler.MaxBreakRules}.";
+                }
+                else
+                {
+                    compiledBreaks = new List<CompiledBreakRule>(cmd.BreakWhen.Count);
+                    for (int i = 0; i < cmd.BreakWhen.Count; i++)
+                    {
+                        HamrBreakRuleDto ruleDto = cmd.BreakWhen[i];
+                        string ruleName = ruleDto.GetEffectiveName(i);
+                        float minElapsed = ruleDto.MinElapsedS ?? 0f;
+                        if (!float.IsFinite(minElapsed) || minElapsed < 0f)
+                        {
+                            compileError = $"break_when[{ruleName}] min_elapsed_s must be finite and non-negative.";
+                            break;
+                        }
+                        if (!PolicyExpressionCompiler.TryCompileStandalone(
+                                ruleDto.When,
+                                out CompiledExpression breakExpr,
+                                out PolicyCompileError bErr,
+                                $"break_when[{ruleName}]"))
+                        {
+                            compileError = bErr.ToString();
+                            break;
+                        }
+                        compiledBreaks.Add(new CompiledBreakRule(ruleName, in breakExpr, minElapsed, ruleDto.OnEdge ?? false));
+                    }
+                }
+            }
+
+            if (compileError != null)
+            {
+                // Preserve prior valid mode, policy, and simulation pause state.
+                _windowEvents.Add($"Policy compile error: {compileError}");
+                _windowEndReason = HamrWindowEndReason.PolicyCompileError;
+                _breakRuleTriggered = null;
+                _interruptBranch = null;
+
+                string errStatePath = Path.Combine(_options.SessionDir, $"state_{stepIdx:D4}.json");
+                HamrStepState errState = BuildStateSnapshot(
+                    stepIdx,
+                    avgFps: 0.0,
+                    clipPath: null,
+                    lastFramePath: null,
+                    quit: cmd.Quit,
+                    compileErrorOverride: compileError);
+                WriteJsonAtomic(errStatePath, errState);
+
+                _nextStepIndex++;
+                if (cmd.Quit)
+                {
+                    Phase = HamrSessionPhase.Done;
+                    _host.RequestQuit(0);
+                }
+                return;
+            }
+
+            _activeQuit = cmd.Quit;
 
             if (cmd.DevOps != null)
             {
@@ -422,6 +612,7 @@ namespace GameCult.Hamr
                     if (op.Reset)
                     {
                         _resetBrainOnNextTick = true;
+                        _resetPolicyOnNextTick = true;
                     }
                 }
             }
@@ -435,7 +626,29 @@ namespace GameCult.Hamr
 
             EinheriObservation preObs = _host.Actor.Observe();
             RefreshObservationMetadata(in preObs);
-            ConfigureModeAndPayload(cmd, preObs.Self.PreferredRange);
+            ConfigureModeAndPayload(cmd, resolvedMode, newlyCompiledPolicy, preObs.Self.PreferredRange);
+
+            _activeBreakRules.Clear();
+            Array.Clear(_prevBreakTruth, 0, _prevBreakTruth.Length);
+            if (compiledBreaks != null && compiledBreaks.Count > 0)
+            {
+                _activeBreakRules.AddRange(compiledBreaks);
+                // Sample on_edge baselines AFTER ApplyDevOp so teleports/heals/resets do not poison edge state.
+                PolicySenseCache preSense = PolicySenseCache.Build(in preObs);
+                var preBreakCtx = new PolicyEvalContext(
+                    in preObs,
+                    in preSense,
+                    PolicyContactSlot.Missing,
+                    ReadOnlySpan<float>.Empty,
+                    _activePolicyBrain?.ActiveBranchMask ?? 0UL,
+                    windowElapsedSec: 0f,
+                    windowRemainingSec: (float)durationS);
+                for (int i = 0; i < _activeBreakRules.Count; i++)
+                {
+                    CompiledBreakRule rule = _activeBreakRules[i];
+                    _prevBreakTruth[i] = rule.OnEdge && PolicyExpressionVm.EvaluateBool(in rule.Expr, in preBreakCtx);
+                }
+            }
 
             if (durationS <= 0.0)
             {
@@ -456,6 +669,10 @@ namespace GameCult.Hamr
                     _activeIntentKind = holdIntent.Kind;
                     _lastAffordanceEstimate = _host.Actor.EstimateAffordance(in holdIntent);
                 }
+
+                _windowEndReason = HamrWindowEndReason.ZeroDuration;
+                _breakRuleTriggered = null;
+                _interruptBranch = null;
 
                 _host.DrainCollisions(_windowCollisions);
                 _host.DrainEvents(_windowEvents);
@@ -480,6 +697,10 @@ namespace GameCult.Hamr
                 return;
             }
 
+            _windowEndReason = HamrWindowEndReason.DurationElapsed;
+            _breakRuleTriggered = null;
+            _interruptBranch = null;
+
             _windowDurationSimSec = durationS;
             _windowSimElapsedSec = 0.0;
             double requestedFps = cmd.CaptureFps.HasValue && double.IsFinite(cmd.CaptureFps.Value)
@@ -498,36 +719,58 @@ namespace GameCult.Hamr
             Phase = HamrSessionPhase.RunningWindow;
         }
 
-        private void ConfigureModeAndPayload(HamrStepCommand cmd, float preferredRange)
+        private HamrMode ResolveTargetMode(HamrStepCommand cmd)
         {
-            HamrMode resolvedMode;
             if (cmd.Mode.HasValue)
             {
-                resolvedMode = cmd.Mode.Value;
+                return cmd.Mode.Value;
             }
-            else if (cmd.Raw != null)
+            if (cmd.Policy != null)
             {
-                resolvedMode = HamrMode.Raw;
+                return HamrMode.Policy;
             }
-            else if (!string.IsNullOrWhiteSpace(cmd.BrainId))
+            if (cmd.Raw != null)
             {
-                resolvedMode = HamrMode.Brain;
+                return HamrMode.Raw;
             }
-            else if (cmd.Intent != null)
+            if (!string.IsNullOrWhiteSpace(cmd.BrainId))
             {
-                resolvedMode = HamrMode.Intent;
+                return HamrMode.Brain;
             }
-            else
+            if (cmd.Intent != null)
             {
-                resolvedMode = _activeMode;
+                return HamrMode.Intent;
             }
+            return _activeMode;
+        }
 
+        private void ConfigureModeAndPayload(
+            HamrStepCommand cmd,
+            HamrMode resolvedMode,
+            CompiledPolicy? newlyCompiledPolicy,
+            float preferredRange)
+        {
             _activeMode = resolvedMode;
 
             switch (_activeMode)
             {
+                case HamrMode.Policy:
+                {
+                    _activeBrain = null;
+                    _activeBrainId = null;
+                    if (newlyCompiledPolicy != null)
+                    {
+                        _activePolicyBrain = new EinherjarPolicyBrain(newlyCompiledPolicy);
+                        _resetPolicyOnNextTick = true;
+                        _activeIntentKind = TacticalIntentKind.Hold;
+                    }
+                    break;
+                }
+
                 case HamrMode.Brain:
                 {
+                    _activePolicyBrain = null;
+                    _resetPolicyOnNextTick = false;
                     string requestedBrain = string.IsNullOrWhiteSpace(cmd.BrainId)
                         ? (_activeBrainId ?? EinherjarBrains.Goap.WireName)
                         : cmd.BrainId!.Trim();
@@ -552,6 +795,8 @@ namespace GameCult.Hamr
                 }
 
                 case HamrMode.Raw:
+                    _activePolicyBrain = null;
+                    _resetPolicyOnNextTick = false;
                     _activeBrain = null;
                     _activeBrainId = null;
                     _configuredRawInput = cmd.Raw != null ? cmd.Raw.ToRawInput() : EinheriRawInput.None;
@@ -559,6 +804,8 @@ namespace GameCult.Hamr
                     break;
 
                 default:
+                    _activePolicyBrain = null;
+                    _resetPolicyOnNextTick = false;
                     _activeBrain = null;
                     _activeBrainId = null;
                     if (cmd.Intent != null)
@@ -636,11 +883,50 @@ namespace GameCult.Hamr
             double avgFps,
             string? clipPath,
             string? lastFramePath,
-            bool quit)
+            bool quit,
+            string? compileErrorOverride = null)
         {
             HamrObservationSummaryDto? obsDto = _latestSummary != null
                 ? HamrObservationSummaryDto.From(_latestSummary, _host.Ontology, _options.MaxObservationContacts)
                 : null;
+
+            HamrPolicyTelemetryDto? policyTelemetry = null;
+            if (!string.IsNullOrEmpty(compileErrorOverride))
+            {
+                policyTelemetry = new HamrPolicyTelemetryDto
+                {
+                    CompileError = compileErrorOverride
+                };
+            }
+            else if (_activeMode == HamrMode.Policy && _activePolicyBrain != null)
+            {
+                _activePolicyBrain.CopyTelemetry(_telemetryPathScratch, _telemetryVarsScratch, _telemetryBranchesScratch);
+                var branchesDto = new List<HamrPolicyBranchTelemetryDto>(_telemetryBranchesScratch.Count);
+                for (int i = 0; i < _telemetryBranchesScratch.Count; i++)
+                {
+                    PolicyBranchTelemetry bt = _telemetryBranchesScratch[i];
+                    branchesDto.Add(new HamrPolicyBranchTelemetryDto
+                    {
+                        Name = bt.Name,
+                        Active = bt.IsActive,
+                        Latched = bt.HysteresisLatched,
+                        Activations = bt.Activations,
+                        ActiveTimeS = MathF.Round(bt.ActiveTimeSec, 4),
+                        DwellRemainingS = MathF.Round(bt.DwellRemainingSec, 4),
+                        CooldownRemainingS = MathF.Round(bt.CooldownRemainingSec, 4)
+                    });
+                }
+
+                policyTelemetry = new HamrPolicyTelemetryDto
+                {
+                    PolicyName = _activePolicyBrain.Policy.Name,
+                    ActiveBranch = _activePolicyBrain.ActiveLeafBranchName,
+                    ActivePath = new List<string>(_telemetryPathScratch),
+                    LastInterruptBranch = _activePolicyBrain.LastInterruptBranchName,
+                    Vars = new Dictionary<string, float>(_telemetryVarsScratch, StringComparer.Ordinal),
+                    Branches = branchesDto
+                };
+            }
 
             return new HamrStepState
             {
@@ -659,7 +945,11 @@ namespace GameCult.Hamr
                 AvgFps = Math.Round(avgFps, 2),
                 ClipPath = clipPath,
                 LastFramePath = lastFramePath,
-                Quit = quit
+                Quit = quit,
+                WindowEndReason = _windowEndReason,
+                BreakRuleTriggered = _breakRuleTriggered,
+                InterruptBranch = _interruptBranch,
+                PolicyTelemetry = policyTelemetry
             };
         }
 

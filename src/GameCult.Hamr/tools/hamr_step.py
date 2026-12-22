@@ -65,12 +65,15 @@ def main() -> int:
     ap.add_argument("--cmd-json", default=None, help="Raw JSON command object")
     ap.add_argument("--cmd-file", default=None, help="Path to JSON command file")
 
-    ap.add_argument("--mode", choices=("intent", "brain", "raw"), default=None, help="Execution mode")
+    ap.add_argument("--mode", choices=("intent", "brain", "raw", "policy"), default=None, help="Execution mode")
     ap.add_argument("--intent", choices=INTENT_CHOICES, default=None, help="Tactical intent kind")
     ap.add_argument("--target-handle", type=int, default=None, help="Target contact handle (ulong)")
     ap.add_argument("--pos", type=float, nargs="+", default=None, metavar="COORD", help="Target world position: X Y Z (or X Z)")
     ap.add_argument("--affordance", default=None, help="Canonical affordance wire name resolved by host ontology")
     ap.add_argument("--brain", default=None, help="Registered brain ID or architecture (e.g., goap, utility, behaviortree)")
+    ap.add_argument("--policy-json", default=None, help="Reactive policy DSL JSON object string")
+    ap.add_argument("--policy-file", default=None, help="Path to reactive policy DSL JSON file")
+    ap.add_argument("--break-when", action="append", default=None, help="Early-exit break_when expression or JSON rule object (repeatable, <= 8)")
 
     # Raw physics probe escape hatch
     ap.add_argument("--throttle", type=float, default=None, help="Raw forward throttle [-1, 1]")
@@ -111,6 +114,7 @@ def main() -> int:
     else:
         cmd = {}
 
+    has_policy_flags = bool(args.policy_json or args.policy_file)
     has_raw_flags = any(
         v is not None for v in (args.throttle, args.steer, args.strafe, args.vertical)
     ) or args.fire or args.boost
@@ -118,10 +122,39 @@ def main() -> int:
         v is not None for v in (args.intent, args.target_handle, pos, args.affordance)
     )
 
+    if args.policy_file:
+        cmd["policy"] = json.loads(Path(args.policy_file).read_text(encoding="utf-8"))
+    elif args.policy_json:
+        cmd["policy"] = json.loads(args.policy_json)
+
+    if args.break_when:
+        existing_breaks = cmd.get("break_when")
+        if existing_breaks is None:
+            break_list: list = []
+        elif isinstance(existing_breaks, list):
+            break_list = list(existing_breaks)
+        else:
+            break_list = [existing_breaks]
+        for entry in args.break_when:
+            stripped = entry.strip()
+            if stripped.startswith("{"):
+                break_list.append(json.loads(stripped))
+            elif stripped.startswith("["):
+                parsed_list = json.loads(stripped)
+                if isinstance(parsed_list, list):
+                    break_list.extend(parsed_list)
+                else:
+                    break_list.append(parsed_list)
+            else:
+                break_list.append(entry)
+        cmd["break_when"] = break_list
+
     if args.mode is not None:
         cmd["mode"] = args.mode
     elif "mode" not in cmd:
-        if has_raw_flags and not has_intent_flags and args.brain is None:
+        if has_policy_flags:
+            cmd["mode"] = "policy"
+        elif has_raw_flags and not has_intent_flags and args.brain is None:
             cmd["mode"] = "raw"
         elif args.brain is not None:
             cmd["mode"] = "brain"

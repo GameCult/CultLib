@@ -243,6 +243,15 @@ namespace GameCult.Einherjar
                    (float.IsPositiveInfinity(_maxReachDistance) || distSq <= _maxReachDistance * _maxReachDistance);
         }
 
+        internal static bool HasUnobstructedLineOfSight(Vector3 from, Vector3 to)
+        {
+            if (!IsFinite(from) || !IsFinite(to))
+            {
+                return false;
+            }
+            return float.IsFinite(Vector3.DistanceSquared(from, to));
+        }
+
         private static bool IsFinite(Vector3 v)
             => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
     }

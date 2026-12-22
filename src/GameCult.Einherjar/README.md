@@ -75,6 +75,7 @@ Einherjar is the minimum shared contract that eliminates those four failure mode
    - `EinherjarSpatialTactics`: EQS/TPS-style candidate generation and scoring around a target (range error, threat-cone avoidance, safe-zone margin, LOS, reachability time/risk, 2D or 3D).
    - `EinherjarCoordinator`: Deterministic, `simTime`-driven TTL claims (`TryClaim`, `ReleaseClaim`, `GetClaimOwner`) and bounded concurrency pools (`TryAcquireToken`) so squads don't dogpile one target or loot pod.
    - `GoapPlanner`, `UtilityCurves` (IAUS compensation + hysteresis), `BehaviorTreeNodes`, `EinherjarRng`, and typed `EinherjarRegistry.Default` (`EinherjarBrains.Goap`, `EinherjarBrains.Utility`, `EinherjarBrains.BehaviorTree`).
+   - `GameCult.Einherjar.Policy`: zero-allocation priority-branch reactive policy VM & `EinherjarPolicyBrain` (`EinherjarBrains.Policy`) for boss phases, NPC scripts, and ad-hoc tactical behaviors.
 
 ---
 
@@ -86,7 +87,7 @@ Einherjar is the minimum shared contract that eliminates those four failure mode
   Reference `src/GameCult.Einherjar/GameCult.Einherjar.csproj` (or pack with `dotnet pack`). Targets `netstandard2.1`, `LangVersion 9.0`.
 - **Unity (UPM):**
   ```text
-  https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.2.0
+  https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.3.0
   ```
   Ships a single precompiled `GameCult.Einherjar.dll` with zero third-party dependencies.
 
@@ -208,6 +209,52 @@ var intent = TacticalIntent.InteractObjective(
     objectivePosition: gatePos,
     affordance: unlockGate,
     desiredRange: ontology.GetInteractionRange(gateSnap));
+```
+
+### 5. Author reactive NPC / boss behaviors with `GameCult.Einherjar.Policy`
+
+`EinherjarPolicySpec` compiles priority-ordered branches, topologically sorted `vars`, Schmitt-trigger `hysteresis`, `min_dwell_s` / exit-based `cooldown_s`, `pinned_target` bindings, and typed `AffordanceHandle` actions into fixed 8-byte bytecode evaluated with zero heap allocations per tick:
+
+```csharp
+using GameCult.Einherjar.Policy;
+
+var spec = new EinherjarPolicySpec
+{
+    Name = "boss_escort",
+    Vars = new[]
+    {
+        new PolicyVarSpec { Name = "danger", Expr = "threats_within(60) + (1 - self.health)" }
+    },
+    Branches = new[]
+    {
+        new PolicyBranchSpec
+        {
+            Name = "shield_recover",
+            Hysteresis = new PolicyHysteresisSpec { Expr = "self.shield", Enter = 0.25f, Exit = 0.75f },
+            MinDwellSec = 1.0f,
+            Action = PolicyActionSpec.RetreatAndRepair(new Vector3(0f, 0f, 0f))
+        },
+        new PolicyBranchSpec
+        {
+            Name = "focus_target",
+            PinnedHandle = bossHandle,
+            When = "pinned_target.exists && danger > 0.2",
+            Action = PolicyActionSpec.OrbitOrFlank(PolicyTargetBinding.PinnedTarget, desiredRange: 45f)
+        },
+        new PolicyBranchSpec
+        {
+            Name = "fallback_patrol",
+            Action = PolicyActionSpec.MoveTo(new Vector3(0f, 0f, 120f))
+        }
+    }
+};
+
+if (EinherjarPolicyCompiler.TryCompile(spec, out CompiledPolicy compiled, out PolicyCompileError err))
+{
+    var policyBrain = new EinherjarPolicyBrain(compiled);
+    policyBrain.Reset(sim.Seed, actorId, teamId);
+    TacticalIntent intent = policyBrain.Decide(in obs);
+}
 ```
 
 ---

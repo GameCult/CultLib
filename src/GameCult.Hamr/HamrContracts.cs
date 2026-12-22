@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using GameCult.Einherjar;
+using GameCult.Einherjar.Policy;
 
 namespace GameCult.Hamr
 {
@@ -21,7 +22,31 @@ namespace GameCult.Hamr
         Brain = 1,
 
         /// <summary>Bypass high-level intent/brain planning and submit <see cref="TacticalIntentKind.RawOverride"/> physics probes.</summary>
-        Raw = 2
+        Raw = 2,
+
+        /// <summary>Delegate tick-by-tick decisions to an ad-hoc reactive <see cref="EinherjarPolicyBrain"/>.</summary>
+        Policy = 3
+    }
+
+    /// <summary>
+    /// Reason a Hamr command window terminated.
+    /// </summary>
+    public enum HamrWindowEndReason : byte
+    {
+        /// <summary>The requested <c>duration_s</c> elapsed normally.</summary>
+        DurationElapsed = 0,
+
+        /// <summary>A cross-mode <c>break_when</c> rule fired early.</summary>
+        BreakWhen = 1,
+
+        /// <summary>A policy branch marked <c>interrupt: true</c> activated on a rising edge.</summary>
+        BranchInterrupt = 2,
+
+        /// <summary>Transactional compilation of <c>policy</c> or <c>break_when</c> failed before execution.</summary>
+        PolicyCompileError = 3,
+
+        /// <summary>Command specified <c>duration_s == 0</c> (immediate snapshot).</summary>
+        ZeroDuration = 4
     }
 
     /// <summary>
@@ -321,7 +346,7 @@ namespace GameCult.Hamr
         [JsonPropertyName("capture_fps")]
         public double? CaptureFps { get; set; }
 
-        /// <summary>Execution mode (<see cref="HamrMode.Intent"/>, <see cref="HamrMode.Brain"/>, or <see cref="HamrMode.Raw"/>).</summary>
+        /// <summary>Execution mode (<see cref="HamrMode.Intent"/>, <see cref="HamrMode.Brain"/>, <see cref="HamrMode.Raw"/>, or <see cref="HamrMode.Policy"/>).</summary>
         [JsonPropertyName("mode")]
         public HamrMode? Mode { get; set; }
 
@@ -336,6 +361,15 @@ namespace GameCult.Hamr
         /// <summary>Direct raw probe payload used when <see cref="Mode"/> is <see cref="HamrMode.Raw"/>.</summary>
         [JsonPropertyName("raw")]
         public HamrRawInputDto? Raw { get; set; }
+
+        /// <summary>Reactive policy DSL payload used when <see cref="Mode"/> is <see cref="HamrMode.Policy"/>.</summary>
+        [JsonPropertyName("policy")]
+        public HamrPolicyDto? Policy { get; set; }
+
+        /// <summary>Cross-mode early-exit interrupt rules evaluated after each simulation tick.</summary>
+        [JsonPropertyName("break_when")]
+        [JsonConverter(typeof(HamrBreakRuleListConverter))]
+        public List<HamrBreakRuleDto>? BreakWhen { get; set; }
 
         /// <summary>Optional camera yaw override in degrees.</summary>
         [JsonPropertyName("look_yaw_deg")]
@@ -860,6 +894,644 @@ namespace GameCult.Hamr
         /// <summary>True if the session is terminating after this step.</summary>
         [JsonPropertyName("quit")]
         public bool Quit { get; set; }
+
+        /// <summary>Reason the step window ended.</summary>
+        [JsonPropertyName("window_end_reason")]
+        public HamrWindowEndReason WindowEndReason { get; set; }
+
+        /// <summary>Name/label of the <c>break_when</c> rule that triggered early exit, if any.</summary>
+        [JsonPropertyName("break_rule_triggered")]
+        public string? BreakRuleTriggered { get; set; }
+
+        /// <summary>Name of the policy branch that triggered <see cref="HamrWindowEndReason.BranchInterrupt"/>, if any.</summary>
+        [JsonPropertyName("interrupt_branch")]
+        public string? InterruptBranch { get; set; }
+
+        /// <summary>Policy runtime telemetry and compile error diagnostics when applicable.</summary>
+        [JsonPropertyName("policy_telemetry")]
+        public HamrPolicyTelemetryDto? PolicyTelemetry { get; set; }
+    }
+
+    /// <summary>
+    /// Serializable variable entry inside <see cref="HamrPolicyDto.Vars"/>.
+    /// </summary>
+    public sealed class HamrPolicyVarDto
+    {
+        /// <summary>Variable identifier.</summary>
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = string.Empty;
+
+        /// <summary>Policy expression string.</summary>
+        [JsonPropertyName("expr")]
+        public string Expr { get; set; } = string.Empty;
+    }
+
+    /// <summary>
+    /// Serializable hysteresis gate inside <see cref="HamrPolicyBranchDto"/>.
+    /// </summary>
+    public sealed class HamrPolicyHysteresisDto
+    {
+        /// <summary>Scalar threshold expression.</summary>
+        [JsonPropertyName("expr")]
+        public string Expr { get; set; } = string.Empty;
+
+        /// <summary>Threshold at which the branch enters.</summary>
+        [JsonPropertyName("enter")]
+        public float Enter { get; set; } = float.NaN;
+
+        /// <summary>Threshold at which the active branch exits.</summary>
+        [JsonPropertyName("exit")]
+        public float Exit { get; set; } = float.NaN;
+    }
+
+    /// <summary>
+    /// Serializable leaf action inside <see cref="HamrPolicyBranchDto"/>.
+    /// </summary>
+    public sealed class HamrPolicyActionDto
+    {
+        /// <summary>Tactical intent kind.</summary>
+        [JsonPropertyName("kind")]
+        public TacticalIntentKind Kind { get; set; } = TacticalIntentKind.Hold;
+
+        /// <summary>Named contact slot (<c>best_hostile</c>, <c>nearest_hostile</c>, <c>pinned_target</c>, etc.).</summary>
+        [JsonPropertyName("target")]
+        public string? Target { get; set; }
+
+        /// <summary>Explicit target contact handle ID.</summary>
+        [JsonPropertyName("target_handle")]
+        public ulong? TargetHandle { get; set; }
+
+        /// <summary>Explicit or fallback world position <c>[x, y, z]</c> or <c>[x, z]</c>.</summary>
+        [JsonPropertyName("position")]
+        public float[]? Position { get; set; }
+
+        /// <summary>Optional secondary world position.</summary>
+        [JsonPropertyName("secondary_position")]
+        public float[]? SecondaryPosition { get; set; }
+
+        /// <summary>Explicit standoff or orbit range in world units.</summary>
+        [JsonPropertyName("desired_range")]
+        public float? DesiredRange { get; set; }
+
+        /// <summary>Optional range multiplier relative to actor preferred range.</summary>
+        [JsonPropertyName("range_ratio")]
+        public float? RangeRatio { get; set; }
+
+        /// <summary>Normalized movement speed multiplier in <c>[0, 1]</c>.</summary>
+        [JsonPropertyName("speed_bias")]
+        public float? SpeedBias { get; set; }
+
+        /// <summary>Optional explicit orbit/flank side sign (<c>+1</c> or <c>-1</c>).</summary>
+        [JsonPropertyName("side_sign")]
+        public float? SideSign { get; set; }
+
+        /// <summary>Weapon firing discipline.</summary>
+        [JsonPropertyName("fire_policy")]
+        public EinheriFirePolicy? FirePolicy { get; set; }
+
+        /// <summary>Loot filter when <see cref="Kind"/> is <see cref="TacticalIntentKind.LootNearest"/>.</summary>
+        [JsonPropertyName("loot_filter")]
+        public EinheriLootFilter? LootFilter { get; set; }
+
+        /// <summary>Canonical snake_case affordance name resolved against <see cref="IHamrHost.Ontology"/>.</summary>
+        [JsonPropertyName("affordance_name")]
+        public string? AffordanceName { get; set; }
+
+        /// <summary>Raw actuator payload when <see cref="Kind"/> is <see cref="TacticalIntentKind.RawOverride"/>.</summary>
+        [JsonPropertyName("raw")]
+        public HamrRawInputDto? Raw { get; set; }
+
+        /// <summary>Optional diagnostic reason code.</summary>
+        [JsonPropertyName("reason_code")]
+        public uint? ReasonCode { get; set; }
+
+        /// <summary>
+        /// Converts this DTO to a pure <see cref="PolicyActionSpec"/>, resolving <see cref="AffordanceName"/>
+        /// against <paramref name="ontology"/> and rejecting unresolved non-empty names.
+        /// </summary>
+        public bool TryToPolicyActionSpec(
+            SmartObjectOntology? ontology,
+            out PolicyActionSpec spec,
+            out string? error)
+        {
+            spec = null!;
+            error = null;
+
+            AffordanceHandle affordance = default;
+            if (!string.IsNullOrWhiteSpace(AffordanceName))
+            {
+                string trimmed = AffordanceName!.Trim();
+                if (ontology != null && ontology.TryResolveAffordanceWireName(trimmed, out AffordanceHandle resolved))
+                {
+                    affordance = resolved;
+                }
+                else
+                {
+                    error = $"Unresolved affordance_name '{trimmed}'.";
+                    return false;
+                }
+            }
+
+            bool hasSlotText = !string.IsNullOrWhiteSpace(Target);
+            bool hasHandle = TargetHandle.HasValue && TargetHandle.Value != 0UL;
+            if (hasSlotText && hasHandle)
+            {
+                error = "Policy action cannot specify both 'target' and 'target_handle'.";
+                return false;
+            }
+
+            PolicyTargetBinding binding = PolicyTargetBinding.None;
+            if (hasHandle)
+            {
+                binding = PolicyTargetBinding.Handle(TargetHandle!.Value);
+            }
+            else if (hasSlotText)
+            {
+                if (!TryParseTargetSlot(Target!.Trim(), out binding))
+                {
+                    error = $"Unknown policy action target '{Target}'.";
+                    return false;
+                }
+            }
+
+            spec = new PolicyActionSpec
+            {
+                Kind = Kind,
+                Target = binding,
+                Position = Position != null ? HamrJson.ToVector3(Position) : Vector3.Zero,
+                HasPosition = Position != null && Position.Length > 0,
+                SecondaryPosition = SecondaryPosition != null ? HamrJson.ToVector3(SecondaryPosition) : Vector3.Zero,
+                HasSecondaryPosition = SecondaryPosition != null && SecondaryPosition.Length > 0,
+                DesiredRange = DesiredRange ?? 0f,
+                RangeRatio = RangeRatio ?? 0f,
+                SpeedScale = SpeedBias ?? (Kind == TacticalIntentKind.Hold ? 0f : 1f),
+                SideSign = SideSign ?? 0f,
+                FirePolicy = FirePolicy,
+                LootFilter = LootFilter,
+                Affordance = affordance,
+                RawInput = Raw != null ? Raw.ToRawInput() : EinheriRawInput.None,
+                ReasonCode = ReasonCode ?? 0u
+            };
+            return true;
+        }
+
+        private static bool TryParseTargetSlot(string raw, out PolicyTargetBinding binding)
+        {
+            switch (raw.ToLowerInvariant())
+            {
+                case "none": binding = PolicyTargetBinding.None; return true;
+                case "best_hostile": binding = PolicyTargetBinding.BestHostile; return true;
+                case "nearest_hostile": binding = PolicyTargetBinding.NearestHostile; return true;
+                case "nearest_structure": binding = PolicyTargetBinding.NearestStructure; return true;
+                case "nearest_loot": binding = PolicyTargetBinding.NearestLoot; return true;
+                case "nearest_repair": binding = PolicyTargetBinding.NearestRepair; return true;
+                case "nearest_objective": binding = PolicyTargetBinding.NearestObjective; return true;
+                case "nearest_ordnance": binding = PolicyTargetBinding.NearestOrdnance; return true;
+                case "nearest_ally": binding = PolicyTargetBinding.NearestAlly; return true;
+                case "pinned_target": binding = PolicyTargetBinding.PinnedTarget; return true;
+                default:
+                    binding = PolicyTargetBinding.None;
+                    return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Serializable priority branch inside <see cref="HamrPolicyDto"/>.
+    /// </summary>
+    public sealed class HamrPolicyBranchDto
+    {
+        /// <summary>Unique branch name.</summary>
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = string.Empty;
+
+        /// <summary>Optional activation predicate expression.</summary>
+        [JsonPropertyName("when")]
+        public string? When { get; set; }
+
+        /// <summary>Optional Schmitt-trigger hysteresis gate.</summary>
+        [JsonPropertyName("hysteresis")]
+        public HamrPolicyHysteresisDto? Hysteresis { get; set; }
+
+        /// <summary>Minimum active dwell time in seconds.</summary>
+        [JsonPropertyName("min_dwell_s")]
+        public float? MinDwellS { get; set; }
+
+        /// <summary>Exit cooldown in seconds.</summary>
+        [JsonPropertyName("cooldown_s")]
+        public float? CooldownS { get; set; }
+
+        /// <summary>Whether rising-edge activation interrupts the Hamr window.</summary>
+        [JsonPropertyName("interrupt")]
+        public bool? Interrupt { get; set; }
+
+        /// <summary>Optional entity handle bound to <c>pinned_target.*</c> inside this branch.</summary>
+        [JsonPropertyName("pinned_handle")]
+        public ulong? PinnedHandle { get; set; }
+
+        /// <summary>Leaf action payload (mutually exclusive with <see cref="Branches"/>).</summary>
+        [JsonPropertyName("action")]
+        public HamrPolicyActionDto? Action { get; set; }
+
+        /// <summary>Nested child branches (mutually exclusive with <see cref="Action"/>).</summary>
+        [JsonPropertyName("branches")]
+        public List<HamrPolicyBranchDto>? Branches { get; set; }
+    }
+
+    /// <summary>
+    /// Serializable reactive policy DSL payload on <see cref="HamrStepCommand.Policy"/>.
+    /// </summary>
+    public sealed class HamrPolicyDto
+    {
+        /// <summary>Optional policy label.</summary>
+        [JsonPropertyName("name")]
+        public string? Name { get; set; }
+
+        /// <summary>Optional policy variables (accepts JSON object map or array of <c>{name, expr}</c>).</summary>
+        [JsonPropertyName("vars")]
+        [JsonConverter(typeof(HamrPolicyVarListConverter))]
+        public List<HamrPolicyVarDto>? Vars { get; set; }
+
+        /// <summary>Top-level priority branches.</summary>
+        [JsonPropertyName("branches")]
+        public List<HamrPolicyBranchDto>? Branches { get; set; }
+
+        /// <summary>When false (default), tick-1 activation of an interrupt branch does not fire.</summary>
+        [JsonPropertyName("interrupt_on_initial_tick")]
+        public bool? InterruptOnInitialTick { get; set; }
+
+        /// <summary>
+        /// Converts this DTO to an <see cref="EinherjarPolicySpec"/>, resolving any <c>affordance_name</c>
+        /// against <paramref name="ontology"/>.
+        /// </summary>
+        public bool TryToPolicySpec(
+            SmartObjectOntology? ontology,
+            out EinherjarPolicySpec spec,
+            out PolicyCompileError error)
+        {
+            spec = null!;
+
+            List<PolicyVarSpec>? vars = null;
+            if (Vars != null)
+            {
+                vars = new List<PolicyVarSpec>(Vars.Count);
+                for (int i = 0; i < Vars.Count; i++)
+                {
+                    HamrPolicyVarDto v = Vars[i];
+                    vars.Add(new PolicyVarSpec
+                    {
+                        Name = v?.Name ?? string.Empty,
+                        Expr = v?.Expr ?? string.Empty
+                    });
+                }
+            }
+
+            if (Branches == null)
+            {
+                error = new PolicyCompileError("Policy must specify 'branches'.", "policy");
+                return false;
+            }
+
+            var branches = new List<PolicyBranchSpec>(Branches.Count);
+            for (int i = 0; i < Branches.Count; i++)
+            {
+                if (!TryConvertBranch(Branches[i], ontology, out PolicyBranchSpec converted, out error))
+                {
+                    return false;
+                }
+                branches.Add(converted);
+            }
+
+            spec = new EinherjarPolicySpec
+            {
+                Name = Name,
+                Vars = vars,
+                Branches = branches,
+                InterruptOnInitialTick = InterruptOnInitialTick ?? false
+            };
+            error = default;
+            return true;
+        }
+
+        private static bool TryConvertBranch(
+            HamrPolicyBranchDto? dto,
+            SmartObjectOntology? ontology,
+            out PolicyBranchSpec branch,
+            out PolicyCompileError error)
+        {
+            branch = null!;
+            if (dto == null)
+            {
+                error = new PolicyCompileError("Policy branch entry cannot be null.", "policy");
+                return false;
+            }
+
+            PolicyActionSpec? actionSpec = null;
+            if (dto.Action != null)
+            {
+                if (!dto.Action.TryToPolicyActionSpec(ontology, out actionSpec, out string? actErr))
+                {
+                    error = new PolicyCompileError(actErr ?? "Invalid action.", $"branch[{dto.Name}].action");
+                    return false;
+                }
+            }
+
+            List<PolicyBranchSpec>? childSpecs = null;
+            if (dto.Branches != null)
+            {
+                childSpecs = new List<PolicyBranchSpec>(dto.Branches.Count);
+                for (int i = 0; i < dto.Branches.Count; i++)
+                {
+                    if (!TryConvertBranch(dto.Branches[i], ontology, out PolicyBranchSpec child, out error))
+                    {
+                        return false;
+                    }
+                    childSpecs.Add(child);
+                }
+            }
+
+            PolicyHysteresisSpec? hystSpec = null;
+            if (dto.Hysteresis != null)
+            {
+                hystSpec = new PolicyHysteresisSpec
+                {
+                    Expr = dto.Hysteresis.Expr ?? string.Empty,
+                    Enter = dto.Hysteresis.Enter,
+                    Exit = dto.Hysteresis.Exit
+                };
+            }
+
+            branch = new PolicyBranchSpec
+            {
+                Name = dto.Name ?? string.Empty,
+                When = dto.When,
+                Hysteresis = hystSpec,
+                MinDwellSec = dto.MinDwellS ?? 0f,
+                CooldownSec = dto.CooldownS ?? 0f,
+                Interrupt = dto.Interrupt ?? false,
+                PinnedHandle = dto.PinnedHandle ?? 0UL,
+                Action = actionSpec,
+                Branches = childSpecs
+            };
+            error = default;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Serializable cross-mode early-exit interrupt rule for <see cref="HamrStepCommand.BreakWhen"/>.
+    /// </summary>
+    public sealed class HamrBreakRuleDto
+    {
+        /// <summary>Rule name surfaced in <see cref="HamrStepState.BreakRuleTriggered"/>.</summary>
+        [JsonPropertyName("name")]
+        public string? Name { get; set; }
+
+        /// <summary>Optional alias for <see cref="Name"/>.</summary>
+        [JsonPropertyName("label")]
+        public string? Label { get; set; }
+
+        /// <summary>Boolean predicate expression evaluated after each simulation tick.</summary>
+        [JsonPropertyName("when")]
+        public string When { get; set; } = string.Empty;
+
+        /// <summary>Minimum simulated elapsed seconds within the window before this rule may fire.</summary>
+        [JsonPropertyName("min_elapsed_s")]
+        public float? MinElapsedS { get; set; }
+
+        /// <summary>When true, fires only on a false-to-true rising edge after post-DevOp baseline sampling.</summary>
+        [JsonPropertyName("on_edge")]
+        public bool? OnEdge { get; set; }
+
+        /// <summary>Returns the resolved rule identifier (<see cref="Name"/>, <see cref="Label"/>, or fallback).</summary>
+        public string GetEffectiveName(int index)
+        {
+            if (!string.IsNullOrWhiteSpace(Name))
+            {
+                return Name!.Trim();
+            }
+            if (!string.IsNullOrWhiteSpace(Label))
+            {
+                return Label!.Trim();
+            }
+            return $"break_{index}";
+        }
+    }
+
+    /// <summary>
+    /// Per-branch telemetry summary serialized inside <see cref="HamrPolicyTelemetryDto"/>.
+    /// </summary>
+    public sealed class HamrPolicyBranchTelemetryDto
+    {
+        /// <summary>Branch name.</summary>
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = string.Empty;
+
+        /// <summary>Whether the branch is currently active.</summary>
+        [JsonPropertyName("active")]
+        public bool Active { get; set; }
+
+        /// <summary>Whether hysteresis is currently latched.</summary>
+        [JsonPropertyName("latched")]
+        public bool Latched { get; set; }
+
+        /// <summary>Cumulative activation count.</summary>
+        [JsonPropertyName("activations")]
+        public uint Activations { get; set; }
+
+        /// <summary>Cumulative active duration in seconds.</summary>
+        [JsonPropertyName("active_time_s")]
+        public float ActiveTimeS { get; set; }
+
+        /// <summary>Remaining minimum dwell time in seconds.</summary>
+        [JsonPropertyName("dwell_remaining_s")]
+        public float DwellRemainingS { get; set; }
+
+        /// <summary>Remaining exit cooldown in seconds.</summary>
+        [JsonPropertyName("cooldown_remaining_s")]
+        public float CooldownRemainingS { get; set; }
+    }
+
+    /// <summary>
+    /// Policy runtime telemetry and compile error diagnostics written to <see cref="HamrStepState.PolicyTelemetry"/>.
+    /// </summary>
+    public sealed class HamrPolicyTelemetryDto
+    {
+        /// <summary>Active policy name.</summary>
+        [JsonPropertyName("policy_name")]
+        public string? PolicyName { get; set; }
+
+        /// <summary>Active leaf branch name, or null when falling back to Hold.</summary>
+        [JsonPropertyName("active_branch")]
+        public string? ActiveBranch { get; set; }
+
+        /// <summary>Ancestor-to-leaf active branch names.</summary>
+        [JsonPropertyName("active_path")]
+        public List<string> ActivePath { get; set; } = new List<string>();
+
+        /// <summary>Name of the branch that most recently fired an interrupt, if any.</summary>
+        [JsonPropertyName("last_interrupt_branch")]
+        public string? LastInterruptBranch { get; set; }
+
+        /// <summary>Evaluated policy variable values from the latest tick.</summary>
+        [JsonPropertyName("vars")]
+        public Dictionary<string, float> Vars { get; set; } = new Dictionary<string, float>();
+
+        /// <summary>Per-branch telemetry entries.</summary>
+        [JsonPropertyName("branches")]
+        public List<HamrPolicyBranchTelemetryDto> Branches { get; set; } = new List<HamrPolicyBranchTelemetryDto>();
+
+        /// <summary>Compile error message when <see cref="HamrStepState.WindowEndReason"/> is <see cref="HamrWindowEndReason.PolicyCompileError"/>.</summary>
+        [JsonPropertyName("compile_error")]
+        public string? CompileError { get; set; }
+    }
+
+    /// <summary>
+    /// Accepts <c>vars</c> as either a JSON object (<c>{"name": "expr"}</c>) or an array of <c>{"name": ..., "expr": ...}</c>.
+    /// </summary>
+    internal sealed class HamrPolicyVarListConverter : JsonConverter<List<HamrPolicyVarDto>?>
+    {
+        public override List<HamrPolicyVarDto>? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            if (reader.TokenType == JsonTokenType.Null)
+            {
+                return null;
+            }
+
+            if (reader.TokenType == JsonTokenType.StartObject)
+            {
+                var list = new List<HamrPolicyVarDto>();
+                while (reader.Read())
+                {
+                    if (reader.TokenType == JsonTokenType.EndObject)
+                    {
+                        return list;
+                    }
+                    if (reader.TokenType != JsonTokenType.PropertyName)
+                    {
+                        throw new JsonException("Expected property name in policy vars object.");
+                    }
+                    string varName = reader.GetString() ?? string.Empty;
+                    if (!reader.Read() || reader.TokenType != JsonTokenType.String)
+                    {
+                        throw new JsonException("Policy var value must be a string expression.");
+                    }
+                    string expr = reader.GetString() ?? string.Empty;
+                    list.Add(new HamrPolicyVarDto { Name = varName, Expr = expr });
+                }
+                throw new JsonException("Unterminated policy vars object.");
+            }
+
+            if (reader.TokenType == JsonTokenType.StartArray)
+            {
+                var list = new List<HamrPolicyVarDto>();
+                while (reader.Read())
+                {
+                    if (reader.TokenType == JsonTokenType.EndArray)
+                    {
+                        return list;
+                    }
+                    HamrPolicyVarDto? item = JsonSerializer.Deserialize<HamrPolicyVarDto>(ref reader, options);
+                    if (item != null)
+                    {
+                        list.Add(item);
+                    }
+                }
+                throw new JsonException("Unterminated policy vars array.");
+            }
+
+            throw new JsonException("Policy 'vars' must be a JSON object or array.");
+        }
+
+        public override void Write(Utf8JsonWriter writer, List<HamrPolicyVarDto>? value, JsonSerializerOptions options)
+        {
+            if (value == null)
+            {
+                writer.WriteNullValue();
+                return;
+            }
+            writer.WriteStartArray();
+            for (int i = 0; i < value.Count; i++)
+            {
+                JsonSerializer.Serialize(writer, value[i], options);
+            }
+            writer.WriteEndArray();
+        }
+    }
+
+    /// <summary>
+    /// Accepts <c>break_when</c> as a string expression, a single rule object, or an array of strings/rule objects.
+    /// </summary>
+    internal sealed class HamrBreakRuleListConverter : JsonConverter<List<HamrBreakRuleDto>?>
+    {
+        public override List<HamrBreakRuleDto>? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            if (reader.TokenType == JsonTokenType.Null)
+            {
+                return null;
+            }
+
+            if (reader.TokenType == JsonTokenType.String)
+            {
+                return new List<HamrBreakRuleDto>
+                {
+                    new HamrBreakRuleDto { When = reader.GetString() ?? string.Empty }
+                };
+            }
+
+            if (reader.TokenType == JsonTokenType.StartObject)
+            {
+                HamrBreakRuleDto single = JsonSerializer.Deserialize<HamrBreakRuleDto>(ref reader, options)
+                    ?? new HamrBreakRuleDto();
+                return new List<HamrBreakRuleDto> { single };
+            }
+
+            if (reader.TokenType == JsonTokenType.StartArray)
+            {
+                var list = new List<HamrBreakRuleDto>();
+                while (reader.Read())
+                {
+                    if (reader.TokenType == JsonTokenType.EndArray)
+                    {
+                        return list;
+                    }
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        list.Add(new HamrBreakRuleDto { When = reader.GetString() ?? string.Empty });
+                    }
+                    else if (reader.TokenType == JsonTokenType.StartObject)
+                    {
+                        HamrBreakRuleDto? item = JsonSerializer.Deserialize<HamrBreakRuleDto>(ref reader, options);
+                        if (item != null)
+                        {
+                            list.Add(item);
+                        }
+                    }
+                    else
+                    {
+                        throw new JsonException("Each break_when entry must be a string or rule object.");
+                    }
+                }
+                throw new JsonException("Unterminated break_when array.");
+            }
+
+            throw new JsonException("break_when must be a string, object, or array.");
+        }
+
+        public override void Write(Utf8JsonWriter writer, List<HamrBreakRuleDto>? value, JsonSerializerOptions options)
+        {
+            if (value == null)
+            {
+                writer.WriteNullValue();
+                return;
+            }
+            writer.WriteStartArray();
+            for (int i = 0; i < value.Count; i++)
+            {
+                JsonSerializer.Serialize(writer, value[i], options);
+            }
+            writer.WriteEndArray();
+        }
     }
 
     /// <summary>
@@ -972,6 +1644,7 @@ namespace GameCult.Hamr
                 DefaultIgnoreCondition = JsonIgnoreCondition.Never
             };
             opts.Converters.Add(new SnakeCaseEnumConverter<HamrMode>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<HamrWindowEndReason>());
             opts.Converters.Add(new SnakeCaseEnumConverter<TacticalIntentKind>());
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriIntentStatus>());
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriFailureReason>());

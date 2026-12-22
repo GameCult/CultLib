@@ -2,6 +2,14 @@
 
 All notable changes to this package are documented in this file.
 
+## [0.3.0] - 2026-12-22
+
+### Added
+
+- Added ad-hoc reactive policy / NPC & boss-fight behavior substrate in `GameCult.Einherjar.Policy`: `PolicyOp`, `PolicyOpCode`, `PolicySensorId`, `PolicyExpressionCompiler`, `PolicyExpressionVm`, `PolicySenseCache`, `PolicyEvalContext`, `EinherjarPolicySpec`, `EinherjarPolicyCompiler`, `CompiledPolicy`, and zero-allocation `EinherjarPolicyBrain`.
+- Added `EinherjarBrainArchitecture.Policy` and `EinherjarBrains.Policy` (`einherjar.policy`) to `EinherjarRegistry`.
+- Eliminated per-tick `KinematicMotionModel.FromSelf` allocation inside `EinherjarSpatialTactics.TrySelectBestTacticalPosition`.
+
 ## [0.2.0] - 2026-12-22
 
 ### Breaking

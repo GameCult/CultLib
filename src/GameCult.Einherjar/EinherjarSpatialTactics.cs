@@ -251,6 +251,16 @@ namespace GameCult.Einherjar
             {
                 throw new ArgumentNullException(nameof(motion));
             }
+            return EvaluateTacticalCandidatesCore(in query, in zone, motion, default, outCandidates);
+        }
+
+        private static int EvaluateTacticalCandidatesCore(
+            in EinheriTacticalQuery query,
+            in EinheriZonePressure zone,
+            IEinheriMotionModel? motion,
+            in EinheriSelfState fallbackSelf,
+            Span<EinheriTacticalCandidate> outCandidates)
+        {
             if (outCandidates.Length == 0
                 || !IsFinite(query.SelfPos)
                 || !IsFinite(query.TargetPos)
@@ -362,13 +372,17 @@ namespace GameCult.Einherjar
                         // Still allow if inside zone clamp, just let rangeError penalize naturally.
                     }
 
-                    EinheriReachEstimate reach = motion.EstimateReach(query.SelfPos, candPos);
+                    EinheriReachEstimate reach = motion != null
+                        ? motion.EstimateReach(query.SelfPos, candPos)
+                        : KinematicMotionModel.EstimateReach(in fallbackSelf, query.SelfPos, candPos);
                     if (!reach.IsReachable || !float.IsFinite(reach.EstimatedTimeSec))
                     {
                         continue;
                     }
 
-                    bool hasLos = motion.HasLineOfSight(candPos, query.TargetPos);
+                    bool hasLos = motion != null
+                        ? motion.HasLineOfSight(candPos, query.TargetPos)
+                        : KinematicMotionModel.HasUnobstructedLineOfSight(candPos, query.TargetPos);
                     if (query.RequireLineOfSight && !hasLos)
                     {
                         continue;
@@ -477,9 +491,8 @@ namespace GameCult.Einherjar
             in EinheriTacticalQuery query,
             out EinheriTacticalCandidate best)
         {
-            IEinheriMotionModel motion = obs.Motion ?? KinematicMotionModel.FromSelf(in obs.Self);
             Span<EinheriTacticalCandidate> top = stackalloc EinheriTacticalCandidate[1];
-            int count = EvaluateTacticalCandidates(in query, in obs.Zone, motion, top);
+            int count = EvaluateTacticalCandidatesCore(in query, in obs.Zone, obs.Motion, in obs.Self, top);
             if (count > 0)
             {
                 best = top[0];
