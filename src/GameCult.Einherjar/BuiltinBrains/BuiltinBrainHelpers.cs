@@ -1,0 +1,415 @@
+using System;
+using System.Numerics;
+
+namespace GameCult.Einherjar.BuiltinBrains
+{
+    /// <summary>
+    /// Allocation-free blocked/invalid handle cooldown memory shared by built-in brains.
+    /// </summary>
+    internal struct BlockedHandleMemory
+    {
+        private ulong _h0, _h1, _h2, _h3;
+        private float _t0, _t1, _t2, _t3;
+
+        public void Reset()
+        {
+            _h0 = _h1 = _h2 = _h3 = 0;
+            _t0 = _t1 = _t2 = _t3 = 0f;
+        }
+
+        public bool Update(float dt, in EinheriExecutionFeedback feedback)
+        {
+            if (dt > 0f)
+            {
+                if (_t0 > 0f) _t0 = MathF.Max(0f, _t0 - dt);
+                if (_t1 > 0f) _t1 = MathF.Max(0f, _t1 - dt);
+                if (_t2 > 0f) _t2 = MathF.Max(0f, _t2 - dt);
+                if (_t3 > 0f) _t3 = MathF.Max(0f, _t3 - dt);
+            }
+
+            if (feedback.Status == EinheriIntentStatus.Blocked ||
+                feedback.Status == EinheriIntentStatus.InvalidHandle)
+            {
+                if (feedback.TargetHandle != 0)
+                {
+                    float duration = feedback.Status == EinheriIntentStatus.InvalidHandle ? 4.0f : 2.0f;
+                    Suppress(feedback.TargetHandle, duration);
+                }
+                return true;
+            }
+
+            return false;
+        }
+
+        public bool IsSuppressed(ulong handle)
+        {
+            if (handle == 0)
+            {
+                return false;
+            }
+            return (handle == _h0 && _t0 > 0f)
+                || (handle == _h1 && _t1 > 0f)
+                || (handle == _h2 && _t2 > 0f)
+                || (handle == _h3 && _t3 > 0f);
+        }
+
+        private void Suppress(ulong handle, float duration)
+        {
+            if (_h0 == handle || _t0 <= 0f) { _h0 = handle; _t0 = duration; return; }
+            if (_h1 == handle || _t1 <= 0f) { _h1 = handle; _t1 = duration; return; }
+            if (_h2 == handle || _t2 <= 0f) { _h2 = handle; _t2 = duration; return; }
+            _h3 = handle; _t3 = duration;
+        }
+    }
+
+    internal readonly struct SensedTargets
+    {
+        public readonly bool HasEnemy;
+        public readonly EinheriContact Enemy;
+        public readonly float EnemyDist;
+
+        public readonly bool HasBearingTrack;
+        public readonly EinheriContact BearingTrack;
+        public readonly float BearingDist;
+
+        public readonly bool HasStructure;
+        public readonly EinheriContact Structure;
+        public readonly float StructureDist;
+
+        public readonly bool HasLoot;
+        public readonly EinheriContact Loot;
+        public readonly float LootDist;
+
+        public readonly bool HasRepair;
+        public readonly EinheriContact Repair;
+        public readonly float RepairDist;
+
+        public readonly bool HasObjective;
+        public readonly EinheriContact Objective;
+        public readonly float ObjectiveDist;
+
+        public readonly bool HasOrdnance;
+        public readonly EinheriContact Ordnance;
+        public readonly float OrdnanceDist;
+
+        public SensedTargets(
+            bool hasEnemy, EinheriContact enemy, float enemyDist,
+            bool hasBearingTrack, EinheriContact bearingTrack, float bearingDist,
+            bool hasStructure, EinheriContact structure, float structureDist,
+            bool hasLoot, EinheriContact loot, float lootDist,
+            bool hasRepair, EinheriContact repair, float repairDist,
+            bool hasObjective, EinheriContact objective, float objectiveDist,
+            bool hasOrdnance, EinheriContact ordnance, float ordnanceDist)
+        {
+            HasEnemy = hasEnemy; Enemy = enemy; EnemyDist = enemyDist;
+            HasBearingTrack = hasBearingTrack; BearingTrack = bearingTrack; BearingDist = bearingDist;
+            HasStructure = hasStructure; Structure = structure; StructureDist = structureDist;
+            HasLoot = hasLoot; Loot = loot; LootDist = lootDist;
+            HasRepair = hasRepair; Repair = repair; RepairDist = repairDist;
+            HasObjective = hasObjective; Objective = objective; ObjectiveDist = objectiveDist;
+            HasOrdnance = hasOrdnance; Ordnance = ordnance; OrdnanceDist = ordnanceDist;
+        }
+    }
+
+    internal static class BuiltinBrainHelpers
+    {
+        public static SensedTargets Sense(in EinheriObservation obs, in BlockedHandleMemory blocked)
+        {
+            bool hasEnemy = false; EinheriContact bestEnemy = default; float bestEnemyScore = float.NegativeInfinity; float enemyDist = 0f;
+            bool hasBearing = false; EinheriContact bestBearing = default; float bestBearingDist = float.PositiveInfinity;
+            bool hasStruct = false; EinheriContact bestStruct = default; float bestStructScore = float.NegativeInfinity; float structDist = 0f;
+            bool hasLoot = false; EinheriContact bestLoot = default; float bestLootScore = float.NegativeInfinity; float lootDist = 0f;
+            bool hasRepair = false; EinheriContact bestRepair = default; float bestRepairDist = float.PositiveInfinity;
+            bool hasObj = false; EinheriContact bestObj = default; float bestObjScore = float.NegativeInfinity; float objDist = 0f;
+            bool hasOrd = false; EinheriContact bestOrd = default; float bestOrdDist = float.PositiveInfinity;
+
+            IEinheriMotionModel? motion = obs.Motion;
+            Vector3 selfPos = obs.Self.Position;
+
+            for (int i = 0; i < obs.Contacts.Length; i++)
+            {
+                ref readonly EinheriContact c = ref obs.Contacts[i];
+                if (c.IsDisabled || blocked.IsSuppressed(c.HandleId))
+                {
+                    continue;
+                }
+
+                float dist = Vector3.Distance(selfPos, c.Position);
+                switch (c.Kind)
+                {
+                    case EinheriContactKind.HostileCombatant:
+                    {
+                        if (!c.CanEngage)
+                        {
+                            if (dist < bestBearingDist)
+                            {
+                                hasBearing = true;
+                                bestBearing = c;
+                                bestBearingDist = dist;
+                            }
+                            break;
+                        }
+
+                        float score = c.ThreatScore * 1.6f + (1f - Math.Clamp(c.HealthRatio, 0f, 1f)) * 1.2f
+                            + (c.HasLineOfSight ? 0.8f : 0f)
+                            + ((c.Flags & EinheriContactFlags.IsPriority) != 0 ? 1.5f : 0f)
+                            - dist * 0.008f;
+                        if (score > bestEnemyScore)
+                        {
+                            hasEnemy = true;
+                            bestEnemy = c;
+                            bestEnemyScore = score;
+                            enemyDist = dist;
+                        }
+                        break;
+                    }
+
+                    case EinheriContactKind.Structure:
+                    {
+                        if (!c.CanEngage)
+                        {
+                            break;
+                        }
+                        float score = c.ValueScore + c.ThreatScore + (c.HasLineOfSight ? 0.5f : 0f) - dist * 0.006f;
+                        if (score > bestStructScore)
+                        {
+                            hasStruct = true;
+                            bestStruct = c;
+                            bestStructScore = score;
+                            structDist = dist;
+                        }
+                        break;
+                    }
+
+                    case EinheriContactKind.LootDrop:
+                    {
+                        if (motion != null && !motion.EstimateReach(selfPos, c.Position).IsReachable)
+                        {
+                            break;
+                        }
+                        float score = MathF.Max(0.25f, c.ValueScore) - dist * 0.015f;
+                        if (score > bestLootScore)
+                        {
+                            hasLoot = true;
+                            bestLoot = c;
+                            bestLootScore = score;
+                            lootDist = dist;
+                        }
+                        break;
+                    }
+
+                    case EinheriContactKind.RepairPickup:
+                    {
+                        if (motion != null && !motion.EstimateReach(selfPos, c.Position).IsReachable)
+                        {
+                            break;
+                        }
+                        if (dist < bestRepairDist)
+                        {
+                            hasRepair = true;
+                            bestRepair = c;
+                            bestRepairDist = dist;
+                        }
+                        break;
+                    }
+
+                    case EinheriContactKind.Objective:
+                    {
+                        if (motion != null && !motion.EstimateReach(selfPos, c.Position).IsReachable)
+                        {
+                            break;
+                        }
+                        float score = MathF.Max(0.5f, c.ValueScore)
+                            + ((c.Flags & EinheriContactFlags.IsPriority) != 0 ? 1.2f : 0f)
+                            - dist * 0.005f;
+                        if (score > bestObjScore)
+                        {
+                            hasObj = true;
+                            bestObj = c;
+                            bestObjScore = score;
+                            objDist = dist;
+                        }
+                        break;
+                    }
+
+                    case EinheriContactKind.OrdnanceThreat:
+                    {
+                        if (dist < bestOrdDist)
+                        {
+                            hasOrd = true;
+                            bestOrd = c;
+                            bestOrdDist = dist;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            return new SensedTargets(
+                hasEnemy, bestEnemy, enemyDist,
+                hasBearing, bestBearing, bestBearingDist,
+                hasStruct, bestStruct, structDist,
+                hasLoot, bestLoot, lootDist,
+                hasRepair, bestRepair, bestRepairDist,
+                hasObj, bestObj, objDist,
+                hasOrd, bestOrd, bestOrdDist);
+        }
+
+        public static EinheriFirePolicy SelectFirePolicy(in EinheriSelfState self, bool opportunistic = false)
+        {
+            if (!self.CanFire || self.HeatOrResourceLoad >= 0.92f)
+            {
+                return EinheriFirePolicy.HoldFire;
+            }
+            if (opportunistic)
+            {
+                return EinheriFirePolicy.Opportunistic;
+            }
+            if (self.HeatOrResourceLoad >= 0.72f)
+            {
+                return EinheriFirePolicy.Burst;
+            }
+            return EinheriFirePolicy.FireWhenAligned;
+        }
+
+        public static float ResolvePreferredRange(in EinheriSelfState self)
+        {
+            if (self.PreferredRange > 1f)
+            {
+                return self.PreferredRange;
+            }
+            if (self.MaxWeaponRange > 2f)
+            {
+                return self.MaxWeaponRange * 0.65f;
+            }
+            return 50f;
+        }
+
+        public static TacticalIntent BuildCombatIntent(
+            in EinheriObservation obs,
+            in EinheriContact target,
+            float targetDist,
+            float sideSign,
+            bool forceOrbit,
+            uint reasonCode)
+        {
+            float desiredRange = ResolvePreferredRange(in obs.Self);
+            float maxRange = MathF.Max(desiredRange, obs.Self.MaxWeaponRange);
+
+            Vector3 aimPoint = target.AimPosition;
+            if (EinherjarSpatialTactics.TryComputeIntercept(
+                    obs.Self.Position,
+                    obs.Self.Velocity,
+                    target.AimPosition,
+                    target.Velocity,
+                    obs.Self.ProjectileSpeed,
+                    out Vector3 solvedAim,
+                    out _))
+            {
+                aimPoint = solvedAim;
+            }
+
+            Vector3 targetForward = target.Velocity.LengthSquared() > 1e-4f
+                ? Vector3.Normalize(target.Velocity)
+                : default;
+
+            var query = new EinheriTacticalQuery(
+                obs.Self.Position,
+                target.Position,
+                targetForward,
+                desiredRange: desiredRange,
+                minRange: desiredRange * 0.55f,
+                maxRange: maxRange,
+                preferredSideSign: sideSign,
+                is3D: obs.Self.Is3D,
+                requireLineOfSight: false);
+
+            Vector3 moveGoal = target.Position;
+            if (EinherjarSpatialTactics.TrySelectBestTacticalPosition(in obs, in query, out EinheriTacticalCandidate best))
+            {
+                moveGoal = best.Position;
+            }
+            else if (obs.Zone.HasActiveZone)
+            {
+                moveGoal = EinherjarSpatialTactics.ClampGoalToZone(obs.Self.Position, moveGoal, in obs.Zone, obs.Self.Is3D);
+            }
+
+            EinheriFirePolicy firePolicy = SelectFirePolicy(in obs.Self);
+            bool shouldOrbit = forceOrbit || !target.HasLineOfSight || targetDist <= maxRange * 1.1f;
+
+            if (target.Kind == EinheriContactKind.Structure)
+            {
+                return TacticalIntent.AttackStructure(
+                    target.HandleId,
+                    aimPoint,
+                    moveGoal,
+                    desiredRange,
+                    firePolicy,
+                    speedScale: 1f,
+                    reasonCode: reasonCode);
+            }
+
+            if (shouldOrbit)
+            {
+                return TacticalIntent.OrbitOrFlank(
+                    target.HandleId,
+                    moveGoal,
+                    aimPoint,
+                    desiredRange,
+                    firePolicy,
+                    speedScale: 1f,
+                    reasonCode: reasonCode);
+            }
+
+            return TacticalIntent.EngageTarget(
+                target.HandleId,
+                aimPoint,
+                moveGoal,
+                desiredRange,
+                firePolicy,
+                speedScale: 1f,
+                reasonCode: reasonCode);
+        }
+
+        public static Vector3 ComputeZoneEscapeGoal(in EinheriObservation obs)
+        {
+            if (obs.Zone.EscapeDirection.LengthSquared() > 1e-4f)
+            {
+                Vector3 dir = Vector3.Normalize(obs.Zone.EscapeDirection);
+                float step = MathF.Max(30f, obs.Self.MaxSpeed * 2.5f);
+                Vector3 candidate = obs.Self.Position + dir * step;
+                return EinherjarSpatialTactics.ClampGoalToZone(obs.Self.Position, candidate, in obs.Zone, obs.Self.Is3D, margin: 8f);
+            }
+            return obs.Zone.SafeCenter;
+        }
+
+        public static Vector3 ComputeOrdnanceEvadeGoal(in EinheriObservation obs, in EinheriContact ordnance, float sideSign)
+        {
+            Vector3 rel = obs.Self.Position - ordnance.Position;
+            if (!obs.Self.Is3D)
+            {
+                rel.Y = 0f;
+            }
+            Vector3 away = rel.LengthSquared() > 1e-4f ? Vector3.Normalize(rel) : new Vector3(1f, 0f, 0f);
+            Vector3 perp = new Vector3(-away.Z * sideSign, 0f, away.X * sideSign);
+            Vector3 dodgeDir = Vector3.Normalize(away * 0.65f + perp * 0.75f);
+            float step = MathF.Max(20f, obs.Self.MaxSpeed * 1.5f);
+            Vector3 goal = obs.Self.Position + dodgeDir * step;
+            return EinherjarSpatialTactics.ClampGoalToZone(obs.Self.Position, goal, in obs.Zone, obs.Self.Is3D);
+        }
+
+        public static Vector3 ComputePatrolGoal(in EinheriObservation obs, float angleRad)
+        {
+            Vector3 center = obs.Zone.HasActiveZone ? obs.Zone.SafeCenter : obs.Self.Position;
+            float radius = obs.Zone.HasActiveZone ? MathF.Max(15f, obs.Zone.SafeRadius * 0.45f) : 45f;
+            Vector3 offset = new Vector3(MathF.Cos(angleRad) * radius, 0f, MathF.Sin(angleRad) * radius);
+            if (!obs.Self.Is3D)
+            {
+                offset.Y = 0f;
+                center.Y = obs.Self.Position.Y;
+            }
+            Vector3 goal = center + offset;
+            return EinherjarSpatialTactics.ClampGoalToZone(obs.Self.Position, goal, in obs.Zone, obs.Self.Is3D);
+        }
+    }
+}
