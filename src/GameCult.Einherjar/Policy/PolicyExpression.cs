@@ -685,7 +685,7 @@ namespace GameCult.Einherjar.Policy
     /// </summary>
     public readonly struct PolicySenseCache
     {
-        /// <summary>Nearest non-disabled hostile combatant.</summary>
+        /// <summary>Nearest non-disabled, engageable, non-bearing-only hostile combatant.</summary>
         public readonly PolicyContactSlot NearestHostile;
 
         /// <summary>Highest-scoring live engageable hostile combatant.</summary>
@@ -803,7 +803,10 @@ namespace GameCult.Einherjar.Policy
                 {
                     case EinheriContactKind.HostileCombatant:
                     {
-                        if (suppressed)
+                        if (suppressed ||
+                            !c.CanEngage ||
+                            c.IsDisabled ||
+                            (c.Flags & EinheriContactFlags.BearingOnly) != 0)
                         {
                             break;
                         }
@@ -814,7 +817,7 @@ namespace GameCult.Einherjar.Policy
                             nearestHostileDist = dist;
                         }
 
-                        if (c.CanEngage && c.IsLiveSensed)
+                        if (c.IsLiveSensed)
                         {
                             float uncertaintyPenalty = float.IsFinite(c.PositionUncertaintyM)
                                 ? MathF.Min(1.5f, c.PositionUncertaintyM * 0.02f)

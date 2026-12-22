@@ -605,5 +605,61 @@ namespace GameCult.Einherjar.Tests
             long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             allocated.Should().Be(0L);
         }
+
+        [Test]
+        public void SenseCache_IgnoresBearingOnlyAndNonEngageableHostiles_ForNearestAndBestHostile()
+        {
+            var contacts = new[]
+            {
+                // Close 5m bearing-only horizon ping (should be ignored)
+                new EinheriContact(
+                    1001UL,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.BearingOnly,
+                    new Vector3(5f, 0f, 0f),
+                    threatScore: 10f,
+                    positionUncertaintyM: 999999f,
+                    isLiveSensed: false),
+                // Close 5m neutral/non-engageable contact even with Visible + IsLiveSensed (should be ignored)
+                new EinheriContact(
+                    1002UL,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight,
+                    new Vector3(0f, 0f, 5f),
+                    threatScore: 10f,
+                    isLiveSensed: true),
+                // Close 5m BearingOnly + CanEngage hybrid flag (should still be ignored because BearingOnly is set)
+                new EinheriContact(
+                    1003UL,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.BearingOnly | EinheriContactFlags.CanEngage,
+                    new Vector3(-5f, 0f, 0f),
+                    threatScore: 10f,
+                    isLiveSensed: true),
+                // Real engageable hostile at 80m
+                new EinheriContact(
+                    2001UL,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.Visible | EinheriContactFlags.CanEngage | EinheriContactFlags.HasLineOfSight,
+                    new Vector3(80f, 0f, 0f),
+                    threatScore: 0.8f,
+                    isLiveSensed: true)
+            };
+
+            var obs = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 60f, 1.0f, 1, 1, 42),
+                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, healthRatio: 1.0f),
+                contacts);
+
+            PolicySenseCache sense = PolicySenseCache.Build(in obs);
+
+            sense.NearestHostile.Exists.Should().BeTrue();
+            sense.NearestHostile.HandleId.Should().Be(2001UL);
+            sense.NearestHostile.Dist.Should().BeApproximately(80f, 1e-3f);
+
+            sense.BestHostile.Exists.Should().BeTrue();
+            sense.BestHostile.HandleId.Should().Be(2001UL);
+            sense.BestHostile.Dist.Should().BeApproximately(80f, 1e-3f);
+        }
     }
 }
