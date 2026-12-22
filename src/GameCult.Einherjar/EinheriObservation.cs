@@ -230,9 +230,9 @@ namespace GameCult.Einherjar
         public readonly EinheriLootFilter LootCategory;
 
         /// <summary>
-        /// Extensible game-defined smart-object affordance bitmask/tags (e.g., loot, repair, cover, docking bay, door).
+        /// Catalog-backed 64-bit smart-object affordance mask (<c>1UL &lt;&lt; slot</c> from <see cref="EinheriAffordanceCatalog"/>).
         /// </summary>
-        public readonly uint AffordanceTags;
+        public readonly ulong AffordanceMask;
 
         /// <summary>Actor ID currently claiming this contact or smart object, or 0 if unclaimed.</summary>
         public readonly ulong ClaimedByActorId;
@@ -284,7 +284,7 @@ namespace GameCult.Einherjar
             float threatScore = 0f,
             float valueScore = 0f,
             EinheriLootFilter lootCategory = EinheriLootFilter.None,
-            uint affordanceTags = 0,
+            ulong affordanceMask = 0,
             ulong claimedByActorId = 0,
             float positionUncertaintyM = 0f,
             bool isLiveSensed = true)
@@ -299,7 +299,7 @@ namespace GameCult.Einherjar
             ThreatScore = threatScore;
             ValueScore = valueScore;
             LootCategory = lootCategory;
-            AffordanceTags = affordanceTags;
+            AffordanceMask = affordanceMask;
             ClaimedByActorId = claimedByActorId;
             PositionUncertaintyM = positionUncertaintyM;
             IsLiveSensed = isLiveSensed;
@@ -318,7 +318,7 @@ namespace GameCult.Einherjar
                 && ThreatScore.Equals(other.ThreatScore)
                 && ValueScore.Equals(other.ValueScore)
                 && LootCategory == other.LootCategory
-                && AffordanceTags == other.AffordanceTags
+                && AffordanceMask == other.AffordanceMask
                 && ClaimedByActorId == other.ClaimedByActorId
                 && PositionUncertaintyM.Equals(other.PositionUncertaintyM)
                 && IsLiveSensed == other.IsLiveSensed;
@@ -341,7 +341,7 @@ namespace GameCult.Einherjar
             hc.Add(ThreatScore);
             hc.Add(ValueScore);
             hc.Add(LootCategory);
-            hc.Add(AffordanceTags);
+            hc.Add(AffordanceMask);
             hc.Add(ClaimedByActorId);
             hc.Add(PositionUncertaintyM);
             hc.Add(IsLiveSensed);

@@ -226,6 +226,7 @@ namespace GameCult.Einherjar.Tests
             bw.Write(intent.RawInput.SecondaryFire);
             bw.Write(intent.RawInput.ActionMask);
             bw.Write(intent.RawInput.HasAimDirection);
+            bw.Write(intent.AffordanceBit);
             bw.Write(intent.ReasonCode);
         }
 
@@ -608,8 +609,13 @@ namespace GameCult.Einherjar.Tests
         [Test]
         public void SayCanAffordance_SmartObjectClaims_AndBeliefStateLkpSeparation_WorkAsExpected()
         {
-            const uint smartTagLoot = 1u << 2;
-            const uint smartTagDock = 1u << 5;
+            var catalog = new EinheriAffordanceCatalog();
+            int lootSlot = catalog.Register("loot_salvage");
+            int dockSlot = catalog.Register("dock_repair");
+            catalog.TryGetBit("loot_salvage", out ulong smartTagLoot).Should().BeTrue();
+            catalog.TryGetBit("dock_repair", out ulong smartTagDock).Should().BeTrue();
+            smartTagLoot.Should().Be(1UL << lootSlot);
+            smartTagDock.Should().Be(1UL << dockSlot);
 
             var claimedLoot = new EinheriContact(
                 101UL,
@@ -618,7 +624,7 @@ namespace GameCult.Einherjar.Tests
                 new Vector3(15f, 0f, 0f),
                 valueScore: 1.0f,
                 lootCategory: EinheriLootFilter.Weapon,
-                affordanceTags: smartTagLoot,
+                affordanceMask: smartTagLoot,
                 claimedByActorId: 99UL);
 
             var unclaimedObjective = new EinheriContact(
@@ -627,7 +633,7 @@ namespace GameCult.Einherjar.Tests
                 EinheriContactFlags.Visible,
                 new Vector3(40f, 0f, 0f),
                 valueScore: 0.7f,
-                affordanceTags: smartTagDock,
+                affordanceMask: smartTagDock,
                 claimedByActorId: 0UL);
 
             // Last Known Position (IsLiveSensed = false, PositionUncertaintyM = 35f) even if CanEngage was set
@@ -639,7 +645,7 @@ namespace GameCult.Einherjar.Tests
                 positionUncertaintyM: 35f,
                 isLiveSensed: false);
 
-            claimedLoot.AffordanceTags.Should().Be(smartTagLoot);
+            claimedLoot.AffordanceMask.Should().Be(smartTagLoot);
             claimedLoot.IsClaimed.Should().BeTrue();
             claimedLoot.IsClaimedByOther(actorId: 1).Should().BeTrue();
             claimedLoot.IsClaimedByOther(actorId: 99).Should().BeFalse();
@@ -658,7 +664,8 @@ namespace GameCult.Einherjar.Tests
                 in obs);
             lkpAff.Confidence.Should().BeLessThan(0.5f);
 
-            // All built-in brains ignore loot claimed by actor 99 and do not wall-hack fire at LKP enemy 103.
+            // All built-in brains ignore loot claimed by actor 99, forward AffordanceBit on InteractObjective,
+            // and do not wall-hack fire at LKP enemy 103.
             foreach (EinherjarBrainDescriptor desc in EinherjarRegistry.Default.GetDescriptors())
             {
                 IEinherjarBrain brain = desc.Factory();
@@ -672,7 +679,69 @@ namespace GameCult.Einherjar.Tests
                 TacticalIntent claimObsIntent = brain.Decide(in obs);
                 claimObsIntent.TargetHandle.Should().NotBe(101UL, $"brain {desc.Id} must skip smart object claimed by another actor");
                 claimObsIntent.Kind.Should().Be(TacticalIntentKind.InteractObjective);
+                claimObsIntent.AffordanceBit.Should().Be(smartTagDock);
             }
+        }
+
+        [Test]
+        public void AffordanceCatalog_CanonicalGrammar_And_SpatialTacticsFiniteGuards_WorkCleanly()
+        {
+            // Canonical Aetherlight/Ghostlight grammar: ^[a-z][a-z0-9_]{0,47}$
+            EinheriAffordanceId.IsCanonical("a").Should().BeTrue();
+            EinheriAffordanceId.IsCanonical("open_docking_bay_2").Should().BeTrue();
+            EinheriAffordanceId.IsCanonical(new string('a', 48)).Should().BeTrue();
+            EinheriAffordanceId.IsValidRoleName("salvage_drone").Should().BeTrue();
+            EinheriAffordanceId.IsValidRoleName("actor").Should().BeFalse();
+
+            EinheriAffordanceId.IsCanonical(null).Should().BeFalse();
+            EinheriAffordanceId.IsCanonical("").Should().BeFalse();
+            EinheriAffordanceId.IsCanonical("Uppercase").Should().BeFalse();
+            EinheriAffordanceId.IsCanonical("has space").Should().BeFalse();
+            EinheriAffordanceId.IsCanonical("9starts_digit").Should().BeFalse();
+            EinheriAffordanceId.IsCanonical("_leading_underscore").Should().BeFalse();
+            EinheriAffordanceId.IsCanonical("dash-invalid").Should().BeFalse();
+            EinheriAffordanceId.IsCanonical(new string('a', 49)).Should().BeFalse();
+
+            var idA = new EinheriAffordanceId("dock_repair");
+            var idB = new EinheriAffordanceId("dock_repair");
+            idA.Hash.Should().Be(idB.Hash);
+            idA.Hash.Should().NotBe(0u);
+            idA.Should().Be(idB);
+
+            var catalog = new EinheriAffordanceCatalog();
+            int slot0 = catalog.Register("dock_repair");
+            int slot0Again = catalog.Register("dock_repair");
+            int slot1 = catalog.Register("hack_relay");
+            slot0.Should().Be(0);
+            slot0Again.Should().Be(0);
+            slot1.Should().Be(1);
+            catalog.Count.Should().Be(2);
+            catalog.Contains("dock_repair").Should().BeTrue();
+            catalog.TryGetBit("hack_relay", out ulong bit1).Should().BeTrue();
+            bit1.Should().Be(1UL << 1);
+            catalog.TryGetName(1, out string name1).Should().BeTrue();
+            name1.Should().Be("hack_relay");
+            catalog.TryGetName(99, out _).Should().BeFalse();
+
+            // NaN / Infinity safety in EvaluateTacticalCandidates & ClampGoalToZone
+            var motion = new KinematicMotionModel(20f);
+            var validZone = new EinheriZonePressure(true, Vector3.Zero, 100f, 50f, 0.2f);
+            var nanQuery = new EinheriTacticalQuery(new Vector3(float.NaN, 0f, 0f), Vector3.Zero);
+            Span<EinheriTacticalCandidate> cands = stackalloc EinheriTacticalCandidate[4];
+            EinherjarSpatialTactics.EvaluateTacticalCandidates(in nanQuery, in validZone, motion, cands).Should().Be(0);
+
+            var infZone = new EinheriZonePressure(true, new Vector3(float.PositiveInfinity, 0f, 0f), 100f, 0f, 0f);
+            var validQuery = new EinheriTacticalQuery(new Vector3(20f, 0f, 0f), Vector3.Zero);
+            EinherjarSpatialTactics.EvaluateTacticalCandidates(in validQuery, in infZone, motion, cands).Should().Be(0);
+
+            Vector3 clampedNan = EinherjarSpatialTactics.ClampGoalToZone(
+                new Vector3(10f, 0f, 0f),
+                new Vector3(float.NaN, 0f, float.PositiveInfinity),
+                in validZone,
+                is3D: false);
+            float.IsFinite(clampedNan.X).Should().BeTrue();
+            float.IsFinite(clampedNan.Y).Should().BeTrue();
+            float.IsFinite(clampedNan.Z).Should().BeTrue();
         }
 
         [Test]

@@ -192,6 +192,12 @@ namespace GameCult.Einherjar
                     return false;
                 }
                 t = -c / b;
+                if (!float.IsFinite(t) || t < 0f)
+                {
+                    interceptPoint = targetPos;
+                    timeToImpact = 0f;
+                    return false;
+                }
             }
             else
             {
@@ -245,7 +251,11 @@ namespace GameCult.Einherjar
             {
                 throw new ArgumentNullException(nameof(motion));
             }
-            if (outCandidates.Length == 0)
+            if (outCandidates.Length == 0
+                || !IsFinite(query.SelfPos)
+                || !IsFinite(query.TargetPos)
+                || !float.IsFinite(query.DesiredRange)
+                || (zone.HasActiveZone && (!IsFinite(zone.SafeCenter) || !float.IsFinite(zone.SafeRadius) || !float.IsFinite(zone.Urgency))))
             {
                 return 0;
             }
@@ -424,7 +434,7 @@ namespace GameCult.Einherjar
                         }
                     }
 
-                    if (count < scratch.Length)
+                    if (float.IsFinite(score) && count < scratch.Length)
                     {
                         scratch[count++] = new EinheriTacticalCandidate(
                             candPos,
@@ -490,12 +500,32 @@ namespace GameCult.Einherjar
             bool is3D,
             float margin = 5f)
         {
-            if (!zone.HasActiveZone || zone.SafeRadius <= 0f)
+            if (!IsFinite(goalPos))
+            {
+                if (IsFinite(selfPos))
+                {
+                    goalPos = selfPos;
+                }
+                else if (zone.HasActiveZone && IsFinite(zone.SafeCenter))
+                {
+                    goalPos = zone.SafeCenter;
+                }
+                else
+                {
+                    return Vector3.Zero;
+                }
+            }
+
+            if (!zone.HasActiveZone
+                || !float.IsFinite(zone.SafeRadius)
+                || zone.SafeRadius <= 0f
+                || !IsFinite(zone.SafeCenter))
             {
                 return goalPos;
             }
 
-            float limit = MathF.Max(1f, zone.SafeRadius - MathF.Max(0f, margin));
+            float safeMargin = float.IsFinite(margin) ? MathF.Max(0f, margin) : 0f;
+            float limit = MathF.Max(1f, zone.SafeRadius - safeMargin);
             Vector3 offset = goalPos - zone.SafeCenter;
             if (!is3D)
             {

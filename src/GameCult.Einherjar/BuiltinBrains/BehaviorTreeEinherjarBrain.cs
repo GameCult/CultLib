@@ -164,21 +164,19 @@ namespace GameCult.Einherjar.BuiltinBrains
                         return BtStatus.Success;
                     })),
 
-                new BtCooldown<Blackboard>(
-                    0.5f,
-                    new BtSequence<Blackboard>(
-                        new BtCondition<Blackboard>(bb => bb.Sensed.HasLoot),
-                        new BtAction<Blackboard>(bb =>
-                        {
-                            bb.Result = TacticalIntent.LootNearest(
-                                bb.Sensed.Loot.LootCategory != EinheriLootFilter.None ? bb.Sensed.Loot.LootCategory : EinheriLootFilter.Any,
-                                preferredHandle: bb.Sensed.Loot.HandleId,
-                                fallbackPosition: bb.Sensed.Loot.Position,
-                                speedScale: 1f,
-                                firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in bb.Self, opportunistic: true),
-                                reasonCode: 106);
-                            return BtStatus.Success;
-                        }))),
+                new BtSequence<Blackboard>(
+                    new BtCondition<Blackboard>(bb => bb.Sensed.HasLoot),
+                    new BtAction<Blackboard>(bb =>
+                    {
+                        bb.Result = TacticalIntent.LootNearest(
+                            bb.Sensed.Loot.LootCategory != EinheriLootFilter.None ? bb.Sensed.Loot.LootCategory : EinheriLootFilter.Any,
+                            preferredHandle: bb.Sensed.Loot.HandleId,
+                            fallbackPosition: bb.Sensed.Loot.Position,
+                            speedScale: 1f,
+                            firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in bb.Self, opportunistic: true),
+                            reasonCode: 106);
+                        return BtStatus.Success;
+                    })),
 
                 new BtSequence<Blackboard>(
                     new BtCondition<Blackboard>(bb => bb.Sensed.HasObjective),
@@ -189,6 +187,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                             bb.Sensed.Objective.Position,
                             speedScale: 1f,
                             firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in bb.Self, opportunistic: true),
+                            affordanceBit: bb.Sensed.Objective.AffordanceMask,
                             reasonCode: 107);
                         return BtStatus.Success;
                     })),

@@ -51,6 +51,7 @@ namespace GameCult.Einherjar
     public static class GoapPlanner
     {
         private const int MaxExpandedNodes = 64;
+        private const int MaxSupportedHorizon = 16;
 
         private struct SearchNode
         {
@@ -75,10 +76,12 @@ namespace GameCult.Einherjar
             int maxHorizon,
             Span<byte> outPlan)
         {
-            if ((startState & goalRequiredTrue) == goalRequiredTrue)
+            if ((startState & goalRequiredTrue) == goalRequiredTrue || maxHorizon <= 0)
             {
                 return 0;
             }
+
+            int clampedHorizon = Math.Min(maxHorizon, MaxSupportedHorizon);
 
             Span<SearchNode> nodes = stackalloc SearchNode[MaxExpandedNodes];
             int count = 1;
@@ -124,7 +127,7 @@ namespace GameCult.Einherjar
                     break;
                 }
 
-                if (cur.Depth >= maxHorizon)
+                if (cur.Depth >= clampedHorizon)
                 {
                     continue;
                 }

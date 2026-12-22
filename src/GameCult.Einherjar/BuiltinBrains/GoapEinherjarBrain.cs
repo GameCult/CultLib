@@ -269,6 +269,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                         sensed.Objective.Position,
                         speedScale: 1f,
                         firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in obs.Self, opportunistic: true),
+                        affordanceBit: sensed.Objective.AffordanceMask,
                         reasonCode: ActInteractObjective);
 
                 case ActInvestigateBearing when sensed.HasBearingTrack:

@@ -177,7 +177,7 @@ namespace GameCult.Einherjar.BuiltinBrains
 
                     case EinheriContactKind.Structure:
                     {
-                        if (!c.CanEngage)
+                        if (!c.CanEngage || !c.IsLiveSensed)
                         {
                             break;
                         }

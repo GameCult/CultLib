@@ -555,6 +555,9 @@ namespace GameCult.Einherjar
         /// <summary>Direct raw control payload when <see cref="Kind"/> is <see cref="TacticalIntentKind.RawOverride"/>.</summary>
         public readonly EinheriRawInput RawInput;
 
+        /// <summary>Catalog-backed 64-bit affordance bitmask (<c>1UL &lt;&lt; slot</c>) for smart-object/objective interactions.</summary>
+        public readonly ulong AffordanceBit;
+
         /// <summary>Optional diagnostic reason code set by the brain.</summary>
         public readonly uint ReasonCode;
 
@@ -571,6 +574,7 @@ namespace GameCult.Einherjar
             EinheriFirePolicy firePolicy = EinheriFirePolicy.HoldFire,
             EinheriLootFilter lootFilter = EinheriLootFilter.None,
             EinheriRawInput rawInput = default,
+            ulong affordanceBit = 0,
             uint reasonCode = 0)
         {
             Kind = kind;
@@ -582,6 +586,7 @@ namespace GameCult.Einherjar
             FirePolicy = firePolicy;
             LootFilter = lootFilter;
             RawInput = rawInput;
+            AffordanceBit = affordanceBit;
             ReasonCode = reasonCode;
         }
 
@@ -743,6 +748,7 @@ namespace GameCult.Einherjar
             Vector3 objectivePosition,
             float speedScale = 1f,
             EinheriFirePolicy firePolicy = EinheriFirePolicy.Opportunistic,
+            ulong affordanceBit = 0,
             uint reasonCode = 0)
         {
             return new TacticalIntent(
@@ -755,6 +761,7 @@ namespace GameCult.Einherjar
                 firePolicy: firePolicy,
                 lootFilter: EinheriLootFilter.None,
                 rawInput: default,
+                affordanceBit: affordanceBit,
                 reasonCode: reasonCode);
         }
 
@@ -786,6 +793,7 @@ namespace GameCult.Einherjar
                 && FirePolicy == other.FirePolicy
                 && LootFilter == other.LootFilter
                 && RawInput.Equals(other.RawInput)
+                && AffordanceBit == other.AffordanceBit
                 && ReasonCode == other.ReasonCode;
         }
 
@@ -805,6 +813,7 @@ namespace GameCult.Einherjar
             hc.Add(FirePolicy);
             hc.Add(LootFilter);
             hc.Add(RawInput);
+            hc.Add(AffordanceBit);
             hc.Add(ReasonCode);
             return hc.ToHashCode();
         }
