@@ -1,0 +1,1131 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Numerics;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using GameCult.Einherjar;
+
+namespace GameCult.Hamr
+{
+    /// <summary>
+    /// Execution mode driving the actor during a Hamr command window.
+    /// </summary>
+    public enum HamrMode : byte
+    {
+        /// <summary>Execute an explicit <see cref="TacticalIntent"/> constructed from <see cref="HamrIntentDto"/>.</summary>
+        Intent = 0,
+
+        /// <summary>Delegate tick-by-tick decisions to a registered <see cref="IEinherjarBrain"/>.</summary>
+        Brain = 1,
+
+        /// <summary>Bypass high-level intent/brain planning and submit <see cref="TacticalIntentKind.RawOverride"/> physics probes.</summary>
+        Raw = 2
+    }
+
+    /// <summary>
+    /// Serializable DTO mapping 1:1 to <see cref="EinheriRawInput"/> (plus optional convenience axes)
+    /// for low-level physics probes.
+    /// </summary>
+    public sealed class HamrRawInputDto
+    {
+        /// <summary>Normalized 3D movement/thrust axis <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("move_axis")]
+        public float[]? MoveAxis { get; set; }
+
+        /// <summary>Desired world aim direction <c>[x, y, z]</c> when <see cref="HasAimDirection"/> is true.</summary>
+        [JsonPropertyName("aim_direction")]
+        public float[]? AimDirection { get; set; }
+
+        /// <summary>Primary weapon trigger value in <c>[0, 1]</c>.</summary>
+        [JsonPropertyName("primary_fire")]
+        public float? PrimaryFire { get; set; }
+
+        /// <summary>Secondary weapon trigger value in <c>[0, 1]</c>.</summary>
+        [JsonPropertyName("secondary_fire")]
+        public float? SecondaryFire { get; set; }
+
+        /// <summary>Game-defined auxiliary action bitmask.</summary>
+        [JsonPropertyName("action_mask")]
+        public uint? ActionMask { get; set; }
+
+        /// <summary>Whether <see cref="AimDirection"/> is populated.</summary>
+        [JsonPropertyName("has_aim_direction")]
+        public bool? HasAimDirection { get; set; }
+
+        /// <summary>Optional convenience forward/backward throttle in <c>[-1, 1]</c> mapped to <c>MoveAxis.Z</c> when <see cref="MoveAxis"/> is omitted.</summary>
+        [JsonPropertyName("throttle")]
+        public float? Throttle { get; set; }
+
+        /// <summary>Optional convenience steering input in <c>[-1, 1]</c> mapped to <c>MoveAxis.X</c> when <see cref="MoveAxis"/> is omitted.</summary>
+        [JsonPropertyName("steer")]
+        public float? Steer { get; set; }
+
+        /// <summary>Optional convenience lateral strafe input in <c>[-1, 1]</c> mapped to <c>MoveAxis.X</c> when <see cref="MoveAxis"/> is omitted.</summary>
+        [JsonPropertyName("strafe")]
+        public float? Strafe { get; set; }
+
+        /// <summary>Optional convenience vertical thrust input in <c>[-1, 1]</c> mapped to <c>MoveAxis.Y</c> when <see cref="MoveAxis"/> is omitted.</summary>
+        [JsonPropertyName("vertical")]
+        public float? Vertical { get; set; }
+
+        /// <summary>Optional convenience primary fire flag mapped to <see cref="PrimaryFire"/> = 1 when set.</summary>
+        [JsonPropertyName("fire")]
+        public bool? Fire { get; set; }
+
+        /// <summary>Optional convenience boost flag mapped to bit 0 of <see cref="ActionMask"/> when set.</summary>
+        [JsonPropertyName("boost")]
+        public bool? Boost { get; set; }
+
+        /// <summary>Converts this DTO to an <see cref="EinheriRawInput"/>.</summary>
+        public EinheriRawInput ToRawInput()
+        {
+            Vector3 moveAxis;
+            if (MoveAxis != null && MoveAxis.Length >= 3)
+            {
+                moveAxis = HamrJson.ToVector3(MoveAxis);
+            }
+            else if (MoveAxis != null && MoveAxis.Length == 2)
+            {
+                moveAxis = new Vector3(
+                    SanitizeFinite(MoveAxis[0]),
+                    SanitizeFinite(Vertical ?? 0f),
+                    SanitizeFinite(MoveAxis[1]));
+            }
+            else
+            {
+                float x = Math.Clamp(SanitizeFinite(Strafe ?? 0f) + SanitizeFinite(Steer ?? 0f), -1f, 1f);
+                float y = Math.Clamp(SanitizeFinite(Vertical ?? 0f), -1f, 1f);
+                float z = Math.Clamp(SanitizeFinite(Throttle ?? 0f), -1f, 1f);
+                moveAxis = new Vector3(x, y, z);
+            }
+
+            Vector3 aimDir = AimDirection != null ? HamrJson.ToVector3(AimDirection) : Vector3.Zero;
+            bool hasAim = HasAimDirection ?? (AimDirection != null && aimDir.LengthSquared() > 1e-6f);
+            float primary = Math.Clamp(SanitizeFinite(PrimaryFire ?? (Fire == true ? 1f : 0f)), 0f, 1f);
+            float secondary = Math.Clamp(SanitizeFinite(SecondaryFire ?? 0f), 0f, 1f);
+            uint mask = (ActionMask ?? 0u) | (Boost == true ? 1u : 0u);
+
+            return new EinheriRawInput(moveAxis, aimDir, primary, secondary, mask, hasAim);
+        }
+
+        private static float SanitizeFinite(float v) => float.IsFinite(v) ? v : 0f;
+    }
+
+    /// <summary>
+    /// Serializable DTO mapping 1:1 to <see cref="TacticalIntent"/> with optional
+    /// <see cref="EinheriAffordanceCatalog"/> resolution for <see cref="AffordanceName"/>.
+    /// </summary>
+    public sealed class HamrIntentDto
+    {
+        /// <summary>Tactical intent kind.</summary>
+        [JsonPropertyName("kind")]
+        public TacticalIntentKind Kind { get; set; } = TacticalIntentKind.Hold;
+
+        /// <summary>Target contact handle ID (or 0 when none).</summary>
+        [JsonPropertyName("target_handle")]
+        public ulong TargetHandle { get; set; }
+
+        /// <summary>Primary world-space goal or destination <c>[x, y, z]</c> (or <c>[x, z]</c>).</summary>
+        [JsonPropertyName("position")]
+        public float[]? Position { get; set; }
+
+        /// <summary>Optional secondary world-space position (e.g. move goal while engaging).</summary>
+        [JsonPropertyName("secondary_position")]
+        public float[]? SecondaryPosition { get; set; }
+
+        /// <summary>Arrival or interaction tolerance in meters.</summary>
+        [JsonPropertyName("tolerance_m")]
+        public float? ToleranceM { get; set; }
+
+        /// <summary>Explicit standoff or orbit radius in world units (overrides <see cref="RangeRatio"/> when set).</summary>
+        [JsonPropertyName("desired_range")]
+        public float? DesiredRange { get; set; }
+
+        /// <summary>Normalized standoff range ratio relative to actor's preferred range.</summary>
+        [JsonPropertyName("range_ratio")]
+        public float? RangeRatio { get; set; }
+
+        /// <summary>Orbit arc angle in radians for flanking maneuvers.</summary>
+        [JsonPropertyName("orbit_arc_rad")]
+        public float? OrbitArcRad { get; set; }
+
+        /// <summary>Preferred orbit/flank side sign (<c>+1</c> or <c>-1</c>).</summary>
+        [JsonPropertyName("side_sign")]
+        public float? SideSign { get; set; }
+
+        /// <summary>Preferred altitude/hover hint in meters.</summary>
+        [JsonPropertyName("altitude_hint_m")]
+        public float? AltitudeHintM { get; set; }
+
+        /// <summary>Normalized movement speed bias/scale in <c>[0, 1]</c>.</summary>
+        [JsonPropertyName("speed_bias")]
+        public float? SpeedBias { get; set; }
+
+        /// <summary>Whether the actor should prefer cover along the route.</summary>
+        [JsonPropertyName("prefer_cover")]
+        public bool? PreferCover { get; set; }
+
+        /// <summary>Whether self-repair/healing is permitted during execution.</summary>
+        [JsonPropertyName("allow_self_heal")]
+        public bool? AllowSelfHeal { get; set; }
+
+        /// <summary>Loot category filter when <see cref="Kind"/> is <see cref="TacticalIntentKind.LootNearest"/>.</summary>
+        [JsonPropertyName("loot_filter")]
+        public EinheriLootFilter? LootFilter { get; set; }
+
+        /// <summary>Weapon fire discipline.</summary>
+        [JsonPropertyName("fire_policy")]
+        public EinheriFirePolicy? FirePolicy { get; set; }
+
+        /// <summary>Canonical snake_case affordance name resolved against <see cref="IHamrHost.Affordances"/>.</summary>
+        [JsonPropertyName("affordance_name")]
+        public string? AffordanceName { get; set; }
+
+        /// <summary>Explicit 64-bit affordance bitmask when not resolving by <see cref="AffordanceName"/>.</summary>
+        [JsonPropertyName("affordance_bit")]
+        public ulong? AffordanceBit { get; set; }
+
+        /// <summary>Optional diagnostic reason code.</summary>
+        [JsonPropertyName("reason_code")]
+        public uint ReasonCode { get; set; }
+
+        /// <summary>
+        /// Materializes a <see cref="TacticalIntent"/>, resolving <see cref="AffordanceName"/> via
+        /// <paramref name="catalog"/> when present.
+        /// </summary>
+        public TacticalIntent ToTacticalIntent(
+            EinheriAffordanceCatalog? catalog,
+            float preferredRange,
+            out string? unresolvedAffordanceName)
+        {
+            unresolvedAffordanceName = null;
+            ulong affordanceBit = AffordanceBit ?? 0UL;
+            if (!string.IsNullOrWhiteSpace(AffordanceName))
+            {
+                string trimmed = AffordanceName!.Trim();
+                if (catalog != null && catalog.TryGetBit(trimmed, out ulong resolvedBit))
+                {
+                    affordanceBit |= resolvedBit;
+                }
+                else
+                {
+                    unresolvedAffordanceName = trimmed;
+                }
+            }
+
+            Vector3 primaryPos = Position != null
+                ? HamrJson.ToVector3(Position, AltitudeHintM ?? 0f)
+                : (AltitudeHintM.HasValue ? new Vector3(0f, AltitudeHintM.Value, 0f) : Vector3.Zero);
+            Vector3 secondaryPos = SecondaryPosition != null
+                ? HamrJson.ToVector3(SecondaryPosition, AltitudeHintM ?? 0f)
+                : Vector3.Zero;
+
+            float desiredRange = 0f;
+            if (DesiredRange.HasValue && float.IsFinite(DesiredRange.Value))
+            {
+                desiredRange = MathF.Max(0f, DesiredRange.Value);
+            }
+            else if (RangeRatio.HasValue && float.IsFinite(RangeRatio.Value))
+            {
+                float basis = preferredRange > 0f && float.IsFinite(preferredRange) ? preferredRange : 1f;
+                desiredRange = MathF.Max(0f, RangeRatio.Value * basis);
+            }
+
+            float speedScale = SpeedBias.HasValue && float.IsFinite(SpeedBias.Value)
+                ? Math.Clamp(SpeedBias.Value, 0f, 1f)
+                : (Kind == TacticalIntentKind.Hold ? 0f : 1f);
+
+            EinheriFirePolicy firePolicy = FirePolicy ?? DefaultFirePolicy(Kind);
+            EinheriLootFilter lootFilter = LootFilter ?? DefaultLootFilter(Kind);
+
+            return new TacticalIntent(
+                Kind,
+                targetHandle: TargetHandle,
+                targetPosition: primaryPos,
+                secondaryPosition: secondaryPos,
+                desiredRange: desiredRange,
+                speedScale: speedScale,
+                firePolicy: firePolicy,
+                lootFilter: lootFilter,
+                rawInput: default,
+                affordanceBit: affordanceBit,
+                reasonCode: ReasonCode);
+        }
+
+        private static EinheriFirePolicy DefaultFirePolicy(TacticalIntentKind kind)
+        {
+            switch (kind)
+            {
+                case TacticalIntentKind.EngageTarget:
+                case TacticalIntentKind.AttackStructure:
+                case TacticalIntentKind.OrbitOrFlank:
+                    return EinheriFirePolicy.FireWhenAligned;
+                case TacticalIntentKind.LootNearest:
+                case TacticalIntentKind.RetreatAndRepair:
+                case TacticalIntentKind.InteractObjective:
+                    return EinheriFirePolicy.Opportunistic;
+                default:
+                    return EinheriFirePolicy.HoldFire;
+            }
+        }
+
+        private static EinheriLootFilter DefaultLootFilter(TacticalIntentKind kind)
+        {
+            switch (kind)
+            {
+                case TacticalIntentKind.LootNearest:
+                    return EinheriLootFilter.Any;
+                case TacticalIntentKind.RetreatAndRepair:
+                    return EinheriLootFilter.Repair;
+                default:
+                    return EinheriLootFilter.None;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Test-only developer operation applied exclusively through <see cref="IHamrHost.ApplyDevOp"/>
+    /// and never exposed through <see cref="IEinheri"/>.
+    /// </summary>
+    public sealed class HamrDevOp
+    {
+        /// <summary>Optional teleport coordinates <c>[x, y, z]</c> or <c>[x, z]</c>.</summary>
+        [JsonPropertyName("teleport")]
+        public float[]? Teleport { get; set; }
+
+        /// <summary>Optional archetype/hull/chassis identifier to swap the actor into.</summary>
+        [JsonPropertyName("swap_archetype")]
+        public string? SwapArchetype { get; set; }
+
+        /// <summary>When true, requests the host to reset actor/world state.</summary>
+        [JsonPropertyName("reset")]
+        public bool Reset { get; set; }
+
+        /// <summary>Optional custom host-defined operation name.</summary>
+        [JsonPropertyName("custom_op")]
+        public string? CustomOp { get; set; }
+
+        /// <summary>Optional JSON or string payload accompanying <see cref="CustomOp"/>.</summary>
+        [JsonPropertyName("custom_payload")]
+        public string? CustomPayload { get; set; }
+    }
+
+    /// <summary>
+    /// Command file payload read from <c>cmd_NNNN.json</c>.
+    /// </summary>
+    public sealed class HamrStepCommand
+    {
+        /// <summary>Simulated window duration in seconds (0 captures immediately without stepping physics).</summary>
+        [JsonPropertyName("duration_s")]
+        public double? DurationS { get; set; }
+
+        /// <summary>Viewport frame capture rate in Hz while the window runs.</summary>
+        [JsonPropertyName("capture_fps")]
+        public double? CaptureFps { get; set; }
+
+        /// <summary>Execution mode (<see cref="HamrMode.Intent"/>, <see cref="HamrMode.Brain"/>, or <see cref="HamrMode.Raw"/>).</summary>
+        [JsonPropertyName("mode")]
+        public HamrMode? Mode { get; set; }
+
+        /// <summary>Tactical intent specification used when <see cref="Mode"/> is <see cref="HamrMode.Intent"/>.</summary>
+        [JsonPropertyName("intent")]
+        public HamrIntentDto? Intent { get; set; }
+
+        /// <summary>Registered brain ID or architecture name used when <see cref="Mode"/> is <see cref="HamrMode.Brain"/>.</summary>
+        [JsonPropertyName("brain_id")]
+        public string? BrainId { get; set; }
+
+        /// <summary>Direct raw probe payload used when <see cref="Mode"/> is <see cref="HamrMode.Raw"/>.</summary>
+        [JsonPropertyName("raw")]
+        public HamrRawInputDto? Raw { get; set; }
+
+        /// <summary>Optional camera yaw override in degrees.</summary>
+        [JsonPropertyName("look_yaw_deg")]
+        public float? LookYawDeg { get; set; }
+
+        /// <summary>Optional camera pitch override in degrees.</summary>
+        [JsonPropertyName("look_pitch_deg")]
+        public float? LookPitchDeg { get; set; }
+
+        /// <summary>Optional host camera mode identifier.</summary>
+        [JsonPropertyName("camera_mode")]
+        public string? CameraMode { get; set; }
+
+        /// <summary>Test-only dev operations applied via <see cref="IHamrHost.ApplyDevOp"/> before stepping.</summary>
+        [JsonPropertyName("dev_ops")]
+        public List<HamrDevOp>? DevOps { get; set; }
+
+        /// <summary>When true, requests host shutdown after this step state is written.</summary>
+        [JsonPropertyName("quit")]
+        public bool Quit { get; set; }
+    }
+
+    /// <summary>
+    /// Serializable collision event drained from <see cref="IHamrHost.DrainCollisions"/>.
+    /// </summary>
+    public sealed class HamrCollisionEvent
+    {
+        /// <summary>Handle of the collided entity, or 0 for terrain/static geometry.</summary>
+        [JsonPropertyName("other_handle")]
+        public ulong OtherHandle { get; set; }
+
+        /// <summary>Collision classification label.</summary>
+        [JsonPropertyName("kind")]
+        public string Kind { get; set; } = string.Empty;
+
+        /// <summary>Relative approach speed at impact.</summary>
+        [JsonPropertyName("approach_speed")]
+        public float ApproachSpeed { get; set; }
+
+        /// <summary>Impact impulse magnitude.</summary>
+        [JsonPropertyName("impulse")]
+        public float Impulse { get; set; }
+
+        /// <summary>World-space contact point <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("point")]
+        public float[] Point { get; set; } = Array.Empty<float>();
+
+        /// <summary>Simulation timestamp in seconds when the collision occurred.</summary>
+        [JsonPropertyName("sim_time_s")]
+        public double SimTimeS { get; set; }
+    }
+
+    /// <summary>
+    /// Serializable SayCan-style <see cref="EinheriAffordanceEstimate"/> snapshot.
+    /// </summary>
+    public sealed class HamrAffordanceEstimateDto
+    {
+        /// <summary>Confidence in <c>[0, 1]</c>.</summary>
+        [JsonPropertyName("confidence")]
+        public float Confidence { get; set; }
+
+        /// <summary>Limiting reason when confidence is below 1.</summary>
+        [JsonPropertyName("reason")]
+        public EinheriFailureReason Reason { get; set; }
+
+        /// <summary>True when <see cref="Confidence"/> is strictly positive.</summary>
+        [JsonPropertyName("is_executable")]
+        public bool IsExecutable { get; set; }
+
+        /// <summary>Creates a DTO from <see cref="EinheriAffordanceEstimate"/>.</summary>
+        public static HamrAffordanceEstimateDto From(in EinheriAffordanceEstimate estimate) => new HamrAffordanceEstimateDto
+        {
+            Confidence = estimate.Confidence,
+            Reason = estimate.Reason,
+            IsExecutable = estimate.IsExecutable
+        };
+    }
+
+    /// <summary>
+    /// Serializable <see cref="EinheriExecutionFeedback"/> snapshot including structured blocker geometry.
+    /// </summary>
+    public sealed class HamrExecutionFeedbackDto
+    {
+        /// <summary>Kind of the last executed intent.</summary>
+        [JsonPropertyName("last_intent_kind")]
+        public TacticalIntentKind LastIntentKind { get; set; }
+
+        /// <summary>Execution outcome status.</summary>
+        [JsonPropertyName("status")]
+        public EinheriIntentStatus Status { get; set; }
+
+        /// <summary>Target handle associated with the feedback.</summary>
+        [JsonPropertyName("target_handle")]
+        public ulong TargetHandle { get; set; }
+
+        /// <summary>Game-specific diagnostic reason code.</summary>
+        [JsonPropertyName("reason_code")]
+        public uint ReasonCode { get; set; }
+
+        /// <summary>Elapsed time in seconds since this intent/status began.</summary>
+        [JsonPropertyName("age_sec")]
+        public float AgeSec { get; set; }
+
+        /// <summary>Structured failure classification.</summary>
+        [JsonPropertyName("failure_reason")]
+        public EinheriFailureReason FailureReason { get; set; }
+
+        /// <summary>Normalized world-space direction toward the blocker <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("blocker_direction")]
+        public float[] BlockerDirection { get; set; } = Array.Empty<float>();
+
+        /// <summary>Distance in meters to the blocker.</summary>
+        [JsonPropertyName("blocker_distance_m")]
+        public float BlockerDistanceM { get; set; }
+
+        /// <summary>Handle of the blocking obstacle/contact, or 0 for terrain/static geometry.</summary>
+        [JsonPropertyName("blocker_handle")]
+        public ulong BlockerHandle { get; set; }
+
+        /// <summary>True when retrying the same intent/target without state change is futile.</summary>
+        [JsonPropertyName("is_terminal")]
+        public bool IsTerminal { get; set; }
+
+        /// <summary>Creates a DTO from <see cref="EinheriExecutionFeedback"/>.</summary>
+        public static HamrExecutionFeedbackDto From(in EinheriExecutionFeedback feedback) => new HamrExecutionFeedbackDto
+        {
+            LastIntentKind = feedback.LastIntentKind,
+            Status = feedback.Status,
+            TargetHandle = feedback.TargetHandle,
+            ReasonCode = feedback.ReasonCode,
+            AgeSec = feedback.AgeSec,
+            FailureReason = feedback.FailureReason,
+            BlockerDirection = HamrJson.FromVector3(feedback.BlockerDirection),
+            BlockerDistanceM = feedback.BlockerDistanceM,
+            BlockerHandle = feedback.BlockerHandle,
+            IsTerminal = feedback.IsTerminal
+        };
+    }
+
+    /// <summary>
+    /// Serializable actor self-state snapshot derived from <see cref="EinheriSelfState"/>.
+    /// </summary>
+    public sealed class HamrSelfStateDto
+    {
+        /// <summary>World position <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("position")]
+        public float[] Position { get; set; } = Array.Empty<float>();
+
+        /// <summary>World velocity <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("velocity")]
+        public float[] Velocity { get; set; } = Array.Empty<float>();
+
+        /// <summary>Unit forward vector <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("forward")]
+        public float[] Forward { get; set; } = Array.Empty<float>();
+
+        /// <summary>Normalized hull/core health ratio in <c>[0, 1]</c>.</summary>
+        [JsonPropertyName("health_ratio")]
+        public float HealthRatio { get; set; }
+
+        /// <summary>Normalized shield/armor ratio in <c>[0, 1]</c>.</summary>
+        [JsonPropertyName("shield_or_armor_ratio")]
+        public float ShieldOrArmorRatio { get; set; }
+
+        /// <summary>Normalized heat/resource load in <c>[0, 1]</c>.</summary>
+        [JsonPropertyName("heat_or_resource_load")]
+        public float HeatOrResourceLoad { get; set; }
+
+        /// <summary>Maximum linear speed.</summary>
+        [JsonPropertyName("max_speed")]
+        public float MaxSpeed { get; set; }
+
+        /// <summary>Maximum weapon range.</summary>
+        [JsonPropertyName("max_weapon_range")]
+        public float MaxWeaponRange { get; set; }
+
+        /// <summary>Preferred engagement range.</summary>
+        [JsonPropertyName("preferred_range")]
+        public float PreferredRange { get; set; }
+
+        /// <summary>Whether actor maneuvers in 3D space.</summary>
+        [JsonPropertyName("is_3d")]
+        public bool Is3D { get; set; }
+
+        /// <summary>Whether weapons can currently fire.</summary>
+        [JsonPropertyName("can_fire")]
+        public bool CanFire { get; set; }
+
+        /// <summary>Creates a DTO from <see cref="EinheriSelfState"/>.</summary>
+        public static HamrSelfStateDto From(in EinheriSelfState self) => new HamrSelfStateDto
+        {
+            Position = HamrJson.FromVector3(self.Position),
+            Velocity = HamrJson.FromVector3(self.Velocity),
+            Forward = HamrJson.FromVector3(self.Forward),
+            HealthRatio = self.HealthRatio,
+            ShieldOrArmorRatio = self.ShieldOrArmorRatio,
+            HeatOrResourceLoad = self.HeatOrResourceLoad,
+            MaxSpeed = self.MaxSpeed,
+            MaxWeaponRange = self.MaxWeaponRange,
+            PreferredRange = self.PreferredRange,
+            Is3D = self.Is3D,
+            CanFire = self.CanFire
+        };
+    }
+
+    /// <summary>
+    /// Serializable sensed contact entry exposing handles, uncertainty, affordances, and claims
+    /// so external vision/VLM puppeteers can target real entities.
+    /// </summary>
+    public sealed class HamrContactDto
+    {
+        /// <summary>Opaque contact handle ID.</summary>
+        [JsonPropertyName("handle_id")]
+        public ulong HandleId { get; set; }
+
+        /// <summary>Contact category.</summary>
+        [JsonPropertyName("kind")]
+        public EinheriContactKind Kind { get; set; }
+
+        /// <summary>Sensor/engagement capability flags.</summary>
+        [JsonPropertyName("flags")]
+        public uint Flags { get; set; }
+
+        /// <summary>World position <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("position")]
+        public float[] Position { get; set; } = Array.Empty<float>();
+
+        /// <summary>World velocity <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("velocity")]
+        public float[] Velocity { get; set; } = Array.Empty<float>();
+
+        /// <summary>Primary aim point <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("aim_position")]
+        public float[] AimPosition { get; set; } = Array.Empty<float>();
+
+        /// <summary>Normalized health ratio in <c>[0, 1]</c>.</summary>
+        [JsonPropertyName("health_ratio")]
+        public float HealthRatio { get; set; }
+
+        /// <summary>Normalized threat intensity.</summary>
+        [JsonPropertyName("threat_score")]
+        public float ThreatScore { get; set; }
+
+        /// <summary>Normalized tactical/loot value.</summary>
+        [JsonPropertyName("value_score")]
+        public float ValueScore { get; set; }
+
+        /// <summary>True when actively sensed right now; false for Last Known Position tracks.</summary>
+        [JsonPropertyName("is_live_sensed")]
+        public bool IsLiveSensed { get; set; }
+
+        /// <summary>Position uncertainty in meters (null/large when bearing-only).</summary>
+        [JsonPropertyName("position_uncertainty_m")]
+        public float PositionUncertaintyM { get; set; }
+
+        /// <summary>Catalog-backed 64-bit affordance bitmask.</summary>
+        [JsonPropertyName("affordance_mask")]
+        public ulong AffordanceMask { get; set; }
+
+        /// <summary>Resolved canonical affordance names for <see cref="AffordanceMask"/> when a catalog is attached.</summary>
+        [JsonPropertyName("affordance_names")]
+        public List<string>? AffordanceNames { get; set; }
+
+        /// <summary>Actor ID currently claiming this contact, or 0 if unclaimed.</summary>
+        [JsonPropertyName("claimed_by_actor_id")]
+        public ulong ClaimedByActorId { get; set; }
+
+        /// <summary>Creates a DTO from an <see cref="EinheriContact"/> and optional catalog.</summary>
+        public static HamrContactDto From(in EinheriContact contact, EinheriAffordanceCatalog? catalog)
+        {
+            List<string>? names = null;
+            if (catalog != null && contact.AffordanceMask != 0UL)
+            {
+                names = new List<string>();
+                for (int slot = 0; slot < EinheriAffordanceCatalog.MaxSlots; slot++)
+                {
+                    if ((contact.AffordanceMask & (1UL << slot)) != 0UL &&
+                        catalog.TryGetName(slot, out string name))
+                    {
+                        names.Add(name);
+                    }
+                }
+            }
+
+            float uncertainty = float.IsFinite(contact.PositionUncertaintyM)
+                ? contact.PositionUncertaintyM
+                : 999999f;
+
+            return new HamrContactDto
+            {
+                HandleId = contact.HandleId,
+                Kind = contact.Kind,
+                Flags = (uint)contact.Flags,
+                Position = HamrJson.FromVector3(contact.Position),
+                Velocity = HamrJson.FromVector3(contact.Velocity),
+                AimPosition = HamrJson.FromVector3(contact.AimPosition),
+                HealthRatio = contact.HealthRatio,
+                ThreatScore = contact.ThreatScore,
+                ValueScore = contact.ValueScore,
+                IsLiveSensed = contact.IsLiveSensed,
+                PositionUncertaintyM = uncertainty,
+                AffordanceMask = contact.AffordanceMask,
+                AffordanceNames = names,
+                ClaimedByActorId = contact.ClaimedByActorId
+            };
+        }
+    }
+
+    /// <summary>
+    /// Serializable zone boundary pressure summary.
+    /// </summary>
+    public sealed class HamrZonePressureDto
+    {
+        /// <summary>Whether an active zone boundary exists.</summary>
+        [JsonPropertyName("has_active_zone")]
+        public bool HasActiveZone { get; set; }
+
+        /// <summary>Safe zone center <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("safe_center")]
+        public float[] SafeCenter { get; set; } = Array.Empty<float>();
+
+        /// <summary>Safe zone radius.</summary>
+        [JsonPropertyName("safe_radius")]
+        public float SafeRadius { get; set; }
+
+        /// <summary>Signed distance to the safe edge.</summary>
+        [JsonPropertyName("signed_distance_to_edge")]
+        public float SignedDistanceToEdge { get; set; }
+
+        /// <summary>Escape urgency.</summary>
+        [JsonPropertyName("urgency")]
+        public float Urgency { get; set; }
+
+        /// <summary>Creates a DTO from <see cref="EinheriZonePressure"/>.</summary>
+        public static HamrZonePressureDto From(in EinheriZonePressure zone) => new HamrZonePressureDto
+        {
+            HasActiveZone = zone.HasActiveZone,
+            SafeCenter = HamrJson.FromVector3(zone.SafeCenter),
+            SafeRadius = zone.SafeRadius,
+            SignedDistanceToEdge = zone.SignedDistanceToEdge,
+            Urgency = zone.Urgency
+        };
+    }
+
+    /// <summary>
+    /// Compact JSON-safe projection of <see cref="EinheriObservationSummary"/> with top-N contacts.
+    /// </summary>
+    public sealed class HamrObservationSummaryDto
+    {
+        /// <summary>Controlled actor ID.</summary>
+        [JsonPropertyName("actor_id")]
+        public uint ActorId { get; set; }
+
+        /// <summary>Actor team ID.</summary>
+        [JsonPropertyName("team_id")]
+        public uint TeamId { get; set; }
+
+        /// <summary>Simulation tick delta in seconds.</summary>
+        [JsonPropertyName("dt")]
+        public float Dt { get; set; }
+
+        /// <summary>Actor self-state.</summary>
+        [JsonPropertyName("self")]
+        public HamrSelfStateDto Self { get; set; } = new HamrSelfStateDto();
+
+        /// <summary>Total number of sensed contacts prior to top-N truncation.</summary>
+        [JsonPropertyName("total_contact_count")]
+        public int TotalContactCount { get; set; }
+
+        /// <summary>Top-N sensed contacts ordered by priority/threat/proximity.</summary>
+        [JsonPropertyName("contacts")]
+        public List<HamrContactDto> Contacts { get; set; } = new List<HamrContactDto>();
+
+        /// <summary>Active zone pressure summary.</summary>
+        [JsonPropertyName("zone")]
+        public HamrZonePressureDto Zone { get; set; } = new HamrZonePressureDto();
+
+        /// <summary>Whether the actor provided a custom <see cref="IEinheriMotionModel"/>.</summary>
+        [JsonPropertyName("has_custom_motion_model")]
+        public bool HasCustomMotionModel { get; set; }
+
+        /// <summary>Builds a bounded DTO from an <see cref="EinheriObservationSummary"/>.</summary>
+        public static HamrObservationSummaryDto From(
+            EinheriObservationSummary summary,
+            EinheriAffordanceCatalog? catalog,
+            int maxContacts)
+        {
+            var indices = new List<int>(summary.Contacts.Count);
+            for (int i = 0; i < summary.Contacts.Count; i++)
+            {
+                indices.Add(i);
+            }
+
+            Vector3 selfPos = summary.Self.Position;
+            indices.Sort((a, b) =>
+            {
+                EinheriContact ca = summary.Contacts[a];
+                EinheriContact cb = summary.Contacts[b];
+                bool pa = (ca.Flags & EinheriContactFlags.IsPriority) != 0;
+                bool pb = (cb.Flags & EinheriContactFlags.IsPriority) != 0;
+                if (pa != pb)
+                {
+                    return pb.CompareTo(pa);
+                }
+                int liveCmp = cb.IsLiveSensed.CompareTo(ca.IsLiveSensed);
+                if (liveCmp != 0)
+                {
+                    return liveCmp;
+                }
+                float da = Vector3.DistanceSquared(selfPos, ca.Position);
+                float db = Vector3.DistanceSquared(selfPos, cb.Position);
+                int distCmp = da.CompareTo(db);
+                if (distCmp != 0)
+                {
+                    return distCmp;
+                }
+                return ca.HandleId.CompareTo(cb.HandleId);
+            });
+
+            int take = maxContacts > 0 ? Math.Min(maxContacts, indices.Count) : 0;
+            var contacts = new List<HamrContactDto>(take);
+            for (int i = 0; i < take; i++)
+            {
+                EinheriContact c = summary.Contacts[indices[i]];
+                contacts.Add(HamrContactDto.From(in c, catalog));
+            }
+
+            EinheriSelfState self = summary.Self;
+            EinheriZonePressure zone = summary.Zone;
+
+            return new HamrObservationSummaryDto
+            {
+                ActorId = summary.Tick.ActorId,
+                TeamId = summary.Tick.TeamId,
+                Dt = summary.Tick.Dt,
+                Self = HamrSelfStateDto.From(in self),
+                TotalContactCount = summary.Contacts.Count,
+                Contacts = contacts,
+                Zone = HamrZonePressureDto.From(in zone),
+                HasCustomMotionModel = summary.HasCustomMotionModel
+            };
+        }
+    }
+
+    /// <summary>
+    /// Step state written to <c>state_NNNN.json</c> after initial settle or each command window.
+    /// </summary>
+    public sealed class HamrStepState
+    {
+        /// <summary>0-based step index (0 for initial ready snapshot, 1+ for commands).</summary>
+        [JsonPropertyName("step")]
+        public int Step { get; set; }
+
+        /// <summary>Simulation elapsed time in seconds.</summary>
+        [JsonPropertyName("sim_time_s")]
+        public double SimTimeS { get; set; }
+
+        /// <summary>Current simulation tick index from <see cref="EinheriTickContext.Tick"/>.</summary>
+        [JsonPropertyName("tick_index")]
+        public uint TickIndex { get; set; }
+
+        /// <summary>Execution mode active for this step.</summary>
+        [JsonPropertyName("mode")]
+        public HamrMode Mode { get; set; }
+
+        /// <summary>Explicit flag set to true when <see cref="Mode"/> is <see cref="HamrMode.Raw"/>.</summary>
+        [JsonPropertyName("is_raw_probe")]
+        public bool IsRawProbe { get; set; }
+
+        /// <summary>Active brain ID when <see cref="Mode"/> is <see cref="HamrMode.Brain"/>, otherwise null.</summary>
+        [JsonPropertyName("active_brain_id")]
+        public string? ActiveBrainId { get; set; }
+
+        /// <summary>Active <see cref="TacticalIntentKind"/> driven during this step.</summary>
+        [JsonPropertyName("active_intent_kind")]
+        public TacticalIntentKind ActiveIntentKind { get; set; }
+
+        /// <summary>Latest SayCan affordance estimate for the active intent.</summary>
+        [JsonPropertyName("affordance_estimate")]
+        public HamrAffordanceEstimateDto? AffordanceEstimate { get; set; }
+
+        /// <summary>Latest execution feedback returned by <see cref="IEinheri.Execute"/>.</summary>
+        [JsonPropertyName("execution_feedback")]
+        public HamrExecutionFeedbackDto? ExecutionFeedback { get; set; }
+
+        /// <summary>Compact observation summary with top-N contacts.</summary>
+        [JsonPropertyName("observation_summary")]
+        public HamrObservationSummaryDto? ObservationSummary { get; set; }
+
+        /// <summary>Collisions recorded during the step window.</summary>
+        [JsonPropertyName("collision_events")]
+        public List<HamrCollisionEvent> CollisionEvents { get; set; } = new List<HamrCollisionEvent>();
+
+        /// <summary>Host/harness diagnostic events recorded during the step window.</summary>
+        [JsonPropertyName("events")]
+        public List<string> Events { get; set; } = new List<string>();
+
+        /// <summary>Average wall-clock render FPS across the step window.</summary>
+        [JsonPropertyName("avg_fps")]
+        public double AvgFps { get; set; }
+
+        /// <summary>Path to the muxed MP4 clip for this step, or null if headless/unavailable.</summary>
+        [JsonPropertyName("clip_path")]
+        public string? ClipPath { get; set; }
+
+        /// <summary>Path to the final PNG frame captured for this step, or null if headless.</summary>
+        [JsonPropertyName("last_frame_path")]
+        public string? LastFramePath { get; set; }
+
+        /// <summary>True if the session is terminating after this step.</summary>
+        [JsonPropertyName("quit")]
+        public bool Quit { get; set; }
+    }
+
+    /// <summary>
+    /// Handshake payload written to <c>ready.json</c> once initial settling completes.
+    /// </summary>
+    public sealed class HamrReadyState
+    {
+        /// <summary>Initial step index (0).</summary>
+        [JsonPropertyName("step")]
+        public int Step { get; set; }
+
+        /// <summary>Initial simulation time in seconds.</summary>
+        [JsonPropertyName("sim_time_s")]
+        public double SimTimeS { get; set; }
+
+        /// <summary>Initial simulation tick index.</summary>
+        [JsonPropertyName("tick_index")]
+        public uint TickIndex { get; set; }
+
+        /// <summary>Controlled actor ID.</summary>
+        [JsonPropertyName("actor_id")]
+        public uint ActorId { get; set; }
+
+        /// <summary>Bitmask of <see cref="EinheriCapabilities"/> advertised by <see cref="IHamrHost.Actor"/>.</summary>
+        [JsonPropertyName("capabilities")]
+        public uint Capabilities { get; set; }
+
+        /// <summary>Path to <c>state_0000.json</c>.</summary>
+        [JsonPropertyName("state_path")]
+        public string StatePath { get; set; } = string.Empty;
+
+        /// <summary>Path to <c>frame_0000.png</c>, or null if headless.</summary>
+        [JsonPropertyName("frame_path")]
+        public string? FramePath { get; set; }
+
+        /// <summary>True if <c>ffmpeg</c> is available on PATH.</summary>
+        [JsonPropertyName("ffmpeg_available")]
+        public bool FfmpegAvailable { get; set; }
+
+        /// <summary>Nominal capture width in pixels.</summary>
+        [JsonPropertyName("capture_width")]
+        public int CaptureWidth { get; set; }
+
+        /// <summary>Nominal capture height in pixels.</summary>
+        [JsonPropertyName("capture_height")]
+        public int CaptureHeight { get; set; }
+
+        /// <summary>Brain IDs available in the configured <see cref="EinherjarRegistry"/>.</summary>
+        [JsonPropertyName("registered_brains")]
+        public List<string> RegisteredBrains { get; set; } = new List<string>();
+
+        /// <summary>Canonical affordance names registered in <see cref="IHamrHost.Affordances"/>.</summary>
+        [JsonPropertyName("registered_affordances")]
+        public List<string> RegisteredAffordances { get; set; } = new List<string>();
+    }
+
+    /// <summary>
+    /// Host boundary integrating <see cref="HamrSession"/> with a concrete game runtime (Godot, Unity, or headless test rig).
+    /// </summary>
+    public interface IHamrHost
+    {
+        /// <summary>Controlled actor exposed through the locomotion-agnostic <see cref="IEinheri"/> contract.</summary>
+        IEinheri Actor { get; }
+
+        /// <summary>Optional catalog mapping canonical affordance names to 64-bit masks.</summary>
+        EinheriAffordanceCatalog? Affordances { get; }
+
+        /// <summary>Applies a test-only developer operation outside <see cref="IEinheri"/>.</summary>
+        void ApplyDevOp(HamrDevOp op);
+
+        /// <summary>Updates host camera look angles and/or camera mode.</summary>
+        void SetCamera(float? yawDeg, float? pitchDeg, string? mode);
+
+        /// <summary>Synchronizes simulation pause state with the host runtime.</summary>
+        void SyncPauseState(bool paused);
+
+        /// <summary>Flushes pending world transforms and visual state before frame capture.</summary>
+        void FlushRender();
+
+        /// <summary>Captures the current viewport to <paramref name="outPath"/> and returns the path, or null when headless.</summary>
+        string? CaptureFramePng(string outPath);
+
+        /// <summary>Drains collision events accumulated since the previous call into <paramref name="destination"/>.</summary>
+        void DrainCollisions(List<HamrCollisionEvent> destination);
+
+        /// <summary>Drains diagnostic event strings accumulated since the previous call into <paramref name="destination"/>.</summary>
+        void DrainEvents(List<string> destination);
+
+        /// <summary>Requests host termination with <paramref name="exitCode"/>.</summary>
+        void RequestQuit(int exitCode);
+    }
+
+    /// <summary>
+    /// Shared JSON serialization options and vector/enum helpers for Hamr IPC.
+    /// </summary>
+    public static class HamrJson
+    {
+        /// <summary>UTF-8 encoding without BOM.</summary>
+        public static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        /// <summary>Default <see cref="JsonSerializerOptions"/> for Hamr command and state files.</summary>
+        public static JsonSerializerOptions SerializerOptions { get; } = CreateOptions();
+
+        private static JsonSerializerOptions CreateOptions()
+        {
+            var opts = new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                PropertyNameCaseInsensitive = true,
+                DefaultIgnoreCondition = JsonIgnoreCondition.Never
+            };
+            opts.Converters.Add(new SnakeCaseEnumConverter<HamrMode>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<TacticalIntentKind>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<EinheriIntentStatus>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<EinheriFailureReason>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<EinheriFirePolicy>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<EinheriContactKind>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<EinheriLootFilter>());
+            return opts;
+        }
+
+        /// <summary>Converts a <see cref="Vector3"/> to a 3-element float array.</summary>
+        public static float[] FromVector3(Vector3 v) => new[] { v.X, v.Y, v.Z };
+
+        /// <summary>Converts a 2- or 3-element float array to <see cref="Vector3"/>.</summary>
+        public static Vector3 ToVector3(float[] values, float defaultY = 0f)
+        {
+            if (values == null || values.Length == 0)
+            {
+                return Vector3.Zero;
+            }
+            if (values.Length == 1)
+            {
+                return new Vector3(Sanitize(values[0]), Sanitize(defaultY), 0f);
+            }
+            if (values.Length == 2)
+            {
+                return new Vector3(Sanitize(values[0]), Sanitize(defaultY), Sanitize(values[1]));
+            }
+            return new Vector3(Sanitize(values[0]), Sanitize(values[1]), Sanitize(values[2]));
+        }
+
+        private static float Sanitize(float v) => float.IsFinite(v) ? v : 0f;
+
+        /// <summary>Converts PascalCase enum names to snake_case and parses both snake_case and PascalCase.</summary>
+        internal sealed class SnakeCaseEnumConverter<TEnum> : JsonConverter<TEnum> where TEnum : struct, Enum
+        {
+            private static readonly bool IsFlags = typeof(TEnum).IsDefined(typeof(FlagsAttribute), inherit: false);
+
+            public override TEnum Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+            {
+                if (reader.TokenType == JsonTokenType.Number)
+                {
+                    if (reader.TryGetUInt64(out ulong numeric))
+                    {
+                        return (TEnum)Enum.ToObject(typeof(TEnum), numeric);
+                    }
+                    if (reader.TryGetInt64(out long signedNumeric))
+                    {
+                        return (TEnum)Enum.ToObject(typeof(TEnum), signedNumeric);
+                    }
+                }
+                else if (reader.TokenType == JsonTokenType.String)
+                {
+                    string raw = reader.GetString() ?? string.Empty;
+                    if (TryParseFlexible(raw, out TEnum parsed))
+                    {
+                        return parsed;
+                    }
+                }
+                throw new JsonException($"Unable to convert JSON value to {typeof(TEnum).Name}.");
+            }
+
+            public override void Write(Utf8JsonWriter writer, TEnum value, JsonSerializerOptions options)
+            {
+                if (IsFlags)
+                {
+                    string name = value.ToString();
+                    if (Enum.IsDefined(typeof(TEnum), value))
+                    {
+                        writer.WriteStringValue(ToSnakeCase(name));
+                    }
+                    else
+                    {
+                        writer.WriteNumberValue(Convert.ToUInt64(value, CultureInfo.InvariantCulture));
+                    }
+                    return;
+                }
+
+                writer.WriteStringValue(ToSnakeCase(value.ToString()));
+            }
+
+            private static bool TryParseFlexible(string raw, out TEnum value)
+            {
+                if (Enum.TryParse(raw, ignoreCase: true, out value))
+                {
+                    return true;
+                }
+
+                string normalized = NormalizeIdentifier(raw);
+                foreach (string name in Enum.GetNames(typeof(TEnum)))
+                {
+                    if (string.Equals(NormalizeIdentifier(name), normalized, StringComparison.OrdinalIgnoreCase))
+                    {
+                        value = (TEnum)Enum.Parse(typeof(TEnum), name);
+                        return true;
+                    }
+                }
+
+                if (IsFlags && raw.IndexOf(',') >= 0)
+                {
+                    ulong combined = 0;
+                    string[] parts = raw.Split(',');
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        if (!TryParseFlexible(parts[i].Trim(), out TEnum part))
+                        {
+                            value = default;
+                            return false;
+                        }
+                        combined |= Convert.ToUInt64(part, CultureInfo.InvariantCulture);
+                    }
+                    value = (TEnum)Enum.ToObject(typeof(TEnum), combined);
+                    return true;
+                }
+
+                value = default;
+                return false;
+            }
+
+            private static string NormalizeIdentifier(string s)
+            {
+                var sb = new StringBuilder(s.Length);
+                for (int i = 0; i < s.Length; i++)
+                {
+                    char c = s[i];
+                    if (c != '_' && c != '-' && c != ' ')
+                    {
+                        sb.Append(char.ToLowerInvariant(c));
+                    }
+                }
+                return sb.ToString();
+            }
+
+            private static string ToSnakeCase(string pascal)
+            {
+                if (string.IsNullOrEmpty(pascal))
+                {
+                    return string.Empty;
+                }
+
+                var sb = new StringBuilder(pascal.Length + 4);
+                for (int i = 0; i < pascal.Length; i++)
+                {
+                    char c = pascal[i];
+                    if (char.IsUpper(c))
+                    {
+                        if (i > 0 && (char.IsLower(pascal[i - 1]) || char.IsDigit(pascal[i - 1])))
+                        {
+                            sb.Append('_');
+                        }
+                        else if (i > 0 && i + 1 < pascal.Length && char.IsLower(pascal[i + 1]))
+                        {
+                            sb.Append('_');
+                        }
+                        sb.Append(char.ToLowerInvariant(c));
+                    }
+                    else
+                    {
+                        sb.Append(c);
+                    }
+                }
+                return sb.ToString();
+            }
+        }
+    }
+}

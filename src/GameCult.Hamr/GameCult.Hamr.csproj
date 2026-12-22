@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <RootNamespace>GameCult.Hamr</RootNamespace>
+    <PackageId>GameCult.Hamr</PackageId>
+    <Description>Game-agnostic pause-step-record-act playtest harness (Hamr) over IEinheri for CultLib</Description>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GameCult.Einherjar\GameCult.Einherjar.csproj" />
+    <PackageReference Include="System.Text.Json" Version="8.0.5" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="tools\hamr_step.py" Pack="true" PackagePath="tools\" />
+  </ItemGroup>
+</Project>

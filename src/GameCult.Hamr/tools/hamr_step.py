@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Drive one chunked pause-step-record-act cycle for a GameCult.Hamr host."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+INTENT_CHOICES = (
+    "hold",
+    "move_to",
+    "engage_target",
+    "attack_structure",
+    "loot_nearest",
+    "retreat_and_repair",
+    "orbit_or_flank",
+    "interact_objective",
+)
+
+
+def _next_step_index(session_dir: Path) -> int:
+    highest = -1
+    for p in session_dir.glob("state_*.json"):
+        m = re.fullmatch(r"state_(\d{4})\.json", p.name)
+        if m:
+            highest = max(highest, int(m.group(1)))
+    return max(1, highest + 1)
+
+
+def _wait_json(path: Path, timeout_s: float) -> dict:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if path.exists():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+        time.sleep(0.05)
+    raise TimeoutError(f"Timed out after {timeout_s:.1f}s waiting for {path}")
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _validate_vec(name: str, vals: list[float] | None) -> list[float] | None:
+    if vals is None:
+        return None
+    if len(vals) not in (2, 3):
+        raise ValueError(f"--{name} requires 2 (X Z) or 3 (X Y Z) coordinates, got {len(vals)}")
+    return [float(v) for v in vals]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Send one command step to a GameCult.Hamr session.")
+    ap.add_argument("--session-dir", required=True, help="Session directory containing ready.json / cmd_NNNN.json")
+    ap.add_argument("--step", type=int, default=None, help="Explicit 1-based step index (default: auto)")
+    ap.add_argument("--cmd-json", default=None, help="Raw JSON command object")
+    ap.add_argument("--cmd-file", default=None, help="Path to JSON command file")
+
+    ap.add_argument("--mode", choices=("intent", "brain", "raw"), default=None, help="Execution mode")
+    ap.add_argument("--intent", choices=INTENT_CHOICES, default=None, help="Tactical intent kind")
+    ap.add_argument("--target-handle", type=int, default=None, help="Target contact handle (ulong)")
+    ap.add_argument("--pos", type=float, nargs="+", default=None, metavar="COORD", help="Target world position: X Y Z (or X Z)")
+    ap.add_argument("--affordance", default=None, help="Canonical affordance name resolved by host catalog")
+    ap.add_argument("--brain", default=None, help="Registered brain ID or architecture (e.g., goap, utility, behaviortree)")
+
+    # Raw physics probe escape hatch
+    ap.add_argument("--throttle", type=float, default=None, help="Raw forward throttle [-1, 1]")
+    ap.add_argument("--steer", type=float, default=None, help="Raw steer axis [-1, 1]")
+    ap.add_argument("--strafe", type=float, default=None, help="Raw strafe axis [-1, 1]")
+    ap.add_argument("--vertical", type=float, default=None, help="Raw vertical thrust [-1, 1]")
+    ap.add_argument("--fire", action="store_true", help="Raw primary fire trigger")
+    ap.add_argument("--boost", action="store_true", help="Raw boost auxiliary action flag")
+
+    # Test-only DevOps (applied via IHamrHost.ApplyDevOp, never IEinheri)
+    ap.add_argument("--teleport", type=float, nargs="+", default=None, metavar="COORD", help="DevOp teleport: X Y Z (or X Z)")
+    ap.add_argument("--swap-archetype", default=None, help="DevOp archetype/hull swap identifier")
+    ap.add_argument("--reset", action="store_true", help="DevOp actor/world reset")
+    ap.add_argument("--custom-op", default=None, help="DevOp custom operation name")
+    ap.add_argument("--custom-payload", default=None, help="DevOp custom payload string")
+
+    # Window & camera controls
+    ap.add_argument("--duration", type=float, default=None, help="Simulated duration in seconds")
+    ap.add_argument("--capture-fps", type=float, default=None, help="Capture FPS (default 10)")
+    ap.add_argument("--look-yaw-deg", type=float, default=None, help="Camera yaw override in degrees")
+    ap.add_argument("--look-pitch-deg", type=float, default=None, help="Camera pitch override in degrees")
+    ap.add_argument("--camera-mode", default=None, help="Host camera mode override")
+    ap.add_argument("--quit", action="store_true", help="Request clean host exit after this step")
+    ap.add_argument("--timeout", type=float, default=60.0, help="Wait timeout in seconds")
+    args = ap.parse_args()
+
+    pos = _validate_vec("pos", args.pos)
+    teleport = _validate_vec("teleport", args.teleport)
+
+    session_dir = Path(args.session_dir).resolve()
+    session_dir.mkdir(parents=True, exist_ok=True)
+    _wait_json(session_dir / "ready.json", args.timeout)
+
+    if args.cmd_file:
+        cmd = json.loads(Path(args.cmd_file).read_text(encoding="utf-8"))
+    elif args.cmd_json:
+        cmd = json.loads(args.cmd_json)
+    else:
+        cmd = {}
+
+    has_raw_flags = any(
+        v is not None for v in (args.throttle, args.steer, args.strafe, args.vertical)
+    ) or args.fire or args.boost
+    has_intent_flags = any(
+        v is not None for v in (args.intent, args.target_handle, pos, args.affordance)
+    )
+
+    if args.mode is not None:
+        cmd["mode"] = args.mode
+    elif "mode" not in cmd:
+        if has_raw_flags and not has_intent_flags and args.brain is None:
+            cmd["mode"] = "raw"
+        elif args.brain is not None:
+            cmd["mode"] = "brain"
+        elif has_intent_flags:
+            cmd["mode"] = "intent"
+
+    if args.brain is not None:
+        cmd["brain_id"] = args.brain
+
+    if has_intent_flags:
+        intent = cmd.get("intent") if isinstance(cmd.get("intent"), dict) else {}
+        if args.intent is not None:
+            intent["kind"] = args.intent
+        if args.target_handle is not None:
+            intent["target_handle"] = args.target_handle
+        if pos is not None:
+            intent["position"] = pos
+        if args.affordance is not None:
+            intent["affordance_name"] = args.affordance
+        cmd["intent"] = intent
+
+    if has_raw_flags or cmd.get("mode") == "raw":
+        raw = cmd.get("raw") if isinstance(cmd.get("raw"), dict) else {}
+        if args.throttle is not None:
+            raw["throttle"] = args.throttle
+        if args.steer is not None:
+            raw["steer"] = args.steer
+        if args.strafe is not None:
+            raw["strafe"] = args.strafe
+        if args.vertical is not None:
+            raw["vertical"] = args.vertical
+        if args.fire:
+            raw["fire"] = True
+            raw["primary_fire"] = 1.0
+        if args.boost:
+            raw["boost"] = True
+            raw["action_mask"] = int(raw.get("action_mask", 0)) | 1
+        cmd["raw"] = raw
+
+    dev_ops = list(cmd.get("dev_ops") or [])
+    if any(v is not None for v in (teleport, args.swap_archetype, args.custom_op, args.custom_payload)) or args.reset:
+        op: dict = {}
+        if teleport is not None:
+            op["teleport"] = teleport
+        if args.swap_archetype is not None:
+            op["swap_archetype"] = args.swap_archetype
+        if args.reset:
+            op["reset"] = True
+        if args.custom_op is not None:
+            op["custom_op"] = args.custom_op
+        if args.custom_payload is not None:
+            op["custom_payload"] = args.custom_payload
+        dev_ops.append(op)
+    if dev_ops:
+        cmd["dev_ops"] = dev_ops
+
+    duration_s = 0.0 if (args.quit and args.duration is None) else args.duration
+    if duration_s is not None:
+        cmd["duration_s"] = duration_s
+    if args.capture_fps is not None:
+        cmd["capture_fps"] = args.capture_fps
+    if args.look_yaw_deg is not None:
+        cmd["look_yaw_deg"] = args.look_yaw_deg
+    if args.look_pitch_deg is not None:
+        cmd["look_pitch_deg"] = args.look_pitch_deg
+    if args.camera_mode is not None:
+        cmd["camera_mode"] = args.camera_mode
+    if args.quit:
+        cmd["quit"] = True
+
+    step = args.step if args.step is not None else _next_step_index(session_dir)
+    cmd_path = session_dir / f"cmd_{step:04d}.json"
+    state_path = session_dir / f"state_{step:04d}.json"
+    _write_json_atomic(cmd_path, cmd)
+    state = _wait_json(state_path, args.timeout)
+
+    if state.get("clip_path"):
+        print(f"CLIP: {state['clip_path']}")
+    if state.get("last_frame_path"):
+        print(f"FRAME: {state['last_frame_path']}")
+    print(json.dumps(state, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
