@@ -399,9 +399,12 @@ namespace GameCult.Einherjar
                         float interactionRange = 0f;
                         if (intent.Kind == TacticalIntentKind.InteractObjective &&
                             obs.Ontology != null &&
-                            contact.SmartObject.HasArchetype &&
                             intent.Affordance.IsValid)
                         {
+                            if (!contact.SmartObject.HasArchetype)
+                            {
+                                return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
+                            }
                             if (!obs.Ontology.CanExecute(
                                     contact.SmartObject,
                                     intent.Affordance,

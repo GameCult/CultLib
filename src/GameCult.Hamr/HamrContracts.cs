@@ -620,7 +620,8 @@ namespace GameCult.Hamr
 
             if (ontology != null &&
                 contact.SmartObject.HasArchetype &&
-                contact.SmartObject.OntologyId == ontology.OntologyId)
+                contact.SmartObject.OntologyId == ontology.OntologyId &&
+                contact.SmartObject.ArchetypeId <= ontology.ArchetypeCount)
             {
                 archetypeName = ontology.GetArchetypeName(contact.SmartObject.ArchetypeId);
                 activeStates = new List<string>();

@@ -1536,7 +1536,7 @@ namespace GameCult.Einherjar
                 trace = nodes[trace].ParentIndex;
             }
 
-            if (len == 0 || len > outPlan.Length)
+            if (trace != 0 || len == 0 || len > outPlan.Length)
             {
                 return false;
             }

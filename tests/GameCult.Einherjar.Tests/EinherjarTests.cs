@@ -1164,6 +1164,58 @@ namespace GameCult.Einherjar.Tests
                 ontology: ontology));
             resumedMove.Should().Be(patrolMove);
 
+            // Mid-subplan claim by another actor aborts unblock and suppresses blocker (never resumes into closed door!)
+            var brainClaimed = new GoapEinherjarBrain();
+            brainClaimed.Reset(5, 1, 1);
+            var closedDoor = new EinheriContact(
+                801UL,
+                EinheriContactKind.Obstacle,
+                EinheriContactFlags.Visible,
+                new Vector3(10f, 0f, 0f),
+                smartObject: doorArch.Snapshot(lockVar.Set(DoorLockState.Locked) | openVar.Set(DoorOpenState.Closed)));
+            var lootBehindClaimedDoor = new EinheriContact(
+                802UL,
+                EinheriContactKind.LootDrop,
+                EinheriContactFlags.Visible,
+                new Vector3(20f, 0f, 0f),
+                valueScore: 1f,
+                lootCategory: EinheriLootFilter.Weapon);
+            var backupAfterClaim = new EinheriContact(
+                803UL,
+                EinheriContactKind.LootDrop,
+                EinheriContactFlags.Visible,
+                new Vector3(0f, 0f, 40f),
+                valueScore: 0.4f,
+                lootCategory: EinheriLootFilter.Salvage);
+
+            brainClaimed.Decide(new EinheriObservation(
+                new EinheriTickContext(1, 1f / 30f, 0.033f, 1, 1, 5),
+                self,
+                new[] { closedDoor, lootBehindClaimedDoor, backupAfterClaim },
+                ontology: ontology)).TargetHandle.Should().Be(802UL);
+
+            brainClaimed.Decide(new EinheriObservation(
+                new EinheriTickContext(2, 1f / 30f, 0.066f, 1, 1, 5),
+                self,
+                new[] { closedDoor, lootBehindClaimedDoor, backupAfterClaim },
+                lastFeedback: EinheriExecutionFeedback.Blocked(TacticalIntentKind.LootNearest, 802UL, failureReason: EinheriFailureReason.Obstructed, blockerHandle: 801UL),
+                ontology: ontology)).TargetHandle.Should().Be(801UL);
+
+            var claimedDoor = new EinheriContact(
+                801UL,
+                EinheriContactKind.Obstacle,
+                EinheriContactFlags.Visible,
+                new Vector3(10f, 0f, 0f),
+                smartObject: closedDoor.SmartObject,
+                claimedByActorId: 99UL);
+            TacticalIntent afterClaimAbort = brainClaimed.Decide(new EinheriObservation(
+                new EinheriTickContext(3, 1f / 30f, 0.100f, 1, 1, 5),
+                self,
+                new[] { claimedDoor, lootBehindClaimedDoor, backupAfterClaim },
+                lastFeedback: EinheriExecutionFeedback.Accepted(TacticalIntentKind.InteractObjective, 801UL),
+                ontology: ontology));
+            afterClaimAbort.TargetHandle.Should().Be(803UL);
+
             // 2. LOS shutter genericity: EngageTarget blocked by NoLineOfSight -> clears BlocksLineOfSight -> resumes combat!
             var brainLos = new GoapEinherjarBrain();
             brainLos.Reset(5, 2, 1);
@@ -1301,6 +1353,17 @@ namespace GameCult.Einherjar.Tests
                 EinheriCapabilities.StandardGround,
                 TacticalIntent.InteractObjective(333UL, gateContact.Position, affordance: channelHandle),
                 in obsOutOfRange).Reason.Should().Be(EinheriFailureReason.OutOfRange);
+
+            var nonSmartContact = new EinheriContact(334UL, EinheriContactKind.Objective, EinheriContactFlags.Visible, new Vector3(2f, 0f, 0f));
+            var obsNoArchetype = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 30f, 0.033f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, actorTags: engineerTag),
+                new[] { nonSmartContact },
+                ontology: ontology);
+            EinheriAffordance.Estimate(
+                EinheriCapabilities.StandardGround,
+                TacticalIntent.InteractObjective(334UL, nonSmartContact.Position, affordance: channelHandle),
+                in obsNoArchetype).Should().Be(EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget));
         }
 
         private sealed class MyCustomScoutBrain : IEinherjarBrain

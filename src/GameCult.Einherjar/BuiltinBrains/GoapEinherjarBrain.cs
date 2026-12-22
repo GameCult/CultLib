@@ -186,57 +186,74 @@ namespace GameCult.Einherjar.BuiltinBrains
                 else
                 {
                     bool blockerFound = BuiltinBrainHelpers.TryFindContact(obs.Contacts, _unblockBlockerHandle, out EinheriContact blocker);
-                    bool cleared = !blockerFound ||
-                        blocker.IsDisabled ||
-                        blocker.IsClaimedByOther(obs.Tick.ActorId) ||
-                        obs.Ontology == null ||
-                        !blocker.SmartObject.HasArchetype ||
-                        blocker.SmartObject.OntologyId != obs.Ontology.OntologyId ||
-                        (obs.Ontology.GetWorldEffects(blocker.SmartObject) & _unblockEffect) == 0;
-
-                    if (cleared)
+                    if (blockerFound && blocker.IsClaimedByOther(obs.Tick.ActorId))
                     {
                         _hasUnblockSubPlan = false;
-                        _unblockBlockerHandle = 0;
-                        _unblockEffect = SmartObjectWorldEffects.None;
-                        _replanTimer = 0f;
-                        if (_savedObstructedIntent.Kind == TacticalIntentKind.MoveTo)
-                        {
-                            _lastEmittedIntent = _savedObstructedIntent;
-                            _hasLastEmittedIntent = true;
-                            return _savedObstructedIntent;
-                        }
-                    }
-                    else
-                    {
-                        Span<AffordanceHandle> planBuf = stackalloc AffordanceHandle[16];
-                        if (obs.Ontology!.TryPlanClearEffect(
-                                blocker.SmartObject,
-                                _unblockEffect,
-                                obs.Self.Capabilities,
-                                obs.Self.ActorTags,
-                                planBuf,
-                                out int planLen) &&
-                            planLen > 0)
-                        {
-                            TacticalIntent unblockIntent = TacticalIntent.InteractObjective(
-                                blocker.HandleId,
-                                blocker.Position,
-                                desiredRange: obs.Ontology.GetInteractionRange(blocker.SmartObject),
-                                affordance: planBuf[0]);
-                            _lastEmittedIntent = unblockIntent;
-                            _hasLastEmittedIntent = true;
-                            return unblockIntent;
-                        }
-
-                        _hasUnblockSubPlan = false;
-                        _blocked.RecordBlocked(_unblockBlockerHandle, 8.0f);
+                        _blocked.RecordBlocked(_unblockBlockerHandle, 2.0f);
                         if (_savedObstructedIntent.TargetHandle != 0 && _savedObstructedIntent.TargetHandle != _unblockBlockerHandle)
                         {
                             _blocked.RecordBlocked(_savedObstructedIntent.TargetHandle, 2.0f);
                         }
+                        _unblockBlockerHandle = 0;
+                        _unblockEffect = SmartObjectWorldEffects.None;
                         _sideSign = -_sideSign;
                         _replanTimer = 0f;
+                    }
+                    else
+                    {
+                        bool cleared = !blockerFound ||
+                            blocker.IsDisabled ||
+                            obs.Ontology == null ||
+                            !blocker.SmartObject.HasArchetype ||
+                            blocker.SmartObject.OntologyId != obs.Ontology.OntologyId ||
+                            (obs.Ontology.GetWorldEffects(blocker.SmartObject) & _unblockEffect) == 0;
+
+                        if (cleared)
+                        {
+                            _hasUnblockSubPlan = false;
+                            _unblockBlockerHandle = 0;
+                            _unblockEffect = SmartObjectWorldEffects.None;
+                            _replanTimer = 0f;
+                            if (_savedObstructedIntent.Kind == TacticalIntentKind.MoveTo)
+                            {
+                                _lastEmittedIntent = _savedObstructedIntent;
+                                _hasLastEmittedIntent = true;
+                                return _savedObstructedIntent;
+                            }
+                        }
+                        else
+                        {
+                            Span<AffordanceHandle> planBuf = stackalloc AffordanceHandle[16];
+                            if (obs.Ontology!.TryPlanClearEffect(
+                                    blocker.SmartObject,
+                                    _unblockEffect,
+                                    obs.Self.Capabilities,
+                                    obs.Self.ActorTags,
+                                    planBuf,
+                                    out int planLen) &&
+                                planLen > 0)
+                            {
+                                TacticalIntent unblockIntent = TacticalIntent.InteractObjective(
+                                    blocker.HandleId,
+                                    blocker.Position,
+                                    desiredRange: obs.Ontology.GetInteractionRange(blocker.SmartObject),
+                                    affordance: planBuf[0]);
+                                _lastEmittedIntent = unblockIntent;
+                                _hasLastEmittedIntent = true;
+                                return unblockIntent;
+                            }
+
+                            _hasUnblockSubPlan = false;
+                            _blocked.RecordBlocked(_unblockBlockerHandle, 8.0f);
+                            if (_savedObstructedIntent.TargetHandle != 0 && _savedObstructedIntent.TargetHandle != _unblockBlockerHandle)
+                            {
+                                _blocked.RecordBlocked(_savedObstructedIntent.TargetHandle, 2.0f);
+                            }
+                            _unblockBlockerHandle = 0;
+                            _unblockEffect = SmartObjectWorldEffects.None;
+                            _sideSign = -_sideSign;
+                            _replanTimer = 0f;
+                        }
                     }
                 }
             }
