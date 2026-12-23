@@ -459,15 +459,29 @@ namespace GameCult.Einherjar.Policy
         /// <summary>0-based character offset in the offending expression, or -1 if structural.</summary>
         public readonly int Offset;
 
+        /// <summary>1-based source line number when available, or 0 if not line-mapped.</summary>
+        public readonly int Line;
+
+        /// <summary>1-based source column number when available, or 0 if not column-mapped.</summary>
+        public readonly int Column;
+
         /// <summary>True when an error message is present.</summary>
         public bool HasError => !string.IsNullOrEmpty(Message);
 
         /// <summary>Initializes a <see cref="PolicyCompileError"/>.</summary>
         public PolicyCompileError(string message, string scope = "", int offset = -1)
+            : this(message, scope, offset, line: 0, column: 0)
+        {
+        }
+
+        /// <summary>Initializes a <see cref="PolicyCompileError"/> with source line and column diagnostics.</summary>
+        public PolicyCompileError(string message, string scope, int offset, int line, int column)
         {
             Message = message ?? string.Empty;
             Scope = scope ?? string.Empty;
             Offset = offset;
+            Line = line;
+            Column = column;
         }
 
         /// <inheritdoc />
@@ -475,21 +489,31 @@ namespace GameCult.Einherjar.Policy
         {
             return string.Equals(Message, other.Message, StringComparison.Ordinal)
                 && string.Equals(Scope, other.Scope, StringComparison.Ordinal)
-                && Offset == other.Offset;
+                && Offset == other.Offset
+                && Line == other.Line
+                && Column == other.Column;
         }
 
         /// <inheritdoc />
         public override bool Equals(object? obj) => obj is PolicyCompileError other && Equals(other);
 
         /// <inheritdoc />
-        public override int GetHashCode() => HashCode.Combine(Message, Scope, Offset);
+        public override int GetHashCode() => HashCode.Combine(Message, Scope, Offset, Line, Column);
 
         /// <inheritdoc />
         public override string ToString()
         {
             if (string.IsNullOrEmpty(Scope))
             {
+                if (Line > 0)
+                {
+                    return $"{Message} (at {Line}:{Column})";
+                }
                 return Offset >= 0 ? $"{Message} (at offset {Offset})" : Message;
+            }
+            if (Line > 0)
+            {
+                return $"[{Scope}@{Line}:{Column}] {Message}";
             }
             return Offset >= 0 ? $"[{Scope}@{Offset}] {Message}" : $"[{Scope}] {Message}";
         }

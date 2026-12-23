@@ -516,7 +516,11 @@ namespace GameCult.Hamr
 
             if (resolvedMode == HamrMode.Policy)
             {
-                if (cmd.Policy != null)
+                if (cmd.Policy != null && cmd.PolicySource != null)
+                {
+                    compileError = "HamrStepCommand cannot specify both 'policy' and 'policy_source'.";
+                }
+                else if (cmd.Policy != null)
                 {
                     if (!cmd.Policy.TryToPolicySpec(_host.Ontology, out EinherjarPolicySpec policySpec, out PolicyCompileError specErr))
                     {
@@ -531,9 +535,20 @@ namespace GameCult.Hamr
                         newlyCompiledPolicy = compiled;
                     }
                 }
+                else if (cmd.PolicySource != null)
+                {
+                    if (!PythonicPolicyParser.TryCompile(cmd.PolicySource, out CompiledPolicy compiled, out PolicyCompileError compErr, _host.Ontology))
+                    {
+                        compileError = compErr.ToString();
+                    }
+                    else
+                    {
+                        newlyCompiledPolicy = compiled;
+                    }
+                }
                 else if (_activePolicyBrain == null)
                 {
-                    compileError = "HamrMode.Policy requested with no active policy; supply 'policy' payload.";
+                    compileError = "HamrMode.Policy requested with no active policy; supply 'policy' or 'policy_source' payload.";
                 }
             }
 
@@ -725,7 +740,7 @@ namespace GameCult.Hamr
             {
                 return cmd.Mode.Value;
             }
-            if (cmd.Policy != null)
+            if (cmd.Policy != null || cmd.PolicySource != null)
             {
                 return HamrMode.Policy;
             }

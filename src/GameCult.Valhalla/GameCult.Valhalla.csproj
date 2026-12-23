@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RootNamespace>GameCult.Valhalla</RootNamespace>
+    <PackageId>GameCult.Valhalla</PackageId>
+    <Description>Deterministic game-agnostic AI benchmark, OpenSkill rating, tournament scheduler, and replay verification core (Valhalla) for CultLib</Description>
+  </PropertyGroup>
+</Project>

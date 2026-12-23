@@ -73,6 +73,7 @@ def main() -> int:
     ap.add_argument("--brain", default=None, help="Registered brain ID or architecture (e.g., goap, utility, behaviortree)")
     ap.add_argument("--policy-json", default=None, help="Reactive policy DSL JSON object string")
     ap.add_argument("--policy-file", default=None, help="Path to reactive policy DSL JSON file")
+    ap.add_argument("--policy-py", default=None, help="Path to reactive policy Pythonic DSL file")
     ap.add_argument("--break-when", action="append", default=None, help="Early-exit break_when expression or JSON rule object (repeatable, <= 8)")
 
     # Raw physics probe escape hatch
@@ -114,7 +115,7 @@ def main() -> int:
     else:
         cmd = {}
 
-    has_policy_flags = bool(args.policy_json or args.policy_file)
+    has_policy_flags = bool(args.policy_json or args.policy_file or args.policy_py)
     has_raw_flags = any(
         v is not None for v in (args.throttle, args.steer, args.strafe, args.vertical)
     ) or args.fire or args.boost
@@ -122,10 +123,15 @@ def main() -> int:
         v is not None for v in (args.intent, args.target_handle, pos, args.affordance)
     )
 
+    if sum(bool(x) for x in (args.policy_json, args.policy_file, args.policy_py)) > 1:
+        raise ValueError("Cannot combine --policy-py, --policy-file, and --policy-json")
+
     if args.policy_file:
         cmd["policy"] = json.loads(Path(args.policy_file).read_text(encoding="utf-8"))
     elif args.policy_json:
         cmd["policy"] = json.loads(args.policy_json)
+    elif args.policy_py:
+        cmd["policy_source"] = Path(args.policy_py).read_text(encoding="utf-8")
 
     if args.break_when:
         existing_breaks = cmd.get("break_when")

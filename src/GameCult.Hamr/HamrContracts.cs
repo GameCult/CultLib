@@ -366,6 +366,10 @@ namespace GameCult.Hamr
         [JsonPropertyName("policy")]
         public HamrPolicyDto? Policy { get; set; }
 
+        /// <summary>Pythonic reactive policy DSL source payload used when <see cref="Mode"/> is <see cref="HamrMode.Policy"/>.</summary>
+        [JsonPropertyName("policy_source")]
+        public string? PolicySource { get; set; }
+
         /// <summary>Cross-mode early-exit interrupt rules evaluated after each simulation tick.</summary>
         [JsonPropertyName("break_when")]
         [JsonConverter(typeof(HamrBreakRuleListConverter))]
