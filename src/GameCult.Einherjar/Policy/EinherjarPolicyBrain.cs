@@ -845,7 +845,13 @@ namespace GameCult.Einherjar.Policy
                 }
 
                 float dist = Vector3.Distance(selfPos, c.Position);
-                if (float.IsFinite(dist) && dist < bestDist)
+                if (!float.IsFinite(dist))
+                {
+                    continue;
+                }
+                bool cPositive = c.ValueScore > 0f;
+                bool curPositive = found && best.ValueScore > 0f;
+                if (!found || (cPositive && !curPositive) || (cPositive == curPositive && dist < bestDist))
                 {
                     found = true;
                     best = c;
