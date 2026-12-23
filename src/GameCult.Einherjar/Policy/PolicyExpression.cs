@@ -1477,12 +1477,15 @@ namespace GameCult.Einherjar.Policy
                 switch (filter)
                 {
                     case QueryFilter.Hostiles:
-                        matches = c.Kind == EinheriContactKind.HostileCombatant;
+                        matches = c.Kind == EinheriContactKind.HostileCombatant
+                            && c.CanEngage
+                            && (c.Flags & EinheriContactFlags.BearingOnly) == 0;
                         break;
                     case QueryFilter.Threats:
-                        matches = c.Kind == EinheriContactKind.HostileCombatant
-                            || c.Kind == EinheriContactKind.OrdnanceThreat
-                            || (c.Flags & EinheriContactFlags.IsThreatening) != 0;
+                        matches = (c.Flags & EinheriContactFlags.BearingOnly) == 0
+                            && ((c.Kind == EinheriContactKind.HostileCombatant && c.CanEngage)
+                                || c.Kind == EinheriContactKind.OrdnanceThreat
+                                || (c.Flags & EinheriContactFlags.IsThreatening) != 0);
                         break;
                     case QueryFilter.Allies:
                         matches = c.Kind == EinheriContactKind.AlliedCombatant;

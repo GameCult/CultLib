@@ -563,6 +563,29 @@ namespace GameCult.Einherjar.Policy
 
                 case TacticalIntentKind.LootNearest:
                 {
+                    if (action.Target.Slot == PolicyTargetSlot.None)
+                    {
+                        PolicyContactSlot autoLoot = (action.LootFilter != EinheriLootFilter.Any &&
+                                                      action.LootFilter != EinheriLootFilter.None)
+                            ? FindNearestFilteredLoot(in obs, action.LootFilter)
+                            : sense.NearestLoot;
+
+                        if (!autoLoot.Exists && !action.HasPosition)
+                        {
+                            intent = default;
+                            return false;
+                        }
+
+                        intent = TacticalIntent.LootNearest(
+                            action.LootFilter,
+                            preferredHandle: 0UL,
+                            fallbackPosition: action.HasPosition ? action.Position : autoLoot.Position,
+                            speedScale: action.SpeedScale,
+                            firePolicy: action.FirePolicy,
+                            reasonCode: action.ReasonCode);
+                        return true;
+                    }
+
                     if (action.Target.Slot == PolicyTargetSlot.NearestLoot &&
                         action.LootFilter != EinheriLootFilter.Any &&
                         action.LootFilter != EinheriLootFilter.None)
