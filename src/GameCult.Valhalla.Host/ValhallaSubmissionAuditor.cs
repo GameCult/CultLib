@@ -813,14 +813,7 @@ namespace GameCult.Valhalla.Host
                 "System.Single",
                 "System.Double",
                 "System.Decimal",
-                "System.TimeSpan",
-                "System.Numerics.Vector2",
-                "System.Numerics.Vector3",
-                "System.Numerics.Vector4",
-                "System.Numerics.Quaternion",
-                "System.Numerics.Matrix3x2",
-                "System.Numerics.Matrix4x4",
-                "System.Numerics.Plane"
+                "System.TimeSpan"
             };
         }
 

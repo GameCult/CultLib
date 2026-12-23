@@ -1102,13 +1102,11 @@ public sealed class AllowedHashBot : ITestAuditBrain
             {
                 AssemblyReferenceHandle sysRt = EmitMinimalValidBody(mb, il);
                 TypeReferenceHandle tsRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("TimeSpan"));
-                TypeReferenceHandle v3Ref = mb.AddTypeReference(sysRt, mb.GetOrAddString("System.Numerics"), mb.GetOrAddString("Vector3"));
                 TypeReferenceHandle vtRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("ValueType"));
                 var hcSig = new BlobBuilder();
                 new BlobEncoder(hcSig).MethodSignature(isInstanceMethod: true).Parameters(0, r => r.Type().Int32(), p => { });
                 BlobHandle hcSigHandle = mb.GetOrAddBlob(hcSig);
                 mb.AddMemberReference(tsRef, mb.GetOrAddString("GetHashCode"), hcSigHandle);
-                mb.AddMemberReference(v3Ref, mb.GetOrAddString("GetHashCode"), hcSigHandle);
 
                 MethodDefinitionHandle structHcMethod = mb.AddMethodDefinition(
                     MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig,
@@ -1451,11 +1449,10 @@ public sealed class UnloadMainBot : ITestAuditBrain
             Assert.Throws<ValhallaAuditViolationException>(() =>
                 ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(newSlotSpoofDll, _testHostPolicy));
 
-            // 5. Real C# Roslyn-compiled constrained.<T> + callvirt Object::GetHashCode MUST pass for TimeSpan, Vector3, UserStructOvr,
-            //    while unoverridden struct, class virtual dispatch, unconstrained ((object)x).GetHashCode(), generic T.GetHashCode(), and branch-into-prefix fail.
+            // 5. Real C# Roslyn-compiled constrained.<T> + callvirt Object::GetHashCode MUST pass for TimeSpan and UserStructOvr (plus primitives),
+            //    while System.Numerics (per-process seeded HashCode.Combine), unoverridden struct, class virtual dispatch, unconstrained ((object)x).GetHashCode(), generic T.GetHashCode(), and branch-into-prefix fail.
             string constrainedAllowedDll = CompileCSharpDll("ConstrainedAllowedHash", @"
 using System;
-using System.Numerics;
 using GameCult.Valhalla.Tests;
 public struct UserStructOvr
 {
@@ -1467,9 +1464,8 @@ public sealed class ConstrainedAllowedHashBot : ITestAuditBrain
     public int Evaluate(int x)
     {
         var ts = TimeSpan.FromTicks(x);
-        var v3 = new Vector3(x, 1f, 2f);
         var us = new UserStructOvr { V = x };
-        return ts.GetHashCode() ^ v3.GetHashCode() ^ us.GetHashCode() ^ x.GetHashCode();
+        return ts.GetHashCode() ^ us.GetHashCode() ^ x.GetHashCode() ^ ((decimal)x).GetHashCode();
     }
 }", _thisAsmPath);
             using (IsolatedSubmissionHandle<ITestAuditBrain> okConstrained =
@@ -1485,7 +1481,10 @@ public sealed class ConstrainedAllowedHashBot : ITestAuditBrain
                 "public struct PlainS { public int V; } public sealed class B : ITestAuditBrain { public int Evaluate(int x) { var s = new PlainS { V = x }; return s.GetHashCode(); } }",
                 "public sealed class UserClassOvr { public override int GetHashCode() => 42; } public sealed class B : ITestAuditBrain { public int Evaluate(int x) => new UserClassOvr().GetHashCode(); }",
                 "public sealed class B : ITestAuditBrain { public int Evaluate(int x) => ((object)x).GetHashCode(); }",
-                "public sealed class B : ITestAuditBrain { private static int H<T>(T v) where T : notnull => v.GetHashCode(); public int Evaluate(int x) => H(x); }"
+                "public sealed class B : ITestAuditBrain { private static int H<T>(T v) where T : notnull => v.GetHashCode(); public int Evaluate(int x) => H(x); }",
+                "public sealed class B : ITestAuditBrain { public int Evaluate(int x) => new System.Numerics.Vector3(x, 1f, 2f).GetHashCode(); }",
+                "public sealed class B : ITestAuditBrain { public int Evaluate(int x) => System.Numerics.Matrix4x4.Identity.GetHashCode(); }",
+                "public sealed class B : ITestAuditBrain { public int Evaluate(int x) => System.Numerics.Quaternion.Identity.GetHashCode(); }"
             };
             for (int i = 0; i < badCSharpGetHashCodes.Length; i++)
             {
@@ -1721,23 +1720,41 @@ public sealed class ConstrainedAllowedHashBot : ITestAuditBrain
             Assert.Throws<ValhallaAuditViolationException>(() =>
                 ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(nonSealedVtDll, _testHostPolicy));
 
-            // 5. ExplicitThis .cctor signature must be rejected by static .cctor validation
-            string explicitThisCctorDll = EmitCustomPe("ExplicitThisCctor", (mb, il) =>
+            // 5. ExplicitThis .cctor signatures (both 0x60 HasThis|ExplicitThis and 0x40 ExplicitThis-only) must be rejected by static .cctor validation
+            foreach (byte cctorSigHeader in new byte[] { 0x60, 0x40 })
             {
-                EmitMinimalValidBody(mb, il);
-                var explicitSig = new BlobBuilder();
-                explicitSig.WriteBytes(new byte[] { 0x60, 0x00, 0x01 });
-                mb.AddMethodDefinition(
-                    MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
-                    MethodImplAttributes.IL | MethodImplAttributes.Managed,
-                    mb.GetOrAddString(".cctor"),
-                    mb.GetOrAddBlob(explicitSig),
-                    bodyOffset: WriteTinyMethodBody(il, new byte[] { 0x2A }),
-                    MetadataTokens.ParameterHandle(1));
-            });
-            var cctorExpEx = Assert.Throws<ValhallaAuditViolationException>(() =>
-                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(explicitThisCctorDll, _testHostPolicy));
-            cctorExpEx!.Message.Should().Contain(".cctor");
+                string explicitThisCctorDll = EmitCustomPe($"ExplicitThisCctor_{cctorSigHeader:X2}", (mb, il) =>
+                {
+                    EmitMinimalValidBody(mb, il);
+                    var explicitSig = new BlobBuilder();
+                    explicitSig.WriteBytes(new byte[] { cctorSigHeader, 0x00, 0x01 });
+                    mb.AddMethodDefinition(
+                        MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+                        MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                        mb.GetOrAddString(".cctor"),
+                        mb.GetOrAddBlob(explicitSig),
+                        bodyOffset: WriteTinyMethodBody(il, new byte[] { 0x2A }),
+                        MetadataTokens.ParameterHandle(1));
+                });
+                var cctorExpEx = Assert.Throws<ValhallaAuditViolationException>(() =>
+                    ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(explicitThisCctorDll, _testHostPolicy));
+                cctorExpEx!.Message.Should().Contain(".cctor");
+            }
+
+            // 6. Direct MemberRef targeting System.Numerics.Vector3/Matrix4x4/Quaternion.GetHashCode must be rejected
+            foreach (string numericsTypeName in new[] { "Vector3", "Matrix4x4", "Quaternion" })
+            {
+                string numericsMrDll = EmitCustomPe($"NumericsMr_{numericsTypeName}", (mb, il) =>
+                {
+                    AssemblyReferenceHandle sysRt = EmitMinimalValidBody(mb, il);
+                    TypeReferenceHandle numRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System.Numerics"), mb.GetOrAddString(numericsTypeName));
+                    var hcSig = new BlobBuilder();
+                    new BlobEncoder(hcSig).MethodSignature(isInstanceMethod: true).Parameters(0, r => r.Type().Int32(), p => { });
+                    mb.AddMemberReference(numRef, mb.GetOrAddString("GetHashCode"), mb.GetOrAddBlob(hcSig));
+                });
+                Assert.Throws<ValhallaAuditViolationException>(() =>
+                    ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(numericsMrDll, _testHostPolicy));
+            }
         }
 
         private enum ProbeState { Idle, Active }
