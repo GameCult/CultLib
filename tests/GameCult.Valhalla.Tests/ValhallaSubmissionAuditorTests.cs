@@ -1534,6 +1534,212 @@ public sealed class ConstrainedAllowedHashBot : ITestAuditBrain
                 ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(branchIntoPrefixDll, _testHostPolicy));
         }
 
+        [Test]
+        public void CutV1cS3_RawSignatureModReqModOpt_ExplicitThis_And_SealedValueType_AreEnforced()
+        {
+            // 1. modreq & modopt GetHashCode decoys on a class must NOT satisfy IsTypeWithoutGetHashCodeOverride
+            foreach (bool isOptional in new[] { false, true })
+            {
+                string classModDll = EmitCustomPe($"ClassMod_{(isOptional ? "Opt" : "Req")}", (mb, il) =>
+                {
+                    AssemblyReferenceHandle sysRt = EmitMinimalValidBody(mb, il);
+                    TypeReferenceHandle objRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("Object"));
+                    TypeReferenceHandle inAttr = mb.AddTypeReference(sysRt, mb.GetOrAddString("System.Runtime.InteropServices"), mb.GetOrAddString("InAttribute"));
+
+                    var modSig = new BlobBuilder();
+                    var enc = new BlobEncoder(modSig).MethodSignature(isInstanceMethod: true);
+                    enc.Parameters(0, r =>
+                    {
+                        r.CustomModifiers().AddModifier(inAttr, isOptional: isOptional);
+                        r.Type().Int32();
+                    }, p => { });
+
+                    MethodDefinitionHandle spoofMethod = mb.AddMethodDefinition(
+                        MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig,
+                        MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                        mb.GetOrAddString("GetHashCode"),
+                        mb.GetOrAddBlob(modSig),
+                        bodyOffset: WriteTinyMethodBody(il, new byte[] { 0x17, 0x2A }),
+                        MetadataTokens.ParameterHandle(1));
+                    TypeDefinitionHandle spoofType = mb.AddTypeDefinition(
+                        TypeAttributes.Public,
+                        default,
+                        mb.GetOrAddString("SpoofModClass"),
+                        objRef,
+                        MetadataTokens.FieldDefinitionHandle(1),
+                        spoofMethod);
+
+                    var mrSig = new BlobBuilder();
+                    new BlobEncoder(mrSig).MethodSignature(isInstanceMethod: true).Parameters(0, r => r.Type().Int32(), p => { });
+                    mb.AddMemberReference(spoofType, mb.GetOrAddString("GetHashCode"), mb.GetOrAddBlob(mrSig));
+                });
+                Assert.Throws<ValhallaAuditViolationException>(() =>
+                    ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(classModDll, _testHostPolicy));
+            }
+
+            // 2. modreq & modopt GetHashCode decoys on a struct via constrained.<Struct> + callvirt Object::GetHashCode must fail
+            foreach (bool isOptional in new[] { false, true })
+            {
+                string structModDll = EmitCustomPe($"StructMod_{(isOptional ? "Opt" : "Req")}", (mb, il) =>
+                {
+                    AssemblyReferenceHandle sysRt = mb.AddAssemblyReference(mb.GetOrAddString("System.Runtime"), new Version(8, 0, 0, 0), default, default, default, default);
+                    TypeReferenceHandle objRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("Object"));
+                    TypeReferenceHandle vtRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("ValueType"));
+                    TypeReferenceHandle inAttr = mb.AddTypeReference(sysRt, mb.GetOrAddString("System.Runtime.InteropServices"), mb.GetOrAddString("InAttribute"));
+
+                    var modSig = new BlobBuilder();
+                    var enc = new BlobEncoder(modSig).MethodSignature(isInstanceMethod: true);
+                    enc.Parameters(0, r =>
+                    {
+                        r.CustomModifiers().AddModifier(inAttr, isOptional: isOptional);
+                        r.Type().Int32();
+                    }, p => { });
+
+                    var mrSig = new BlobBuilder();
+                    new BlobEncoder(mrSig).MethodSignature(isInstanceMethod: true).Parameters(0, r => r.Type().Int32(), p => { });
+                    MemberReferenceHandle objHc = mb.AddMemberReference(objRef, mb.GetOrAddString("GetHashCode"), mb.GetOrAddBlob(mrSig));
+                    int objHcTok = MetadataTokens.GetToken(objHc);
+
+                    mb.AddTypeDefinition(default, default, mb.GetOrAddString("<Module>"), default, MetadataTokens.FieldDefinitionHandle(1), MetadataTokens.MethodDefinitionHandle(1));
+
+                    MethodDefinitionHandle spoofStructHc = mb.AddMethodDefinition(
+                        MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig,
+                        MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                        mb.GetOrAddString("GetHashCode"),
+                        mb.GetOrAddBlob(modSig),
+                        bodyOffset: WriteTinyMethodBody(il, new byte[] { 0x17, 0x2A }),
+                        MetadataTokens.ParameterHandle(1));
+                    TypeDefinitionHandle spoofStruct = mb.AddTypeDefinition(
+                        TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.SequentialLayout,
+                        default,
+                        mb.GetOrAddString("SpoofModStruct"),
+                        vtRef,
+                        MetadataTokens.FieldDefinitionHandle(1),
+                        spoofStructHc);
+                    int structTok = MetadataTokens.GetToken(spoofStruct);
+
+                    byte[] runIl =
+                    {
+                        0x14,
+                        0xFE, 0x16, (byte)structTok, (byte)(structTok >> 8), (byte)(structTok >> 16), (byte)(structTok >> 24),
+                        0x6F, (byte)objHcTok, (byte)(objHcTok >> 8), (byte)(objHcTok >> 16), (byte)(objHcTok >> 24),
+                        0x26, 0x2A
+                    };
+                    var runSig = new BlobBuilder();
+                    new BlobEncoder(runSig).MethodSignature(isInstanceMethod: false).Parameters(0, r => r.Void(), p => { });
+                    mb.AddMethodDefinition(
+                        MethodAttributes.Public | MethodAttributes.Static,
+                        MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                        mb.GetOrAddString("Run"),
+                        mb.GetOrAddBlob(runSig),
+                        bodyOffset: WriteTinyMethodBody(il, runIl),
+                        MetadataTokens.ParameterHandle(1));
+                });
+                Assert.Throws<ValhallaAuditViolationException>(() =>
+                    ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(structModDll, _testHostPolicy));
+            }
+
+            // 3. ExplicitThis (0x60 0x00 0x08) and modreq-return Object::GetHashCode MemberRefs must be rejected statically
+            string objHcExplicitThisDll = EmitCustomPe("ObjHcExplicitThis", (mb, il) =>
+            {
+                AssemblyReferenceHandle sysRt = EmitMinimalValidBody(mb, il);
+                TypeReferenceHandle objRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("Object"));
+                var explicitSig = new BlobBuilder();
+                explicitSig.WriteBytes(new byte[] { 0x60, 0x00, 0x08 });
+                mb.AddMemberReference(objRef, mb.GetOrAddString("GetHashCode"), mb.GetOrAddBlob(explicitSig));
+            });
+            var expEx = Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(objHcExplicitThisDll, _testHostPolicy));
+            expEx!.Message.Should().Contain("System.Object.GetHashCode");
+
+            string objHcModReqDll = EmitCustomPe("ObjHcModReq", (mb, il) =>
+            {
+                AssemblyReferenceHandle sysRt = EmitMinimalValidBody(mb, il);
+                TypeReferenceHandle objRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("Object"));
+                TypeReferenceHandle inAttr = mb.AddTypeReference(sysRt, mb.GetOrAddString("System.Runtime.InteropServices"), mb.GetOrAddString("InAttribute"));
+                var modSig = new BlobBuilder();
+                var enc = new BlobEncoder(modSig).MethodSignature(isInstanceMethod: true);
+                enc.Parameters(0, r =>
+                {
+                    r.CustomModifiers().AddModifier(inAttr, isOptional: false);
+                    r.Type().Int32();
+                }, p => { });
+                mb.AddMemberReference(objRef, mb.GetOrAddString("GetHashCode"), mb.GetOrAddBlob(modSig));
+            });
+            var modMrEx = Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(objHcModReqDll, _testHostPolicy));
+            modMrEx!.Message.Should().Contain("System.Object.GetHashCode");
+
+            // 4. Non-sealed class extending System.ValueType must fail IsUserValueType
+            string nonSealedVtDll = EmitCustomPe("NonSealedValueType", (mb, il) =>
+            {
+                AssemblyReferenceHandle sysRt = mb.AddAssemblyReference(mb.GetOrAddString("System.Runtime"), new Version(8, 0, 0, 0), default, default, default, default);
+                TypeReferenceHandle objRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("Object"));
+                TypeReferenceHandle vtRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("ValueType"));
+
+                var hcSig = new BlobBuilder();
+                new BlobEncoder(hcSig).MethodSignature(isInstanceMethod: true).Parameters(0, r => r.Type().Int32(), p => { });
+                BlobHandle hcBlob = mb.GetOrAddBlob(hcSig);
+                MemberReferenceHandle objHc = mb.AddMemberReference(objRef, mb.GetOrAddString("GetHashCode"), hcBlob);
+                int objHcTok = MetadataTokens.GetToken(objHc);
+
+                mb.AddTypeDefinition(default, default, mb.GetOrAddString("<Module>"), default, MetadataTokens.FieldDefinitionHandle(1), MetadataTokens.MethodDefinitionHandle(1));
+
+                MethodDefinitionHandle fakeVtHc = mb.AddMethodDefinition(
+                    MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig,
+                    MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                    mb.GetOrAddString("GetHashCode"),
+                    hcBlob,
+                    bodyOffset: WriteTinyMethodBody(il, new byte[] { 0x17, 0x2A }),
+                    MetadataTokens.ParameterHandle(1));
+                TypeDefinitionHandle fakeVt = mb.AddTypeDefinition(
+                    TypeAttributes.Public, // intentionally NOT Sealed!
+                    default,
+                    mb.GetOrAddString("FakeVt"),
+                    vtRef,
+                    MetadataTokens.FieldDefinitionHandle(1),
+                    fakeVtHc);
+                int fakeVtTok = MetadataTokens.GetToken(fakeVt);
+
+                byte[] runIl =
+                {
+                    0x14,
+                    0xFE, 0x16, (byte)fakeVtTok, (byte)(fakeVtTok >> 8), (byte)(fakeVtTok >> 16), (byte)(fakeVtTok >> 24),
+                    0x6F, (byte)objHcTok, (byte)(objHcTok >> 8), (byte)(objHcTok >> 16), (byte)(objHcTok >> 24),
+                    0x26, 0x2A
+                };
+                var runSig = new BlobBuilder();
+                new BlobEncoder(runSig).MethodSignature(isInstanceMethod: false).Parameters(0, r => r.Void(), p => { });
+                mb.AddMethodDefinition(
+                    MethodAttributes.Public | MethodAttributes.Static,
+                    MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                    mb.GetOrAddString("Run"),
+                    mb.GetOrAddBlob(runSig),
+                    bodyOffset: WriteTinyMethodBody(il, runIl),
+                    MetadataTokens.ParameterHandle(1));
+            });
+            Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(nonSealedVtDll, _testHostPolicy));
+
+            // 5. ExplicitThis .cctor signature must be rejected by static .cctor validation
+            string explicitThisCctorDll = EmitCustomPe("ExplicitThisCctor", (mb, il) =>
+            {
+                EmitMinimalValidBody(mb, il);
+                var explicitSig = new BlobBuilder();
+                explicitSig.WriteBytes(new byte[] { 0x60, 0x00, 0x01 });
+                mb.AddMethodDefinition(
+                    MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+                    MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                    mb.GetOrAddString(".cctor"),
+                    mb.GetOrAddBlob(explicitSig),
+                    bodyOffset: WriteTinyMethodBody(il, new byte[] { 0x2A }),
+                    MetadataTokens.ParameterHandle(1));
+            });
+            var cctorExpEx = Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(explicitThisCctorDll, _testHostPolicy));
+            cctorExpEx!.Message.Should().Contain(".cctor");
+        }
+
         private enum ProbeState { Idle, Active }
         private enum ProbeVerb { Activate }
 

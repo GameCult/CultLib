@@ -1503,20 +1503,26 @@ namespace GameCult.Valhalla.Host
                         bool isStaticCtorName = string.Equals(methodName, ".cctor", StringComparison.Ordinal);
                         if (isStaticCtorName)
                         {
+                            byte[] rawCctorSig = md.GetBlobBytes(method.Signature);
                             bool validStaticCtorShape =
                                 method.Attributes.HasFlag(MethodAttributes.Static) &&
                                 method.Attributes.HasFlag(MethodAttributes.SpecialName) &&
                                 method.Attributes.HasFlag(MethodAttributes.RTSpecialName) &&
                                 !sig.Header.IsInstance &&
+                                !sig.Header.HasExplicitThis &&
                                 sig.Header.CallingConvention == SignatureCallingConvention.Default &&
                                 sig.RequiredParameterCount == 0 &&
                                 sig.ParameterTypes.Length == 0 &&
                                 sig.GenericParameterCount == 0 &&
-                                string.Equals(sig.ReturnType.FullName, "System.Void", StringComparison.Ordinal);
+                                string.Equals(sig.ReturnType.FullName, "System.Void", StringComparison.Ordinal) &&
+                                rawCctorSig.Length == 3 &&
+                                rawCctorSig[0] == 0x00 &&
+                                rawCctorSig[1] == 0x00 &&
+                                rawCctorSig[2] == 0x01;
                             if (!validStaticCtorShape)
                             {
                                 throw new ValhallaAuditViolationException(
-                                    $"Static constructor '{fullName}.cctor' in '{asm.Name}' must be Static | SpecialName | RTSpecialName with 0 parameters and void return.");
+                                    $"Static constructor '{fullName}.cctor' in '{asm.Name}' must be Static | SpecialName | RTSpecialName with exact parameterless void default signature.");
                             }
                         }
 
@@ -1595,12 +1601,7 @@ namespace GameCult.Valhalla.Host
                     string.Equals(memberName, "GetHashCode", StringComparison.Ordinal))
                 {
                     if (!decodedMethodSig.HasValue ||
-                        !decodedMethodSig.Value.Header.IsInstance ||
-                        decodedMethodSig.Value.Header.CallingConvention != SignatureCallingConvention.Default ||
-                        decodedMethodSig.Value.GenericParameterCount != 0 ||
-                        decodedMethodSig.Value.RequiredParameterCount != 0 ||
-                        decodedMethodSig.Value.ParameterTypes.Length != 0 ||
-                        !string.Equals(decodedMethodSig.Value.ReturnType.FullName, "System.Int32", StringComparison.Ordinal))
+                        !IsExactInstanceInt32ParameterlessSignature(md, mr.Signature))
                     {
                         throw new ValhallaAuditViolationException(
                             $"Assembly '{asm.Name}' has invalid System.Object.GetHashCode MemberRef signature.");
@@ -1757,18 +1758,10 @@ namespace GameCult.Valhalla.Host
                         if (!m.Attributes.HasFlag(MethodAttributes.Static) &&
                             m.Attributes.HasFlag(MethodAttributes.Virtual) &&
                             !m.Attributes.HasFlag(MethodAttributes.NewSlot) &&
-                            string.Equals(md.GetString(m.Name), "GetHashCode", StringComparison.Ordinal))
+                            string.Equals(md.GetString(m.Name), "GetHashCode", StringComparison.Ordinal) &&
+                            IsExactInstanceInt32ParameterlessSignature(md, m.Signature))
                         {
-                            MethodSignature<TypeAuditResult> sig = m.DecodeSignature(_typeProvider, new EvalContext(currentAsm, 0, false));
-                            if (sig.Header.IsInstance &&
-                                sig.Header.CallingConvention == SignatureCallingConvention.Default &&
-                                sig.GenericParameterCount == 0 &&
-                                sig.RequiredParameterCount == 0 &&
-                                sig.ParameterTypes.Length == 0 &&
-                                string.Equals(sig.ReturnType.FullName, "System.Int32", StringComparison.Ordinal))
-                            {
-                                return false;
-                            }
+                            return false;
                         }
                     }
 
@@ -2323,6 +2316,12 @@ namespace GameCult.Valhalla.Host
                 return IsUserValueType(constrainedType) && !IsTypeWithoutGetHashCodeOverride(constrainedType);
             }
 
+            private static bool IsExactInstanceInt32ParameterlessSignature(MetadataReader md, BlobHandle signature)
+            {
+                byte[] bytes = md.GetBlobBytes(signature);
+                return bytes.Length == 3 && bytes[0] == 0x20 && bytes[1] == 0x00 && bytes[2] == 0x08;
+            }
+
             private bool IsUserValueType(TypeAuditResult typeResult)
             {
                 if (typeResult.OwningAssembly == null || typeResult.LocalOrSiblingTypeDef.IsNil)
@@ -2330,7 +2329,7 @@ namespace GameCult.Valhalla.Host
                     return false;
                 }
                 TypeDefinition td = typeResult.OwningAssembly.MetadataReader.GetTypeDefinition(typeResult.LocalOrSiblingTypeDef);
-                if (td.BaseType.IsNil)
+                if (!td.Attributes.HasFlag(TypeAttributes.Sealed) || td.BaseType.IsNil)
                 {
                     return false;
                 }
