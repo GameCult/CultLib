@@ -514,13 +514,13 @@ namespace GameCult.Hamr
             List<CompiledBreakRule>? compiledBreaks = null;
             string? compileError = null;
 
-            if (resolvedMode == HamrMode.Policy)
+            if (cmd.Policy != null && cmd.PolicySource != null)
             {
-                if (cmd.Policy != null && cmd.PolicySource != null)
-                {
-                    compileError = "HamrStepCommand cannot specify both 'policy' and 'policy_source'.";
-                }
-                else if (cmd.Policy != null)
+                compileError = "HamrStepCommand cannot specify both 'policy' and 'policy_source'.";
+            }
+            else if (resolvedMode == HamrMode.Policy)
+            {
+                if (cmd.Policy != null)
                 {
                     if (!cmd.Policy.TryToPolicySpec(_host.Ontology, out EinherjarPolicySpec policySpec, out PolicyCompileError specErr))
                     {

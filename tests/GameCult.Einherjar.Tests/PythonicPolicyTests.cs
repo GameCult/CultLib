@@ -428,5 +428,77 @@ namespace GameCult.Einherjar.Tests
             var lineErr = new PolicyCompileError("boom", "branch[x].when", 4, 3, 12);
             lineErr.ToString().Should().Be("[branch[x].when@3:12] boom");
         }
+
+        [Test]
+        public void LineColAccuracy_AcrossMultilineContinuations_LoweringShifts_AndQuotedRuleTrim()
+        {
+            // 1. Multiline continued expression: post-lowering compiler error on line 3 reports line 3 & exact column
+            const string multilineCompileErr =
+                "rule a(\n" +
+                "    when=self.health > 0 and\n" +
+                "    bad_symbol > 0):\n" +
+                "  hold()\n";
+            PythonicPolicyParser.TryCompile(multilineCompileErr, out _, out PolicyCompileError mlErr).Should().BeFalse();
+            mlErr.Line.Should().Be(3);
+            mlErr.Column.Should().Be(5);
+
+            // 2. Multiline continued expression: lexer error '@' on line 3 reports line 3 & exact column
+            const string multilineLexErr =
+                "rule a(\n" +
+                "    when=self.health > 0 and\n" +
+                "    @ > 0):\n" +
+                "  hold()\n";
+            PythonicPolicyParser.TryCompile(multilineLexErr, out _, out PolicyCompileError mlLexErr).Should().BeFalse();
+            mlLexErr.Line.Should().Be(3);
+            mlLexErr.Column.Should().Be(5);
+
+            // 3. Token lowering length change ('and not' -> '&& !') preserves original column of bad_symbol
+            const string loweredColSrc = "rule a(when=self.health > 0 and not bad_symbol):\n  hold()\n";
+            int expectedCol = loweredColSrc.IndexOf("bad_symbol", StringComparison.Ordinal) + 1; // 1-based column = 37
+            PythonicPolicyParser.TryCompile(loweredColSrc, out _, out PolicyCompileError lcErr).Should().BeFalse();
+            lcErr.Line.Should().Be(1);
+            lcErr.Column.Should().Be(expectedCol);
+
+            // 4. Quoted rule name with trailing space trims cleanly and catches duplicate on line 3
+            const string quotedDupSrc = "rule \"dup\":\n  hold()\nrule \"dup \":\n  hold()\n";
+            PythonicPolicyParser.TryCompile(quotedDupSrc, out _, out PolicyCompileError qdErr).Should().BeFalse();
+            qdErr.Line.Should().Be(3);
+            qdErr.Message.Should().Contain("Duplicate");
+        }
+
+        [Test]
+        public void RejectsUndefinedNumericEnums_AndConflictingRawOverrideArgs_AndClampsMoveAxis()
+        {
+            PythonicPolicyParser.TryCompile("rule a:\n  hold(fire_policy=200)\n", out _, out PolicyCompileError fpErr)
+                .Should().BeFalse();
+            fpErr.Line.Should().Be(2);
+
+            PythonicPolicyParser.TryCompile("rule a:\n  loot_nearest(loot_filter=200)\n", out _, out PolicyCompileError lfErr)
+                .Should().BeFalse();
+            lfErr.Line.Should().Be(2);
+
+            // Valid flags combination still accepted
+            PythonicPolicyParser.TryCompile("rule a:\n  loot_nearest(loot_filter=weapon|repair)\n", out _, out PolicyCompileError okFlags)
+                .Should().BeTrue(okFlags.ToString());
+
+            // Conflicting raw_override arguments rejected
+            PythonicPolicyParser.TryCompile("rule a:\n  raw_override(move_axis=(0, 0, 0), throttle=1.0)\n", out _, out PolicyCompileError axisConflict)
+                .Should().BeFalse();
+            axisConflict.Line.Should().Be(2);
+
+            PythonicPolicyParser.TryCompile("rule a:\n  raw_override(primary_fire=0.2, fire=True)\n", out _, out PolicyCompileError fireConflict)
+                .Should().BeFalse();
+            fireConflict.Line.Should().Be(2);
+
+            // Duplicate raw_override arg rejected
+            PythonicPolicyParser.TryCompile("rule a:\n  raw_override(throttle=0.5, throttle=0.8)\n", out _, out PolicyCompileError dupRaw)
+                .Should().BeFalse();
+            dupRaw.Line.Should().Be(2);
+
+            // move_axis clamped consistently to [-1, 1]
+            PythonicPolicyParser.TryParse("rule a:\n  raw_override(move_axis=(5, -5, 0.5))\n", out EinherjarPolicySpec clampedSpec, out PolicyCompileError clampErr)
+                .Should().BeTrue(clampErr.ToString());
+            clampedSpec.Branches[0].Action!.RawInput.MoveAxis.Should().Be(new Vector3(1f, -1f, 0.5f));
+        }
     }
 }

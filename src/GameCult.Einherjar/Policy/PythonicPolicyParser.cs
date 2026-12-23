@@ -106,7 +106,7 @@ namespace GameCult.Einherjar.Policy
             out PolicyCompileError error,
             SmartObjectOntology? ontology = null)
         {
-            return TryParseInternal(source, ontology, out spec, out _, out error);
+            return TryParseInternal(source, ontology, out spec, out _, out _, out error);
         }
 
         /// <summary>
@@ -120,14 +120,20 @@ namespace GameCult.Einherjar.Policy
             SmartObjectOntology? ontology = null)
         {
             compiled = null!;
-            if (!TryParseInternal(source, ontology, out EinherjarPolicySpec spec, out Dictionary<string, SourcePos> scopePositions, out error))
+            if (!TryParseInternal(
+                    source,
+                    ontology,
+                    out EinherjarPolicySpec spec,
+                    out Dictionary<string, SourcePos> scopePositions,
+                    out Dictionary<string, SourcePos[]> exprPosMaps,
+                    out error))
             {
                 return false;
             }
 
             if (!EinherjarPolicyCompiler.TryCompile(spec, out compiled, out PolicyCompileError compilerError))
             {
-                error = AttachLineInfo(compilerError, scopePositions);
+                error = AttachLineInfo(compilerError, scopePositions, exprPosMaps);
                 return false;
             }
 
@@ -137,7 +143,8 @@ namespace GameCult.Einherjar.Policy
 
         private static PolicyCompileError AttachLineInfo(
             PolicyCompileError err,
-            Dictionary<string, SourcePos> scopePositions)
+            Dictionary<string, SourcePos> scopePositions,
+            Dictionary<string, SourcePos[]> exprPosMaps)
         {
             if (err.Line > 0)
             {
@@ -146,6 +153,13 @@ namespace GameCult.Einherjar.Policy
 
             if (!string.IsNullOrEmpty(err.Scope))
             {
+                if (exprPosMaps.TryGetValue(err.Scope, out SourcePos[]? posMap) && posMap.Length > 0)
+                {
+                    int idx = err.Offset < 0 ? 0 : (err.Offset >= posMap.Length ? posMap.Length - 1 : err.Offset);
+                    SourcePos mapped = posMap[idx];
+                    return new PolicyCompileError(err.Message, err.Scope, err.Offset, mapped.Line, mapped.Column);
+                }
+
                 if (scopePositions.TryGetValue(err.Scope, out SourcePos exact))
                 {
                     int col = err.Offset >= 0 ? exact.Column + err.Offset : exact.Column;
@@ -177,10 +191,12 @@ namespace GameCult.Einherjar.Policy
             SmartObjectOntology? ontology,
             out EinherjarPolicySpec spec,
             out Dictionary<string, SourcePos> scopePositions,
+            out Dictionary<string, SourcePos[]> exprPosMaps,
             out PolicyCompileError error)
         {
             spec = null!;
             scopePositions = new Dictionary<string, SourcePos>(StringComparer.Ordinal);
+            exprPosMaps = new Dictionary<string, SourcePos[]>(StringComparer.Ordinal);
 
             if (string.IsNullOrWhiteSpace(source))
             {
@@ -331,7 +347,7 @@ namespace GameCult.Einherjar.Policy
                         return false;
                     }
 
-                    if (!ParseRuleHeader(line, out PolicyBranchSpec branchSpec, scopePositions, out error))
+                    if (!ParseRuleHeader(line, out PolicyBranchSpec branchSpec, scopePositions, exprPosMaps, out error))
                     {
                         return false;
                     }
@@ -437,7 +453,7 @@ namespace GameCult.Einherjar.Policy
                     if (isIf)
                     {
                         autoName = AllocateAutoBranchName(top.ScopePrefix + "if_" + top.IfChainCounter.ToString(CultureInfo.InvariantCulture), branchNames);
-                        if (!ParseIfHeader(line, "if", autoName, out whenExpr, out error))
+                        if (!ParseIfHeader(line, "if", autoName, exprPosMaps, out whenExpr, out error))
                         {
                             return false;
                         }
@@ -450,7 +466,7 @@ namespace GameCult.Einherjar.Policy
                         autoName = AllocateAutoBranchName(
                             top.ScopePrefix + "elif_" + chainIdx.ToString(CultureInfo.InvariantCulture) + "_" + top.ElifCounter.ToString(CultureInfo.InvariantCulture),
                             branchNames);
-                        if (!ParseIfHeader(line, "elif", autoName, out whenExpr, out error))
+                        if (!ParseIfHeader(line, "elif", autoName, exprPosMaps, out whenExpr, out error))
                         {
                             return false;
                         }
@@ -611,7 +627,7 @@ namespace GameCult.Einherjar.Policy
                         return false;
                     }
 
-                    if (!TryLowerExpression(rhsRaw, rhsPos, $"vars[{lhs}]", out string loweredExpr, out error))
+                    if (!TryLowerExpression(line, rhsStartInLine, rhsRaw, $"vars[{lhs}]", exprPosMaps, out string loweredExpr, out error))
                     {
                         return false;
                     }
@@ -1163,6 +1179,7 @@ namespace GameCult.Einherjar.Policy
             LogicalLine line,
             string keyword,
             string branchName,
+            Dictionary<string, SourcePos[]> exprPosMaps,
             out string whenExpr,
             out PolicyCompileError error)
         {
@@ -1197,8 +1214,7 @@ namespace GameCult.Einherjar.Policy
                 return false;
             }
 
-            SourcePos condPos = line.PosAt(idx);
-            if (!TryLowerExpression(condRaw, condPos, $"branch[{branchName}].when", out whenExpr, out error))
+            if (!TryLowerExpression(line, idx, condRaw, $"branch[{branchName}].when", exprPosMaps, out whenExpr, out error))
             {
                 return false;
             }
@@ -1242,6 +1258,7 @@ namespace GameCult.Einherjar.Policy
             LogicalLine line,
             out PolicyBranchSpec branch,
             Dictionary<string, SourcePos> scopePositions,
+            Dictionary<string, SourcePos[]> exprPosMaps,
             out PolicyCompileError error)
         {
             branch = null!;
@@ -1291,6 +1308,7 @@ namespace GameCult.Einherjar.Policy
                 error = new PolicyCompileError("Rule branch name cannot be empty.", "policy", idx, p.Line, p.Column);
                 return false;
             }
+            name = name.Trim();
 
             string branchScope = $"branch[{name}]";
 
@@ -1374,7 +1392,7 @@ namespace GameCult.Einherjar.Policy
                                     error = new PolicyCompileError("Duplicate 'hysteresis' argument.", $"{branchScope}.hysteresis", arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
                                     return false;
                                 }
-                                if (!ParseHysteresisValue(rawArg, arg.ValueOffset, line, branchScope, out PolicyHysteresisSpec hystSpec, out error))
+                                if (!ParseHysteresisValue(rawArg, arg.ValueOffset, line, branchScope, exprPosMaps, out PolicyHysteresisSpec hystSpec, out error))
                                 {
                                     return false;
                                 }
@@ -1408,7 +1426,7 @@ namespace GameCult.Einherjar.Policy
                                 error = new PolicyCompileError("Branch 'when' expression cannot be empty.", $"{branchScope}.when", arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
                                 return false;
                             }
-                            if (!TryLowerExpression(arg.Value, arg.ValuePos, $"{branchScope}.when", out string loweredWhen, out error))
+                            if (!TryLowerExpression(line, arg.ValueOffset, arg.Value, $"{branchScope}.when", exprPosMaps, out string loweredWhen, out error))
                             {
                                 return false;
                             }
@@ -1423,7 +1441,7 @@ namespace GameCult.Einherjar.Policy
                                 error = new PolicyCompileError("Duplicate 'hysteresis' argument.", $"{branchScope}.hysteresis", arg.KeyOffset, arg.KeyPos.Line, arg.KeyPos.Column);
                                 return false;
                             }
-                            if (!ParseHysteresisValue(arg.Value, arg.ValueOffset, line, branchScope, out PolicyHysteresisSpec hyst, out error))
+                            if (!ParseHysteresisValue(arg.Value, arg.ValueOffset, line, branchScope, exprPosMaps, out PolicyHysteresisSpec hyst, out error))
                             {
                                 return false;
                             }
@@ -1517,6 +1535,7 @@ namespace GameCult.Einherjar.Policy
             int baseOffset,
             LogicalLine line,
             string branchScope,
+            Dictionary<string, SourcePos[]> exprPosMaps,
             out PolicyHysteresisSpec hyst,
             out PolicyCompileError error)
         {
@@ -1564,7 +1583,7 @@ namespace GameCult.Einherjar.Policy
             }
 
             string? exprText = null;
-            SourcePos exprPos = default;
+            int exprOffset = 0;
             float? enter = null;
             float? exit = null;
             bool seenKw = false;
@@ -1582,7 +1601,7 @@ namespace GameCult.Einherjar.Policy
                     if (i == 0)
                     {
                         exprText = part.Value;
-                        exprPos = part.ValuePos;
+                        exprOffset = part.ValueOffset;
                     }
                     else if (i == 1)
                     {
@@ -1615,7 +1634,7 @@ namespace GameCult.Einherjar.Policy
                                 return false;
                             }
                             exprText = part.Value;
-                            exprPos = part.ValuePos;
+                            exprOffset = part.ValueOffset;
                             break;
                         case "enter":
                             if (enter.HasValue)
@@ -1657,7 +1676,7 @@ namespace GameCult.Einherjar.Policy
                 return false;
             }
 
-            if (!TryLowerExpression(exprText!, exprPos, $"{hystScope}.expr", out string loweredHystExpr, out error))
+            if (!TryLowerExpression(line, exprOffset, exprText!, $"{hystScope}.expr", exprPosMaps, out string loweredHystExpr, out error))
             {
                 return false;
             }
@@ -1761,22 +1780,7 @@ namespace GameCult.Einherjar.Policy
                 action.LootFilter = EinheriLootFilter.Repair;
             }
 
-            // Track raw_override fields separately so convenience throttle/steer/fire/boost match HamrRawInputDto
-            bool hasRawMoveAxis = false;
-            Vector3 rawMoveAxis = Vector3.Zero;
-            float? rawThrottle = null;
-            float? rawSteer = null;
-            float? rawStrafe = null;
-            float? rawVertical = null;
-            Vector3 rawAim = Vector3.Zero;
-            bool rawHasAimExplicit = false;
-            bool rawHasAimVal = false;
-            bool rawAimProvided = false;
-            float? rawPrimaryFire = null;
-            bool? rawFireFlag = null;
-            float rawSecondaryFire = 0f;
-            uint rawActionMask = 0u;
-            bool rawBoostFlag = false;
+            RawOverrideBuilder rawBuilder = default;
 
             bool seenTargetSlot = false;
             bool seenTargetHandle = false;
@@ -2053,179 +2057,27 @@ namespace GameCult.Einherjar.Policy
                         break;
 
                     case "move_axis":
-                        if (kind != TacticalIntentKind.RawOverride)
-                        {
-                            error = new PolicyCompileError("'move_axis' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        if (!TryParseVector3Literal(arg.Value, out rawMoveAxis, out string? maErr))
-                        {
-                            error = new PolicyCompileError(maErr!, scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        hasRawMoveAxis = true;
-                        break;
-
                     case "aim_direction":
-                        if (kind != TacticalIntentKind.RawOverride)
-                        {
-                            error = new PolicyCompileError("'aim_direction' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        if (IsNoneLiteral(arg.Value))
-                        {
-                            rawAim = Vector3.Zero;
-                            rawAimProvided = false;
-                        }
-                        else if (!TryParseVector3Literal(arg.Value, out rawAim, out string? adErr))
-                        {
-                            error = new PolicyCompileError(adErr!, scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        else
-                        {
-                            rawAimProvided = true;
-                        }
-                        break;
-
                     case "primary_fire":
-                        if (kind != TacticalIntentKind.RawOverride)
-                        {
-                            error = new PolicyCompileError("'primary_fire' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        if (!TryParseFloatLiteral(arg.Value, out float pf))
-                        {
-                            error = new PolicyCompileError($"Invalid primary_fire '{arg.Value}'.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        rawPrimaryFire = pf;
-                        break;
-
                     case "secondary_fire":
-                        if (kind != TacticalIntentKind.RawOverride)
-                        {
-                            error = new PolicyCompileError("'secondary_fire' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        if (!TryParseFloatLiteral(arg.Value, out float sf))
-                        {
-                            error = new PolicyCompileError($"Invalid secondary_fire '{arg.Value}'.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        rawSecondaryFire = sf;
-                        break;
-
                     case "action_mask":
-                        if (kind != TacticalIntentKind.RawOverride)
-                        {
-                            error = new PolicyCompileError("'action_mask' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        if (!TryParseUintLiteral(arg.Value, out uint am))
-                        {
-                            error = new PolicyCompileError($"Invalid action_mask '{arg.Value}'.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        rawActionMask = am;
-                        break;
-
                     case "has_aim_direction":
-                        if (kind != TacticalIntentKind.RawOverride)
-                        {
-                            error = new PolicyCompileError("'has_aim_direction' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        if (!TryParseBoolLiteral(arg.Value, out rawHasAimVal))
-                        {
-                            error = new PolicyCompileError($"Invalid has_aim_direction '{arg.Value}'.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        rawHasAimExplicit = true;
-                        break;
-
                     case "throttle":
-                        if (kind != TacticalIntentKind.RawOverride)
-                        {
-                            error = new PolicyCompileError("'throttle' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        if (!TryParseFloatLiteral(arg.Value, out float thr))
-                        {
-                            error = new PolicyCompileError($"Invalid throttle '{arg.Value}'.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        rawThrottle = thr;
-                        break;
-
                     case "steer":
-                        if (kind != TacticalIntentKind.RawOverride)
-                        {
-                            error = new PolicyCompileError("'steer' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        if (!TryParseFloatLiteral(arg.Value, out float st))
-                        {
-                            error = new PolicyCompileError($"Invalid steer '{arg.Value}'.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        rawSteer = st;
-                        break;
-
                     case "strafe":
-                        if (kind != TacticalIntentKind.RawOverride)
-                        {
-                            error = new PolicyCompileError("'strafe' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        if (!TryParseFloatLiteral(arg.Value, out float strf))
-                        {
-                            error = new PolicyCompileError($"Invalid strafe '{arg.Value}'.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        rawStrafe = strf;
-                        break;
-
                     case "vertical":
-                        if (kind != TacticalIntentKind.RawOverride)
-                        {
-                            error = new PolicyCompileError("'vertical' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        if (!TryParseFloatLiteral(arg.Value, out float vert))
-                        {
-                            error = new PolicyCompileError($"Invalid vertical '{arg.Value}'.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        rawVertical = vert;
-                        break;
-
                     case "fire":
-                        if (kind != TacticalIntentKind.RawOverride)
-                        {
-                            error = new PolicyCompileError("'fire' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        if (!TryParseBoolLiteral(arg.Value, out bool ff))
-                        {
-                            error = new PolicyCompileError($"Invalid fire '{arg.Value}'.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
-                            return false;
-                        }
-                        rawFireFlag = ff;
-                        break;
-
                     case "boost":
                         if (kind != TacticalIntentKind.RawOverride)
                         {
-                            error = new PolicyCompileError("'boost' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
+                            error = new PolicyCompileError($"'{paramName}' is only valid on raw_override.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
                             return false;
                         }
-                        if (!TryParseBoolLiteral(arg.Value, out bool bf))
+                        if (!rawBuilder.TryApply(paramName, arg.Value, out string? rawErr))
                         {
-                            error = new PolicyCompileError($"Invalid boost '{arg.Value}'.", scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
+                            error = new PolicyCompileError(rawErr!, scope, arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
                             return false;
                         }
-                        rawBoostFlag = bf;
                         break;
 
                     default:
@@ -2236,20 +2088,149 @@ namespace GameCult.Einherjar.Policy
 
             if (kind == TacticalIntentKind.RawOverride)
             {
-                Vector3 moveAxis = hasRawMoveAxis
-                    ? rawMoveAxis
-                    : new Vector3(
-                        Math.Clamp((rawStrafe ?? 0f) + (rawSteer ?? 0f), -1f, 1f),
-                        Math.Clamp(rawVertical ?? 0f, -1f, 1f),
-                        Math.Clamp(rawThrottle ?? 0f, -1f, 1f));
-                float primaryFire = rawPrimaryFire ?? ((rawFireFlag ?? false) ? 1f : 0f);
-                uint mask = rawActionMask | (rawBoostFlag ? 1u : 0u);
-                bool hasAim = rawHasAimExplicit ? rawHasAimVal : (rawAimProvided && rawAim.LengthSquared() > 1e-6f);
-                action.RawInput = new EinheriRawInput(moveAxis, rawAim, primaryFire, rawSecondaryFire, mask, hasAim);
+                action.RawInput = rawBuilder.Build();
             }
 
             error = default;
             return true;
+        }
+
+        private struct RawOverrideBuilder
+        {
+            private uint _seen;
+            private Vector3 _moveAxis;
+            private float _throttle;
+            private float _steer;
+            private float _strafe;
+            private float _vertical;
+            private Vector3 _aim;
+            private bool _hasAimVal;
+            private float _primaryFire;
+            private float _secondaryFire;
+            private uint _actionMask;
+            private bool _fireFlag;
+            private bool _boostFlag;
+
+            private const uint BitMoveAxis = 1u << 0;
+            private const uint BitAimDir = 1u << 1;
+            private const uint BitPrimaryFire = 1u << 2;
+            private const uint BitSecondaryFire = 1u << 3;
+            private const uint BitActionMask = 1u << 4;
+            private const uint BitHasAim = 1u << 5;
+            private const uint BitThrottle = 1u << 6;
+            private const uint BitSteer = 1u << 7;
+            private const uint BitStrafe = 1u << 8;
+            private const uint BitVertical = 1u << 9;
+            private const uint BitFire = 1u << 10;
+            private const uint BitBoost = 1u << 11;
+            private const uint ConvenienceAxisBits = BitThrottle | BitSteer | BitStrafe | BitVertical;
+
+            public bool TryApply(string paramName, string rawValue, out string? error)
+            {
+                error = null;
+                uint bit;
+                switch (paramName)
+                {
+                    case "move_axis":
+                        bit = BitMoveAxis;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'move_axis' argument."; return false; }
+                        if ((_seen & ConvenienceAxisBits) != 0) { error = "raw_override cannot specify both 'move_axis' and convenience axis parameters."; return false; }
+                        if (!TryParseVector3Literal(rawValue, out _moveAxis, out error)) return false;
+                        break;
+                    case "aim_direction":
+                        bit = BitAimDir;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'aim_direction' argument."; return false; }
+                        if (IsNoneLiteral(rawValue))
+                        {
+                            _aim = Vector3.Zero;
+                            bit = 0u;
+                            _seen |= BitAimDir;
+                            return true;
+                        }
+                        if (!TryParseVector3Literal(rawValue, out _aim, out error)) return false;
+                        break;
+                    case "primary_fire":
+                        bit = BitPrimaryFire;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'primary_fire' argument."; return false; }
+                        if ((_seen & BitFire) != 0) { error = "raw_override cannot specify both 'primary_fire' and 'fire'."; return false; }
+                        if (!TryParseFloatLiteral(rawValue, out _primaryFire)) { error = $"Invalid primary_fire '{rawValue}'."; return false; }
+                        break;
+                    case "secondary_fire":
+                        bit = BitSecondaryFire;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'secondary_fire' argument."; return false; }
+                        if (!TryParseFloatLiteral(rawValue, out _secondaryFire)) { error = $"Invalid secondary_fire '{rawValue}'."; return false; }
+                        break;
+                    case "action_mask":
+                        bit = BitActionMask;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'action_mask' argument."; return false; }
+                        if (!TryParseUintLiteral(rawValue, out _actionMask)) { error = $"Invalid action_mask '{rawValue}'."; return false; }
+                        break;
+                    case "has_aim_direction":
+                        bit = BitHasAim;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'has_aim_direction' argument."; return false; }
+                        if (!TryParseBoolLiteral(rawValue, out _hasAimVal)) { error = $"Invalid has_aim_direction '{rawValue}'."; return false; }
+                        break;
+                    case "throttle":
+                        bit = BitThrottle;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'throttle' argument."; return false; }
+                        if ((_seen & BitMoveAxis) != 0) { error = "raw_override cannot specify both 'move_axis' and 'throttle'."; return false; }
+                        if (!TryParseFloatLiteral(rawValue, out _throttle)) { error = $"Invalid throttle '{rawValue}'."; return false; }
+                        break;
+                    case "steer":
+                        bit = BitSteer;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'steer' argument."; return false; }
+                        if ((_seen & BitMoveAxis) != 0) { error = "raw_override cannot specify both 'move_axis' and 'steer'."; return false; }
+                        if (!TryParseFloatLiteral(rawValue, out _steer)) { error = $"Invalid steer '{rawValue}'."; return false; }
+                        break;
+                    case "strafe":
+                        bit = BitStrafe;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'strafe' argument."; return false; }
+                        if ((_seen & BitMoveAxis) != 0) { error = "raw_override cannot specify both 'move_axis' and 'strafe'."; return false; }
+                        if (!TryParseFloatLiteral(rawValue, out _strafe)) { error = $"Invalid strafe '{rawValue}'."; return false; }
+                        break;
+                    case "vertical":
+                        bit = BitVertical;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'vertical' argument."; return false; }
+                        if ((_seen & BitMoveAxis) != 0) { error = "raw_override cannot specify both 'move_axis' and 'vertical'."; return false; }
+                        if (!TryParseFloatLiteral(rawValue, out _vertical)) { error = $"Invalid vertical '{rawValue}'."; return false; }
+                        break;
+                    case "fire":
+                        bit = BitFire;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'fire' argument."; return false; }
+                        if ((_seen & BitPrimaryFire) != 0) { error = "raw_override cannot specify both 'primary_fire' and 'fire'."; return false; }
+                        if (!TryParseBoolLiteral(rawValue, out _fireFlag)) { error = $"Invalid fire '{rawValue}'."; return false; }
+                        break;
+                    case "boost":
+                        bit = BitBoost;
+                        if ((_seen & bit) != 0) { error = "Duplicate 'boost' argument."; return false; }
+                        if (!TryParseBoolLiteral(rawValue, out _boostFlag)) { error = $"Invalid boost '{rawValue}'."; return false; }
+                        break;
+                    default:
+                        error = $"Unknown raw_override argument '{paramName}'.";
+                        return false;
+                }
+                _seen |= bit;
+                return true;
+            }
+
+            public EinheriRawInput Build()
+            {
+                Vector3 moveAxis = (_seen & BitMoveAxis) != 0
+                    ? new Vector3(
+                        Math.Clamp(_moveAxis.X, -1f, 1f),
+                        Math.Clamp(_moveAxis.Y, -1f, 1f),
+                        Math.Clamp(_moveAxis.Z, -1f, 1f))
+                    : new Vector3(
+                        Math.Clamp(_strafe + _steer, -1f, 1f),
+                        Math.Clamp(_vertical, -1f, 1f),
+                        Math.Clamp(_throttle, -1f, 1f));
+                float primaryFire = (_seen & BitPrimaryFire) != 0 ? _primaryFire : (_fireFlag ? 1f : 0f);
+                uint mask = _actionMask | (_boostFlag ? 1u : 0u);
+                bool hasAim = (_seen & BitHasAim) != 0
+                    ? _hasAimVal
+                    : ((_seen & BitAimDir) != 0 && _aim.LengthSquared() > 1e-6f);
+                return new EinheriRawInput(moveAxis, _aim, primaryFire, _secondaryFire, mask, hasAim);
+            }
         }
 
         private static bool TryMapActionKind(string name, out TacticalIntentKind kind)
@@ -2532,7 +2513,12 @@ namespace GameCult.Einherjar.Policy
             string trimmed = raw.Trim();
             if (Enum.TryParse(trimmed, ignoreCase: true, out value))
             {
-                return true;
+                if (Enum.IsDefined(typeof(TEnum), value))
+                {
+                    return true;
+                }
+                value = default;
+                return false;
             }
 
             string normalized = NormalizeEnumIdent(trimmed);
@@ -3003,47 +2989,68 @@ namespace GameCult.Einherjar.Policy
         {
             public readonly ExprTokKind Kind;
             public readonly int Start;
+            public readonly int Length;
             public readonly string Raw;
 
-            public ExprTok(ExprTokKind kind, int start, string raw)
+            public ExprTok(ExprTokKind kind, int start, int length, string raw)
             {
                 Kind = kind;
                 Start = start;
+                Length = length;
                 Raw = raw;
             }
         }
 
+        private readonly struct LoweredNode
+        {
+            public readonly string Text;
+            public readonly SourcePos[] Positions;
+            public readonly bool IsCompound;
+
+            public LoweredNode(string text, SourcePos[] positions, bool isCompound)
+            {
+                Text = text;
+                Positions = positions;
+                IsCompound = isCompound;
+            }
+        }
+
         private static bool TryLowerExpression(
+            LogicalLine line,
+            int baseOffset,
             string exprText,
-            SourcePos basePos,
             string scope,
+            Dictionary<string, SourcePos[]> exprPosMaps,
             out string lowered,
             out PolicyCompileError error)
         {
             lowered = string.Empty;
             if (string.IsNullOrWhiteSpace(exprText))
             {
-                error = new PolicyCompileError("Expression cannot be empty.", scope, 0, basePos.Line, basePos.Column);
+                SourcePos p = line.PosAt(baseOffset);
+                error = new PolicyCompileError("Expression cannot be empty.", scope, 0, p.Line, p.Column);
                 return false;
             }
 
-            if (!TokenizeExpression(exprText, basePos, scope, out List<ExprTok> tokens, out error))
+            if (!TokenizeExpression(line, baseOffset, exprText, scope, out List<ExprTok> tokens, out error))
             {
                 return false;
             }
 
-            var parser = new ExprLowerParser(tokens, basePos, scope);
-            if (!parser.LowerAll(out lowered, out error))
+            var parser = new ExprLowerParser(line, baseOffset, tokens, scope);
+            if (!parser.LowerAll(out lowered, out SourcePos[] posMap, out error))
             {
                 return false;
             }
 
+            exprPosMaps[scope] = posMap;
             return true;
         }
 
         private static bool TokenizeExpression(
+            LogicalLine line,
+            int baseOffset,
             string text,
-            SourcePos basePos,
             string scope,
             out List<ExprTok> tokens,
             out PolicyCompileError error)
@@ -3083,17 +3090,20 @@ namespace GameCult.Einherjar.Policy
                         if (i < n && (text[i] == '+' || text[i] == '-')) i++;
                         if (i >= n || text[i] < '0' || text[i] > '9')
                         {
-                            error = new PolicyCompileError("Malformed numeric exponent.", scope, start, basePos.Line, basePos.Column + start);
+                            SourcePos ep = line.PosAt(baseOffset + start);
+                            error = new PolicyCompileError("Malformed numeric exponent.", scope, start, ep.Line, ep.Column);
                             return false;
                         }
                         while (i < n && text[i] >= '0' && text[i] <= '9') i++;
                     }
                     if (i < n && ((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= 'A' && text[i] <= 'Z') || text[i] == '_'))
                     {
-                        error = new PolicyCompileError("Invalid numeric literal suffix.", scope, start, basePos.Line, basePos.Column + start);
+                        SourcePos sp = line.PosAt(baseOffset + start);
+                        error = new PolicyCompileError("Invalid numeric literal suffix.", scope, start, sp.Line, sp.Column);
                         return false;
                     }
-                    tokens.Add(new ExprTok(ExprTokKind.Number, start, text.Substring(start, i - start)));
+                    int len = i - start;
+                    tokens.Add(new ExprTok(ExprTokKind.Number, start, len, text.Substring(start, len)));
                     continue;
                 }
 
@@ -3103,7 +3113,8 @@ namespace GameCult.Einherjar.Policy
                     int start = i;
                     i++;
                     while (i < n && IsIdentChar(text[i])) i++;
-                    string ident = text.Substring(start, i - start);
+                    int len = i - start;
+                    string ident = text.Substring(start, len);
                     ExprTokKind kind;
                     string raw = ident;
                     switch (ident)
@@ -3117,7 +3128,7 @@ namespace GameCult.Einherjar.Policy
                         case "False": kind = ExprTokKind.Ident; raw = "false"; break;
                         default: kind = ExprTokKind.Ident; break;
                     }
-                    tokens.Add(new ExprTok(kind, start, raw));
+                    tokens.Add(new ExprTok(kind, start, len, raw));
                     continue;
                 }
 
@@ -3146,10 +3157,12 @@ namespace GameCult.Einherjar.Policy
                     }
                     if (!closed)
                     {
-                        error = new PolicyCompileError("Unterminated string literal.", scope, start, basePos.Line, basePos.Column + start);
+                        SourcePos sp = line.PosAt(baseOffset + start);
+                        error = new PolicyCompileError("Unterminated string literal.", scope, start, sp.Line, sp.Column);
                         return false;
                     }
-                    tokens.Add(new ExprTok(ExprTokKind.String, start, text.Substring(start, i - start)));
+                    int len = i - start;
+                    tokens.Add(new ExprTok(ExprTokKind.String, start, len, text.Substring(start, len)));
                     continue;
                 }
 
@@ -3157,37 +3170,40 @@ namespace GameCult.Einherjar.Policy
                 if (i + 1 < n)
                 {
                     char next = text[i + 1];
-                    if (c == '<' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Le, i, "<=")); i += 2; continue; }
-                    if (c == '>' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Ge, i, ">=")); i += 2; continue; }
-                    if (c == '=' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Eq, i, "==")); i += 2; continue; }
-                    if (c == '!' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Ne, i, "!=")); i += 2; continue; }
-                    if (c == '&' && next == '&') { tokens.Add(new ExprTok(ExprTokKind.And, i, "&&")); i += 2; continue; }
-                    if (c == '|' && next == '|') { tokens.Add(new ExprTok(ExprTokKind.Or, i, "||")); i += 2; continue; }
+                    if (c == '<' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Le, i, 2, "<=")); i += 2; continue; }
+                    if (c == '>' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Ge, i, 2, ">=")); i += 2; continue; }
+                    if (c == '=' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Eq, i, 2, "==")); i += 2; continue; }
+                    if (c == '!' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Ne, i, 2, "!=")); i += 2; continue; }
+                    if (c == '&' && next == '&') { tokens.Add(new ExprTok(ExprTokKind.And, i, 2, "&&")); i += 2; continue; }
+                    if (c == '|' && next == '|') { tokens.Add(new ExprTok(ExprTokKind.Or, i, 2, "||")); i += 2; continue; }
                 }
 
                 switch (c)
                 {
-                    case '(': tokens.Add(new ExprTok(ExprTokKind.LParen, i, "(")); i++; break;
-                    case ')': tokens.Add(new ExprTok(ExprTokKind.RParen, i, ")")); i++; break;
-                    case ',': tokens.Add(new ExprTok(ExprTokKind.Comma, i, ",")); i++; break;
-                    case '.': tokens.Add(new ExprTok(ExprTokKind.Dot, i, ".")); i++; break;
-                    case '?': tokens.Add(new ExprTok(ExprTokKind.Question, i, "?")); i++; break;
-                    case ':': tokens.Add(new ExprTok(ExprTokKind.Colon, i, ":")); i++; break;
-                    case '+': tokens.Add(new ExprTok(ExprTokKind.Plus, i, "+")); i++; break;
-                    case '-': tokens.Add(new ExprTok(ExprTokKind.Minus, i, "-")); i++; break;
-                    case '*': tokens.Add(new ExprTok(ExprTokKind.Star, i, "*")); i++; break;
-                    case '/': tokens.Add(new ExprTok(ExprTokKind.Slash, i, "/")); i++; break;
-                    case '%': tokens.Add(new ExprTok(ExprTokKind.Percent, i, "%")); i++; break;
-                    case '!': tokens.Add(new ExprTok(ExprTokKind.Bang, i, "!")); i++; break;
-                    case '<': tokens.Add(new ExprTok(ExprTokKind.Lt, i, "<")); i++; break;
-                    case '>': tokens.Add(new ExprTok(ExprTokKind.Gt, i, ">")); i++; break;
+                    case '(': tokens.Add(new ExprTok(ExprTokKind.LParen, i, 1, "(")); i++; break;
+                    case ')': tokens.Add(new ExprTok(ExprTokKind.RParen, i, 1, ")")); i++; break;
+                    case ',': tokens.Add(new ExprTok(ExprTokKind.Comma, i, 1, ",")); i++; break;
+                    case '.': tokens.Add(new ExprTok(ExprTokKind.Dot, i, 1, ".")); i++; break;
+                    case '?': tokens.Add(new ExprTok(ExprTokKind.Question, i, 1, "?")); i++; break;
+                    case ':': tokens.Add(new ExprTok(ExprTokKind.Colon, i, 1, ":")); i++; break;
+                    case '+': tokens.Add(new ExprTok(ExprTokKind.Plus, i, 1, "+")); i++; break;
+                    case '-': tokens.Add(new ExprTok(ExprTokKind.Minus, i, 1, "-")); i++; break;
+                    case '*': tokens.Add(new ExprTok(ExprTokKind.Star, i, 1, "*")); i++; break;
+                    case '/': tokens.Add(new ExprTok(ExprTokKind.Slash, i, 1, "/")); i++; break;
+                    case '%': tokens.Add(new ExprTok(ExprTokKind.Percent, i, 1, "%")); i++; break;
+                    case '!': tokens.Add(new ExprTok(ExprTokKind.Bang, i, 1, "!")); i++; break;
+                    case '<': tokens.Add(new ExprTok(ExprTokKind.Lt, i, 1, "<")); i++; break;
+                    case '>': tokens.Add(new ExprTok(ExprTokKind.Gt, i, 1, ">")); i++; break;
                     default:
-                        error = new PolicyCompileError($"Unexpected character '{c}'.", scope, i, basePos.Line, basePos.Column + i);
+                    {
+                        SourcePos up = line.PosAt(baseOffset + i);
+                        error = new PolicyCompileError($"Unexpected character '{c}'.", scope, i, up.Line, up.Column);
                         return false;
+                    }
                 }
             }
 
-            tokens.Add(new ExprTok(ExprTokKind.Eof, n, string.Empty));
+            tokens.Add(new ExprTok(ExprTokKind.Eof, n, 0, string.Empty));
             error = default;
             return true;
         }
@@ -3195,50 +3211,120 @@ namespace GameCult.Einherjar.Policy
         private sealed class ExprLowerParser
         {
             private const int MaxDepth = 64;
+            private readonly LogicalLine _line;
+            private readonly int _baseOffset;
             private readonly List<ExprTok> _tokens;
-            private readonly SourcePos _basePos;
             private readonly string _scope;
             private int _pos;
             private int _depth;
             private PolicyCompileError _error;
 
-            public ExprLowerParser(List<ExprTok> tokens, SourcePos basePos, string scope)
+            public ExprLowerParser(LogicalLine line, int baseOffset, List<ExprTok> tokens, string scope)
             {
+                _line = line;
+                _baseOffset = baseOffset;
                 _tokens = tokens;
-                _basePos = basePos;
                 _scope = scope;
             }
 
             private ExprTok Current => _tokens[_pos];
 
-            public bool LowerAll(out string lowered, out PolicyCompileError error)
+            public bool LowerAll(out string lowered, out SourcePos[] posMap, out PolicyCompileError error)
             {
-                if (!ParseConditional(out lowered, out _))
+                if (!ParseConditional(out LoweredNode root))
                 {
+                    lowered = string.Empty;
+                    posMap = Array.Empty<SourcePos>();
                     error = _error;
                     return false;
                 }
 
                 if (Current.Kind != ExprTokKind.Eof)
                 {
+                    SourcePos p = _line.PosAt(_baseOffset + Current.Start);
+                    lowered = string.Empty;
+                    posMap = Array.Empty<SourcePos>();
                     error = new PolicyCompileError(
                         $"Unexpected token '{Current.Raw}' in expression.",
                         _scope,
                         Current.Start,
-                        _basePos.Line,
-                        _basePos.Column + Current.Start);
+                        p.Line,
+                        p.Column);
                     return false;
                 }
 
+                lowered = root.Text;
+                posMap = root.Positions;
                 error = default;
                 return true;
+            }
+
+            private SourcePos PosOf(ExprTok tok) => _line.PosAt(_baseOffset + tok.Start);
+
+            private LoweredNode NodeFromToken(ExprTok tok)
+            {
+                var positions = new SourcePos[tok.Raw.Length];
+                if (tok.Raw.Length == tok.Length)
+                {
+                    for (int k = 0; k < tok.Raw.Length; k++)
+                    {
+                        positions[k] = _line.PosAt(_baseOffset + tok.Start + k);
+                    }
+                }
+                else
+                {
+                    SourcePos p = PosOf(tok);
+                    for (int k = 0; k < tok.Raw.Length; k++)
+                    {
+                        positions[k] = p;
+                    }
+                }
+                return new LoweredNode(tok.Raw, positions, isCompound: false);
+            }
+
+            private static LoweredNode Combine(
+                bool isCompound,
+                params (string? Literal, SourcePos Anchor, LoweredNode? Node)[] parts)
+            {
+                int totalLen = 0;
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (parts[i].Node.HasValue) totalLen += parts[i].Node!.Value.Text.Length;
+                    else if (parts[i].Literal != null) totalLen += parts[i].Literal!.Length;
+                }
+
+                var sb = new StringBuilder(totalLen);
+                var positions = new SourcePos[totalLen];
+                int cursor = 0;
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (parts[i].Node.HasValue)
+                    {
+                        LoweredNode n = parts[i].Node!.Value;
+                        sb.Append(n.Text);
+                        Array.Copy(n.Positions, 0, positions, cursor, n.Positions.Length);
+                        cursor += n.Positions.Length;
+                    }
+                    else if (parts[i].Literal != null)
+                    {
+                        string lit = parts[i].Literal!;
+                        SourcePos anc = parts[i].Anchor;
+                        sb.Append(lit);
+                        for (int k = 0; k < lit.Length; k++)
+                        {
+                            positions[cursor++] = anc;
+                        }
+                    }
+                }
+                return new LoweredNode(sb.ToString(), positions, isCompound);
             }
 
             private bool Fail(string msg, int offset)
             {
                 if (!_error.HasError)
                 {
-                    _error = new PolicyCompileError(msg, _scope, offset, _basePos.Line, _basePos.Column + offset);
+                    SourcePos p = _line.PosAt(_baseOffset + offset);
+                    _error = new PolicyCompileError(msg, _scope, offset, p.Line, p.Column);
                 }
                 return false;
             }
@@ -3255,49 +3341,57 @@ namespace GameCult.Einherjar.Policy
 
             private void ExitDepth() => _depth--;
 
-            private bool ParseConditional(out string text, out bool needsParensForNot)
+            private bool ParseConditional(out LoweredNode node)
             {
-                text = string.Empty;
-                needsParensForNot = false;
+                node = default;
                 if (!EnterDepth(Current.Start)) return false;
                 try
                 {
-                    if (!ParseOr(out string first, out bool firstCompound)) return false;
+                    if (!ParseOr(out LoweredNode first)) return false;
 
-                    // Existing C-style ternary: cond ? trueExpr : falseExpr
                     if (Current.Kind == ExprTokKind.Question)
                     {
+                        ExprTok qTok = Current;
                         _pos++;
-                        if (!ParseConditional(out string trueExpr, out _)) return false;
+                        if (!ParseConditional(out LoweredNode trueExpr)) return false;
                         if (Current.Kind != ExprTokKind.Colon)
                         {
                             return Fail("Expected ':' in ternary conditional expression.", Current.Start);
                         }
+                        ExprTok cTok = Current;
                         _pos++;
-                        if (!ParseConditional(out string falseExpr, out _)) return false;
-                        text = $"{first} ? {trueExpr} : {falseExpr}";
-                        needsParensForNot = true;
+                        if (!ParseConditional(out LoweredNode falseExpr)) return false;
+                        node = Combine(true,
+                            (null, default, first),
+                            (" ? ", PosOf(qTok), null),
+                            (null, default, trueExpr),
+                            (" : ", PosOf(cTok), null),
+                            (null, default, falseExpr));
                         return true;
                     }
 
-                    // Pythonic conditional: trueExpr if cond else falseExpr
                     if (Current.Kind == ExprTokKind.KwIf)
                     {
+                        ExprTok ifTok = Current;
                         _pos++;
-                        if (!ParseOr(out string condExpr, out _)) return false;
+                        if (!ParseOr(out LoweredNode condExpr)) return false;
                         if (Current.Kind != ExprTokKind.KwElse)
                         {
                             return Fail("Expected 'else' in conditional expression 'a if cond else b'.", Current.Start);
                         }
+                        ExprTok elseTok = Current;
                         _pos++;
-                        if (!ParseConditional(out string falseExpr, out _)) return false;
-                        text = $"{condExpr} ? {first} : {falseExpr}";
-                        needsParensForNot = true;
+                        if (!ParseConditional(out LoweredNode falseExpr)) return false;
+                        node = Combine(true,
+                            (null, default, condExpr),
+                            (" ? ", PosOf(ifTok), null),
+                            (null, default, first),
+                            (" : ", PosOf(elseTok), null),
+                            (null, default, falseExpr));
                         return true;
                     }
 
-                    text = first;
-                    needsParensForNot = firstCompound;
+                    node = first;
                     return true;
                 }
                 finally
@@ -3306,51 +3400,57 @@ namespace GameCult.Einherjar.Policy
                 }
             }
 
-            private bool ParseOr(out string text, out bool isCompound)
+            private bool ParseOr(out LoweredNode node)
             {
-                text = string.Empty;
-                isCompound = false;
-                if (!ParseAnd(out text, out isCompound)) return false;
+                node = default;
+                if (!ParseAnd(out node)) return false;
 
                 while (Current.Kind == ExprTokKind.Or || Current.Kind == ExprTokKind.KwOr)
                 {
+                    ExprTok opTok = Current;
                     _pos++;
-                    if (!ParseAnd(out string rhs, out _)) return false;
-                    text = $"{text} || {rhs}";
-                    isCompound = true;
+                    if (!ParseAnd(out LoweredNode rhs)) return false;
+                    node = Combine(true,
+                        (null, default, node),
+                        (" || ", PosOf(opTok), null),
+                        (null, default, rhs));
                 }
                 return true;
             }
 
-            private bool ParseAnd(out string text, out bool isCompound)
+            private bool ParseAnd(out LoweredNode node)
             {
-                text = string.Empty;
-                isCompound = false;
-                if (!ParseNot(out text, out isCompound)) return false;
+                node = default;
+                if (!ParseNot(out node)) return false;
 
                 while (Current.Kind == ExprTokKind.And || Current.Kind == ExprTokKind.KwAnd)
                 {
+                    ExprTok opTok = Current;
                     _pos++;
-                    if (!ParseNot(out string rhs, out _)) return false;
-                    text = $"{text} && {rhs}";
-                    isCompound = true;
+                    if (!ParseNot(out LoweredNode rhs)) return false;
+                    node = Combine(true,
+                        (null, default, node),
+                        (" && ", PosOf(opTok), null),
+                        (null, default, rhs));
                 }
                 return true;
             }
 
-            private bool ParseNot(out string text, out bool isCompound)
+            private bool ParseNot(out LoweredNode node)
             {
-                text = string.Empty;
-                isCompound = false;
+                node = default;
                 if (Current.Kind == ExprTokKind.KwNot)
                 {
                     if (!EnterDepth(Current.Start)) return false;
                     try
                     {
+                        ExprTok notTok = Current;
+                        SourcePos np = PosOf(notTok);
                         _pos++;
-                        if (!ParseNot(out string inner, out bool innerCompound)) return false;
-                        text = innerCompound ? $"!({inner})" : $"!{inner}";
-                        isCompound = false;
+                        if (!ParseNot(out LoweredNode inner)) return false;
+                        node = inner.IsCompound
+                            ? Combine(false, ("!(", np, null), (null, default, inner), (")", np, null))
+                            : Combine(false, ("!", np, null), (null, default, inner));
                         return true;
                     }
                     finally
@@ -3358,95 +3458,100 @@ namespace GameCult.Einherjar.Policy
                         ExitDepth();
                     }
                 }
-                return ParseEquality(out text, out isCompound);
+                return ParseEquality(out node);
             }
 
-            private bool ParseEquality(out string text, out bool isCompound)
+            private bool ParseEquality(out LoweredNode node)
             {
-                text = string.Empty;
-                isCompound = false;
-                if (!ParseRelational(out text, out isCompound)) return false;
+                node = default;
+                if (!ParseRelational(out node)) return false;
 
                 while (Current.Kind == ExprTokKind.Eq || Current.Kind == ExprTokKind.Ne)
                 {
-                    string op = Current.Raw;
+                    ExprTok opTok = Current;
                     _pos++;
-                    if (!ParseRelational(out string rhs, out _)) return false;
-                    text = $"{text} {op} {rhs}";
-                    isCompound = true;
+                    if (!ParseRelational(out LoweredNode rhs)) return false;
+                    node = Combine(true,
+                        (null, default, node),
+                        (" " + opTok.Raw + " ", PosOf(opTok), null),
+                        (null, default, rhs));
                 }
                 return true;
             }
 
-            private bool ParseRelational(out string text, out bool isCompound)
+            private bool ParseRelational(out LoweredNode node)
             {
-                text = string.Empty;
-                isCompound = false;
-                if (!ParseAdditive(out text, out isCompound)) return false;
+                node = default;
+                if (!ParseAdditive(out node)) return false;
 
                 while (Current.Kind == ExprTokKind.Lt || Current.Kind == ExprTokKind.Le ||
                        Current.Kind == ExprTokKind.Gt || Current.Kind == ExprTokKind.Ge)
                 {
-                    string op = Current.Raw;
+                    ExprTok opTok = Current;
                     _pos++;
-                    if (!ParseAdditive(out string rhs, out _)) return false;
-                    text = $"{text} {op} {rhs}";
-                    isCompound = true;
+                    if (!ParseAdditive(out LoweredNode rhs)) return false;
+                    node = Combine(true,
+                        (null, default, node),
+                        (" " + opTok.Raw + " ", PosOf(opTok), null),
+                        (null, default, rhs));
                 }
                 return true;
             }
 
-            private bool ParseAdditive(out string text, out bool isCompound)
+            private bool ParseAdditive(out LoweredNode node)
             {
-                text = string.Empty;
-                isCompound = false;
-                if (!ParseMultiplicative(out text, out isCompound)) return false;
+                node = default;
+                if (!ParseMultiplicative(out node)) return false;
 
                 while (Current.Kind == ExprTokKind.Plus || Current.Kind == ExprTokKind.Minus)
                 {
-                    string op = Current.Raw;
+                    ExprTok opTok = Current;
                     _pos++;
-                    if (!ParseMultiplicative(out string rhs, out _)) return false;
-                    text = $"{text} {op} {rhs}";
-                    isCompound = true;
+                    if (!ParseMultiplicative(out LoweredNode rhs)) return false;
+                    node = Combine(true,
+                        (null, default, node),
+                        (" " + opTok.Raw + " ", PosOf(opTok), null),
+                        (null, default, rhs));
                 }
                 return true;
             }
 
-            private bool ParseMultiplicative(out string text, out bool isCompound)
+            private bool ParseMultiplicative(out LoweredNode node)
             {
-                text = string.Empty;
-                isCompound = false;
-                if (!ParseUnary(out text, out isCompound)) return false;
+                node = default;
+                if (!ParseUnary(out node)) return false;
 
                 while (Current.Kind == ExprTokKind.Star || Current.Kind == ExprTokKind.Slash || Current.Kind == ExprTokKind.Percent)
                 {
-                    string op = Current.Raw;
+                    ExprTok opTok = Current;
                     _pos++;
-                    if (!ParseUnary(out string rhs, out _)) return false;
-                    text = $"{text} {op} {rhs}";
-                    isCompound = true;
+                    if (!ParseUnary(out LoweredNode rhs)) return false;
+                    node = Combine(true,
+                        (null, default, node),
+                        (" " + opTok.Raw + " ", PosOf(opTok), null),
+                        (null, default, rhs));
                 }
                 return true;
             }
 
-            private bool ParseUnary(out string text, out bool isCompound)
+            private bool ParseUnary(out LoweredNode node)
             {
-                text = string.Empty;
-                isCompound = false;
+                node = default;
                 if (!EnterDepth(Current.Start)) return false;
                 try
                 {
                     if (Current.Kind == ExprTokKind.Plus || Current.Kind == ExprTokKind.Minus || Current.Kind == ExprTokKind.Bang)
                     {
-                        string op = Current.Raw;
+                        ExprTok opTok = Current;
+                        SourcePos opPos = PosOf(opTok);
                         _pos++;
-                        if (!ParseUnary(out string rhs, out bool rhsCompound)) return false;
-                        text = rhsCompound ? $"{op}({rhs})" : $"{op}{rhs}";
-                        isCompound = false;
+                        if (!ParseUnary(out LoweredNode rhs)) return false;
+                        node = rhs.IsCompound
+                            ? Combine(false, (opTok.Raw + "(", opPos, null), (null, default, rhs), (")", opPos, null))
+                            : Combine(false, (opTok.Raw, opPos, null), (null, default, rhs));
                         return true;
                     }
-                    return ParsePrimary(out text, out isCompound);
+                    return ParsePrimary(out node);
                 }
                 finally
                 {
@@ -3454,46 +3559,57 @@ namespace GameCult.Einherjar.Policy
                 }
             }
 
-            private bool ParsePrimary(out string text, out bool isCompound)
+            private bool ParsePrimary(out LoweredNode node)
             {
-                text = string.Empty;
-                isCompound = false;
+                node = default;
                 ExprTok tok = Current;
                 switch (tok.Kind)
                 {
                     case ExprTokKind.Number:
                     case ExprTokKind.String:
                         _pos++;
-                        text = tok.Raw;
+                        node = NodeFromToken(tok);
                         return true;
 
                     case ExprTokKind.LParen:
+                    {
+                        ExprTok lp = Current;
                         _pos++;
-                        if (!ParseConditional(out string inner, out _)) return false;
+                        if (!ParseConditional(out LoweredNode inner)) return false;
                         if (Current.Kind != ExprTokKind.RParen)
                         {
                             return Fail("Expected closing ')'.", Current.Start);
                         }
+                        ExprTok rp = Current;
                         _pos++;
-                        text = $"({inner})";
+                        node = Combine(false, ("(", PosOf(lp), null), (null, default, inner), (")", PosOf(rp), null));
                         return true;
+                    }
 
                     case ExprTokKind.Ident:
                         _pos++;
+                        LoweredNode identNode = NodeFromToken(tok);
                         if (Current.Kind == ExprTokKind.LParen)
                         {
+                            ExprTok lp = Current;
                             _pos++;
-                            var sb = new StringBuilder();
-                            sb.Append(tok.Raw).Append('(');
+                            var parts = new List<(string? Literal, SourcePos Anchor, LoweredNode? Node)>
+                            {
+                                (null, default, identNode),
+                                ("(", PosOf(lp), null)
+                            };
                             if (Current.Kind != ExprTokKind.RParen)
                             {
                                 bool firstArg = true;
                                 while (true)
                                 {
-                                    if (!firstArg) sb.Append(", ");
+                                    if (!firstArg)
+                                    {
+                                        parts.Add((", ", PosOf(Current), null));
+                                    }
                                     firstArg = false;
-                                    if (!ParseConditional(out string argText, out _)) return false;
-                                    sb.Append(argText);
+                                    if (!ParseConditional(out LoweredNode argNode)) return false;
+                                    parts.Add((null, default, argNode));
                                     if (Current.Kind == ExprTokKind.Comma)
                                     {
                                         _pos++;
@@ -3506,13 +3622,15 @@ namespace GameCult.Einherjar.Policy
                                     return Fail("Expected ',' or ')' in function call.", Current.Start);
                                 }
                             }
+                            ExprTok rp = Current;
                             _pos++;
-                            sb.Append(')');
-                            text = sb.ToString();
+                            parts.Add((")", PosOf(rp), null));
+                            node = Combine(false, parts.ToArray());
                             return true;
                         }
                         if (Current.Kind == ExprTokKind.Dot)
                         {
+                            ExprTok dotTok = Current;
                             _pos++;
                             if (Current.Kind != ExprTokKind.Ident)
                             {
@@ -3520,10 +3638,13 @@ namespace GameCult.Einherjar.Policy
                             }
                             ExprTok prop = Current;
                             _pos++;
-                            text = $"{tok.Raw}.{prop.Raw}";
+                            node = Combine(false,
+                                (null, default, identNode),
+                                (".", PosOf(dotTok), null),
+                                (null, default, NodeFromToken(prop)));
                             return true;
                         }
-                        text = tok.Raw;
+                        node = identNode;
                         return true;
 
                     default:

@@ -299,8 +299,10 @@ namespace GameCult.Valhalla
         /// <summary>0-based contender slot identifier.</summary>
         public int SlotId { get; }
 
-        /// <summary>Opaque serialized command payload bytes.</summary>
-        public byte[] Payload => _payload ?? Array.Empty<byte>();
+        /// <summary>Opaque serialized command payload bytes (defensive copy).</summary>
+        public byte[] Payload => _payload == null || _payload.Length == 0
+            ? Array.Empty<byte>()
+            : (byte[])_payload.Clone();
 
         /// <summary>
         /// Initializes a <see cref="RecordedSlotCommand"/>.
@@ -312,7 +314,16 @@ namespace GameCult.Valhalla
                 throw new ArgumentOutOfRangeException(nameof(slotId), "SlotId must be >= 0.");
             }
             SlotId = slotId;
-            _payload = payload ?? Array.Empty<byte>();
+            if (payload != null && payload.Length > 0)
+            {
+                var copy = new byte[payload.Length];
+                Buffer.BlockCopy(payload, 0, copy, 0, payload.Length);
+                _payload = copy;
+            }
+            else
+            {
+                _payload = Array.Empty<byte>();
+            }
         }
 
         /// <inheritdoc />

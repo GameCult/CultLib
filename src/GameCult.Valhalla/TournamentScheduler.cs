@@ -93,6 +93,20 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentException("At least one bot id is required.", nameof(botIds));
             }
+            for (int i = 0; i < botIds.Count; i++)
+            {
+                if (string.IsNullOrWhiteSpace(botIds[i]))
+                {
+                    throw new ArgumentException($"BotId at index {i} cannot be null or whitespace.", nameof(botIds));
+                }
+            }
+            for (int i = 0; i < seeds.Count; i++)
+            {
+                if (string.IsNullOrWhiteSpace(seeds[i].ScenarioId))
+                {
+                    throw new ArgumentException($"ScenarioId at index {i} cannot be null or whitespace.", nameof(seeds));
+                }
+            }
             if (slotCount < 1)
             {
                 throw new ArgumentOutOfRangeException(nameof(slotCount), "SlotCount must be >= 1.");
@@ -132,14 +146,15 @@ namespace GameCult.Valhalla
         /// </summary>
         public static uint ComputeFnv1a(string? value)
         {
+            const uint fnvOffsetBasis = 2166136261u;
             if (string.IsNullOrEmpty(value))
             {
-                return 0u;
+                return fnvOffsetBasis;
             }
 
             unchecked
             {
-                uint hash = 2166136261u;
+                uint hash = fnvOffsetBasis;
                 byte[] bytes = Encoding.UTF8.GetBytes(value!);
                 for (int i = 0; i < bytes.Length; i++)
                 {
@@ -181,7 +196,7 @@ namespace GameCult.Valhalla
                             squadSize: 1,
                             seedSpec.VariantTag,
                             slots,
-                            slots));
+                            (string[])slots.Clone()));
                     }
                 }
                 return fixtures;
@@ -215,7 +230,7 @@ namespace GameCult.Valhalla
                         squadSize: 1,
                         seedSpec.VariantTag,
                         slots,
-                        slots));
+                        (string[])slots.Clone()));
                 }
             }
 

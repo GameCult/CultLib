@@ -135,6 +135,29 @@ namespace GameCult.Hamr.Tests
             s4.PolicyTelemetry!.CompileError.Should().Contain("policy").And.Contain("policy_source");
             host.AppliedDevOps.Count.Should().Be(devOpsBeforeInvalid);
             session.IsSimulationPaused.Should().BeTrue();
+
+            // 5. Supplying BOTH policy and policy_source is STILL rejected even when Mode != Policy (e.g. Mode = Raw)
+            WriteStep(5, new HamrStepCommand
+            {
+                DurationS = 0.5,
+                Mode = HamrMode.Raw,
+                Raw = new HamrRawInputDto { Throttle = 1.0f },
+                DevOps = new List<HamrDevOp> { new HamrDevOp { Reset = true } },
+                Policy = new HamrPolicyDto
+                {
+                    Branches = new List<HamrPolicyBranchDto>
+                    {
+                        new HamrPolicyBranchDto { Name = "h", Action = new HamrPolicyActionDto { Kind = TacticalIntentKind.Hold } }
+                    }
+                },
+                PolicySource = "rule bad:\n\thold()\n"
+            });
+
+            HamrStepState s5 = RunStep(session, host, 5, 1.0 / 60.0);
+            s5.WindowEndReason.Should().Be(HamrWindowEndReason.PolicyCompileError);
+            s5.PolicyTelemetry!.CompileError.Should().Contain("policy").And.Contain("policy_source");
+            host.AppliedDevOps.Count.Should().Be(devOpsBeforeInvalid);
+            session.IsSimulationPaused.Should().BeTrue();
         }
 
         private void WriteStep(int step, HamrStepCommand cmd)

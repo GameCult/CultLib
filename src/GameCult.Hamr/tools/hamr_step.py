@@ -126,12 +126,20 @@ def main() -> int:
     if sum(bool(x) for x in (args.policy_json, args.policy_file, args.policy_py)) > 1:
         raise ValueError("Cannot combine --policy-py, --policy-file, and --policy-json")
 
+    if args.policy_py and cmd.get("policy") is not None:
+        raise ValueError("Cannot combine --policy-py with 'policy' in --cmd-json/--cmd-file")
+    if (args.policy_file or args.policy_json) and cmd.get("policy_source") is not None:
+        raise ValueError("Cannot combine --policy-file/--policy-json with 'policy_source' in --cmd-json/--cmd-file")
+
     if args.policy_file:
         cmd["policy"] = json.loads(Path(args.policy_file).read_text(encoding="utf-8"))
     elif args.policy_json:
         cmd["policy"] = json.loads(args.policy_json)
     elif args.policy_py:
         cmd["policy_source"] = Path(args.policy_py).read_text(encoding="utf-8")
+
+    if cmd.get("policy") is not None and cmd.get("policy_source") is not None:
+        raise ValueError("Command cannot specify both 'policy' and 'policy_source'")
 
     if args.break_when:
         existing_breaks = cmd.get("break_when")
