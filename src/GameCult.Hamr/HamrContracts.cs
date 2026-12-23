@@ -789,6 +789,12 @@ namespace GameCult.Hamr
                 {
                     return pb.CompareTo(pa);
                 }
+                int tierA = ContactSummaryTier(in ca);
+                int tierB = ContactSummaryTier(in cb);
+                if (tierA != tierB)
+                {
+                    return tierA.CompareTo(tierB);
+                }
                 int liveCmp = cb.IsLiveSensed.CompareTo(ca.IsLiveSensed);
                 if (liveCmp != 0)
                 {
@@ -827,6 +833,26 @@ namespace GameCult.Hamr
                 Zone = HamrZonePressureDto.From(in zone),
                 HasCustomMotionModel = summary.HasCustomMotionModel
             };
+        }
+
+        private static int ContactSummaryTier(in EinheriContact c)
+        {
+            if (c.IsDisabled)
+            {
+                return 3;
+            }
+            if ((c.Kind == EinheriContactKind.HostileCombatant && c.CanEngage && (c.Flags & EinheriContactFlags.BearingOnly) == 0)
+                || c.Kind == EinheriContactKind.OrdnanceThreat)
+            {
+                return 0;
+            }
+            if (c.Kind == EinheriContactKind.Objective
+                || c.Kind == EinheriContactKind.RepairPickup
+                || (c.Kind == EinheriContactKind.LootDrop && c.ValueScore > 0f))
+            {
+                return 1;
+            }
+            return 2;
         }
     }
 
