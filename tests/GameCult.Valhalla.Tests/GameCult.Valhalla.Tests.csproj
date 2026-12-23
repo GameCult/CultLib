@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\GameCult.Valhalla\GameCult.Valhalla.csproj" />
+    <ProjectReference Include="..\..\src\GameCult.Valhalla.Caching\GameCult.Valhalla.Caching.csproj" />
   </ItemGroup>
 
   <ItemGroup>

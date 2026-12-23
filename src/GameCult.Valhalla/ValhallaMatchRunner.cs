@@ -399,6 +399,42 @@ namespace GameCult.Valhalla
                 long tick = host.TickCount;
 
                 IReadOnlyList<RecordedSideCommand>? drainedCmds = host.DrainRecordedCommands();
+
+                bool cpuBreak = false;
+                if (config.CpuPolicy != CpuBudgetPolicy.Advisory && meter.HasAnyDisqualification)
+                {
+                    if (config.CpuPolicy == CpuBudgetPolicy.AbortMatch)
+                    {
+                        endReason = MatchEndReason.Disqualified;
+                        cpuBreak = true;
+                    }
+                    else if (config.CpuPolicy == CpuBudgetPolicy.ForfeitSide)
+                    {
+                        bool allForfeited = true;
+                        for (int s = 0; s < sideCount; s++)
+                        {
+                            if (meter.IsDisqualified(s))
+                            {
+                                if (!notifiedForfeit[s])
+                                {
+                                    notifiedForfeit[s] = true;
+                                    host.OnSideForfeited(s);
+                                }
+                            }
+                            else
+                            {
+                                allForfeited = false;
+                            }
+                        }
+
+                        if (allForfeited)
+                        {
+                            endReason = MatchEndReason.Disqualified;
+                            cpuBreak = true;
+                        }
+                    }
+                }
+
                 IReadOnlyList<RecordedSystemEvent>? drainedEvents = host.DrainSystemEvents();
 
                 if (captureReplay)
@@ -425,39 +461,9 @@ namespace GameCult.Valhalla
                     digestFrames!.Add(new ReplayDigestFrame(tick, tickDigest));
                 }
 
-                if (config.CpuPolicy != CpuBudgetPolicy.Advisory && meter.HasAnyDisqualification)
+                if (cpuBreak)
                 {
-                    if (config.CpuPolicy == CpuBudgetPolicy.AbortMatch)
-                    {
-                        endReason = MatchEndReason.Disqualified;
-                        break;
-                    }
-
-                    if (config.CpuPolicy == CpuBudgetPolicy.ForfeitSide)
-                    {
-                        bool allForfeited = true;
-                        for (int s = 0; s < sideCount; s++)
-                        {
-                            if (meter.IsDisqualified(s))
-                            {
-                                if (!notifiedForfeit[s])
-                                {
-                                    notifiedForfeit[s] = true;
-                                    host.OnSideForfeited(s);
-                                }
-                            }
-                            else
-                            {
-                                allForfeited = false;
-                            }
-                        }
-
-                        if (allForfeited)
-                        {
-                            endReason = MatchEndReason.Disqualified;
-                            break;
-                        }
-                    }
+                    break;
                 }
 
                 if (host.IsCompleted)

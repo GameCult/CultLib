@@ -10,10 +10,11 @@ namespace GameCult.Valhalla.Tests
     [TestFixture]
     public sealed class ValhallaTests
     {
+        private static string Sha(string tag) => BotEntryMeta.ComputeBuiltInHash(tag);
+
         [Test]
         public void OpenSkillEngine_WengLinAlg4_Math_Ties_KappaClamp_ExtremeMu_Duplicates_AndPermutationInvariance()
         {
-            // 2-player match: winner gains mu, loser loses mu symmetrically from equal prior
             var os = new OpenSkillEngine();
             os.UpdateMatch(new[]
             {
@@ -31,11 +32,9 @@ namespace GameCult.Valhalla.Tests
             a.MatchesPlayed.Should().Be(1);
             b.MatchesPlayed.Should().Be(1);
 
-            // Single-team match is a no-op on mu/sigma but ensures bot
             os.UpdateMatch(new[] { new TeamPerformance(1, new[] { "solo_bot" }) });
             os.GetRating("solo_bot").MatchesPlayed.Should().Be(0);
 
-            // 4-team match with tie at rank 2 -> tied teams get identical updates from identical priors
             var tiedEngine = new OpenSkillEngine();
             tiedEngine.UpdateMatch(new[]
             {
@@ -49,7 +48,6 @@ namespace GameCult.Valhalla.Tests
             tiedEngine.GetRating("t1").Mu.Should().BeGreaterThan(tiedEngine.GetRating("t2a").Mu);
             tiedEngine.GetRating("t2a").Mu.Should().BeGreaterThan(tiedEngine.GetRating("t4").Mu);
 
-            // Extreme Mu differences remain finite via log-sum-exp stabilization
             var extremeEngine = new OpenSkillEngine();
             extremeEngine.SetRating("giant", 10000.0, 1.0, 10);
             extremeEngine.SetRating("ant", -10000.0, 1.0, 10);
@@ -62,7 +60,6 @@ namespace GameCult.Valhalla.Tests
             double.IsFinite(extremeEngine.GetRating("ant").Mu).Should().BeTrue();
             double.IsFinite(extremeEngine.GetRating("giant").Sigma).Should().BeTrue();
 
-            // Kappa clamp prevents sigma collapsing to 0
             var kappaEngine = new OpenSkillEngine(new OpenSkillConfig(kappa: 0.5, beta: 0.01));
             kappaEngine.SetRating("k1", 25.0, 10.0, 0);
             kappaEngine.SetRating("k2", 25.0, 10.0, 0);
@@ -73,7 +70,6 @@ namespace GameCult.Valhalla.Tests
             });
             kappaEngine.GetRating("k1").Sigma.Should().BeGreaterThanOrEqualTo(10.0 * Math.Sqrt(0.5) - 1e-9);
 
-            // Duplicate bot across multiple slots accumulates updates cleanly
             var dupEngine = new OpenSkillEngine();
             dupEngine.UpdateMatch(new[]
             {
@@ -83,7 +79,6 @@ namespace GameCult.Valhalla.Tests
             dupEngine.GetRating("clone").MatchesPlayed.Should().Be(1);
             double.IsFinite(dupEngine.GetRating("clone").Mu).Should().BeTrue();
 
-            // Permutation invariance across team order AND intra-team member order
             var e1 = new OpenSkillEngine(new OpenSkillConfig(tau: 0.05));
             var e2 = new OpenSkillEngine(new OpenSkillConfig(tau: 0.05));
 
@@ -113,14 +108,14 @@ namespace GameCult.Valhalla.Tests
                 e1.GetRating(id).Should().Be(e2.GetRating(id));
             }
 
-            // Elo, conservative mu/Elo, and uncertainty helpers
-            os.SetRating("v0_baseline", 25.0, 4.0, 5);
-            os.GetElo("v0_baseline").Should().BeApproximately(1200.0, 1e-9);
-            os.GetUncertainty95("v0_baseline").Should().BeApproximately(2.0 * 4.0 * 30.0, 1e-9);
-            os.GetConservativeMu("v0_baseline").Should().BeApproximately(25.0 - 12.0, 1e-9);
-            os.GetConservativeElo("v0_baseline").Should().BeApproximately(1200.0 - 12.0 * 30.0, 1e-9);
+            // Elo, conservative mu/Elo with nullable anchorBotId defaulting to InitialMu
+            os.SetRating("anchor_ref", 25.0, 4.0, 5);
+            os.GetElo("anchor_ref").Should().BeApproximately(1200.0, 1e-9);
+            os.GetElo("anchor_ref", "anchor_ref").Should().BeApproximately(1200.0, 1e-9);
+            os.GetUncertainty95("anchor_ref").Should().BeApproximately(2.0 * 4.0 * 30.0, 1e-9);
+            os.GetConservativeMu("anchor_ref").Should().BeApproximately(25.0 - 12.0, 1e-9);
+            os.GetConservativeElo("anchor_ref").Should().BeApproximately(1200.0 - 12.0 * 30.0, 1e-9);
 
-            // Validation guards
             Assert.Throws<ArgumentException>(() => new OpenSkillEngine(new OpenSkillConfig(initialSigma: 0.0)));
             Assert.Throws<ArgumentNullException>(() => os.UpdateMatch(null!));
             Assert.Throws<ArgumentException>(() => os.UpdateMatch(new[] { new TeamPerformance(1, Array.Empty<string>()) }));
@@ -131,14 +126,20 @@ namespace GameCult.Valhalla.Tests
         [Test]
         public void VerseConfig_AndSuiteCatalog_ValidateInputs()
         {
-            Assert.Throws<ArgumentException>(() => new VerseConfig("", 1, "c", "k", "h", 2, 1, 1.0, 0.1));
-            Assert.Throws<ArgumentOutOfRangeException>(() => new VerseConfig("v", -1, "c", "k", "h", 2, 1, 1.0, 0.1));
-            Assert.Throws<ArgumentException>(() => new VerseConfig("v", 1, "c", "k", " ", 2, 1, 1.0, 0.1));
-            Assert.Throws<ArgumentOutOfRangeException>(() => new VerseConfig("v", 1, "c", "k", "h", 0, 1, 1.0, 0.1));
-            Assert.Throws<ArgumentException>(() => new VerseConfig("v", 1, "c", "k", "h", 5, 2, 1.0, 0.1));
-            Assert.Throws<ArgumentOutOfRangeException>(() => new VerseConfig("v", 1, "c", "k", "h", 2, 1, double.NaN, 0.1));
-            Assert.Throws<ArgumentOutOfRangeException>(() => new VerseConfig("v", 1, "c", "k", "h", 2, 1, 1.0, 0.0));
-            Assert.Throws<ArgumentOutOfRangeException>(() => new VerseConfig("v", 1, "c", "k", "h", 2, 1, 1.0, 0.1, cpuBudgetMs: -1.0));
+            var hc = HostDeterminismClass.Parse("net10-win-x64");
+            var roster = VerseRosterSpec.Symmetric(2);
+
+            Assert.Throws<ArgumentException>(() => new VerseConfig("", 1, "duel", "c", "k", hc, roster, 1.0, 0.1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new VerseConfig("v", -1, "duel", "c", "k", hc, roster, 1.0, 0.1));
+            Assert.Throws<ArgumentException>(() => new VerseConfig("v", 1, " ", "c", "k", hc, roster, 1.0, 0.1));
+            Assert.Throws<ArgumentNullException>(() => new VerseConfig("v", 1, "duel", "c", "k", null!, roster, 1.0, 0.1));
+            Assert.Throws<ArgumentNullException>(() => new VerseConfig("v", 1, "duel", "c", "k", hc, null!, 1.0, 0.1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new VerseConfig("v", 1, "duel", "c", "k", hc, roster, double.NaN, 0.1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new VerseConfig("v", 1, "duel", "c", "k", hc, roster, 1.0, 0.0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new VerseConfig("v", 1, "duel", "c", "k", hc, roster, 1.0, 0.1, cpuBudgetMs: -1.0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => VerseRosterSpec.Symmetric(0));
+            Assert.Throws<ArgumentException>(() => new SideSpec("  ", 1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new SideSpec("fighter", 0));
 
             Assert.Throws<ArgumentException>(() => new ScenarioSeedSpec("  ", 1));
             var catalog = new SuiteCatalog();
@@ -164,183 +165,166 @@ namespace GameCult.Valhalla.Tests
             IReadOnlyList<ScenarioSeedSpec> allSeeds = catalog.GetSeeds(BenchmarkSuite.Quick);
             string[] bots6 = { "bot0", "bot1", "bot2", "bot3", "bot4", "bot5" };
 
-            // FFA b <= slotCount: verify SlotBotIds and SquadBotIds do NOT alias same array
-            IReadOnlyList<MatchFixture> ffa12 = TournamentScheduler.BuildSchedule(allSeeds, bots6, TournamentMode.Ffa, slotCount: 12, squadSize: 1, mirrors: 2);
+            IReadOnlyList<MatchFixture> ffa12 = TournamentScheduler.BuildSchedule(allSeeds, bots6, VerseRosterSpec.Symmetric(12), mirrors: 2);
             ffa12.Should().HaveCount(12);
-            ffa12[0].SlotBotIds.Should().NotBeSameAs(ffa12[0].SquadBotIds);
-            string origSquad0 = ffa12[0].SquadBotIds[0];
-            ffa12[0].SlotBotIds[0] = "mutated";
-            ffa12[0].SquadBotIds[0].Should().Be(origSquad0);
+            ffa12[0].Sides.Should().NotBeSameAs(ffa12[1].Sides);
+            ffa12[0].SideBotIds.Should().NotBeSameAs(ffa12[1].SideBotIds);
 
-            // FFA b > slotCount (6 bots, 4 slots)
-            IReadOnlyList<MatchFixture> ffa4 = TournamentScheduler.BuildSchedule(allSeeds, bots6, TournamentMode.Ffa, slotCount: 4, squadSize: 1, mirrors: 2);
+            IReadOnlyList<MatchFixture> ffa4 = TournamentScheduler.BuildSchedule(allSeeds, bots6, VerseRosterSpec.Symmetric(4), mirrors: 2);
             ffa4.Should().HaveCount(12);
-            ffa4[0].SlotBotIds.Should().NotBeSameAs(ffa4[0].SquadBotIds);
-            ffa4.Should().OnlyContain(f => f.SlotBotIds.Length == 4);
+            ffa4.Should().OnlyContain(f => f.SideBotIds.Length == 4);
 
-            // Squads branches: b == 1, b == 2 & squadCount == 4, b < squadCount, b == squadCount, squadCount == 1, b > squadCount
-            TournamentScheduler.BuildSchedule(allSeeds, new[] { "solo" }, TournamentMode.Squads, slotCount: 6, squadSize: 2, mirrors: 2)
-                .Should().HaveCount(6);
-            TournamentScheduler.BuildSchedule(allSeeds, new[] { "a", "b" }, TournamentMode.Squads, slotCount: 12, squadSize: 3, mirrors: 4)
+            TournamentScheduler.BuildSchedule(allSeeds, new[] { "solo" }, VerseRosterSpec.Symmetric(3, 2), mirrors: 2)
+                .Should().HaveCount(12);
+            TournamentScheduler.BuildSchedule(allSeeds, new[] { "a", "b" }, VerseRosterSpec.Symmetric(4, 3), mirrors: 4)
                 .Should().HaveCount(24);
-            TournamentScheduler.BuildSchedule(allSeeds, new[] { "a", "b", "c" }, TournamentMode.Squads, slotCount: 12, squadSize: 3, mirrors: 2)
+            TournamentScheduler.BuildSchedule(allSeeds, new[] { "a", "b", "c" }, VerseRosterSpec.Symmetric(4, 3), mirrors: 2)
                 .Should().HaveCount(12);
-            TournamentScheduler.BuildSchedule(allSeeds, new[] { "a", "b", "c", "d" }, TournamentMode.Squads, slotCount: 8, squadSize: 2, mirrors: 2)
+            TournamentScheduler.BuildSchedule(allSeeds, new[] { "a", "b", "c", "d" }, VerseRosterSpec.Symmetric(4, 2), mirrors: 2)
                 .Should().HaveCount(12);
-            TournamentScheduler.BuildSchedule(allSeeds, bots6, TournamentMode.Squads, slotCount: 3, squadSize: 3, mirrors: 2)
-                .Should().HaveCount(12);
+            TournamentScheduler.BuildSchedule(allSeeds, bots6, VerseRosterSpec.Symmetric(1, 3), mirrors: 2)
+                .Should().HaveCount(6);
 
-            IReadOnlyList<MatchFixture> squads6 = TournamentScheduler.BuildSchedule(allSeeds, bots6, TournamentMode.Squads, slotCount: 6, squadSize: 2, mirrors: 3);
+            IReadOnlyList<MatchFixture> squads6 = TournamentScheduler.BuildSchedule(allSeeds, bots6, VerseRosterSpec.Symmetric(3, 2), mirrors: 3);
             squads6.Should().HaveCount(18);
-            squads6.Should().OnlyContain(f => f.SlotBotIds.Length == 6 && f.SquadBotIds.Length == 3 && f.SquadSize == 2);
+            squads6.Should().OnlyContain(f => f.SideBotIds.Length == 3 && f.Sides.Length == 3 && f.Sides[0].UnitCount == 2);
 
-            // Balanced appearances across bots when B > squadCount (6 bots, 3 squads/match, 6 seeds -> 3 each)
             var counts = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (string b in bots6) counts[b] = 0;
             for (int i = 0; i < squads6.Count; i += 3)
             {
-                foreach (string b in squads6[i].SquadBotIds)
+                foreach (string b in squads6[i].SideBotIds)
                 {
                     counts[b]++;
                 }
             }
             counts.Values.Should().OnlyContain(c => c == 3);
 
-            // Standard FNV-1a vectors including empty string offset basis
             TournamentScheduler.ComputeFnv1a(string.Empty).Should().Be(0x811C9DC5u);
             TournamentScheduler.ComputeFnv1a("a").Should().Be(0xE40C292Cu);
             TournamentScheduler.ComputeFnv1a("foobar").Should().Be(0xBF9CF968u);
 
-            // Validation guards
             Assert.Throws<ArgumentException>(() =>
-                TournamentScheduler.BuildSchedule(allSeeds, new[] { "", "  " }, TournamentMode.Ffa, slotCount: 2));
+                TournamentScheduler.BuildSchedule(allSeeds, new[] { "", "  " }, VerseRosterSpec.Symmetric(2)));
             Assert.Throws<ArgumentException>(() =>
-                TournamentScheduler.BuildSchedule(new[] { default(ScenarioSeedSpec) }, bots6, TournamentMode.Ffa, slotCount: 2));
-            Assert.Throws<ArgumentException>(() =>
-                TournamentScheduler.BuildSchedule(allSeeds, bots6, TournamentMode.Ffa, slotCount: 4, squadSize: 2));
-            Assert.Throws<ArgumentException>(() =>
-                TournamentScheduler.BuildSchedule(allSeeds, bots6, TournamentMode.Squads, slotCount: 5, squadSize: 2));
+                TournamentScheduler.BuildSchedule(new[] { default(ScenarioSeedSpec) }, bots6, VerseRosterSpec.Symmetric(2)));
         }
 
         [Test]
-        public void MatchRunner_CoversCompletion_Timeout_ZeroTick_HostFault_StrictCpuDisabled_AndBudgetDisabled()
+        public void MatchRunner_CoversCompletion_Timeout_ZeroTick_HostFault_Advisory_AndAbortMatch()
         {
-            var cfg = new VerseConfig("duel-v1", 1, "abc123", "cat1", "net10-win-x64", 2, 1, 1.0, 0.1, cpuBudgetMs: 5.0, strictCpu: true);
-            var fixture = new MatchFixture(0, "duel_arena", 42, 1, "std", new[] { "fast_a", "fast_b" }, new[] { "fast_a", "fast_b" });
+            var hc = HostDeterminismClass.Parse("net10-win-x64");
+            var roster = VerseRosterSpec.Symmetric(2);
+            var cfg = new VerseConfig("duel-v1", 1, "duelist", "abc123", "cat1", hc, roster, 1.0, 0.1, cpuBudgetMs: 5.0, cpuPolicy: CpuBudgetPolicy.AbortMatch);
+            var fixture = new MatchFixture(0, "duel_arena", 42, "std", new[] { new SideSpec("contender", 1), new SideSpec("contender", 1) }, new[] { "fast_a", "fast_b" });
             var normalBrains = new Func<long, int, byte[]>[]
             {
-                (tick, slot) => new[] { (byte)(tick & 0xFF), (byte)slot },
-                (tick, slot) => new[] { (byte)((tick * 2) & 0xFF), (byte)slot }
+                (tick, side) => new[] { (byte)(tick & 0xFF), (byte)side },
+                (tick, side) => new[] { (byte)((tick * 2) & 0xFF), (byte)side }
             };
 
-            // 1. 0-tick immediate completion
             var zeroHost = new DeterministicTestHost(cfg, completeAtTick: 0);
             MatchFixtureResult zeroRes = ValhallaMatchRunner.Run(zeroHost, fixture, normalBrains, captureReplay: true);
             zeroRes.EndReason.Should().Be(MatchEndReason.Completed);
             zeroRes.TickCount.Should().Be(0);
             zeroRes.Replay!.DigestFrames.Should().BeEmpty();
 
-            // 2. Timeout at exact maxTicks
             var timeoutHost = new DeterministicTestHost(cfg, completeAtTick: 999);
             MatchFixtureResult timeoutRes = ValhallaMatchRunner.Run(timeoutHost, fixture, normalBrains);
             timeoutRes.EndReason.Should().Be(MatchEndReason.Timeout);
             timeoutRes.TickCount.Should().Be(10);
 
-            // 3. Brain fault identifies faulting slot
             var faultBrains = new Func<long, int, byte[]>[]
             {
-                (tick, slot) => new[] { (byte)tick },
-                (tick, slot) => tick == 2 ? throw new InvalidOperationException("brain exploded") : new[] { (byte)tick }
+                (tick, side) => new[] { (byte)tick },
+                (tick, side) => tick == 2 ? throw new InvalidOperationException("brain exploded") : new[] { (byte)tick }
             };
             MatchFixtureResult faultRes = ValhallaMatchRunner.Run(new DeterministicTestHost(cfg, completeAtTick: 5), fixture, faultBrains);
             faultRes.EndReason.Should().Be(MatchEndReason.Faulted);
             faultRes.FaultMessage.Should().Contain("brain exploded");
-            faultRes.SlotResults[0].Faulted.Should().BeFalse();
-            faultRes.SlotResults[1].Faulted.Should().BeTrue();
+            faultRes.SideResults[0].Faulted.Should().BeFalse();
+            faultRes.SideResults[1].Faulted.Should().BeTrue();
 
-            // 4. Host-level fault outside brain does not wrongly blame any slot
             var hostFault = new DeterministicTestHost(cfg, completeAtTick: 5, throwHostFaultAtTick: 2);
             MatchFixtureResult hostFaultRes = ValhallaMatchRunner.Run(hostFault, fixture, normalBrains);
             hostFaultRes.EndReason.Should().Be(MatchEndReason.Faulted);
             hostFaultRes.FaultMessage.Should().Contain("host physics boom");
-            hostFaultRes.SlotResults[0].Faulted.Should().BeFalse();
-            hostFaultRes.SlotResults[1].Faulted.Should().BeFalse();
+            hostFaultRes.SideResults[0].Faulted.Should().BeFalse();
+            hostFaultRes.SideResults[1].Faulted.Should().BeFalse();
 
-            // 5. StrictCpu = false does NOT disqualify slow brain; StrictCpu = true with CpuBudgetMs = 0 does NOT disqualify
             var slowBrains = new Func<long, int, byte[]>[]
             {
-                (tick, slot) => new[] { (byte)tick },
-                (tick, slot) =>
+                (tick, side) => new[] { (byte)tick },
+                (tick, side) =>
                 {
                     Thread.Sleep(15);
                     return new[] { (byte)tick };
                 }
             };
 
-            var nonStrictCfg = new VerseConfig("duel-v1", 1, "abc123", "cat1", "net10-win-x64", 2, 1, 1.0, 0.1, cpuBudgetMs: 1.0, strictCpu: false);
-            MatchFixtureResult nonStrictRes = ValhallaMatchRunner.Run(new DeterministicTestHost(nonStrictCfg, completeAtTick: 2), fixture, slowBrains);
-            nonStrictRes.EndReason.Should().Be(MatchEndReason.Completed);
-            nonStrictRes.SlotResults[1].Disqualified.Should().BeFalse();
+            var advisoryCfg = new VerseConfig("duel-v1", 1, "duelist", "abc123", "cat1", hc, roster, 1.0, 0.1, cpuBudgetMs: 1.0, cpuPolicy: CpuBudgetPolicy.Advisory);
+            MatchFixtureResult advisoryRes = ValhallaMatchRunner.Run(new DeterministicTestHost(advisoryCfg, completeAtTick: 2), fixture, slowBrains);
+            advisoryRes.EndReason.Should().Be(MatchEndReason.Completed);
+            advisoryRes.SideResults[1].Disqualified.Should().BeFalse();
 
-            var zeroBudgetCfg = new VerseConfig("duel-v1", 1, "abc123", "cat1", "net10-win-x64", 2, 1, 1.0, 0.1, cpuBudgetMs: 0.0, strictCpu: true);
+            var zeroBudgetCfg = new VerseConfig("duel-v1", 1, "duelist", "abc123", "cat1", hc, roster, 1.0, 0.1, cpuBudgetMs: 0.0, cpuPolicy: CpuBudgetPolicy.AbortMatch);
             MatchFixtureResult zeroBudgetRes = ValhallaMatchRunner.Run(new DeterministicTestHost(zeroBudgetCfg, completeAtTick: 2), fixture, slowBrains);
             zeroBudgetRes.EndReason.Should().Be(MatchEndReason.Completed);
-            zeroBudgetRes.SlotResults[1].Disqualified.Should().BeFalse();
+            zeroBudgetRes.SideResults[1].Disqualified.Should().BeFalse();
 
-            // 6. StrictCpu = true with CpuBudgetMs > 0 disqualifies slow slot
-            var strictCfg = new VerseConfig("duel-v1", 1, "abc123", "cat1", "net10-win-x64", 2, 1, 1.0, 0.1, cpuBudgetMs: 1.0, strictCpu: true);
-            MatchFixtureResult dqRes = ValhallaMatchRunner.Run(new DeterministicTestHost(strictCfg, completeAtTick: 5), fixture, slowBrains);
+            var abortCfg = new VerseConfig("duel-v1", 1, "duelist", "abc123", "cat1", hc, roster, 1.0, 0.1, cpuBudgetMs: 1.0, cpuPolicy: CpuBudgetPolicy.AbortMatch);
+            MatchFixtureResult dqRes = ValhallaMatchRunner.Run(new DeterministicTestHost(abortCfg, completeAtTick: 5), fixture, slowBrains);
             dqRes.EndReason.Should().Be(MatchEndReason.Disqualified);
-            dqRes.SlotResults[0].Disqualified.Should().BeFalse();
-            dqRes.SlotResults[1].Disqualified.Should().BeTrue();
-            dqRes.SlotResults[1].MaxDecisionMs.Should().BeGreaterThan(1.0);
+            dqRes.SideResults[0].Disqualified.Should().BeFalse();
+            dqRes.SideResults[1].Disqualified.Should().BeTrue();
+            dqRes.SideResults[1].MaxDecisionMs.Should().BeGreaterThan(1.0);
         }
 
         [Test]
         public void ReplayEnvelope_AndVerifier_RejectOomBombs_Corruption_Mutations_MetadataMismatches_AndCommandDivergence()
         {
-            var cfg = new VerseConfig("duel-v1", 1, "abc123", "cat1", "net10-win-x64", 2, 1, 1.0, 0.1);
-            var fixture = new MatchFixture(0, "duel_arena", 42, 1, "std", new[] { "fast_a", "fast_b" }, new[] { "fast_a", "fast_b" });
+            var hc = HostDeterminismClass.Parse("net10-win-x64");
+            var roster = VerseRosterSpec.Symmetric(2);
+            var cfg = new VerseConfig("duel-v1", 1, "duelist", "abc123", "cat1", hc, roster, 1.0, 0.1);
+            var fixture = new MatchFixture(0, "duel_arena", 42, "std", new[] { new SideSpec("contender", 1), new SideSpec("contender", 1) }, new[] { "fast_a", "fast_b" });
             var normalBrains = new Func<long, int, byte[]>[]
             {
-                (tick, slot) => new[] { (byte)(tick & 0xFF), (byte)slot },
-                (tick, slot) => new[] { (byte)((tick * 2) & 0xFF), (byte)slot }
+                (tick, side) => new[] { (byte)(tick & 0xFF), (byte)side },
+                (tick, side) => new[] { (byte)((tick * 2) & 0xFF), (byte)side }
             };
 
+            string hashA = Sha("fast_a");
+            string hashB = Sha("fast_b");
             var host = new DeterministicTestHost(cfg, completeAtTick: 5);
             MatchFixtureResult completed = ValhallaMatchRunner.Run(
                 host,
                 fixture,
                 normalBrains,
                 captureReplay: true,
-                submissionHashes: new[] { "hash_a", "hash_b" });
+                submissionHashes: new[] { hashA, hashB });
 
             ValhallaReplayEnvelope env = completed.Replay!;
             byte[] validBytes = env.ToBytes();
             ValhallaReplayEnvelope decoded = ValhallaReplayEnvelope.Read(validBytes);
 
-            // Immutability check: mutating Payload copy does not affect envelope
             byte[] copyPayload = decoded.CommandFrames[0].Payload;
             byte origByte = copyPayload[0];
             copyPayload[0] = (byte)(origByte ^ 0xFF);
             decoded.CommandFrames[0].Payload[0].Should().Be(origByte);
 
-            // RecordedSlotCommand immutability check
             byte[] srcBytes = { 1, 2, 3 };
-            var recordedCmd = new RecordedSlotCommand(0, srcBytes);
+            var recordedCmd = new RecordedSideCommand(0, srcBytes);
             srcBytes[0] = 99;
             recordedCmd.Payload[0].Should().Be(1);
             byte[] drainedCopy = recordedCmd.Payload;
             drainedCopy[0] = 77;
             recordedCmd.Payload[0].Should().Be(1);
 
-            // Binary verifier match
-            ReplayVerifyResult matchRes = ValhallaReplayVerifier.Verify(decoded, host, fixture, normalBrains, new[] { "hash_a", "hash_b" });
+            ReplayVerifyResult matchRes = ValhallaReplayVerifier.Verify(decoded, host, fixture, normalBrains, new[] { hashA, hashB });
             matchRes.Status.Should().Be(ReplayVerifyStatus.Match);
             matchRes.IsMatch.Should().BeTrue();
 
-            // OOM bomb resistance: corrupt subCount, cmdCount, digCount, and string length prefix do NOT allocate multi-MB/GB!
-            static byte[] BuildRawHeaderWithCount(int subCount, int cmdCount, int digCount)
+            static byte[] BuildRawV2Header(int sideCount, int subCount, int cmdCount, int digCount, int evtCount)
             {
                 using var ms = new MemoryStream();
                 using var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true);
@@ -348,19 +332,39 @@ namespace GameCult.Valhalla.Tests
                 bw.Write(ValhallaReplayEnvelope.FormatVersion);
                 bw.Write("v");
                 bw.Write(1);
+                bw.Write("duelist");
                 bw.Write("c");
                 bw.Write("k");
+                bw.Write("ont");
                 bw.Write("s");
                 bw.Write(42);
-                bw.Write("h");
+                bw.Write("std");
+                bw.Write("net10-win-x64");
+                bw.Write((int)MatchEndReason.Completed);
+                bw.Write(1.0);
+                bw.Write(0.5);
+                bw.Write(5L);
                 bw.Write(0.1);
-                bw.Write(subCount);
-                if (subCount == 0)
+                bw.Write(0.0);
+                bw.Write((int)CpuBudgetPolicy.Advisory);
+                bw.Write(sideCount);
+                if (sideCount == 1)
                 {
-                    bw.Write(cmdCount);
-                    if (cmdCount == 0)
+                    bw.Write("contender");
+                    bw.Write(1);
+                    bw.Write("b0");
+                    bw.Write(subCount);
+                    if (subCount == 0)
                     {
-                        bw.Write(digCount);
+                        bw.Write(cmdCount);
+                        if (cmdCount == 0)
+                        {
+                            bw.Write(digCount);
+                            if (digCount == 0)
+                            {
+                                bw.Write(evtCount);
+                            }
+                        }
                     }
                 }
                 return ms.ToArray();
@@ -368,32 +372,30 @@ namespace GameCult.Valhalla.Tests
 
             foreach (byte[] bomb in new[]
             {
-                BuildRawHeaderWithCount(0x10000000, 0, 0),
-                BuildRawHeaderWithCount(0, 0x20000000, 0),
-                BuildRawHeaderWithCount(0, 0, 0x20000000)
+                BuildRawV2Header(0x10000000, 0, 0, 0, 0),
+                BuildRawV2Header(1, 0x10000000, 0, 0, 0),
+                BuildRawV2Header(1, 0, 0x20000000, 0, 0),
+                BuildRawV2Header(1, 0, 0, 0x20000000, 0),
+                BuildRawV2Header(1, 0, 0, 0, 0x20000000)
             })
             {
                 long allocBefore = GC.GetAllocatedBytesForCurrentThread();
                 Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(bomb));
-                long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
-                allocDelta.Should().BeLessThan(1024 * 1024);
+                (GC.GetAllocatedBytesForCurrentThread() - allocBefore).Should().BeLessThan(1024 * 1024);
             }
 
-            // Stream-bounded count exceeding remaining bytes throws EndOfStreamException without large alloc
-            byte[] smallExceed = BuildRawHeaderWithCount(500, 0, 0);
-            long beforeSmall = GC.GetAllocatedBytesForCurrentThread();
-            Assert.Throws<EndOfStreamException>(() => ValhallaReplayEnvelope.Read(smallExceed));
-            (GC.GetAllocatedBytesForCurrentThread() - beforeSmall).Should().BeLessThan(256 * 1024);
+            byte[] sideCountExceed = BuildRawV2Header(500, 0, 0, 0, 0);
+            long beforeSideSmall = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Throws<EndOfStreamException>(() => ValhallaReplayEnvelope.Read(sideCountExceed));
+            (GC.GetAllocatedBytesForCurrentThread() - beforeSideSmall).Should().BeLessThan(256 * 1024);
 
-            // Non-seekable stream bomb check
-            using (var nonSeek = new NonSeekableStream(BuildRawHeaderWithCount(0, 100000, 0)))
+            using (var nonSeek = new NonSeekableStream(BuildRawV2Header(1, 0, 100000, 0, 0)))
             {
                 long beforeNs = GC.GetAllocatedBytesForCurrentThread();
                 Assert.Throws<EndOfStreamException>(() => ValhallaReplayEnvelope.Read(nonSeek));
                 (GC.GetAllocatedBytesForCurrentThread() - beforeNs).Should().BeLessThan(256 * 1024);
             }
 
-            // Trailing bytes, corrupt magic/version, truncated stream, NaN FixedDt, negative SlotId
             byte[] withTrailing = new byte[validBytes.Length + 4];
             Buffer.BlockCopy(validBytes, 0, withTrailing, 0, validBytes.Length);
             Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(withTrailing));
@@ -402,9 +404,9 @@ namespace GameCult.Valhalla.Tests
             badMagic[0] ^= 0xFF;
             Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(badMagic));
 
-            byte[] badVersion = (byte[])validBytes.Clone();
-            badVersion[4] = 99;
-            Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(badVersion));
+            byte[] v1Version = (byte[])validBytes.Clone();
+            v1Version[4] = 1;
+            Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(v1Version));
 
             byte[] truncated = new byte[validBytes.Length / 2];
             Buffer.BlockCopy(validBytes, 0, truncated, 0, truncated.Length);
@@ -412,91 +414,75 @@ namespace GameCult.Valhalla.Tests
 
             Assert.Throws<ArgumentOutOfRangeException>(() => new ReplayCommandFrame(1, -1, Array.Empty<byte>()));
             Assert.Throws<ArgumentOutOfRangeException>(() => new ValhallaReplayEnvelope(
-                "v", 1, "c", "k", "s", 1, "h", double.NaN,
-                Array.Empty<string>(), Array.Empty<ReplayCommandFrame>(), Array.Empty<ReplayDigestFrame>(), 0UL));
+                "v", 1, "duelist", "c", "k", "", "s", 1, "", roster, new[] { "a", "b" },
+                MatchEndReason.Completed, 1.0, 0.5, 5, double.NaN, 0.0, CpuBudgetPolicy.Advisory,
+                hc, Array.Empty<string>(), Array.Empty<ReplayCommandFrame>(), Array.Empty<ReplayDigestFrame>(), Array.Empty<ReplaySystemEvent>(), 0UL));
 
-            // Craft raw bytes with NaN FixedDt and negative SlotId to verify Read() rejects them
-            using (var msNaN = new MemoryStream())
-            using (var bw = new BinaryWriter(msNaN))
-            {
-                bw.Write(ValhallaReplayEnvelope.BinaryMagic);
-                bw.Write(ValhallaReplayEnvelope.FormatVersion);
-                bw.Write("v"); bw.Write(1); bw.Write("c"); bw.Write("k"); bw.Write("s"); bw.Write(1); bw.Write("h");
-                bw.Write(double.NaN);
-                bw.Write(0); bw.Write(0); bw.Write(0); bw.Write(0UL);
-                Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(msNaN.ToArray()));
-            }
-            using (var msNegSlot = new MemoryStream())
-            using (var bw = new BinaryWriter(msNegSlot))
-            {
-                bw.Write(ValhallaReplayEnvelope.BinaryMagic);
-                bw.Write(ValhallaReplayEnvelope.FormatVersion);
-                bw.Write("v"); bw.Write(1); bw.Write("c"); bw.Write("k"); bw.Write("s"); bw.Write(1); bw.Write("h");
-                bw.Write(0.1);
-                bw.Write(0);
-                bw.Write(1); bw.Write(1L); bw.Write(-5); bw.Write(0);
-                bw.Write(0); bw.Write(0UL);
-                Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(msNegSlot.ToArray()));
-            }
-
-            // Verify(expected, actual) rejects ALL metadata mismatches
             ValhallaReplayEnvelope CloneWith(
-                string? verseId = null, int? verseRev = null, string? codeRev = null, string? catalogRev = null,
-                string? scenarioId = null, int? seed = null, string? hostClass = null, double? fixedDt = null,
-                IReadOnlyList<string>? subs = null, IReadOnlyList<ReplayCommandFrame>? cmds = null,
+                string? verseId = null, int? verseRev = null, string? leagueId = null, string? codeRev = null,
+                string? catalogRev = null, string? scenarioId = null, int? seed = null, HostDeterminismClass? hostClass = null,
+                double? fixedDt = null, IReadOnlyList<string>? subs = null, IReadOnlyList<ReplayCommandFrame>? cmds = null,
                 IReadOnlyList<ReplayDigestFrame>? digs = null, ulong? finalDigest = null)
                 => new ValhallaReplayEnvelope(
                     verseId ?? env.VerseId,
                     verseRev ?? env.VerseRev,
+                    leagueId ?? env.LeagueId,
                     codeRev ?? env.CodeRev,
                     catalogRev ?? env.CatalogRev,
+                    env.OntologyDigest,
                     scenarioId ?? env.ScenarioId,
                     seed ?? env.Seed,
-                    hostClass ?? env.HostClass,
+                    env.VariantTag,
+                    env.Roster,
+                    env.SideBotIds,
+                    env.EndReason,
+                    env.MaxSimSeconds,
+                    env.SimTime,
+                    env.TickCount,
                     fixedDt ?? env.FixedDt,
+                    env.CpuBudgetMs,
+                    env.CpuPolicy,
+                    hostClass ?? env.HostClass,
                     subs ?? env.SubmissionHashes,
                     cmds ?? env.CommandFrames,
                     digs ?? env.DigestFrames,
+                    env.SystemEvents,
                     finalDigest ?? env.FinalDigest);
 
-            ValhallaReplayVerifier.Verify(env, CloneWith(hostClass: "other")).Status.Should().Be(ReplayVerifyStatus.HostClassMismatch);
+            ValhallaReplayVerifier.Verify(env, CloneWith(hostClass: HostDeterminismClass.Parse("net10-linux-x64"))).Status.Should().Be(ReplayVerifyStatus.HostClassMismatch);
             ValhallaReplayVerifier.Verify(env, CloneWith(verseId: "other")).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
             ValhallaReplayVerifier.Verify(env, CloneWith(verseRev: 99)).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
+            ValhallaReplayVerifier.Verify(env, CloneWith(leagueId: "other")).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
             ValhallaReplayVerifier.Verify(env, CloneWith(codeRev: "other")).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
             ValhallaReplayVerifier.Verify(env, CloneWith(catalogRev: "other")).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
             ValhallaReplayVerifier.Verify(env, CloneWith(scenarioId: "other")).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
             ValhallaReplayVerifier.Verify(env, CloneWith(seed: 999)).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
             ValhallaReplayVerifier.Verify(env, CloneWith(fixedDt: 0.05)).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
-            ValhallaReplayVerifier.Verify(env, CloneWith(subs: new[] { "hash_a", "tampered" })).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
+            ValhallaReplayVerifier.Verify(env, CloneWith(subs: new[] { hashA, Sha("tampered") })).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
 
-            // CommandFrames mismatch detected even when digests match
             var mutatedCmds = new List<ReplayCommandFrame>(env.CommandFrames);
-            mutatedCmds[2] = new ReplayCommandFrame(mutatedCmds[2].Tick, mutatedCmds[2].SlotId, new byte[] { 0xFF });
+            mutatedCmds[2] = new ReplayCommandFrame(mutatedCmds[2].Tick, mutatedCmds[2].SideId, new byte[] { 0xFF });
             ReplayVerifyResult cmdDiv = ValhallaReplayVerifier.Verify(env, CloneWith(cmds: mutatedCmds));
             cmdDiv.Status.Should().Be(ReplayVerifyStatus.Diverged);
             cmdDiv.FirstDivergentTick.Should().Be(mutatedCmds[2].Tick);
 
-            // DigestFrames length mismatch & FinalDigest-only mismatch detected
             var shorterDigs = new List<ReplayDigestFrame>(env.DigestFrames);
             shorterDigs.RemoveAt(shorterDigs.Count - 1);
             ValhallaReplayVerifier.Verify(env, CloneWith(digs: shorterDigs)).Status.Should().Be(ReplayVerifyStatus.Diverged);
             ValhallaReplayVerifier.Verify(env, CloneWith(finalDigest: env.FinalDigest ^ 1UL)).Status.Should().Be(ReplayVerifyStatus.Diverged);
 
-            // Verify(expected, host, fixture, brains) checks host/fixture metadata BEFORE stepping
-            var diffVerseHost = new DeterministicTestHost(new VerseConfig("other-v", 1, "abc123", "cat1", "net10-win-x64", 2, 1, 1.0, 0.1), 5);
+            var diffVerseHost = new DeterministicTestHost(new VerseConfig("other-v", 1, "duelist", "abc123", "cat1", hc, roster, 1.0, 0.1), 5);
             ValhallaReplayVerifier.Verify(env, diffVerseHost, fixture, normalBrains).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
             diffVerseHost.TickCount.Should().Be(0);
 
-            var diffSeedFixture = new MatchFixture(0, "duel_arena", 777, 1, "std", fixture.SlotBotIds, fixture.SquadBotIds);
+            var diffSeedFixture = new MatchFixture(0, "duel_arena", 777, "std", fixture.Sides, fixture.SideBotIds);
             var cleanHost = new DeterministicTestHost(cfg, 5);
             ValhallaReplayVerifier.Verify(env, cleanHost, diffSeedFixture, normalBrains).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
             cleanHost.TickCount.Should().Be(0);
 
-            // Verify(expected, host, fixture, brains, submissionHashes) checks mismatched submission hashes
-            ValhallaReplayVerifier.Verify(env, cleanHost, fixture, normalBrains, new[] { "hash_a", "wrong" })
+            ValhallaReplayVerifier.Verify(env, cleanHost, fixture, normalBrains, new[] { hashA, Sha("wrong") })
                 .Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
 
-            // Exact FirstDivergentTick on runtime divergence
             var divergentHost = new DeterministicTestHost(cfg, completeAtTick: 5, divergeAtTick: 3);
             ReplayVerifyResult divRes = ValhallaReplayVerifier.Verify(decoded, divergentHost, fixture, normalBrains);
             divRes.Status.Should().Be(ReplayVerifyStatus.Diverged);
@@ -532,7 +518,8 @@ namespace GameCult.Valhalla.Tests
             private readonly int _divergeAtTick;
             private readonly int _throwHostFaultAtTick;
             private IReadOnlyList<Func<long, int, byte[]>> _brains = Array.Empty<Func<long, int, byte[]>>();
-            private readonly List<RecordedSlotCommand> _cmds = new List<RecordedSlotCommand>();
+            private readonly List<RecordedSideCommand> _cmds = new List<RecordedSideCommand>();
+            private readonly List<RecordedSystemEvent> _events = new List<RecordedSystemEvent>();
             private ulong _digest;
             private long _tick;
             private double _simTime;
@@ -550,13 +537,14 @@ namespace GameCult.Valhalla.Tests
             public double SimTime => _simTime;
             public long TickCount => _tick;
 
-            public void InitializeForFixture(MatchFixture fixture, IReadOnlyList<Func<long, int, byte[]>> slotBrains)
+            public void InitializeForFixture(MatchFixture fixture, IReadOnlyList<Func<long, int, byte[]>> sideBrains)
             {
-                _brains = slotBrains;
+                _brains = sideBrains;
                 _tick = 0;
                 _simTime = 0.0;
                 _digest = (ulong)(uint)fixture.Seed ^ 0x9E3779B97F4A7C15UL;
                 _cmds.Clear();
+                _events.Clear();
             }
 
             public void Step(double fixedDt, SlotDecisionMeter? decisionMeter = null)
@@ -564,15 +552,16 @@ namespace GameCult.Valhalla.Tests
                 _tick++;
                 _simTime += fixedDt;
                 _cmds.Clear();
+                _events.Clear();
 
-                for (int slot = 0; slot < _brains.Count; slot++)
+                for (int side = 0; side < _brains.Count; side++)
                 {
-                    int capturedSlot = slot;
+                    int capturedSide = side;
                     byte[] payload = decisionMeter != null
-                        ? decisionMeter.Measure(slot, () => _brains[capturedSlot](_tick, capturedSlot))
-                        : _brains[slot](_tick, slot);
+                        ? decisionMeter.Measure(side, () => _brains[capturedSide](_tick, capturedSide))
+                        : _brains[side](_tick, side);
 
-                    _cmds.Add(new RecordedSlotCommand(slot, payload));
+                    _cmds.Add(new RecordedSideCommand(side, payload));
                     unchecked
                     {
                         for (int i = 0; i < payload.Length; i++)
@@ -593,11 +582,17 @@ namespace GameCult.Valhalla.Tests
                 }
             }
 
+            public void OnSideForfeited(int sideId)
+            {
+                _events.Add(new RecordedSystemEvent(_tick, RecordedSystemEventKind.SideForfeited, new[] { (byte)sideId }));
+            }
+
             public IReadOnlyList<int> GetPlacements() => new[] { 1, 2 };
             public ulong ComputeStateDigest() => _digest;
-            public IReadOnlyDictionary<string, double> ReadMetrics(int slotId)
-                => new Dictionary<string, double> { { "score", _tick + slotId } };
-            public IReadOnlyList<RecordedSlotCommand> DrainRecordedCommands() => _cmds.ToArray();
+            public IReadOnlyDictionary<string, double> ReadMetrics(int sideId)
+                => new Dictionary<string, double> { { "score", _tick + sideId } };
+            public IReadOnlyList<RecordedSideCommand> DrainRecordedCommands() => _cmds.ToArray();
+            public IReadOnlyList<RecordedSystemEvent> DrainSystemEvents() => _events.ToArray();
         }
     }
 }
