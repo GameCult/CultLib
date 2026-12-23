@@ -477,9 +477,29 @@ namespace GameCult.Einherjar.Tests
                 .Should().BeFalse();
             lfErr.Line.Should().Be(2);
 
-            // Valid flags combination still accepted
+            // Valid flags combination still accepted (pipe and comma, snake_case and PascalCase)
             PythonicPolicyParser.TryCompile("rule a:\n  loot_nearest(loot_filter=weapon|repair)\n", out _, out PolicyCompileError okFlags)
                 .Should().BeTrue(okFlags.ToString());
+            PythonicPolicyParser.TryParse("rule a:\n  loot_nearest(loot_filter=\"Weapon, AmmoOrEnergy\")\n", out EinherjarPolicySpec pascalCommaSpec, out PolicyCompileError okPascalComma)
+                .Should().BeTrue(okPascalComma.ToString());
+            pascalCommaSpec.Branches[0].Action!.LootFilter.Should().Be(EinheriLootFilter.Weapon | EinheriLootFilter.AmmoOrEnergy);
+
+            PythonicPolicyParser.TryParse("rule a:\n  loot_nearest(loot_filter=\"weapon, ammo_or_energy\")\n", out EinherjarPolicySpec snakeCommaSpec, out PolicyCompileError okSnakeComma)
+                .Should().BeTrue(okSnakeComma.ToString());
+            snakeCommaSpec.Branches[0].Action!.LootFilter.Should().Be(EinheriLootFilter.Weapon | EinheriLootFilter.AmmoOrEnergy);
+
+            // Non-flags enum rejects comma-separated values; flags enum rejects mixed or numeric combined literals
+            PythonicPolicyParser.TryCompile("rule a:\n  hold(fire_policy=\"HoldFire, Burst\")\n", out _, out PolicyCompileError fpCommaErr)
+                .Should().BeFalse();
+            fpCommaErr.Line.Should().Be(2);
+
+            PythonicPolicyParser.TryCompile("rule a:\n  loot_nearest(loot_filter=\"Weapon, 200\")\n", out _, out PolicyCompileError lfMixedErr)
+                .Should().BeFalse();
+            lfMixedErr.Line.Should().Be(2);
+
+            PythonicPolicyParser.TryCompile("rule a:\n  loot_nearest(loot_filter=3)\n", out _, out PolicyCompileError lfNumErr)
+                .Should().BeFalse();
+            lfNumErr.Line.Should().Be(2);
 
             // Conflicting raw_override arguments rejected
             PythonicPolicyParser.TryCompile("rule a:\n  raw_override(move_axis=(0, 0, 0), throttle=1.0)\n", out _, out PolicyCompileError axisConflict)

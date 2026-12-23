@@ -2511,14 +2511,11 @@ namespace GameCult.Einherjar.Policy
             where TEnum : struct, Enum
         {
             string trimmed = raw.Trim();
-            if (Enum.TryParse(trimmed, ignoreCase: true, out value))
+            if (trimmed.IndexOf(',') < 0 && trimmed.IndexOf('|') < 0 &&
+                Enum.TryParse(trimmed, ignoreCase: true, out value) &&
+                Enum.IsDefined(typeof(TEnum), value))
             {
-                if (Enum.IsDefined(typeof(TEnum), value))
-                {
-                    return true;
-                }
-                value = default;
-                return false;
+                return true;
             }
 
             string normalized = NormalizeEnumIdent(trimmed);
