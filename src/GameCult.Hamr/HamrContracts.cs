@@ -783,17 +783,17 @@ namespace GameCult.Hamr
             {
                 EinheriContact ca = summary.Contacts[a];
                 EinheriContact cb = summary.Contacts[b];
-                bool pa = (ca.Flags & EinheriContactFlags.IsPriority) != 0;
-                bool pb = (cb.Flags & EinheriContactFlags.IsPriority) != 0;
-                if (pa != pb)
-                {
-                    return pb.CompareTo(pa);
-                }
                 int tierA = ContactSummaryTier(in ca);
                 int tierB = ContactSummaryTier(in cb);
                 if (tierA != tierB)
                 {
                     return tierA.CompareTo(tierB);
+                }
+                bool pa = (ca.Flags & EinheriContactFlags.IsPriority) != 0;
+                bool pb = (cb.Flags & EinheriContactFlags.IsPriority) != 0;
+                if (pa != pb)
+                {
+                    return pb.CompareTo(pa);
                 }
                 int liveCmp = cb.IsLiveSensed.CompareTo(ca.IsLiveSensed);
                 if (liveCmp != 0)
