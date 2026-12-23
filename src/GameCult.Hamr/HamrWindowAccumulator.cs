@@ -22,9 +22,20 @@ namespace GameCult.Hamr
         private const float ZoneUrgencyEnterThreshold = 0.5f;
         private const float ZoneUrgencyExitThreshold = 0.3f;
 
+        private readonly bool _leftHanded;
         private readonly float[] _branchDwellSec = new float[PolicyExpressionCompiler.MaxBranches];
         private readonly List<HamrDigestEventDto> _events = new List<HamrDigestEventDto>(MaxDigestEvents);
         private readonly List<HamrDigestEventDto> _hostEventScratch = new List<HamrDigestEventDto>(16);
+
+        /// <summary>
+        /// Initializes a <see cref="HamrWindowAccumulator"/>.
+        /// Defaults to right-handed Y-up coordinates (<paramref name="leftHanded"/> = <c>false</c>, matching
+        /// <see cref="System.Numerics"/> and Godot). Pass <c>true</c> for left-handed Y-up hosts such as Unity.
+        /// </summary>
+        public HamrWindowAccumulator(bool leftHanded = false)
+        {
+            _leftHanded = leftHanded;
+        }
 
         private double _simDurationS;
         private int _ticks;
@@ -215,7 +226,7 @@ namespace GameCult.Hamr
             if (_ticks > 1 && healthDelta <= -HealthEventDeltaThreshold)
             {
                 float? bearing = nearestHostileHandle != 0UL
-                    ? ComputeBearingDeg(self.Forward, nearestHostilePos - pos)
+                    ? ComputeBearingDeg(self.Forward, nearestHostilePos - pos, _leftHanded)
                     : (float?)null;
                 float? dist = nearestHostileHandle != 0UL ? MathF.Round(nearestHostileDist, 3) : (float?)null;
                 AddEvent(simTimeS, "damage_taken", nearestHostileHandle, bearing, dist, MathF.Round(healthDelta, 4), null);
@@ -242,7 +253,7 @@ namespace GameCult.Hamr
             if (zoneHigh && !_wasZoneWarning)
             {
                 _wasZoneWarning = true;
-                float? zoneBearing = ComputeBearingDeg(self.Forward, obs.Zone.SafeCenter - pos);
+                float? zoneBearing = ComputeBearingDeg(self.Forward, obs.Zone.SafeCenter - pos, _leftHanded);
                 float? edgeDist = float.IsFinite(obs.Zone.SignedDistanceToEdge)
                     ? MathF.Round(obs.Zone.SignedDistanceToEdge, 3)
                     : (float?)null;
@@ -260,7 +271,7 @@ namespace GameCult.Hamr
                 _wasBlocked = true;
                 Vector3 blockerDir = obs.LastFeedback.BlockerDirection;
                 float? blockerBearing = blockerDir.LengthSquared() > 1e-6f
-                    ? ComputeBearingDeg(self.Forward, blockerDir)
+                    ? ComputeBearingDeg(self.Forward, blockerDir, _leftHanded)
                     : (float?)null;
                 float? blockerDist = float.IsFinite(obs.LastFeedback.BlockerDistanceM) && obs.LastFeedback.BlockerDistanceM > 0f
                     ? MathF.Round(obs.LastFeedback.BlockerDistanceM, 3)
@@ -375,8 +386,10 @@ namespace GameCult.Hamr
         /// <summary>
         /// Computes horizontal actor-relative bearing in degrees in <c>[-180, +180]</c> on the XZ plane:
         /// <c>0</c> = ahead, <c>+90</c> = right, <c>-90</c> = left, <c>±180</c> = behind.
+        /// Defaults to right-handed Y-up (<c>right = Cross(forward, UnitY) = (-fz, 0, fx)</c>);
+        /// pass <paramref name="leftHanded"/> = <c>true</c> for left-handed Y-up (<c>right = Cross(UnitY, forward) = (fz, 0, -fx)</c>).
         /// </summary>
-        public static float ComputeBearingDeg(Vector3 selfForward, Vector3 toTarget)
+        public static float ComputeBearingDeg(Vector3 selfForward, Vector3 toTarget, bool leftHanded = false)
         {
             float fx = float.IsFinite(selfForward.X) ? selfForward.X : 0f;
             float fz = float.IsFinite(selfForward.Z) ? selfForward.Z : 0f;
@@ -384,7 +397,7 @@ namespace GameCult.Hamr
             if (fLenSq <= 1e-8f)
             {
                 fx = 0f;
-                fz = 1f;
+                fz = leftHanded ? 1f : -1f;
             }
             else
             {
@@ -401,18 +414,24 @@ namespace GameCult.Hamr
                 return 0f;
             }
 
-            // Right vector on Y-up XZ plane: Cross(UnitY, forward) = (fz, 0, -fx).
             float dotFwd = fx * tx + fz * tz;
-            float dotRight = fz * tx - fx * tz;
+            // Right-handed Y-up: right = Cross(forward, UnitY) = (-fz, 0, fx).
+            // Left-handed Y-up:  right = Cross(UnitY, forward) = (fz, 0, -fx).
+            float dotRight = leftHanded
+                ? (fz * tx - fx * tz)
+                : (-fz * tx + fx * tz);
             float deg = MathF.Atan2(dotRight, dotFwd) * (180f / MathF.PI);
             return float.IsFinite(deg) ? MathF.Round(NormalizeBearingDeg(deg), 2) : 0f;
         }
 
         private static float NormalizeBearingDeg(float deg)
         {
-            while (deg > 180f) deg -= 360f;
-            while (deg < -180f) deg += 360f;
-            return deg;
+            if (!float.IsFinite(deg))
+            {
+                return 0f;
+            }
+            float rem = MathF.IEEERemainder(deg, 360f);
+            return float.IsFinite(rem) ? rem : 0f;
         }
 
         private void AddEvent(

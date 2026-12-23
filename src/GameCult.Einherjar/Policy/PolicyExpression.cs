@@ -2611,10 +2611,10 @@ namespace GameCult.Einherjar.Policy
         }
 
         /// <summary>
-        /// Authoritative descriptor list for all functions recognized by <see cref="PolicyExpressionCompiler"/>.
-        /// Both the compiler and <see cref="PolicySchema.Describe"/> read from this array.
+        /// Authoritative read-only descriptor list for all functions recognized by <see cref="PolicyExpressionCompiler"/>.
+        /// Both the compiler and <see cref="PolicySchema.Describe"/> read from this list.
         /// </summary>
-        public static readonly PolicyFunctionDescriptor[] AllFunctions =
+        public static readonly IReadOnlyList<PolicyFunctionDescriptor> AllFunctions = Array.AsReadOnly(new[]
         {
             new PolicyFunctionDescriptor("min", PolicyOpCode.FnMin, 2),
             new PolicyFunctionDescriptor("max", PolicyOpCode.FnMax, 2),
@@ -2634,13 +2634,13 @@ namespace GameCult.Einherjar.Policy
             new PolicyFunctionDescriptor("loot_within", PolicyOpCode.QueryLootWithin, 1),
             new PolicyFunctionDescriptor("dist_to", PolicyOpCode.QueryDistTo2D, 2),
             new PolicyFunctionDescriptor("dist_to_3d", PolicyOpCode.QueryDistTo3D, 3)
-        };
+        });
 
         /// <summary>
-        /// Authoritative descriptor list for all sensors recognized by <see cref="PolicyExpressionCompiler"/>.
-        /// Both the compiler and <see cref="PolicySchema.Describe"/> read from this array.
+        /// Authoritative read-only descriptor list for all sensors recognized by <see cref="PolicyExpressionCompiler"/>.
+        /// Both the compiler and <see cref="PolicySchema.Describe"/> read from this list.
         /// </summary>
-        public static readonly PolicySensorDescriptor[] AllSensors = BuildAllSensors();
+        public static readonly IReadOnlyList<PolicySensorDescriptor> AllSensors = Array.AsReadOnly(BuildAllSensors());
 
         private static readonly Dictionary<string, PolicyFunctionDescriptor> FunctionLookup = BuildFunctionLookup();
         private static readonly Dictionary<string, PolicySensorDescriptor> SensorLookup = BuildSensorLookup();
@@ -2725,8 +2725,8 @@ namespace GameCult.Einherjar.Policy
 
         private static Dictionary<string, PolicyFunctionDescriptor> BuildFunctionLookup()
         {
-            var map = new Dictionary<string, PolicyFunctionDescriptor>(AllFunctions.Length, StringComparer.Ordinal);
-            for (int i = 0; i < AllFunctions.Length; i++)
+            var map = new Dictionary<string, PolicyFunctionDescriptor>(AllFunctions.Count, StringComparer.Ordinal);
+            for (int i = 0; i < AllFunctions.Count; i++)
             {
                 map[AllFunctions[i].Name] = AllFunctions[i];
             }
@@ -2735,8 +2735,8 @@ namespace GameCult.Einherjar.Policy
 
         private static Dictionary<string, PolicySensorDescriptor> BuildSensorLookup()
         {
-            var map = new Dictionary<string, PolicySensorDescriptor>(AllSensors.Length, StringComparer.Ordinal);
-            for (int i = 0; i < AllSensors.Length; i++)
+            var map = new Dictionary<string, PolicySensorDescriptor>(AllSensors.Count, StringComparer.Ordinal);
+            for (int i = 0; i < AllSensors.Count; i++)
             {
                 map[AllSensors[i].Name] = AllSensors[i];
             }

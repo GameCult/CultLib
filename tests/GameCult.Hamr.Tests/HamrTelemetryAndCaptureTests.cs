@@ -210,16 +210,67 @@ namespace GameCult.Hamr.Tests
             state2.WindowEndReason.Should().Be(HamrWindowEndReason.BreakWhen);
             state2.BreakRuleTriggered.Should().Be("latched_edge");
             state2.WindowDigest!.SimDurationS.Should().BeApproximately(0.5, 1e-3);
+
+            // 3. on_edge=true with min_elapsed_s=0.5: false -> true -> false BEFORE min_elapsed_s MUST clear latch and NOT fire
+            actor.Health = 1.0f;
+            WriteCommand(3, new HamrStepCommand
+            {
+                DurationS = 0.8,
+                Mode = HamrMode.Intent,
+                Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold },
+                BreakWhen = new List<HamrBreakRuleDto>
+                {
+                    new HamrBreakRuleDto
+                    {
+                        Name = "transient_edge",
+                        When = "self.health < 0.5",
+                        OnEdge = true,
+                        MinElapsedS = 0.5f
+                    }
+                }
+            });
+            session.StepProcessFrame(1.0 / 60.0);
+            session.Phase.Should().Be(HamrSessionPhase.RunningWindow);
+
+            // Tick 1 (t=0.1): dips below 0.5 (rising edge latched)
+            actor.Health = 0.3f;
+            actor.StepClock(0.1);
+            session.StepSimulationTick(0.1);
+            session.Phase.Should().Be(HamrSessionPhase.RunningWindow);
+
+            // Tick 2 (t=0.2): recovers above 0.5 before min_elapsed_s (latch MUST clear)
+            actor.Health = 0.9f;
+            for (int t = 2; t <= 8; t++)
+            {
+                actor.StepClock(0.1);
+                session.StepSimulationTick(0.1);
+            }
+            session.Phase.Should().Be(HamrSessionPhase.IdleWaitingForCommand);
+
+            HamrStepState state3 = ReadJson<HamrStepState>(Path.Combine(_tempDir, "state_0003.json"));
+            state3.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+            state3.BreakRuleTriggered.Should().BeNull();
         }
 
         [Test]
         public void WindowAccumulator_TracksKinematics_ScalarRanges_BranchDwell_BearingDeg_AndEventCap()
         {
-            // Verify ComputeBearingDeg conventions: 0=ahead, +90=right, -90=left, +-180=behind
-            HamrWindowAccumulator.ComputeBearingDeg(Vector3.UnitZ, Vector3.UnitZ).Should().BeApproximately(0f, 1e-2f);
-            HamrWindowAccumulator.ComputeBearingDeg(Vector3.UnitZ, Vector3.UnitX).Should().BeApproximately(90f, 1e-2f);
-            HamrWindowAccumulator.ComputeBearingDeg(Vector3.UnitZ, -Vector3.UnitX).Should().BeApproximately(-90f, 1e-2f);
-            MathF.Abs(HamrWindowAccumulator.ComputeBearingDeg(Vector3.UnitZ, -Vector3.UnitZ)).Should().BeApproximately(180f, 1e-2f);
+            // Verify right-handed Y-up default: Cross(forward, UnitY) = (-fz, 0, fx)
+            // Godot-style forward (0, 0, -1): right is +X -> +90, left is -X -> -90
+            HamrWindowAccumulator.ComputeBearingDeg(-Vector3.UnitZ, -Vector3.UnitZ).Should().BeApproximately(0f, 1e-2f);
+            HamrWindowAccumulator.ComputeBearingDeg(-Vector3.UnitZ, Vector3.UnitX).Should().BeApproximately(90f, 1e-2f);
+            HamrWindowAccumulator.ComputeBearingDeg(-Vector3.UnitZ, -Vector3.UnitX).Should().BeApproximately(-90f, 1e-2f);
+            MathF.Abs(HamrWindowAccumulator.ComputeBearingDeg(-Vector3.UnitZ, Vector3.UnitZ)).Should().BeApproximately(180f, 1e-2f);
+
+            // Right-handed with forward (0, 0, +1): +X is to the LEFT (-90), -X is to the RIGHT (+90)
+            HamrWindowAccumulator.ComputeBearingDeg(Vector3.UnitZ, Vector3.UnitX).Should().BeApproximately(-90f, 1e-2f);
+            HamrWindowAccumulator.ComputeBearingDeg(Vector3.UnitZ, -Vector3.UnitX).Should().BeApproximately(90f, 1e-2f);
+
+            // Explicit left-handed Y-up (Unity): forward (0, 0, +1) -> +X is +90, -X is -90
+            HamrWindowAccumulator.ComputeBearingDeg(Vector3.UnitZ, Vector3.UnitZ, leftHanded: true).Should().BeApproximately(0f, 1e-2f);
+            HamrWindowAccumulator.ComputeBearingDeg(Vector3.UnitZ, Vector3.UnitX, leftHanded: true).Should().BeApproximately(90f, 1e-2f);
+            HamrWindowAccumulator.ComputeBearingDeg(Vector3.UnitZ, -Vector3.UnitX, leftHanded: true).Should().BeApproximately(-90f, 1e-2f);
+            MathF.Abs(HamrWindowAccumulator.ComputeBearingDeg(Vector3.UnitZ, -Vector3.UnitZ, leftHanded: true)).Should().BeApproximately(180f, 1e-2f);
 
             const string policySrc = """
                 rule engage:
@@ -229,10 +280,11 @@ namespace GameCult.Hamr.Tests
                 """;
             PythonicPolicyParser.TryCompile(policySrc, out CompiledPolicy policy, out _).Should().BeTrue();
 
-            var acc = new HamrWindowAccumulator();
+            // Use right-handed default with forward = -UnitZ (Godot convention: +X is right, -X is left)
+            var acc = new HamrWindowAccumulator(leftHanded: false);
             var host = new TelemetryRichHost(new TelemetryActor(), null);
 
-            // Hostile directly to the right (+X) when facing +Z
+            // Hostile directly to the right (+X) when facing -Z
             var hostile = new EinheriContact(
                 handleId: 9001UL,
                 kind: EinheriContactKind.HostileCombatant,
@@ -243,11 +295,14 @@ namespace GameCult.Hamr.Tests
             // Tick 1: start at (0,0,0), hp=1.0, heat=0.2, branch 0
             var obs1 = new EinheriObservation(
                 new EinheriTickContext(1u, 0.5f, 0.5f, 1u, 1u, 1),
-                new EinheriSelfState(new Vector3(0f, 0f, 0f), Vector3.Zero, Vector3.UnitZ, healthRatio: 1.0f, heatOrResourceLoad: 0.2f),
+                new EinheriSelfState(new Vector3(0f, 0f, 0f), Vector3.Zero, -Vector3.UnitZ, healthRatio: 1.0f, heatOrResourceLoad: 0.2f),
                 contacts);
+            // Also verify O(1) bearing normalization on extreme finite floats (no infinite loop!)
+            host.PendingStructuredEvents.Add(new HamrDigestEventDto { SimTimeS = 0.5, Kind = "huge_bearing_1", BearingDeg = 1e20f });
+            host.PendingStructuredEvents.Add(new HamrDigestEventDto { SimTimeS = 0.5, Kind = "huge_bearing_2", BearingDeg = float.MaxValue });
             acc.RecordTick(in obs1, 0.5, activeLeafBranchIndex: 0, richHost: host);
 
-            // Tick 2: move to (3,0,0), take damage (hp=0.6), overheat (heat=0.9), blocked, branch 1
+            // Tick 2: move to (3,0,0), take damage (hp=0.6), overheat (heat=0.9), blocked on left (-X), branch 1
             var blockedFeedback = EinheriExecutionFeedback.Blocked(
                 TacticalIntentKind.MoveTo,
                 targetHandle: 0UL,
@@ -257,7 +312,7 @@ namespace GameCult.Hamr.Tests
                 blockerHandle: 77UL);
             var obs2 = new EinheriObservation(
                 new EinheriTickContext(2u, 0.5f, 1.0f, 1u, 1u, 1),
-                new EinheriSelfState(new Vector3(3f, 0f, 0f), Vector3.Zero, Vector3.UnitZ, healthRatio: 0.6f, heatOrResourceLoad: 0.9f),
+                new EinheriSelfState(new Vector3(3f, 0f, 0f), Vector3.Zero, -Vector3.UnitZ, healthRatio: 0.6f, heatOrResourceLoad: 0.9f),
                 contacts,
                 EinheriZonePressure.None,
                 blockedFeedback);
@@ -271,7 +326,7 @@ namespace GameCult.Hamr.Tests
             // Tick 3: move back to (0,0,4) -> path = 3 + 5 = 8, net displacement = 4
             var obs3 = new EinheriObservation(
                 new EinheriTickContext(3u, 0.5f, 1.5f, 1u, 1u, 1),
-                new EinheriSelfState(new Vector3(0f, 0f, 4f), Vector3.Zero, Vector3.UnitZ, healthRatio: 0.7f, heatOrResourceLoad: 0.5f),
+                new EinheriSelfState(new Vector3(0f, 0f, 4f), Vector3.Zero, -Vector3.UnitZ, healthRatio: 0.7f, heatOrResourceLoad: 0.5f),
                 ReadOnlySpan<EinheriContact>.Empty);
             acc.RecordTick(in obs3, 0.5, activeLeafBranchIndex: 1, richHost: host);
 
@@ -295,6 +350,14 @@ namespace GameCult.Hamr.Tests
 
             digest.NotableEvents.Should().HaveCount(HamrWindowAccumulator.MaxDigestEvents);
             digest.EventsDropped.Should().BeGreaterThan(0);
+
+            HamrDigestEventDto huge1 = digest.NotableEvents.First(e => e.Kind == "huge_bearing_1");
+            huge1.BearingDeg.Should().NotBeNull();
+            MathF.Abs(huge1.BearingDeg!.Value).Should().BeLessThanOrEqualTo(180f);
+
+            HamrDigestEventDto huge2 = digest.NotableEvents.First(e => e.Kind == "huge_bearing_2");
+            huge2.BearingDeg.Should().NotBeNull();
+            MathF.Abs(huge2.BearingDeg!.Value).Should().BeLessThanOrEqualTo(180f);
 
             HamrDigestEventDto dmg = digest.NotableEvents.First(e => e.Kind == "damage_taken");
             dmg.SubjectHandle.Should().Be(9001UL);

@@ -67,6 +67,12 @@ namespace GameCult.Hamr
         /// <summary>Default visual capture mode when <see cref="HamrStepCommand.CaptureMode"/> is omitted.</summary>
         public HamrCaptureMode DefaultCaptureMode { get; set; } = HamrCaptureMode.VideoAndFrame;
 
+        /// <summary>
+        /// When false (default), actor-relative bearings use right-handed Y-up coordinates (Godot / <see cref="System.Numerics"/>).
+        /// Set to true for left-handed Y-up hosts such as Unity.
+        /// </summary>
+        public bool LeftHandedCoordinates { get; set; } = false;
+
         /// <summary>Timeout in milliseconds for <c>ffmpeg</c> clip muxing.</summary>
         public int FfmpegTimeoutMs { get; set; } = 30_000;
 
@@ -94,7 +100,7 @@ namespace GameCult.Hamr
         private readonly HamrSessionOptions _options;
         private readonly EinherjarRegistry _brains;
         private readonly FfmpegFrameRecorder _recorder;
-        private readonly HamrWindowAccumulator _windowAccumulator = new HamrWindowAccumulator();
+        private readonly HamrWindowAccumulator _windowAccumulator;
 
         private int _settleFramesRemaining;
         private int _nextStepIndex = 1;
@@ -185,6 +191,7 @@ namespace GameCult.Hamr
             _richHost = host as IHamrRichTelemetryHost;
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _brains = brains ?? EinherjarRegistry.Default;
+            _windowAccumulator = new HamrWindowAccumulator(_options.LeftHandedCoordinates);
             Directory.CreateDirectory(_options.SessionDir);
             bool probeFfmpegOnInit = _options.EnableVideoEncoding &&
                 _options.DefaultCaptureMode == HamrCaptureMode.VideoAndFrame;
@@ -420,11 +427,18 @@ namespace GameCult.Hamr
                     bool prev = _prevBreakTruth[i];
                     _prevBreakTruth[i] = truth;
 
-                    // Latch rising edges occurring before min_elapsed_s so they fire once min_elapsed_s is reached
-                    // instead of being silently swallowed.
-                    if (rule.OnEdge && !prev && truth)
+                    // Latch rising edges occurring before min_elapsed_s while the predicate stays true;
+                    // clear the latch if the predicate returns false before min_elapsed_s is reached.
+                    if (rule.OnEdge)
                     {
-                        _pendingBreakEdge[i] = true;
+                        if (!prev && truth)
+                        {
+                            _pendingBreakEdge[i] = true;
+                        }
+                        else if (!truth)
+                        {
+                            _pendingBreakEdge[i] = false;
+                        }
                     }
 
                     bool triggered = rule.OnEdge ? _pendingBreakEdge[i] : truth;

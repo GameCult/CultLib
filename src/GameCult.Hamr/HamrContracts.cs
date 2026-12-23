@@ -1678,7 +1678,11 @@ namespace GameCult.Hamr
         [JsonPropertyName("min_elapsed_s")]
         public float? MinElapsedS { get; set; }
 
-        /// <summary>When true, fires only on a false-to-true rising edge after post-DevOp baseline sampling.</summary>
+        /// <summary>
+        /// When true, fires only on a false-to-true rising edge after post-DevOp baseline sampling.
+        /// A rising edge occurring before <see cref="MinElapsedS"/> is latched while the predicate remains true
+        /// and cleared if the predicate returns false before <see cref="MinElapsedS"/> elapses.
+        /// </summary>
         [JsonPropertyName("on_edge")]
         public bool? OnEdge { get; set; }
 
