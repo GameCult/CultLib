@@ -520,5 +520,156 @@ namespace GameCult.Einherjar.Tests
                 .Should().BeTrue(clampErr.ToString());
             clampedSpec.Branches[0].Action!.RawInput.MoveAxis.Should().Be(new Vector3(1f, -1f, 0.5f));
         }
+
+        [Test]
+        public void ZeroArgCombatActions_DefaultTargetSlots_AndEmitLiveIntents()
+        {
+            const string src = """
+                if nearest_hostile.exists and nearest_hostile.dist < 15:
+                    orbit_or_flank()
+                elif best_hostile.exists:
+                    engage_target()
+                elif nearest_structure.exists:
+                    attack_structure()
+                else:
+                    hold()
+                """;
+
+            PythonicPolicyParser.TryParse(src, out EinherjarPolicySpec spec, out PolicyCompileError parseErr)
+                .Should().BeTrue(parseErr.ToString());
+            spec.Branches[0].Action!.Target.Should().Be(PolicyTargetBinding.NearestHostile);
+            spec.Branches[1].Action!.Target.Should().Be(PolicyTargetBinding.BestHostile);
+            spec.Branches[2].Action!.Target.Should().Be(PolicyTargetBinding.NearestStructure);
+
+            // Keyword-only arguments preserve default target binding
+            PythonicPolicyParser.TryParse("rule k:\n  engage_target(desired_range=30)\n", out EinherjarPolicySpec kwSpec, out PolicyCompileError kwErr)
+                .Should().BeTrue(kwErr.ToString());
+            kwSpec.Branches[0].Action!.Target.Should().Be(PolicyTargetBinding.BestHostile);
+            kwSpec.Branches[0].Action!.DesiredRange.Should().Be(30f);
+
+            PythonicPolicyParser.TryCompile(src, out CompiledPolicy compiled, out PolicyCompileError compErr)
+                .Should().BeTrue(compErr.ToString());
+
+            var brain = new EinherjarPolicyBrain(compiled);
+            brain.Reset(1, 1, 1);
+
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitZ, healthRatio: 1.0f);
+
+            // Near low-threat hostile (handle 101 at 10m) vs higher-priority/threat hostile (handle 202 at 30m)
+            var nearHostile = new EinheriContact(
+                101UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.CanEngage | EinheriContactFlags.HasLineOfSight,
+                new Vector3(10f, 0f, 0f),
+                healthRatio: 1.0f,
+                threatScore: 0.1f,
+                isLiveSensed: true);
+            var bestHostile = new EinheriContact(
+                202UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.CanEngage | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.IsPriority,
+                new Vector3(30f, 0f, 0f),
+                healthRatio: 0.2f,
+                threatScore: 5.0f,
+                isLiveSensed: true);
+            var structure = new EinheriContact(
+                303UL,
+                EinheriContactKind.Structure,
+                EinheriContactFlags.Visible | EinheriContactFlags.CanEngage | EinheriContactFlags.HasLineOfSight,
+                new Vector3(40f, 0f, 0f),
+                isLiveSensed: true);
+
+            // 1. orbit_or_flank() activates and targets NearestHostile (101)
+            TacticalIntent orbitIntent = brain.Decide(new EinheriObservation(
+                new EinheriTickContext(1u, 0.1f, 0.1f, 1u, 1u, 1),
+                self,
+                new[] { nearHostile, bestHostile, structure }));
+            orbitIntent.Kind.Should().Be(TacticalIntentKind.OrbitOrFlank);
+            orbitIntent.TargetHandle.Should().Be(101UL);
+
+            // 2. engage_target() activates and targets BestHostile (202) when near hostile is >15m
+            var midHostile = new EinheriContact(
+                101UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.CanEngage | EinheriContactFlags.HasLineOfSight,
+                new Vector3(20f, 0f, 0f),
+                healthRatio: 1.0f,
+                threatScore: 0.1f,
+                isLiveSensed: true);
+            TacticalIntent engageIntent = brain.Decide(new EinheriObservation(
+                new EinheriTickContext(2u, 0.1f, 0.2f, 1u, 1u, 1),
+                self,
+                new[] { midHostile, bestHostile, structure }));
+            engageIntent.Kind.Should().Be(TacticalIntentKind.EngageTarget);
+            engageIntent.TargetHandle.Should().Be(202UL);
+
+            // 3. attack_structure() activates and targets NearestStructure (303) when hostiles are absent
+            TacticalIntent structIntent = brain.Decide(new EinheriObservation(
+                new EinheriTickContext(3u, 0.1f, 0.3f, 1u, 1u, 1),
+                self,
+                new[] { structure }));
+            structIntent.Kind.Should().Be(TacticalIntentKind.AttackStructure);
+            structIntent.TargetHandle.Should().Be(303UL);
+        }
+
+        [Test]
+        public void CombatActions_WithTargetNone_FailClosedAtCompileTime()
+        {
+            foreach (TacticalIntentKind kind in new[]
+                     {
+                         TacticalIntentKind.EngageTarget,
+                         TacticalIntentKind.OrbitOrFlank,
+                         TacticalIntentKind.AttackStructure
+                     })
+            {
+                var noneSpec = new EinherjarPolicySpec
+                {
+                    Branches = new[]
+                    {
+                        new PolicyBranchSpec
+                        {
+                            Name = "bad",
+                            Action = new PolicyActionSpec { Kind = kind, Target = PolicyTargetBinding.None }
+                        }
+                    }
+                };
+                EinherjarPolicyCompiler.TryCompile(noneSpec, out _, out PolicyCompileError err)
+                    .Should().BeFalse($"{kind} with TargetSlot.None must fail closed at compile time");
+                err.HasError.Should().BeTrue();
+                err.Message.Should().Contain("target");
+
+                var zeroHandleSpec = new EinherjarPolicySpec
+                {
+                    Branches = new[]
+                    {
+                        new PolicyBranchSpec
+                        {
+                            Name = "bad_zero",
+                            Action = new PolicyActionSpec
+                            {
+                                Kind = kind,
+                                Target = new PolicyTargetBinding(PolicyTargetSlot.ExplicitHandle, 0UL)
+                            }
+                        }
+                    }
+                };
+                EinherjarPolicyCompiler.TryCompile(zeroHandleSpec, out _, out PolicyCompileError zeroErr)
+                    .Should().BeFalse($"{kind} with ExplicitHandle(0) must fail closed at compile time");
+                zeroErr.HasError.Should().BeTrue();
+            }
+
+            PythonicPolicyParser.TryCompile("rule a:\n  engage_target(None)\n", out _, out PolicyCompileError pyNoneErr)
+                .Should().BeFalse();
+            pyNoneErr.Line.Should().Be(1);
+            pyNoneErr.Message.Should().Contain("target");
+
+            PythonicPolicyParser.TryCompile("rule a:\n  orbit_or_flank(target=None)\n", out _, out PolicyCompileError pyOrbitNoneErr)
+                .Should().BeFalse();
+            pyOrbitNoneErr.Message.Should().Contain("target");
+
+            PythonicPolicyParser.TryCompile("rule a:\n  attack_structure(target_handle=0)\n", out _, out PolicyCompileError pyZeroHandleErr)
+                .Should().BeFalse();
+            pyZeroHandleErr.Message.Should().Contain("target");
+        }
     }
 }

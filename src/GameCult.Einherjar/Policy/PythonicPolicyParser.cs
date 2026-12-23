@@ -1769,7 +1769,19 @@ namespace GameCult.Einherjar.Policy
                 Kind = kind,
                 SpeedScale = kind == TacticalIntentKind.Hold ? 0f : 1f
             };
-            if (kind == TacticalIntentKind.LootNearest)
+            if (kind == TacticalIntentKind.EngageTarget)
+            {
+                action.Target = PolicyTargetBinding.BestHostile;
+            }
+            else if (kind == TacticalIntentKind.OrbitOrFlank)
+            {
+                action.Target = PolicyTargetBinding.NearestHostile;
+            }
+            else if (kind == TacticalIntentKind.AttackStructure)
+            {
+                action.Target = PolicyTargetBinding.NearestStructure;
+            }
+            else if (kind == TacticalIntentKind.LootNearest)
             {
                 action.Target = PolicyTargetBinding.NearestLoot;
                 action.LootFilter = EinheriLootFilter.Any;

@@ -935,6 +935,17 @@ namespace GameCult.Einherjar.Policy
             if (hasAction)
             {
                 PolicyActionSpec act = branch.Action!;
+                if ((act.Kind == TacticalIntentKind.EngageTarget ||
+                     act.Kind == TacticalIntentKind.OrbitOrFlank ||
+                     act.Kind == TacticalIntentKind.AttackStructure) &&
+                    (act.Target.Slot == PolicyTargetSlot.None || act.Target.Slot == PolicyTargetSlot.ExplicitHandle) &&
+                    act.Target.ExplicitHandle == 0UL)
+                {
+                    error = new PolicyCompileError(
+                        $"Action '{act.Kind}' requires a target binding (cannot have target slot 'None' with explicit handle 0).",
+                        $"branch[{name}].action.target");
+                    return false;
+                }
                 if (!float.IsFinite(act.DesiredRange) || act.DesiredRange < 0f)
                 {
                     error = new PolicyCompileError("Action desired_range must be finite and non-negative.", $"branch[{name}].action");
