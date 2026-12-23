@@ -12,18 +12,18 @@ namespace GameCult.Valhalla
         /// <summary>The host reached <see cref="IVerseHost{TBrain}.IsCompleted"/> normally.</summary>
         Completed = 0,
 
-        /// <summary>The simulation reached <see cref="VerseConfig.MaxSimSeconds"/> before completing.</summary>
+        /// <summary>The simulation reached <see cref="VerseConfig.MaxTicks"/> before completing.</summary>
         Timeout = 1,
 
         /// <summary>An unhandled exception escaped from a brain decision or host step.</summary>
         Faulted = 2,
 
-        /// <summary>A slot exceeded <see cref="VerseConfig.CpuBudgetMs"/> while <see cref="VerseConfig.StrictCpu"/> was enabled.</summary>
+        /// <summary>Match aborted because <see cref="CpuBudgetPolicy.AbortMatch"/> tripped or all sides were forfeited.</summary>
         Disqualified = 3
     }
 
     /// <summary>
-    /// Per-slot CPU timing and decision profiler passed into <see cref="IVerseHost{TBrain}.Step"/>.
+    /// Per-side CPU timing and decision profiler passed into <see cref="IVerseHost{TBrain}.Step"/>.
     /// </summary>
     public sealed class SlotDecisionMeter
     {
@@ -32,36 +32,44 @@ namespace GameCult.Valhalla
         private readonly double[] _maxDecisionMs;
         private readonly bool[] _disqualified;
         private readonly double _cpuBudgetMs;
-        private readonly bool _strictCpu;
+        private readonly CpuBudgetPolicy _cpuPolicy;
 
-        private int _activeSlot = -1;
-        private int _faultedSlot = -1;
+        private int _activeSide = -1;
+        private int _faultedSide = -1;
         private long _activeStartTicks;
 
         /// <summary>
         /// Initializes a <see cref="SlotDecisionMeter"/>.
         /// </summary>
-        public SlotDecisionMeter(int slotCount, double cpuBudgetMs, bool strictCpu)
+        public SlotDecisionMeter(int sideCount, double cpuBudgetMs, CpuBudgetPolicy cpuPolicy)
         {
-            if (slotCount < 1)
+            if (sideCount < 1)
             {
-                throw new ArgumentOutOfRangeException(nameof(slotCount), "SlotCount must be >= 1.");
+                throw new ArgumentOutOfRangeException(nameof(sideCount), "SideCount must be >= 1.");
             }
-            _stopwatchTicks = new long[slotCount];
-            _calls = new long[slotCount];
-            _maxDecisionMs = new double[slotCount];
-            _disqualified = new bool[slotCount];
+            if (!double.IsFinite(cpuBudgetMs) || cpuBudgetMs < 0.0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(cpuBudgetMs), "CpuBudgetMs must be finite and >= 0.");
+            }
+            if (!Enum.IsDefined(typeof(CpuBudgetPolicy), cpuPolicy))
+            {
+                throw new ArgumentOutOfRangeException(nameof(cpuPolicy), "Invalid CpuBudgetPolicy.");
+            }
+            _stopwatchTicks = new long[sideCount];
+            _calls = new long[sideCount];
+            _maxDecisionMs = new double[sideCount];
+            _disqualified = new bool[sideCount];
             _cpuBudgetMs = cpuBudgetMs;
-            _strictCpu = strictCpu;
+            _cpuPolicy = cpuPolicy;
         }
 
-        /// <summary>Currently active slot inside an open <see cref="BeginDecision"/> block, or -1.</summary>
-        public int ActiveSlotId => _activeSlot;
+        /// <summary>Currently active side inside an open <see cref="BeginDecision"/> block, or -1.</summary>
+        public int ActiveSideId => _activeSide;
 
-        /// <summary>Slot that raised an exception during a metered decision, or the active slot if still open.</summary>
-        public int FaultedSlotId => _faultedSlot >= 0 ? _faultedSlot : _activeSlot;
+        /// <summary>Side that raised an exception during a metered decision, or the active side if still open.</summary>
+        public int FaultedSideId => _faultedSide >= 0 ? _faultedSide : _activeSide;
 
-        /// <summary>True when at least one slot exceeded the strict CPU budget.</summary>
+        /// <summary>True when at least one side exceeded the non-advisory CPU budget.</summary>
         public bool HasAnyDisqualification
         {
             get
@@ -75,139 +83,172 @@ namespace GameCult.Valhalla
         }
 
         /// <summary>
-        /// Begins timing a brain decision for <paramref name="slotId"/>.
+        /// Returns true if <paramref name="sideId"/> has been disqualified for exceeding CPU budget.
         /// </summary>
-        public void BeginDecision(int slotId)
+        public bool IsDisqualified(int sideId)
         {
-            ValidateSlot(slotId);
-            if (_activeSlot >= 0)
+            ValidateSide(sideId);
+            return _disqualified[sideId];
+        }
+
+        /// <summary>
+        /// Begins timing a brain decision for <paramref name="sideId"/>.
+        /// </summary>
+        public void BeginDecision(int sideId)
+        {
+            ValidateSide(sideId);
+            if (_activeSide >= 0)
             {
-                throw new InvalidOperationException($"Nested BeginDecision({slotId}) while slot {_activeSlot} is active.");
+                throw new InvalidOperationException($"Nested BeginDecision({sideId}) while side {_activeSide} is active.");
             }
-            _activeSlot = slotId;
+            _activeSide = sideId;
             _activeStartTicks = Stopwatch.GetTimestamp();
         }
 
         /// <summary>
-        /// Completes timing for the active decision on <paramref name="slotId"/>.
+        /// Completes timing for the active decision on <paramref name="sideId"/>.
         /// </summary>
-        public void EndDecision(int slotId)
+        public void EndDecision(int sideId)
         {
             long endTicks = Stopwatch.GetTimestamp();
-            ValidateSlot(slotId);
-            if (_activeSlot != slotId)
+            ValidateSide(sideId);
+            if (_activeSide != sideId)
             {
-                throw new InvalidOperationException($"EndDecision({slotId}) does not match active slot {_activeSlot}.");
+                throw new InvalidOperationException($"EndDecision({sideId}) does not match active side {_activeSide}.");
             }
-            _activeSlot = -1;
+            _activeSide = -1;
 
             long elapsed = Math.Max(0L, endTicks - _activeStartTicks);
-            _stopwatchTicks[slotId] += elapsed;
-            _calls[slotId]++;
+            _stopwatchTicks[sideId] += elapsed;
+            _calls[sideId]++;
 
             double elapsedMs = (elapsed * 1000.0) / Stopwatch.Frequency;
-            if (elapsedMs > _maxDecisionMs[slotId])
+            if (elapsedMs > _maxDecisionMs[sideId])
             {
-                _maxDecisionMs[slotId] = elapsedMs;
+                _maxDecisionMs[sideId] = elapsedMs;
             }
 
-            if (_strictCpu && _cpuBudgetMs > 0.0 && elapsedMs > _cpuBudgetMs)
+            if (_cpuPolicy != CpuBudgetPolicy.Advisory && _cpuBudgetMs > 0.0 && elapsedMs > _cpuBudgetMs)
             {
-                _disqualified[slotId] = true;
+                _disqualified[sideId] = true;
             }
         }
 
         /// <summary>
-        /// Marks <paramref name="slotId"/> as having faulted during a decision and clears the active slot.
+        /// Marks <paramref name="sideId"/> as having faulted during a decision and clears the active side.
         /// </summary>
-        public void RecordFault(int slotId)
+        public void RecordFault(int sideId)
         {
-            ValidateSlot(slotId);
-            _faultedSlot = slotId;
-            if (_activeSlot == slotId)
+            ValidateSide(sideId);
+            _faultedSide = sideId;
+            if (_activeSide == sideId)
             {
-                _activeSlot = -1;
+                _activeSide = -1;
             }
         }
 
         /// <summary>
-        /// Invokes <paramref name="decide"/> for <paramref name="slotId"/> under <see cref="Stopwatch"/> measurement.
+        /// Invokes <paramref name="decide"/> for <paramref name="sideId"/> under <see cref="Stopwatch"/> measurement.
         /// </summary>
-        public TResult Measure<TResult>(int slotId, Func<TResult> decide)
+        public TResult Measure<TResult>(int sideId, Func<TResult> decide)
         {
             if (decide == null)
             {
                 throw new ArgumentNullException(nameof(decide));
             }
-            BeginDecision(slotId);
+            BeginDecision(sideId);
             try
             {
                 TResult result = decide();
-                EndDecision(slotId);
+                EndDecision(sideId);
                 return result;
             }
             catch
             {
-                _faultedSlot = slotId;
-                _activeSlot = -1;
+                _faultedSide = sideId;
+                _activeSide = -1;
                 throw;
             }
         }
 
-        internal long GetTicks(int slotId) => _stopwatchTicks[slotId];
-        internal long GetCalls(int slotId) => _calls[slotId];
-        internal double GetMaxMs(int slotId) => _maxDecisionMs[slotId];
-        internal bool IsDisqualified(int slotId) => _disqualified[slotId];
-
-        private void ValidateSlot(int slotId)
+        /// <summary>Cumulative <see cref="Stopwatch"/> ticks recorded for <paramref name="sideId"/>.</summary>
+        public long GetTicks(int sideId)
         {
-            if ((uint)slotId >= (uint)_stopwatchTicks.Length)
+            ValidateSide(sideId);
+            return _stopwatchTicks[sideId];
+        }
+
+        /// <summary>Total metered decision calls recorded for <paramref name="sideId"/>.</summary>
+        public long GetCalls(int sideId)
+        {
+            ValidateSide(sideId);
+            return _calls[sideId];
+        }
+
+        /// <summary>Maximum single-decision duration in milliseconds for <paramref name="sideId"/>.</summary>
+        public double GetMaxMs(int sideId)
+        {
+            ValidateSide(sideId);
+            return _maxDecisionMs[sideId];
+        }
+
+        private void ValidateSide(int sideId)
+        {
+            if ((uint)sideId >= (uint)_stopwatchTicks.Length)
             {
-                throw new ArgumentOutOfRangeException(nameof(slotId));
+                throw new ArgumentOutOfRangeException(nameof(sideId));
             }
         }
     }
 
     /// <summary>
-    /// Per-slot outcome, CPU telemetry, and generic metrics emitted by <see cref="ValhallaMatchRunner"/>.
+    /// Per-side outcome, CPU telemetry, and generic metrics emitted by <see cref="ValhallaMatchRunner"/>.
     /// </summary>
-    public sealed class SlotMatchResult
+    public sealed class SideMatchResult
     {
-        /// <summary>0-based contender slot identifier.</summary>
-        public int SlotId { get; }
+        /// <summary>0-based side identifier.</summary>
+        public int SideId { get; }
 
-        /// <summary>Bot identifier assigned to this slot.</summary>
+        /// <summary>Role identifier assigned to this side.</summary>
+        public string RoleId { get; }
+
+        /// <summary>Number of units controlled by this side.</summary>
+        public int UnitCount { get; }
+
+        /// <summary>Bot identifier assigned to this side.</summary>
         public string BotId { get; }
 
-        /// <summary>1-based finish rank reported by the host.</summary>
+        /// <summary>1-based finish rank (lower is better; forfeited sides placed at maxNonForfeitedRank + 1).</summary>
         public int Rank { get; }
 
-        /// <summary>True when this slot was disqualified for exceeding strict CPU budget.</summary>
+        /// <summary>True when this side was disqualified/forfeited for exceeding CPU budget.</summary>
         public bool Disqualified { get; }
 
-        /// <summary>True when this slot caused an unhandled exception.</summary>
+        /// <summary>True when this side caused an unhandled exception.</summary>
         public bool Faulted { get; }
 
         /// <summary>Exception message if <see cref="Faulted"/> is true.</summary>
         public string? FaultMessage { get; }
 
-        /// <summary>Cumulative <see cref="Stopwatch"/> ticks spent inside brain decisions for this slot.</summary>
+        /// <summary>Cumulative <see cref="Stopwatch"/> ticks spent inside brain decisions for this side.</summary>
         public long DecisionStopwatchTicks { get; }
 
-        /// <summary>Total number of metered brain decision calls for this slot.</summary>
+        /// <summary>Total number of metered brain decision calls for this side.</summary>
         public long DecisionCalls { get; }
 
-        /// <summary>Maximum single-decision wall time in milliseconds observed for this slot.</summary>
+        /// <summary>Maximum single-decision wall time in milliseconds observed for this side.</summary>
         public double MaxDecisionMs { get; }
 
-        /// <summary>Generic host-reported numeric metrics for this slot.</summary>
+        /// <summary>Generic host-reported numeric metrics for this side.</summary>
         public IReadOnlyDictionary<string, double> Metrics { get; }
 
         /// <summary>
-        /// Initializes a <see cref="SlotMatchResult"/>.
+        /// Initializes a <see cref="SideMatchResult"/>.
         /// </summary>
-        public SlotMatchResult(
-            int slotId,
+        public SideMatchResult(
+            int sideId,
+            string roleId,
+            int unitCount,
             string botId,
             int rank,
             bool disqualified,
@@ -218,7 +259,9 @@ namespace GameCult.Valhalla
             double maxDecisionMs,
             IReadOnlyDictionary<string, double> metrics)
         {
-            SlotId = slotId;
+            SideId = sideId;
+            RoleId = roleId ?? string.Empty;
+            UnitCount = unitCount;
             BotId = botId ?? string.Empty;
             Rank = rank;
             Disqualified = disqualified;
@@ -254,10 +297,10 @@ namespace GameCult.Valhalla
         /// <summary>Exception message when <see cref="EndReason"/> is <see cref="MatchEndReason.Faulted"/>.</summary>
         public string? FaultMessage { get; }
 
-        /// <summary>Per-slot match results ordered by slot ID.</summary>
-        public IReadOnlyList<SlotMatchResult> SlotResults { get; }
+        /// <summary>Per-side match results ordered by side ID.</summary>
+        public IReadOnlyList<SideMatchResult> SideResults { get; }
 
-        /// <summary>Optional deterministic replay envelope when replay capture was enabled.</summary>
+        /// <summary>Optional deterministic replay envelope (VHLR v2) when replay capture was enabled.</summary>
         public ValhallaReplayEnvelope? Replay { get; }
 
         /// <summary>
@@ -270,7 +313,7 @@ namespace GameCult.Valhalla
             long tickCount,
             ulong finalDigest,
             string? faultMessage,
-            IReadOnlyList<SlotMatchResult> slotResults,
+            IReadOnlyList<SideMatchResult> sideResults,
             ValhallaReplayEnvelope? replay)
         {
             Fixture = fixture ?? throw new ArgumentNullException(nameof(fixture));
@@ -279,7 +322,7 @@ namespace GameCult.Valhalla
             TickCount = tickCount;
             FinalDigest = finalDigest;
             FaultMessage = faultMessage;
-            SlotResults = slotResults ?? throw new ArgumentNullException(nameof(slotResults));
+            SideResults = sideResults ?? throw new ArgumentNullException(nameof(sideResults));
             Replay = replay;
         }
     }
@@ -293,56 +336,49 @@ namespace GameCult.Valhalla
             new Dictionary<string, double>(0, StringComparer.Ordinal);
 
         /// <summary>
-        /// Executes <paramref name="fixture"/> on <paramref name="host"/> with <paramref name="slotBrains"/>
-        /// using fixed time step <see cref="VerseConfig.FixedDt"/>.
+        /// Executes <paramref name="fixture"/> on <paramref name="host"/> with <paramref name="sideBrains"/>
+        /// using integer tick limit <see cref="VerseConfig.MaxTicks"/>.
         /// </summary>
         public static MatchFixtureResult Run<TBrain>(
             IVerseHost<TBrain> host,
             MatchFixture fixture,
-            IReadOnlyList<TBrain> slotBrains,
+            IReadOnlyList<TBrain> sideBrains,
             bool captureReplay = false,
             IReadOnlyList<string>? submissionHashes = null)
         {
-            if (host == null)
-            {
-                throw new ArgumentNullException(nameof(host));
-            }
-            if (fixture == null)
-            {
-                throw new ArgumentNullException(nameof(fixture));
-            }
-            if (slotBrains == null)
-            {
-                throw new ArgumentNullException(nameof(slotBrains));
-            }
+            if (host == null) throw new ArgumentNullException(nameof(host));
+            if (fixture == null) throw new ArgumentNullException(nameof(fixture));
+            if (sideBrains == null) throw new ArgumentNullException(nameof(sideBrains));
 
             VerseConfig config = host.Config ?? throw new InvalidOperationException("Host Config cannot be null.");
-            if (slotBrains.Count != config.SlotCount)
+            int sideCount = config.Roster.SideCount;
+            if (sideBrains.Count != sideCount)
             {
-                throw new ArgumentException($"Expected {config.SlotCount} slot brains, got {slotBrains.Count}.", nameof(slotBrains));
+                throw new ArgumentException($"Expected {sideCount} side brains, got {sideBrains.Count}.", nameof(sideBrains));
             }
-            if (fixture.SlotBotIds.Length != config.SlotCount)
+            if (fixture.SideBotIds.Length != sideCount || fixture.Sides.Length != sideCount)
             {
-                throw new ArgumentException($"Fixture SlotBotIds length ({fixture.SlotBotIds.Length}) does not match VerseConfig.SlotCount ({config.SlotCount}).", nameof(fixture));
+                throw new ArgumentException($"Fixture sides ({fixture.Sides.Length}) do not match VerseConfig.Roster.SideCount ({sideCount}).", nameof(fixture));
             }
 
-            host.InitializeForFixture(fixture, slotBrains);
+            host.InitializeForFixture(fixture, sideBrains);
 
-            var meter = new SlotDecisionMeter(config.SlotCount, config.CpuBudgetMs, config.StrictCpu);
+            var meter = new SlotDecisionMeter(sideCount, config.CpuBudgetMs, config.CpuPolicy);
+            var notifiedForfeit = new bool[sideCount];
             List<ReplayCommandFrame>? commandFrames = captureReplay ? new List<ReplayCommandFrame>() : null;
             List<ReplayDigestFrame>? digestFrames = captureReplay ? new List<ReplayDigestFrame>() : null;
+            List<ReplaySystemEvent>? systemEvents = captureReplay ? new List<ReplaySystemEvent>() : null;
 
             double fixedDt = config.FixedDt;
-            double maxSimSeconds = config.MaxSimSeconds;
-            long maxTicks = Math.Max(1L, (long)Math.Ceiling(maxSimSeconds / fixedDt));
+            long maxTicks = config.MaxTicks;
 
             MatchEndReason endReason = MatchEndReason.Completed;
             string? faultMessage = null;
-            int faultedSlot = -1;
+            int faultedSide = -1;
 
             while (!host.IsCompleted)
             {
-                if (host.TickCount >= maxTicks || host.SimTime >= maxSimSeconds - 1e-12)
+                if (host.TickCount >= maxTicks)
                 {
                     endReason = MatchEndReason.Timeout;
                     break;
@@ -355,22 +391,33 @@ namespace GameCult.Valhalla
                 catch (Exception ex)
                 {
                     endReason = MatchEndReason.Faulted;
-                    faultedSlot = meter.FaultedSlotId;
+                    faultedSide = meter.FaultedSideId;
                     faultMessage = ex.Message;
                     break;
                 }
 
                 long tick = host.TickCount;
 
+                IReadOnlyList<RecordedSideCommand>? drainedCmds = host.DrainRecordedCommands();
+                IReadOnlyList<RecordedSystemEvent>? drainedEvents = host.DrainSystemEvents();
+
                 if (captureReplay)
                 {
-                    IReadOnlyList<RecordedSlotCommand> drained = host.DrainRecordedCommands();
-                    if (drained != null)
+                    if (drainedCmds != null)
                     {
-                        for (int i = 0; i < drained.Count; i++)
+                        for (int i = 0; i < drainedCmds.Count; i++)
                         {
-                            RecordedSlotCommand cmd = drained[i];
-                            commandFrames!.Add(new ReplayCommandFrame(tick, cmd.SlotId, cmd.Payload));
+                            RecordedSideCommand cmd = drainedCmds[i];
+                            commandFrames!.Add(new ReplayCommandFrame(tick, cmd.SideId, cmd.Payload));
+                        }
+                    }
+
+                    if (drainedEvents != null)
+                    {
+                        for (int i = 0; i < drainedEvents.Count; i++)
+                        {
+                            RecordedSystemEvent ev = drainedEvents[i];
+                            systemEvents!.Add(new ReplaySystemEvent(ev.Tick, ev.EventKind, ev.UnsafePayload));
                         }
                     }
 
@@ -378,10 +425,39 @@ namespace GameCult.Valhalla
                     digestFrames!.Add(new ReplayDigestFrame(tick, tickDigest));
                 }
 
-                if (config.StrictCpu && meter.HasAnyDisqualification)
+                if (config.CpuPolicy != CpuBudgetPolicy.Advisory && meter.HasAnyDisqualification)
                 {
-                    endReason = MatchEndReason.Disqualified;
-                    break;
+                    if (config.CpuPolicy == CpuBudgetPolicy.AbortMatch)
+                    {
+                        endReason = MatchEndReason.Disqualified;
+                        break;
+                    }
+
+                    if (config.CpuPolicy == CpuBudgetPolicy.ForfeitSide)
+                    {
+                        bool allForfeited = true;
+                        for (int s = 0; s < sideCount; s++)
+                        {
+                            if (meter.IsDisqualified(s))
+                            {
+                                if (!notifiedForfeit[s])
+                                {
+                                    notifiedForfeit[s] = true;
+                                    host.OnSideForfeited(s);
+                                }
+                            }
+                            else
+                            {
+                                allForfeited = false;
+                            }
+                        }
+
+                        if (allForfeited)
+                        {
+                            endReason = MatchEndReason.Disqualified;
+                            break;
+                        }
+                    }
                 }
 
                 if (host.IsCompleted)
@@ -390,7 +466,7 @@ namespace GameCult.Valhalla
                     break;
                 }
 
-                if (host.TickCount >= maxTicks || host.SimTime >= maxSimSeconds - 1e-12)
+                if (host.TickCount >= maxTicks)
                 {
                     endReason = MatchEndReason.Timeout;
                     break;
@@ -402,32 +478,50 @@ namespace GameCult.Valhalla
                 : host.ComputeStateDigest();
 
             IReadOnlyList<int> placements = host.GetPlacements();
-            if (placements == null || placements.Count != config.SlotCount)
+            if (placements == null || placements.Count != sideCount)
             {
-                throw new InvalidOperationException($"Host GetPlacements() must return {config.SlotCount} entries.");
+                throw new InvalidOperationException($"Host GetPlacements() must return {sideCount} entries.");
             }
 
-            var slotResults = new SlotMatchResult[config.SlotCount];
-            for (int slot = 0; slot < config.SlotCount; slot++)
+            int maxNonForfeitedRank = 0;
+            bool anyNonForfeited = false;
+            for (int s = 0; s < sideCount; s++)
             {
-                IReadOnlyDictionary<string, double> rawMetrics = host.ReadMetrics(slot) ?? EmptyMetrics;
+                if (!meter.IsDisqualified(s))
+                {
+                    anyNonForfeited = true;
+                    if (placements[s] > maxNonForfeitedRank)
+                    {
+                        maxNonForfeitedRank = placements[s];
+                    }
+                }
+            }
+            int forfeitRank = anyNonForfeited ? maxNonForfeitedRank + 1 : 1;
+
+            var sideResults = new SideMatchResult[sideCount];
+            for (int s = 0; s < sideCount; s++)
+            {
+                IReadOnlyDictionary<string, double> rawMetrics = host.ReadMetrics(s) ?? EmptyMetrics;
                 var copiedMetrics = new Dictionary<string, double>(rawMetrics.Count, StringComparer.Ordinal);
                 foreach (KeyValuePair<string, double> kvp in rawMetrics)
                 {
                     copiedMetrics[kvp.Key] = kvp.Value;
                 }
 
-                bool isFaulted = endReason == MatchEndReason.Faulted && faultedSlot == slot;
-                slotResults[slot] = new SlotMatchResult(
-                    slotId: slot,
-                    botId: fixture.SlotBotIds[slot],
-                    rank: placements[slot],
-                    disqualified: meter.IsDisqualified(slot),
+                bool isDq = meter.IsDisqualified(s);
+                bool isFaulted = endReason == MatchEndReason.Faulted && faultedSide == s;
+                sideResults[s] = new SideMatchResult(
+                    sideId: s,
+                    roleId: fixture.Sides[s].RoleId,
+                    unitCount: fixture.Sides[s].UnitCount,
+                    botId: fixture.SideBotIds[s],
+                    rank: isDq ? forfeitRank : placements[s],
+                    disqualified: isDq,
                     faulted: isFaulted,
                     faultMessage: isFaulted ? faultMessage : null,
-                    decisionStopwatchTicks: meter.GetTicks(slot),
-                    decisionCalls: meter.GetCalls(slot),
-                    maxDecisionMs: meter.GetMaxMs(slot),
+                    decisionStopwatchTicks: meter.GetTicks(s),
+                    decisionCalls: meter.GetCalls(s),
+                    maxDecisionMs: meter.GetMaxMs(s),
                     metrics: copiedMetrics);
             }
 
@@ -437,15 +531,27 @@ namespace GameCult.Valhalla
                 replay = new ValhallaReplayEnvelope(
                     verseId: config.VerseId,
                     verseRev: config.Revision,
+                    leagueId: config.LeagueId,
                     codeRev: config.CodeRev,
                     catalogRev: config.CatalogRev,
+                    ontologyDigest: config.OntologyDigest,
                     scenarioId: fixture.ScenarioId,
                     seed: fixture.Seed,
-                    hostClass: config.HostClass,
+                    variantTag: fixture.VariantTag,
+                    roster: config.Roster,
+                    sideBotIds: fixture.SideBotIds,
+                    endReason: endReason,
+                    maxSimSeconds: config.MaxSimSeconds,
+                    simTime: host.SimTime,
+                    tickCount: host.TickCount,
                     fixedDt: config.FixedDt,
+                    cpuBudgetMs: config.CpuBudgetMs,
+                    cpuPolicy: config.CpuPolicy,
+                    hostClass: config.HostClass,
                     submissionHashes: submissionHashes ?? Array.Empty<string>(),
                     commandFrames: commandFrames!.ToArray(),
                     digestFrames: digestFrames!.ToArray(),
+                    systemEvents: systemEvents!.ToArray(),
                     finalDigest: finalDigest);
             }
 
@@ -456,7 +562,7 @@ namespace GameCult.Valhalla
                 tickCount: host.TickCount,
                 finalDigest: finalDigest,
                 faultMessage: faultMessage,
-                slotResults: slotResults,
+                sideResults: sideResults,
                 replay: replay);
         }
     }

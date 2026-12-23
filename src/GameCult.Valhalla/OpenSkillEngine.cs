@@ -146,13 +146,38 @@ namespace GameCult.Valhalla
 
         /// <inheritdoc />
         public bool Equals(TeamPerformance other)
-            => Rank == other.Rank && ReferenceEquals(BotIds, other.BotIds);
+        {
+            if (Rank != other.Rank) return false;
+            if (ReferenceEquals(BotIds, other.BotIds)) return true;
+            if (BotIds is null || other.BotIds is null || BotIds.Count != other.BotIds.Count) return false;
+            for (int i = 0; i < BotIds.Count; i++)
+            {
+                if (!string.Equals(BotIds[i], other.BotIds[i], StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
 
         /// <inheritdoc />
         public override bool Equals(object? obj) => obj is TeamPerformance other && Equals(other);
 
         /// <inheritdoc />
-        public override int GetHashCode() => HashCode.Combine(Rank, BotIds);
+        public override int GetHashCode()
+        {
+            var hc = new HashCode();
+            hc.Add(Rank);
+            if (BotIds != null)
+            {
+                hc.Add(BotIds.Count);
+                for (int i = 0; i < BotIds.Count; i++)
+                {
+                    hc.Add(BotIds[i], StringComparer.Ordinal);
+                }
+            }
+            return hc.ToHashCode();
+        }
 
         /// <summary>Equality operator.</summary>
         public static bool operator ==(TeamPerformance left, TeamPerformance right) => left.Equals(right);
@@ -240,11 +265,11 @@ namespace GameCult.Valhalla
         }
 
         /// <summary>
-        /// Computes anchor-normalized Elo for <paramref name="botId"/>.
+        /// Computes anchor-normalized Elo for <paramref name="botId"/> (or baseline-anchored when <paramref name="anchorBotId"/> is null or whitespace).
         /// </summary>
-        public double GetElo(string botId, string anchorBotId = "v0_baseline")
+        public double GetElo(string botId, string? anchorBotId = null)
         {
-            double anchorMu = _ratings.TryGetValue(anchorBotId, out SkillRating anchor)
+            double anchorMu = !string.IsNullOrWhiteSpace(anchorBotId) && _ratings.TryGetValue(anchorBotId!, out SkillRating anchor)
                 ? anchor.Mu
                 : Config.InitialMu;
             double mu = _ratings.TryGetValue(botId, out SkillRating rating)
@@ -274,11 +299,11 @@ namespace GameCult.Valhalla
         }
 
         /// <summary>
-        /// Computes anchor-normalized conservative Elo for <paramref name="botId"/>.
+        /// Computes anchor-normalized conservative Elo for <paramref name="botId"/> (or baseline-anchored when <paramref name="anchorBotId"/> is null or whitespace).
         /// </summary>
-        public double GetConservativeElo(string botId, string anchorBotId = "v0_baseline")
+        public double GetConservativeElo(string botId, string? anchorBotId = null)
         {
-            double anchorMu = _ratings.TryGetValue(anchorBotId, out SkillRating anchor)
+            double anchorMu = !string.IsNullOrWhiteSpace(anchorBotId) && _ratings.TryGetValue(anchorBotId!, out SkillRating anchor)
                 ? anchor.Mu
                 : Config.InitialMu;
             return Config.BaselineElo + (GetConservativeMu(botId) - anchorMu) * Config.EloScale;

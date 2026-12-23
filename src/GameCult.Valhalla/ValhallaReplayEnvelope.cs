@@ -15,8 +15,8 @@ namespace GameCult.Valhalla
         /// <summary>Simulation tick index when the command was recorded.</summary>
         public long Tick { get; }
 
-        /// <summary>0-based contender slot identifier.</summary>
-        public int SlotId { get; }
+        /// <summary>0-based contender side identifier.</summary>
+        public int SideId { get; }
 
         /// <summary>Opaque serialized command payload bytes (defensive copy).</summary>
         public byte[] Payload => _payload == null || _payload.Length == 0
@@ -28,18 +28,22 @@ namespace GameCult.Valhalla
         /// <summary>
         /// Initializes a <see cref="ReplayCommandFrame"/>.
         /// </summary>
-        public ReplayCommandFrame(long tick, int slotId, byte[] payload)
+        public ReplayCommandFrame(long tick, int sideId, byte[] payload)
         {
             if (tick < 0)
             {
                 throw new ArgumentOutOfRangeException(nameof(tick), "Tick must be >= 0.");
             }
-            if (slotId < 0)
+            if (sideId < 0)
             {
-                throw new ArgumentOutOfRangeException(nameof(slotId), "SlotId must be >= 0.");
+                throw new ArgumentOutOfRangeException(nameof(sideId), "SideId must be >= 0.");
+            }
+            if (payload != null && payload.Length > ValhallaReplayEnvelope.MaxPayloadBytes)
+            {
+                throw new ArgumentOutOfRangeException(nameof(payload), $"Payload length {payload.Length} exceeds MaxPayloadBytes.");
             }
             Tick = tick;
-            SlotId = slotId;
+            SideId = sideId;
             if (payload != null && payload.Length > 0)
             {
                 var clone = new byte[payload.Length];
@@ -55,7 +59,7 @@ namespace GameCult.Valhalla
         /// <inheritdoc />
         public bool Equals(ReplayCommandFrame other)
         {
-            if (Tick != other.Tick || SlotId != other.SlotId) return false;
+            if (Tick != other.Tick || SideId != other.SideId) return false;
             byte[] a = UnsafePayload;
             byte[] b = other.UnsafePayload;
             if (a.Length != b.Length) return false;
@@ -74,7 +78,7 @@ namespace GameCult.Valhalla
         {
             var hc = new HashCode();
             hc.Add(Tick);
-            hc.Add(SlotId);
+            hc.Add(SideId);
             byte[] p = UnsafePayload;
             hc.Add(p.Length);
             for (int i = 0; i < p.Length; i++)
@@ -126,15 +130,99 @@ namespace GameCult.Valhalla
     }
 
     /// <summary>
-    /// Immutable deterministic replay envelope with bounded, validated versioned binary serialization.
+    /// Recorded system event stored inside <see cref="ValhallaReplayEnvelope"/>.
+    /// </summary>
+    public readonly struct ReplaySystemEvent : IEquatable<ReplaySystemEvent>
+    {
+        private readonly byte[]? _payload;
+
+        /// <summary>Simulation tick index when the event occurred.</summary>
+        public long Tick { get; }
+
+        /// <summary>Classification of the system event.</summary>
+        public RecordedSystemEventKind EventKind { get; }
+
+        /// <summary>Opaque event payload bytes (defensive copy).</summary>
+        public byte[] Payload => _payload == null || _payload.Length == 0
+            ? Array.Empty<byte>()
+            : (byte[])_payload.Clone();
+
+        internal byte[] UnsafePayload => _payload ?? Array.Empty<byte>();
+
+        /// <summary>
+        /// Initializes a <see cref="ReplaySystemEvent"/>.
+        /// </summary>
+        public ReplaySystemEvent(long tick, RecordedSystemEventKind eventKind, byte[] payload)
+        {
+            if (tick < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(tick), "Tick must be >= 0.");
+            }
+            if (!Enum.IsDefined(typeof(RecordedSystemEventKind), eventKind))
+            {
+                throw new ArgumentOutOfRangeException(nameof(eventKind), "Invalid RecordedSystemEventKind.");
+            }
+            if (payload != null && payload.Length > ValhallaReplayEnvelope.MaxPayloadBytes)
+            {
+                throw new ArgumentOutOfRangeException(nameof(payload), $"Payload length {payload.Length} exceeds MaxPayloadBytes.");
+            }
+            Tick = tick;
+            EventKind = eventKind;
+            if (payload != null && payload.Length > 0)
+            {
+                var clone = new byte[payload.Length];
+                Buffer.BlockCopy(payload, 0, clone, 0, payload.Length);
+                _payload = clone;
+            }
+            else
+            {
+                _payload = Array.Empty<byte>();
+            }
+        }
+
+        /// <inheritdoc />
+        public bool Equals(ReplaySystemEvent other)
+        {
+            if (Tick != other.Tick || EventKind != other.EventKind) return false;
+            byte[] a = UnsafePayload;
+            byte[] b = other.UnsafePayload;
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+            {
+                if (a[i] != b[i]) return false;
+            }
+            return true;
+        }
+
+        /// <inheritdoc />
+        public override bool Equals(object? obj) => obj is ReplaySystemEvent other && Equals(other);
+
+        /// <inheritdoc />
+        public override int GetHashCode()
+        {
+            var hc = new HashCode();
+            hc.Add(Tick);
+            hc.Add(EventKind);
+            byte[] p = UnsafePayload;
+            hc.Add(p.Length);
+            for (int i = 0; i < p.Length; i++)
+            {
+                hc.Add(p[i]);
+            }
+            return hc.ToHashCode();
+        }
+    }
+
+    /// <summary>
+    /// Immutable deterministic replay envelope (VHLR v2) with bounded, validated versioned binary serialization.
     /// </summary>
     public sealed class ValhallaReplayEnvelope
     {
         /// <summary>Binary format magic bytes (<c>"VHLR"</c> little-endian).</summary>
         public const uint BinaryMagic = 0x524C4856u;
 
-        /// <summary>Current binary envelope format version.</summary>
-        public const int FormatVersion = 1;
+        /// <summary>Current binary envelope format version (v2).</summary>
+        public const int FormatVersion = 2;
 
         /// <summary>Maximum allowed submission hash entries in a single replay envelope.</summary>
         public const int MaxSubmissionHashes = 1024;
@@ -145,10 +233,13 @@ namespace GameCult.Valhalla
         /// <summary>Maximum allowed digest frames in a single replay envelope.</summary>
         public const int MaxDigestFrames = 10_000_000;
 
+        /// <summary>Maximum allowed system events in a single replay envelope.</summary>
+        public const int MaxSystemEvents = 10_000_000;
+
         /// <summary>Maximum allowed UTF-8 byte length of any single string field.</summary>
         public const int MaxStringBytes = 1024 * 1024;
 
-        /// <summary>Maximum allowed byte length of any single command payload.</summary>
+        /// <summary>Maximum allowed byte length of any single command or event payload.</summary>
         public const int MaxPayloadBytes = 16 * 1024 * 1024;
 
         /// <summary>Verse identifier.</summary>
@@ -157,11 +248,17 @@ namespace GameCult.Valhalla
         /// <summary>Verse rules revision.</summary>
         public int VerseRev { get; }
 
+        /// <summary>League identifier.</summary>
+        public string LeagueId { get; }
+
         /// <summary>Simulation engine code revision.</summary>
         public string CodeRev { get; }
 
         /// <summary>Scenario/catalog revision.</summary>
         public string CatalogRev { get; }
+
+        /// <summary>Ontology schema digest.</summary>
+        public string OntologyDigest { get; }
 
         /// <summary>Scenario identifier.</summary>
         public string ScenarioId { get; }
@@ -169,13 +266,40 @@ namespace GameCult.Valhalla
         /// <summary>Deterministic simulation seed.</summary>
         public int Seed { get; }
 
-        /// <summary>Host determinism class identifier.</summary>
-        public string HostClass { get; }
+        /// <summary>Optional scenario variant tag.</summary>
+        public string VariantTag { get; }
+
+        /// <summary>Roster topology for this match.</summary>
+        public VerseRosterSpec Roster { get; }
+
+        /// <summary>Bot identifier assigned to each side (<c>Count == Roster.SideCount</c>).</summary>
+        public IReadOnlyList<string> SideBotIds { get; }
+
+        /// <summary>Reason the match terminated.</summary>
+        public MatchEndReason EndReason { get; }
+
+        /// <summary>Configured maximum simulated duration in seconds.</summary>
+        public double MaxSimSeconds { get; }
+
+        /// <summary>Final simulated time in seconds.</summary>
+        public double SimTime { get; }
+
+        /// <summary>Total ticks executed in this match.</summary>
+        public long TickCount { get; }
 
         /// <summary>Fixed simulation step duration in seconds.</summary>
         public double FixedDt { get; }
 
-        /// <summary>Submission content hashes per contender slot.</summary>
+        /// <summary>Configured per-decision CPU budget in milliseconds.</summary>
+        public double CpuBudgetMs { get; }
+
+        /// <summary>Configured CPU budget enforcement policy.</summary>
+        public CpuBudgetPolicy CpuPolicy { get; }
+
+        /// <summary>Canonical host determinism class.</summary>
+        public HostDeterminismClass HostClass { get; }
+
+        /// <summary>64-hex lowercase submission content hashes per side (empty or <c>Count == Roster.SideCount</c>).</summary>
         public IReadOnlyList<string> SubmissionHashes { get; }
 
         /// <summary>Recorded per-tick command frames.</summary>
@@ -184,79 +308,185 @@ namespace GameCult.Valhalla
         /// <summary>Recorded per-tick state digest frames.</summary>
         public IReadOnlyList<ReplayDigestFrame> DigestFrames { get; }
 
+        /// <summary>Recorded system events.</summary>
+        public IReadOnlyList<ReplaySystemEvent> SystemEvents { get; }
+
         /// <summary>Final 64-bit state digest at match end.</summary>
         public ulong FinalDigest { get; }
 
         /// <summary>
-        /// Initializes an immutable <see cref="ValhallaReplayEnvelope"/>.
+        /// Initializes an immutable <see cref="ValhallaReplayEnvelope"/> (VHLR v2).
         /// </summary>
         public ValhallaReplayEnvelope(
             string verseId,
             int verseRev,
+            string leagueId,
             string codeRev,
             string catalogRev,
+            string ontologyDigest,
             string scenarioId,
             int seed,
-            string hostClass,
+            string variantTag,
+            VerseRosterSpec roster,
+            IReadOnlyList<string> sideBotIds,
+            MatchEndReason endReason,
+            double maxSimSeconds,
+            double simTime,
+            long tickCount,
             double fixedDt,
+            double cpuBudgetMs,
+            CpuBudgetPolicy cpuPolicy,
+            HostDeterminismClass hostClass,
             IReadOnlyList<string> submissionHashes,
             IReadOnlyList<ReplayCommandFrame> commandFrames,
             IReadOnlyList<ReplayDigestFrame> digestFrames,
+            IReadOnlyList<ReplaySystemEvent> systemEvents,
             ulong finalDigest)
         {
             if (string.IsNullOrWhiteSpace(verseId)) throw new ArgumentException("VerseId cannot be null or whitespace.", nameof(verseId));
             if (verseRev < 0) throw new ArgumentOutOfRangeException(nameof(verseRev), "VerseRev must be >= 0.");
+            if (string.IsNullOrWhiteSpace(leagueId)) throw new ArgumentException("LeagueId cannot be null or whitespace.", nameof(leagueId));
             if (string.IsNullOrWhiteSpace(scenarioId)) throw new ArgumentException("ScenarioId cannot be null or whitespace.", nameof(scenarioId));
-            if (string.IsNullOrWhiteSpace(hostClass)) throw new ArgumentException("HostClass cannot be null or whitespace.", nameof(hostClass));
-            if (!double.IsFinite(fixedDt) || fixedDt <= 0.0) throw new ArgumentOutOfRangeException(nameof(fixedDt), "FixedDt must be finite and > 0.");
-
-            VerseId = verseId;
-            VerseRev = verseRev;
-            CodeRev = codeRev ?? string.Empty;
-            CatalogRev = catalogRev ?? string.Empty;
-            ScenarioId = scenarioId;
-            Seed = seed;
-            HostClass = hostClass;
-            FixedDt = fixedDt;
-
+            if (roster == null) throw new ArgumentNullException(nameof(roster));
+            if (sideBotIds == null) throw new ArgumentNullException(nameof(sideBotIds));
+            if (sideBotIds.Count != roster.SideCount)
+            {
+                throw new ArgumentException($"SideBotIds length ({sideBotIds.Count}) must match Roster.SideCount ({roster.SideCount}).", nameof(sideBotIds));
+            }
+            if (!Enum.IsDefined(typeof(MatchEndReason), endReason)) throw new ArgumentOutOfRangeException(nameof(endReason));
+            if (!double.IsFinite(maxSimSeconds) || maxSimSeconds <= 0.0) throw new ArgumentOutOfRangeException(nameof(maxSimSeconds));
+            if (!double.IsFinite(simTime) || simTime < 0.0) throw new ArgumentOutOfRangeException(nameof(simTime));
+            if (tickCount < 0) throw new ArgumentOutOfRangeException(nameof(tickCount));
+            if (!double.IsFinite(fixedDt) || fixedDt <= 0.0) throw new ArgumentOutOfRangeException(nameof(fixedDt));
+            if (!double.IsFinite(cpuBudgetMs) || cpuBudgetMs < 0.0) throw new ArgumentOutOfRangeException(nameof(cpuBudgetMs));
+            if (!Enum.IsDefined(typeof(CpuBudgetPolicy), cpuPolicy)) throw new ArgumentOutOfRangeException(nameof(cpuPolicy));
+            if (hostClass == null) throw new ArgumentNullException(nameof(hostClass));
             if (submissionHashes == null) throw new ArgumentNullException(nameof(submissionHashes));
             if (commandFrames == null) throw new ArgumentNullException(nameof(commandFrames));
             if (digestFrames == null) throw new ArgumentNullException(nameof(digestFrames));
+            if (systemEvents == null) throw new ArgumentNullException(nameof(systemEvents));
             if (submissionHashes.Count > MaxSubmissionHashes) throw new ArgumentOutOfRangeException(nameof(submissionHashes));
+            if (submissionHashes.Count > 0 && submissionHashes.Count != roster.SideCount)
+            {
+                throw new ArgumentException($"Non-empty SubmissionHashes length ({submissionHashes.Count}) must match Roster.SideCount ({roster.SideCount}).", nameof(submissionHashes));
+            }
             if (commandFrames.Count > MaxCommandFrames) throw new ArgumentOutOfRangeException(nameof(commandFrames));
             if (digestFrames.Count > MaxDigestFrames) throw new ArgumentOutOfRangeException(nameof(digestFrames));
+            if (systemEvents.Count > MaxSystemEvents) throw new ArgumentOutOfRangeException(nameof(systemEvents));
+
+            var sideBotsCopy = new string[sideBotIds.Count];
+            for (int i = 0; i < sideBotsCopy.Length; i++)
+            {
+                if (string.IsNullOrWhiteSpace(sideBotIds[i]))
+                {
+                    throw new ArgumentException($"SideBotIds[{i}] cannot be null or whitespace.", nameof(sideBotIds));
+                }
+                sideBotsCopy[i] = sideBotIds[i];
+            }
 
             var subCopy = new string[submissionHashes.Count];
             for (int i = 0; i < subCopy.Length; i++)
             {
-                subCopy[i] = submissionHashes[i] ?? string.Empty;
+                string hash = submissionHashes[i] ?? string.Empty;
+                if (!IsValidSha256Hex(hash))
+                {
+                    throw new ArgumentException($"SubmissionHashes[{i}] must be a 64-character lowercase SHA-256 hex digest.", nameof(submissionHashes));
+                }
+                subCopy[i] = hash;
             }
-            SubmissionHashes = subCopy;
 
             var cmdCopy = new ReplayCommandFrame[commandFrames.Count];
+            long prevCmdTick = 0;
             for (int i = 0; i < cmdCopy.Length; i++)
             {
                 ReplayCommandFrame cf = commandFrames[i];
-                if (cf.SlotId < 0) throw new ArgumentOutOfRangeException(nameof(commandFrames), "CommandFrame SlotId must be >= 0.");
-                if (cf.Tick < 0) throw new ArgumentOutOfRangeException(nameof(commandFrames), "CommandFrame Tick must be >= 0.");
-                cmdCopy[i] = new ReplayCommandFrame(cf.Tick, cf.SlotId, cf.UnsafePayload);
+                if (cf.SideId < 0 || cf.SideId >= roster.SideCount)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(commandFrames), $"CommandFrame[{i}] SideId {cf.SideId} out of [0, {roster.SideCount}).");
+                }
+                if (cf.Tick < 0 || cf.Tick > tickCount || cf.Tick < prevCmdTick)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(commandFrames), $"CommandFrame[{i}] Tick {cf.Tick} invalid or out of order.");
+                }
+                prevCmdTick = cf.Tick;
+                cmdCopy[i] = new ReplayCommandFrame(cf.Tick, cf.SideId, cf.UnsafePayload);
             }
-            CommandFrames = cmdCopy;
 
             var digCopy = new ReplayDigestFrame[digestFrames.Count];
+            long prevDigTick = 0;
             for (int i = 0; i < digCopy.Length; i++)
             {
                 ReplayDigestFrame df = digestFrames[i];
-                if (df.Tick < 0) throw new ArgumentOutOfRangeException(nameof(digestFrames), "DigestFrame Tick must be >= 0.");
+                if (df.Tick < 0 || df.Tick > tickCount || df.Tick < prevDigTick)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(digestFrames), $"DigestFrame[{i}] Tick {df.Tick} invalid or out of order.");
+                }
+                prevDigTick = df.Tick;
                 digCopy[i] = df;
             }
-            DigestFrames = digCopy;
 
+            var evtCopy = new ReplaySystemEvent[systemEvents.Count];
+            long prevEvtTick = 0;
+            for (int i = 0; i < evtCopy.Length; i++)
+            {
+                ReplaySystemEvent ev = systemEvents[i];
+                if (ev.Tick < 0 || ev.Tick > tickCount || ev.Tick < prevEvtTick)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(systemEvents), $"SystemEvent[{i}] Tick {ev.Tick} invalid or out of order.");
+                }
+                if (!Enum.IsDefined(typeof(RecordedSystemEventKind), ev.EventKind))
+                {
+                    throw new ArgumentOutOfRangeException(nameof(systemEvents), $"SystemEvent[{i}] invalid EventKind.");
+                }
+                prevEvtTick = ev.Tick;
+                evtCopy[i] = new ReplaySystemEvent(ev.Tick, ev.EventKind, ev.UnsafePayload);
+            }
+
+            VerseId = verseId;
+            VerseRev = verseRev;
+            LeagueId = leagueId;
+            CodeRev = codeRev ?? string.Empty;
+            CatalogRev = catalogRev ?? string.Empty;
+            OntologyDigest = ontologyDigest ?? string.Empty;
+            ScenarioId = scenarioId;
+            Seed = seed;
+            VariantTag = variantTag ?? string.Empty;
+            Roster = roster;
+            SideBotIds = sideBotsCopy;
+            EndReason = endReason;
+            MaxSimSeconds = maxSimSeconds;
+            SimTime = simTime;
+            TickCount = tickCount;
+            FixedDt = fixedDt;
+            CpuBudgetMs = cpuBudgetMs;
+            CpuPolicy = cpuPolicy;
+            HostClass = hostClass;
+            SubmissionHashes = subCopy;
+            CommandFrames = cmdCopy;
+            DigestFrames = digCopy;
+            SystemEvents = evtCopy;
             FinalDigest = finalDigest;
         }
 
+        internal static bool IsValidSha256Hex(string? value)
+        {
+            if (value == null || value.Length != 64)
+            {
+                return false;
+            }
+            for (int i = 0; i < 64; i++)
+            {
+                char c = value[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         /// <summary>
-        /// Serializes this replay envelope in deterministic binary format to <paramref name="stream"/>.
+        /// Serializes this replay envelope in deterministic VHLR v2 binary format to <paramref name="stream"/>.
         /// </summary>
         public void Write(Stream stream)
         {
@@ -266,7 +496,7 @@ namespace GameCult.Valhalla
         }
 
         /// <summary>
-        /// Serializes this replay envelope in deterministic binary format to <paramref name="writer"/>.
+        /// Serializes this replay envelope in deterministic VHLR v2 binary format to <paramref name="writer"/>.
         /// </summary>
         public void Write(BinaryWriter writer)
         {
@@ -276,12 +506,34 @@ namespace GameCult.Valhalla
             writer.Write(FormatVersion);
             writer.Write(VerseId);
             writer.Write(VerseRev);
+            writer.Write(LeagueId);
             writer.Write(CodeRev);
             writer.Write(CatalogRev);
+            writer.Write(OntologyDigest);
             writer.Write(ScenarioId);
             writer.Write(Seed);
-            writer.Write(HostClass);
+            writer.Write(VariantTag);
+            writer.Write(HostClass.ToString());
+            writer.Write((int)EndReason);
+            writer.Write(MaxSimSeconds);
+            writer.Write(SimTime);
+            writer.Write(TickCount);
             writer.Write(FixedDt);
+            writer.Write(CpuBudgetMs);
+            writer.Write((int)CpuPolicy);
+
+            writer.Write(Roster.SideCount);
+            for (int i = 0; i < Roster.SideCount; i++)
+            {
+                SideSpec side = Roster.Sides[i];
+                writer.Write(side.RoleId);
+                writer.Write(side.UnitCount);
+            }
+
+            for (int i = 0; i < SideBotIds.Count; i++)
+            {
+                writer.Write(SideBotIds[i]);
+            }
 
             writer.Write(SubmissionHashes.Count);
             for (int i = 0; i < SubmissionHashes.Count; i++)
@@ -294,7 +546,7 @@ namespace GameCult.Valhalla
             {
                 ReplayCommandFrame cf = CommandFrames[i];
                 writer.Write(cf.Tick);
-                writer.Write(cf.SlotId);
+                writer.Write(cf.SideId);
                 byte[] payload = cf.UnsafePayload;
                 writer.Write(payload.Length);
                 if (payload.Length > 0)
@@ -309,6 +561,20 @@ namespace GameCult.Valhalla
                 ReplayDigestFrame df = DigestFrames[i];
                 writer.Write(df.Tick);
                 writer.Write(df.Digest);
+            }
+
+            writer.Write(SystemEvents.Count);
+            for (int i = 0; i < SystemEvents.Count; i++)
+            {
+                ReplaySystemEvent ev = SystemEvents[i];
+                writer.Write(ev.Tick);
+                writer.Write((int)ev.EventKind);
+                byte[] payload = ev.UnsafePayload;
+                writer.Write(payload.Length);
+                if (payload.Length > 0)
+                {
+                    writer.Write(payload);
+                }
             }
 
             writer.Write(FinalDigest);
@@ -365,42 +631,119 @@ namespace GameCult.Valhalla
             int version = reader.ReadInt32();
             if (version != FormatVersion)
             {
-                throw new InvalidDataException($"Unsupported ValhallaReplayEnvelope version {version}.");
+                throw new InvalidDataException($"Unsupported ValhallaReplayEnvelope version {version} (expected {FormatVersion}).");
             }
 
             string verseId = ReadBoundedString(reader, MaxStringBytes);
             int verseRev = reader.ReadInt32();
+            string leagueId = ReadBoundedString(reader, MaxStringBytes);
             string codeRev = ReadBoundedString(reader, MaxStringBytes);
             string catalogRev = ReadBoundedString(reader, MaxStringBytes);
+            string ontologyDigest = ReadBoundedString(reader, MaxStringBytes);
             string scenarioId = ReadBoundedString(reader, MaxStringBytes);
             int seed = reader.ReadInt32();
-            string hostClass = ReadBoundedString(reader, MaxStringBytes);
+            string variantTag = ReadBoundedString(reader, MaxStringBytes);
+            string hostClassRaw = ReadBoundedString(reader, MaxStringBytes);
+            int endReasonRaw = reader.ReadInt32();
+            double maxSimSeconds = reader.ReadDouble();
+            double simTime = reader.ReadDouble();
+            long tickCount = reader.ReadInt64();
             double fixedDt = reader.ReadDouble();
+            double cpuBudgetMs = reader.ReadDouble();
+            int cpuPolicyRaw = reader.ReadInt32();
 
             if (string.IsNullOrWhiteSpace(verseId)) throw new InvalidDataException("Replay VerseId cannot be empty.");
             if (verseRev < 0) throw new InvalidDataException("Negative replay VerseRev.");
+            if (string.IsNullOrWhiteSpace(leagueId)) throw new InvalidDataException("Replay LeagueId cannot be empty.");
             if (string.IsNullOrWhiteSpace(scenarioId)) throw new InvalidDataException("Replay ScenarioId cannot be empty.");
-            if (string.IsNullOrWhiteSpace(hostClass)) throw new InvalidDataException("Replay HostClass cannot be empty.");
+            if (!HostDeterminismClass.TryParse(hostClassRaw, out HostDeterminismClass? hostClass) || hostClass is null)
+            {
+                throw new InvalidDataException($"Invalid replay HostClass '{hostClassRaw}'.");
+            }
+            if (!Enum.IsDefined(typeof(MatchEndReason), endReasonRaw))
+            {
+                throw new InvalidDataException($"Invalid replay EndReason {endReasonRaw}.");
+            }
+            if (!double.IsFinite(maxSimSeconds) || maxSimSeconds <= 0.0) throw new InvalidDataException("Replay MaxSimSeconds must be finite and > 0.");
+            if (!double.IsFinite(simTime) || simTime < 0.0) throw new InvalidDataException("Replay SimTime must be finite and >= 0.");
+            if (tickCount < 0) throw new InvalidDataException("Negative replay TickCount.");
             if (!double.IsFinite(fixedDt) || fixedDt <= 0.0) throw new InvalidDataException("Replay FixedDt must be finite and > 0.");
+            if (!double.IsFinite(cpuBudgetMs) || cpuBudgetMs < 0.0) throw new InvalidDataException("Replay CpuBudgetMs must be finite and >= 0.");
+            if (!Enum.IsDefined(typeof(CpuBudgetPolicy), cpuPolicyRaw))
+            {
+                throw new InvalidDataException($"Invalid replay CpuPolicy {cpuPolicyRaw}.");
+            }
+
+            int sideCount = reader.ReadInt32();
+            if (sideCount < 1 || sideCount > VerseRosterSpec.MaxSides)
+            {
+                throw new InvalidDataException($"Invalid replay SideCount {sideCount}.");
+            }
+            ValidateCollectionCount(reader, sideCount, VerseRosterSpec.MaxSides, minBytesPerElement: 5L, "roster side");
+            var sides = new SideSpec[sideCount];
+            for (int i = 0; i < sideCount; i++)
+            {
+                string roleId = ReadBoundedString(reader, MaxStringBytes);
+                int unitCount = reader.ReadInt32();
+                if (string.IsNullOrWhiteSpace(roleId))
+                {
+                    throw new InvalidDataException($"Replay Sides[{i}] RoleId cannot be empty.");
+                }
+                if (unitCount < 1)
+                {
+                    throw new InvalidDataException($"Replay Sides[{i}] UnitCount must be >= 1.");
+                }
+                sides[i] = new SideSpec(roleId, unitCount);
+            }
+            var roster = new VerseRosterSpec(sides);
+
+            ValidateCollectionCount(reader, sideCount, VerseRosterSpec.MaxSides, minBytesPerElement: 1L, "side bot id");
+            var sideBotIds = new string[sideCount];
+            for (int i = 0; i < sideCount; i++)
+            {
+                string botId = ReadBoundedString(reader, MaxStringBytes);
+                if (string.IsNullOrWhiteSpace(botId))
+                {
+                    throw new InvalidDataException($"Replay SideBotIds[{i}] cannot be empty.");
+                }
+                sideBotIds[i] = botId;
+            }
 
             int subCount = reader.ReadInt32();
             ValidateCollectionCount(reader, subCount, MaxSubmissionHashes, minBytesPerElement: 1L, "submission hash");
+            if (subCount != 0 && subCount != sideCount)
+            {
+                throw new InvalidDataException($"Replay SubmissionHashes count {subCount} must be 0 or {sideCount}.");
+            }
             var subs = new List<string>(Math.Min(subCount, 64));
             for (int i = 0; i < subCount; i++)
             {
-                subs.Add(ReadBoundedString(reader, MaxStringBytes));
+                string hash = ReadBoundedString(reader, MaxStringBytes);
+                if (!IsValidSha256Hex(hash))
+                {
+                    throw new InvalidDataException($"Replay SubmissionHashes[{i}] is not a 64-hex lowercase SHA-256.");
+                }
+                subs.Add(hash);
             }
 
             int cmdCount = reader.ReadInt32();
             ValidateCollectionCount(reader, cmdCount, MaxCommandFrames, minBytesPerElement: 16L, "command frame");
             var cmds = new List<ReplayCommandFrame>(Math.Min(cmdCount, 1024));
+            long prevCmdTick = 0;
             for (int i = 0; i < cmdCount; i++)
             {
                 long tick = reader.ReadInt64();
-                int slotId = reader.ReadInt32();
+                int sideId = reader.ReadInt32();
                 int payloadLen = reader.ReadInt32();
-                if (tick < 0) throw new InvalidDataException("Negative command frame Tick.");
-                if (slotId < 0) throw new InvalidDataException("Negative command frame SlotId.");
+                if (tick < 0 || tick > tickCount || tick < prevCmdTick)
+                {
+                    throw new InvalidDataException($"Invalid or out-of-order command frame Tick {tick}.");
+                }
+                prevCmdTick = tick;
+                if (sideId < 0 || sideId >= sideCount)
+                {
+                    throw new InvalidDataException($"Command frame SideId {sideId} out of [0, {sideCount}).");
+                }
                 if (payloadLen < 0 || payloadLen > MaxPayloadBytes)
                 {
                     throw new InvalidDataException($"Invalid command payload length {payloadLen}.");
@@ -410,18 +753,53 @@ namespace GameCult.Valhalla
                     throw new EndOfStreamException("Command payload length exceeds remaining stream bytes.");
                 }
                 byte[] payload = payloadLen > 0 ? ReadExactBoundedBytes(reader, payloadLen) : Array.Empty<byte>();
-                cmds.Add(new ReplayCommandFrame(tick, slotId, payload));
+                cmds.Add(new ReplayCommandFrame(tick, sideId, payload));
             }
 
             int digCount = reader.ReadInt32();
             ValidateCollectionCount(reader, digCount, MaxDigestFrames, minBytesPerElement: 16L, "digest frame");
             var digs = new List<ReplayDigestFrame>(Math.Min(digCount, 1024));
+            long prevDigTick = 0;
             for (int i = 0; i < digCount; i++)
             {
                 long tick = reader.ReadInt64();
                 ulong digest = reader.ReadUInt64();
-                if (tick < 0) throw new InvalidDataException("Negative digest frame Tick.");
+                if (tick < 0 || tick > tickCount || tick < prevDigTick)
+                {
+                    throw new InvalidDataException($"Invalid or out-of-order digest frame Tick {tick}.");
+                }
+                prevDigTick = tick;
                 digs.Add(new ReplayDigestFrame(tick, digest));
+            }
+
+            int evtCount = reader.ReadInt32();
+            ValidateCollectionCount(reader, evtCount, MaxSystemEvents, minBytesPerElement: 16L, "system event");
+            var evts = new List<ReplaySystemEvent>(Math.Min(evtCount, 1024));
+            long prevEvtTick = 0;
+            for (int i = 0; i < evtCount; i++)
+            {
+                long tick = reader.ReadInt64();
+                int kindRaw = reader.ReadInt32();
+                int payloadLen = reader.ReadInt32();
+                if (tick < 0 || tick > tickCount || tick < prevEvtTick)
+                {
+                    throw new InvalidDataException($"Invalid or out-of-order system event Tick {tick}.");
+                }
+                prevEvtTick = tick;
+                if (!Enum.IsDefined(typeof(RecordedSystemEventKind), kindRaw))
+                {
+                    throw new InvalidDataException($"Invalid system event kind {kindRaw}.");
+                }
+                if (payloadLen < 0 || payloadLen > MaxPayloadBytes)
+                {
+                    throw new InvalidDataException($"Invalid system event payload length {payloadLen}.");
+                }
+                if (reader.BaseStream.CanSeek && payloadLen > RemainingBytes(reader))
+                {
+                    throw new EndOfStreamException("System event payload length exceeds remaining stream bytes.");
+                }
+                byte[] payload = payloadLen > 0 ? ReadExactBoundedBytes(reader, payloadLen) : Array.Empty<byte>();
+                evts.Add(new ReplaySystemEvent(tick, (RecordedSystemEventKind)kindRaw, payload));
             }
 
             ulong finalDigest = reader.ReadUInt64();
@@ -434,15 +812,27 @@ namespace GameCult.Valhalla
             return new ValhallaReplayEnvelope(
                 verseId,
                 verseRev,
+                leagueId,
                 codeRev,
                 catalogRev,
+                ontologyDigest,
                 scenarioId,
                 seed,
-                hostClass,
+                variantTag,
+                roster,
+                sideBotIds,
+                (MatchEndReason)endReasonRaw,
+                maxSimSeconds,
+                simTime,
+                tickCount,
                 fixedDt,
+                cpuBudgetMs,
+                (CpuBudgetPolicy)cpuPolicyRaw,
+                hostClass,
                 subs,
                 cmds,
                 digs,
+                evts,
                 finalDigest);
         }
 
@@ -512,7 +902,6 @@ namespace GameCult.Valhalla
 
         private static byte[] ReadExactBoundedBytes(BinaryReader reader, int byteCount)
         {
-            // Read in chunks so non-seekable truncated streams fail at EOF without multi-megabyte upfront allocation.
             if (reader.BaseStream.CanSeek || byteCount <= 65536)
             {
                 byte[] buf = reader.ReadBytes(byteCount);
@@ -546,16 +935,16 @@ namespace GameCult.Valhalla
     /// </summary>
     public enum ReplayVerifyStatus
     {
-        /// <summary>All metadata, command frames, tick digests, and final digest matched.</summary>
+        /// <summary>All metadata, command frames, tick digests, system events, and final digest matched.</summary>
         Match = 0,
 
         /// <summary>Refused verification because <c>HostClass</c> differed.</summary>
         HostClassMismatch = 1,
 
-        /// <summary>Command frames, tick digests, or final digest diverged.</summary>
+        /// <summary>Command frames, system events, tick digests, or final digest diverged.</summary>
         Diverged = 2,
 
-        /// <summary>Match inputs (VerseId, VerseRev, CodeRev, CatalogRev, ScenarioId, Seed, FixedDt, or SubmissionHashes) differed.</summary>
+        /// <summary>Match inputs or execution metadata differed.</summary>
         MetadataMismatch = 3
     }
 
@@ -618,7 +1007,7 @@ namespace GameCult.Valhalla
         public static ReplayVerifyResult MetadataMismatch(string reason)
             => new ReplayVerifyResult(ReplayVerifyStatus.MetadataMismatch, 0L, 0UL, 0UL, null, null, reason);
 
-        /// <summary>Creates a digest or command stream divergence result.</summary>
+        /// <summary>Creates a digest, command, or system event stream divergence result.</summary>
         public static ReplayVerifyResult Diverged(long firstDivergentTick, ulong expectedDigest, ulong actualDigest, string? reason = null)
             => new ReplayVerifyResult(ReplayVerifyStatus.Diverged, firstDivergentTick, expectedDigest, actualDigest, null, null, reason);
 
@@ -649,13 +1038,12 @@ namespace GameCult.Valhalla
     }
 
     /// <summary>
-    /// Verifies deterministic replay determinism against a recorded <see cref="ValhallaReplayEnvelope"/>.
+    /// Verifies deterministic replay determinism against a recorded <see cref="ValhallaReplayEnvelope"/> (VHLR v2).
     /// </summary>
     public static class ValhallaReplayVerifier
     {
         /// <summary>
-        /// Compares <paramref name="actual"/> against <paramref name="expected"/> across host class,
-        /// match metadata, submission hashes, command frames, tick digests, and final digest.
+        /// Compares <paramref name="actual"/> against <paramref name="expected"/> across every VHLR v2 field.
         /// </summary>
         public static ReplayVerifyResult Verify(
             ValhallaReplayEnvelope expected,
@@ -664,9 +1052,9 @@ namespace GameCult.Valhalla
             if (expected == null) throw new ArgumentNullException(nameof(expected));
             if (actual == null) throw new ArgumentNullException(nameof(actual));
 
-            if (!string.Equals(expected.HostClass, actual.HostClass, StringComparison.Ordinal))
+            if (!expected.HostClass.Equals(actual.HostClass))
             {
-                return ReplayVerifyResult.HostClassMismatch(expected.HostClass, actual.HostClass);
+                return ReplayVerifyResult.HostClassMismatch(expected.HostClass.ToString(), actual.HostClass.ToString());
             }
 
             if (!string.Equals(expected.VerseId, actual.VerseId, StringComparison.Ordinal))
@@ -677,6 +1065,10 @@ namespace GameCult.Valhalla
             {
                 return ReplayVerifyResult.MetadataMismatch($"VerseRev mismatch: expected {expected.VerseRev}, actual {actual.VerseRev}.");
             }
+            if (!string.Equals(expected.LeagueId, actual.LeagueId, StringComparison.Ordinal))
+            {
+                return ReplayVerifyResult.MetadataMismatch($"LeagueId mismatch: expected '{expected.LeagueId}', actual '{actual.LeagueId}'.");
+            }
             if (!string.Equals(expected.CodeRev, actual.CodeRev, StringComparison.Ordinal))
             {
                 return ReplayVerifyResult.MetadataMismatch($"CodeRev mismatch: expected '{expected.CodeRev}', actual '{actual.CodeRev}'.");
@@ -684,6 +1076,10 @@ namespace GameCult.Valhalla
             if (!string.Equals(expected.CatalogRev, actual.CatalogRev, StringComparison.Ordinal))
             {
                 return ReplayVerifyResult.MetadataMismatch($"CatalogRev mismatch: expected '{expected.CatalogRev}', actual '{actual.CatalogRev}'.");
+            }
+            if (!string.Equals(expected.OntologyDigest, actual.OntologyDigest, StringComparison.Ordinal))
+            {
+                return ReplayVerifyResult.MetadataMismatch($"OntologyDigest mismatch: expected '{expected.OntologyDigest}', actual '{actual.OntologyDigest}'.");
             }
             if (!string.Equals(expected.ScenarioId, actual.ScenarioId, StringComparison.Ordinal))
             {
@@ -693,9 +1089,52 @@ namespace GameCult.Valhalla
             {
                 return ReplayVerifyResult.MetadataMismatch($"Seed mismatch: expected {expected.Seed}, actual {actual.Seed}.");
             }
+            if (!string.Equals(expected.VariantTag, actual.VariantTag, StringComparison.Ordinal))
+            {
+                return ReplayVerifyResult.MetadataMismatch($"VariantTag mismatch: expected '{expected.VariantTag}', actual '{actual.VariantTag}'.");
+            }
+            if (!expected.Roster.Equals(actual.Roster))
+            {
+                return ReplayVerifyResult.MetadataMismatch("Roster mismatch.");
+            }
+            if (expected.SideBotIds.Count != actual.SideBotIds.Count)
+            {
+                return ReplayVerifyResult.MetadataMismatch("SideBotIds count mismatch.");
+            }
+            for (int i = 0; i < expected.SideBotIds.Count; i++)
+            {
+                if (!string.Equals(expected.SideBotIds[i], actual.SideBotIds[i], StringComparison.Ordinal))
+                {
+                    return ReplayVerifyResult.MetadataMismatch($"SideBotIds[{i}] mismatch.");
+                }
+            }
+            if (expected.EndReason != actual.EndReason)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"EndReason mismatch: expected {expected.EndReason}, actual {actual.EndReason}.");
+            }
+            if (!expected.MaxSimSeconds.Equals(actual.MaxSimSeconds))
+            {
+                return ReplayVerifyResult.MetadataMismatch($"MaxSimSeconds mismatch: expected {expected.MaxSimSeconds}, actual {actual.MaxSimSeconds}.");
+            }
+            if (!expected.SimTime.Equals(actual.SimTime))
+            {
+                return ReplayVerifyResult.MetadataMismatch($"SimTime mismatch: expected {expected.SimTime}, actual {actual.SimTime}.");
+            }
+            if (expected.TickCount != actual.TickCount)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"TickCount mismatch: expected {expected.TickCount}, actual {actual.TickCount}.");
+            }
             if (!expected.FixedDt.Equals(actual.FixedDt))
             {
                 return ReplayVerifyResult.MetadataMismatch($"FixedDt mismatch: expected {expected.FixedDt}, actual {actual.FixedDt}.");
+            }
+            if (!expected.CpuBudgetMs.Equals(actual.CpuBudgetMs))
+            {
+                return ReplayVerifyResult.MetadataMismatch($"CpuBudgetMs mismatch: expected {expected.CpuBudgetMs}, actual {actual.CpuBudgetMs}.");
+            }
+            if (expected.CpuPolicy != actual.CpuPolicy)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"CpuPolicy mismatch: expected {expected.CpuPolicy}, actual {actual.CpuPolicy}.");
             }
 
             if (expected.SubmissionHashes.Count != actual.SubmissionHashes.Count)
@@ -737,6 +1176,33 @@ namespace GameCult.Valhalla
                     $"CommandFrames count mismatch: expected {expected.CommandFrames.Count}, actual {actual.CommandFrames.Count}.");
             }
 
+            int minEvents = Math.Min(expected.SystemEvents.Count, actual.SystemEvents.Count);
+            for (int i = 0; i < minEvents; i++)
+            {
+                ReplaySystemEvent expEvt = expected.SystemEvents[i];
+                ReplaySystemEvent actEvt = actual.SystemEvents[i];
+                if (!expEvt.Equals(actEvt))
+                {
+                    long tick = Math.Min(expEvt.Tick, actEvt.Tick);
+                    return ReplayVerifyResult.Diverged(
+                        tick,
+                        FindDigestAtTick(expected.DigestFrames, tick),
+                        FindDigestAtTick(actual.DigestFrames, tick),
+                        $"SystemEvent[{i}] mismatch at tick {tick}.");
+                }
+            }
+            if (expected.SystemEvents.Count != actual.SystemEvents.Count)
+            {
+                long tick = expected.SystemEvents.Count > minEvents
+                    ? expected.SystemEvents[minEvents].Tick
+                    : actual.SystemEvents[minEvents].Tick;
+                return ReplayVerifyResult.Diverged(
+                    tick,
+                    FindDigestAtTick(expected.DigestFrames, tick),
+                    FindDigestAtTick(actual.DigestFrames, tick),
+                    $"SystemEvents count mismatch: expected {expected.SystemEvents.Count}, actual {actual.SystemEvents.Count}.");
+            }
+
             int minFrames = Math.Min(expected.DigestFrames.Count, actual.DigestFrames.Count);
             for (int i = 0; i < minFrames; i++)
             {
@@ -775,24 +1241,24 @@ namespace GameCult.Valhalla
 
         /// <summary>
         /// Validates <paramref name="host"/> and <paramref name="fixture"/> inputs against <paramref name="expected"/>,
-        /// re-runs <paramref name="fixture"/> on <paramref name="host"/>, and verifies commands and tick digests.
+        /// re-runs <paramref name="fixture"/> on <paramref name="host"/>, and verifies commands, system events, and tick digests.
         /// </summary>
         public static ReplayVerifyResult Verify<TBrain>(
             ValhallaReplayEnvelope expected,
             IVerseHost<TBrain> host,
             MatchFixture fixture,
-            IReadOnlyList<TBrain> slotBrains,
+            IReadOnlyList<TBrain> sideBrains,
             IReadOnlyList<string>? submissionHashes = null)
         {
             if (expected == null) throw new ArgumentNullException(nameof(expected));
             if (host == null) throw new ArgumentNullException(nameof(host));
             if (fixture == null) throw new ArgumentNullException(nameof(fixture));
-            if (slotBrains == null) throw new ArgumentNullException(nameof(slotBrains));
+            if (sideBrains == null) throw new ArgumentNullException(nameof(sideBrains));
 
             VerseConfig config = host.Config ?? throw new InvalidOperationException("Host Config cannot be null.");
-            if (!string.Equals(expected.HostClass, config.HostClass, StringComparison.Ordinal))
+            if (!expected.HostClass.Equals(config.HostClass))
             {
-                return ReplayVerifyResult.HostClassMismatch(expected.HostClass, config.HostClass);
+                return ReplayVerifyResult.HostClassMismatch(expected.HostClass.ToString(), config.HostClass.ToString());
             }
             if (!string.Equals(expected.VerseId, config.VerseId, StringComparison.Ordinal))
             {
@@ -802,6 +1268,10 @@ namespace GameCult.Valhalla
             {
                 return ReplayVerifyResult.MetadataMismatch($"VerseRev mismatch: expected {expected.VerseRev}, actual {config.Revision}.");
             }
+            if (!string.Equals(expected.LeagueId, config.LeagueId, StringComparison.Ordinal))
+            {
+                return ReplayVerifyResult.MetadataMismatch($"LeagueId mismatch: expected '{expected.LeagueId}', actual '{config.LeagueId}'.");
+            }
             if (!string.Equals(expected.CodeRev, config.CodeRev, StringComparison.Ordinal))
             {
                 return ReplayVerifyResult.MetadataMismatch($"CodeRev mismatch: expected '{expected.CodeRev}', actual '{config.CodeRev}'.");
@@ -810,9 +1280,29 @@ namespace GameCult.Valhalla
             {
                 return ReplayVerifyResult.MetadataMismatch($"CatalogRev mismatch: expected '{expected.CatalogRev}', actual '{config.CatalogRev}'.");
             }
+            if (!string.Equals(expected.OntologyDigest, config.OntologyDigest, StringComparison.Ordinal))
+            {
+                return ReplayVerifyResult.MetadataMismatch($"OntologyDigest mismatch: expected '{expected.OntologyDigest}', actual '{config.OntologyDigest}'.");
+            }
+            if (!expected.Roster.Equals(config.Roster))
+            {
+                return ReplayVerifyResult.MetadataMismatch("Roster mismatch against host Config.");
+            }
+            if (!expected.MaxSimSeconds.Equals(config.MaxSimSeconds))
+            {
+                return ReplayVerifyResult.MetadataMismatch($"MaxSimSeconds mismatch: expected {expected.MaxSimSeconds}, actual {config.MaxSimSeconds}.");
+            }
             if (!expected.FixedDt.Equals(config.FixedDt))
             {
                 return ReplayVerifyResult.MetadataMismatch($"FixedDt mismatch: expected {expected.FixedDt}, actual {config.FixedDt}.");
+            }
+            if (!expected.CpuBudgetMs.Equals(config.CpuBudgetMs))
+            {
+                return ReplayVerifyResult.MetadataMismatch($"CpuBudgetMs mismatch: expected {expected.CpuBudgetMs}, actual {config.CpuBudgetMs}.");
+            }
+            if (expected.CpuPolicy != config.CpuPolicy)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"CpuPolicy mismatch: expected {expected.CpuPolicy}, actual {config.CpuPolicy}.");
             }
             if (!string.Equals(expected.ScenarioId, fixture.ScenarioId, StringComparison.Ordinal))
             {
@@ -821,6 +1311,21 @@ namespace GameCult.Valhalla
             if (expected.Seed != fixture.Seed)
             {
                 return ReplayVerifyResult.MetadataMismatch($"Seed mismatch: expected {expected.Seed}, actual {fixture.Seed}.");
+            }
+            if (!string.Equals(expected.VariantTag, fixture.VariantTag, StringComparison.Ordinal))
+            {
+                return ReplayVerifyResult.MetadataMismatch($"VariantTag mismatch: expected '{expected.VariantTag}', actual '{fixture.VariantTag}'.");
+            }
+            if (expected.SideBotIds.Count != fixture.SideBotIds.Length)
+            {
+                return ReplayVerifyResult.MetadataMismatch("SideBotIds count mismatch.");
+            }
+            for (int i = 0; i < expected.SideBotIds.Count; i++)
+            {
+                if (!string.Equals(expected.SideBotIds[i], fixture.SideBotIds[i], StringComparison.Ordinal))
+                {
+                    return ReplayVerifyResult.MetadataMismatch($"SideBotIds[{i}] mismatch.");
+                }
             }
 
             IReadOnlyList<string> effectiveHashes = submissionHashes ?? expected.SubmissionHashes;
@@ -838,15 +1343,15 @@ namespace GameCult.Valhalla
                     }
                 }
             }
-            else if (expected.SubmissionHashes.Count > 0 && expected.SubmissionHashes.Count != config.SlotCount)
+            else if (expected.SubmissionHashes.Count > 0 && expected.SubmissionHashes.Count != config.Roster.SideCount)
             {
-                return ReplayVerifyResult.MetadataMismatch($"SubmissionHashes count ({expected.SubmissionHashes.Count}) does not match host SlotCount ({config.SlotCount}).");
+                return ReplayVerifyResult.MetadataMismatch($"SubmissionHashes count ({expected.SubmissionHashes.Count}) does not match host SideCount ({config.Roster.SideCount}).");
             }
 
             MatchFixtureResult rerun = ValhallaMatchRunner.Run(
                 host,
                 fixture,
-                slotBrains,
+                sideBrains,
                 captureReplay: true,
                 submissionHashes: effectiveHashes);
 

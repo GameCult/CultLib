@@ -8,4 +8,8 @@
     <PackageId>GameCult.Valhalla</PackageId>
     <Description>Deterministic game-agnostic AI benchmark, OpenSkill rating, tournament scheduler, and replay verification core (Valhalla) for CultLib</Description>
   </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Text.Json" Version="8.0.5" />
+  </ItemGroup>
 </Project>
