@@ -1,6 +1,8 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -1255,6 +1257,119 @@ namespace GameCult.Einherjar
             }
             roles = _affordances[handle.AffordanceIndex - 1].Roles;
             return true;
+        }
+
+        /// <summary>
+        /// Computes a canonical 64-character lowercase SHA-256 hex digest over the immutable SAS+ schema
+        /// (archetypes, state variables, effect rules, affordances, and roles), excluding process-local
+        /// <see cref="OntologyId"/>.
+        /// </summary>
+        public string ComputeCanonicalDigest()
+        {
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            hasher.AppendData(Encoding.ASCII.GetBytes("einherjar.ontology.v1\0"));
+
+            WriteUInt32(hasher, (uint)_archetypes.Length);
+            for (int i = 0; i < _archetypes.Length; i++)
+            {
+                ArchetypeDef arch = _archetypes[i];
+                WriteUInt16(hasher, arch.ArchetypeId);
+                WriteString(hasher, arch.Name);
+                WriteInt32(hasher, BitConverter.SingleToInt32Bits(arch.InteractionRange == 0f ? 0f : arch.InteractionRange));
+
+                WriteUInt32(hasher, (uint)arch.StateVars.Length);
+                for (int j = 0; j < arch.StateVars.Length; j++)
+                {
+                    ref readonly StateVarDef sv = ref arch.StateVars[j];
+                    WriteString(hasher, sv.VarName);
+                    WriteInt32(hasher, sv.BitOffset);
+                    WriteUInt32(hasher, sv.Mask);
+                    WriteUInt32(hasher, (uint)sv.ValueNames.Length);
+                    for (int k = 0; k < sv.ValueNames.Length; k++)
+                    {
+                        WriteString(hasher, sv.ValueNames[k]);
+                    }
+                }
+
+                WriteUInt32(hasher, (uint)arch.EffectRules.Length);
+                for (int j = 0; j < arch.EffectRules.Length; j++)
+                {
+                    ref readonly EffectRule er = ref arch.EffectRules[j];
+                    WriteUInt32(hasher, er.Mask);
+                    WriteUInt32(hasher, er.Expected);
+                    WriteUInt32(hasher, (uint)er.Implies);
+                }
+
+                WriteUInt32(hasher, (uint)arch.AffordanceIndices.Length);
+                for (int j = 0; j < arch.AffordanceIndices.Length; j++)
+                {
+                    WriteInt32(hasher, arch.AffordanceIndices[j]);
+                }
+            }
+
+            WriteUInt32(hasher, (uint)_affordances.Length);
+            for (int i = 0; i < _affordances.Length; i++)
+            {
+                ref readonly AffordanceDef aff = ref _affordances[i];
+                WriteUInt16(hasher, aff.Handle.ArchetypeId);
+                WriteUInt16(hasher, aff.Handle.AffordanceIndex);
+                WriteString(hasher, aff.Id.Name);
+                WriteUInt32(hasher, aff.WhenMask);
+                WriteUInt32(hasher, aff.WhenExpected);
+                WriteUInt32(hasher, aff.ThenClearMask);
+                WriteUInt32(hasher, aff.ThenSetValue);
+                WriteUInt32(hasher, (uint)aff.RequiredCapabilities);
+                WriteUInt32(hasher, aff.RequiredActorTags.Bits);
+                WriteInt32(hasher, BitConverter.SingleToInt32Bits(aff.Cost == 0f ? 0f : aff.Cost));
+
+                WriteUInt32(hasher, (uint)aff.Roles.Length);
+                for (int j = 0; j < aff.Roles.Length; j++)
+                {
+                    ref readonly SmartObjectRoleDef role = ref aff.Roles[j];
+                    WriteString(hasher, role.Name);
+                    WriteUInt32(hasher, (uint)role.RequiredCapabilities);
+                    WriteUInt32(hasher, role.RequiredActorTags.Bits);
+                }
+            }
+
+            byte[] hash = hasher.GetHashAndReset();
+            var sb = new StringBuilder(64);
+            for (int i = 0; i < hash.Length; i++)
+            {
+                sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+            }
+            return sb.ToString();
+        }
+
+        private static void WriteUInt16(IncrementalHash hasher, ushort value)
+        {
+            Span<byte> buf = stackalloc byte[2];
+            BinaryPrimitives.WriteUInt16LittleEndian(buf, value);
+            hasher.AppendData(buf);
+        }
+
+        private static void WriteUInt32(IncrementalHash hasher, uint value)
+        {
+            Span<byte> buf = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(buf, value);
+            hasher.AppendData(buf);
+        }
+
+        private static void WriteInt32(IncrementalHash hasher, int value)
+        {
+            Span<byte> buf = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(buf, value);
+            hasher.AppendData(buf);
+        }
+
+        private static void WriteString(IncrementalHash hasher, string value)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(value ?? string.Empty);
+            WriteUInt32(hasher, (uint)utf8.Length);
+            if (utf8.Length > 0)
+            {
+                hasher.AppendData(utf8);
+            }
         }
 
         /// <summary>Appends all active <c>var=state</c> labels for <paramref name="snap"/> into <paramref name="destination"/>.</summary>
