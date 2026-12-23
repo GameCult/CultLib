@@ -132,6 +132,29 @@
 //! #[derive(CultSlots)]
 //! struct Arm<T> { #[cultcache(key = 3)] id: T }
 //! ```
+//!
+//! A `DatabaseEntry` version that is empty, whitespace, or given twice:
+//!
+//! ```compile_fail
+//! use cultcache_rs::DatabaseEntry;
+//! #[derive(Clone, DatabaseEntry)]
+//! #[cultcache(type = "bad", version = "")]
+//! struct Bad { #[cultcache(key = 0)] id: String }
+//! ```
+//!
+//! ```compile_fail
+//! use cultcache_rs::DatabaseEntry;
+//! #[derive(Clone, DatabaseEntry)]
+//! #[cultcache(type = "bad", version = "  ")]
+//! struct Bad { #[cultcache(key = 0)] id: String }
+//! ```
+//!
+//! ```compile_fail
+//! use cultcache_rs::DatabaseEntry;
+//! #[derive(Clone, DatabaseEntry)]
+//! #[cultcache(type = "bad", version = "v1", version = "v2")]
+//! struct Bad { #[cultcache(key = 0)] id: String }
+//! ```
 
 use anyhow::Context;
 use anyhow::Result;
@@ -164,6 +187,14 @@ pub use cultcache_rs_derive::DatabaseEntry;
 pub trait DatabaseEntry: Serialize + DeserializeOwned + Clone + Send + 'static {
     const TYPE: &'static str;
     const SCHEMA_NAME: &'static str = "DatabaseEntry";
+    /// `#[cultcache(version = "...")]`: explicit catalog `schemaVersion`; `None` falls back to `"{TYPE}.v1"`.
+    const SCHEMA_VERSION: Option<&'static str> = None;
+    /// Effective catalog `schemaVersion` published for this type.
+    fn schema_version() -> String {
+        Self::SCHEMA_VERSION
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}.v1", Self::TYPE))
+    }
     /// `#[cultcache(global)]`: the cache holds at most one record of this type, found by `get_global`.
     const GLOBAL: bool = false;
     /// The `#[cultcache(name)]` member's value, which `get_by_name` finds the record by. `None` is no name.
@@ -1110,6 +1141,7 @@ enum HeldFinding {
 /// What a registered type is to the cache: its schema name and how to read the slots a held payload carries.
 struct Definition {
     schema_name: &'static str,
+    schema_version: Option<&'static str>,
     unread_slots: fn(&[u8]) -> Result<Option<UnreadSlots>>,
     members: fn() -> Vec<SchemaCatalogMember>,
 }
@@ -1530,6 +1562,8 @@ pub trait CacheBackingStore: Send {
     /// type registered with it, whichever of the type and the store it learned of first; the default (redb stores, custom
     /// stores) publishes none.
     fn describe(&mut self, _entry_type: &str, _members: &[SchemaCatalogMember]) {}
+    /// The explicit `schemaVersion` a catalog-writing store publishes for `entry_type`, if declared.
+    fn describe_schema_version(&mut self, _entry_type: &str, _schema_version: Option<&str>) {}
     /// Writes `entry` and returns the `stored_at` the store wrote: a store that restamps a replacing write reports the stamp it
     /// minted, and the cache holds that one.
     fn push(&mut self, entry: &CultCacheEnvelope) -> Result<String>;
@@ -1595,12 +1629,18 @@ pub trait CacheBackingStore: Send {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DescribedSchema {
+    schema_version: Option<String>,
+    members: Vec<SchemaCatalogMember>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SingleFileMessagePackBackingStore {
     path: PathBuf,
     last_read: LastRead,
     /// What a cache told this store about the types it registered: cache-only, never consulted when reading.
-    described: BTreeMap<String, Vec<SchemaCatalogMember>>,
+    described: BTreeMap<String, DescribedSchema>,
 }
 
 impl SingleFileMessagePackBackingStore {
@@ -2274,7 +2314,14 @@ fn unique_batch_ids(
 
 impl CacheBackingStore for SingleFileMessagePackBackingStore {
     fn describe(&mut self, entry_type: &str, members: &[SchemaCatalogMember]) {
-        self.described.insert(entry_type.to_string(), members.to_vec());
+        self.described.entry(entry_type.to_string()).or_default().members = members.to_vec();
+    }
+
+    fn describe_schema_version(&mut self, entry_type: &str, schema_version: Option<&str>) {
+        self.described
+            .entry(entry_type.to_string())
+            .or_default()
+            .schema_version = schema_version.filter(|v| !v.trim().is_empty()).map(str::to_owned);
     }
 
     fn pull_all(&self) -> Result<Vec<CultCacheEnvelope>> {
@@ -3612,8 +3659,14 @@ impl CultCache {
                 "CultCache entry types must declare a non-empty type"
             ));
         }
+        if T::SCHEMA_VERSION.is_some_and(|version| version.trim().is_empty()) {
+            return Err(anyhow!(
+                "CultCache entry type {:?} must not declare a blank schema version",
+                T::TYPE
+            ));
+        }
         if let Some(existing) = self.definitions.get(T::TYPE)
-            && existing.schema_name != T::SCHEMA_NAME
+            && (existing.schema_name != T::SCHEMA_NAME || existing.schema_version != T::SCHEMA_VERSION)
         {
             return Err(anyhow!(
                 "CultCache already has a different definition registered for type {:?}",
@@ -3662,8 +3715,11 @@ impl CultCache {
                 }
             }
         }
-        self.definitions.insert(T::TYPE.to_string(), Definition {
+        self.definitions.insert(
+            T::TYPE.to_string(),
+            Definition {
                 schema_name: T::SCHEMA_NAME,
+                schema_version: T::SCHEMA_VERSION,
                 unread_slots: unread_slots_of::<T>,
                 members: T::schema_members,
             },
@@ -3671,6 +3727,7 @@ impl CultCache {
         let members = T::schema_members();
         for registration in &mut self.stores {
             registration.store.describe(T::TYPE, &members);
+            registration.store.describe_schema_version(T::TYPE, T::SCHEMA_VERSION);
         }
         self.schema_name_definitions
             .insert(T::SCHEMA_NAME.to_string(), T::TYPE.to_string());
@@ -3716,6 +3773,7 @@ impl CultCache {
         let mut store: Box<dyn CacheBackingStore> = Box::new(store);
         for (entry_type, definition) in &self.definitions {
             store.describe(entry_type, &(definition.members)());
+            store.describe_schema_version(entry_type, definition.schema_version);
         }
         self.stores.push(CultCacheStoreRegistration { store, types });
         let loaded_before = self.load.clone();
@@ -4663,7 +4721,12 @@ impl CultCache {
 
     fn require_entry_type<T: DatabaseEntry>(&self) -> Result<()> {
         match self.definitions.get(T::TYPE) {
-            Some(definition) if definition.schema_name == T::SCHEMA_NAME => Ok(()),
+            Some(definition)
+                if definition.schema_name == T::SCHEMA_NAME
+                    && definition.schema_version == T::SCHEMA_VERSION =>
+            {
+                Ok(())
+            }
             _ => Err(anyhow!(
                 "CultCache entry type {:?} is not registered on this cache instance",
                 T::TYPE
@@ -4847,7 +4910,7 @@ fn require_stored_at_stamp(entry: &CultCacheEnvelope) -> Result<()> {
 fn encode_store_snapshot(
     entries: &[CultCacheEnvelope],
     disk: &DiskStore,
-    described_types: &BTreeMap<String, Vec<SchemaCatalogMember>>,
+    described_types: &BTreeMap<String, DescribedSchema>,
 ) -> Result<PersistedStoreSnapshot> {
     let arrived: BTreeMap<(String, String), &CultCacheEnvelope> = disk.envelopes.iter().map(|entry| (entry_id(entry), entry)).collect();
     // Per schema id and tier: the type its records carry, and the key of the record that named it.
@@ -4897,10 +4960,11 @@ fn encode_store_snapshot(
         .collect();
     let mut catalog = BTreeMap::<String, PersistedSchemaCatalogEntry>::new();
     for (schema_id, document_type) in named {
-        if schema_id == document_type
-            && let Some(members) = described_types.get(&schema_id).filter(|members| !members.is_empty())
-        {
-            let entry = described(&schema_id, document_type, members);
+        let info = (schema_id == document_type)
+            .then(|| described_types.get(&schema_id))
+            .flatten();
+        if let Some(info) = info.filter(|info| !info.members.is_empty()) {
+            let entry = described(&schema_id, document_type, &info.members, info.schema_version.as_deref());
             catalog.entry(entry.0.clone()).or_insert(entry);
             continue;
         }
@@ -4910,9 +4974,13 @@ fn encode_store_snapshot(
             .find(|entry| entry.0 == schema_id)
             .or_else(|| disk.catalog.iter().find(|entry| entry.5.contains(&schema_id)))
             .filter(|entry| !owned.contains(schema_id.as_str()) || entry.1 == document_type);
-        let entry = match held {
-            Some(entry) => entry.clone(),
-            None => described(&schema_id, document_type, &[]),
+        let version = info.and_then(|info| info.schema_version.as_deref());
+        let entry = match (held, version) {
+            (Some(entry), Some(version)) if entry.2 != version => {
+                described(&schema_id, document_type, &entry.6, Some(version))
+            }
+            (Some(entry), _) => entry.clone(),
+            (None, version) => described(&schema_id, document_type, &[], version),
         };
         catalog.entry(entry.0.clone()).or_insert(entry);
     }
@@ -4941,7 +5009,15 @@ fn encode_store_snapshot(
 /// The entry this runtime writes for a schema id it describes itself: its entry type is the id and the schema's name, and its
 /// rows are the ones a registered type published (none for a type no registration describes). The canonical JSON spells them in
 /// C#'s grammar and key order.
-fn described(schema_id: &str, document_type: String, members: &[SchemaCatalogMember]) -> PersistedSchemaCatalogEntry {
+fn described(
+    schema_id: &str,
+    document_type: String,
+    members: &[SchemaCatalogMember],
+    schema_version: Option<&str>,
+) -> PersistedSchemaCatalogEntry {
+    let version = schema_version
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{schema_id}.v1"));
     let member_json = members
         .iter()
         .map(|member| {
@@ -4966,12 +5042,12 @@ fn described(schema_id: &str, document_type: String, members: &[SchemaCatalogMem
     PersistedSchemaCatalogEntry(
         schema_id.to_string(),
         document_type,
-        format!("{schema_id}.v1"),
+        version.clone(),
         schema_id.to_string(),
         format!(
-            "{{\"schemaName\":\"{}\",\"schemaVersion\":\"{}.v1\",\"members\":[{member_json}]}}",
+            "{{\"schemaName\":\"{}\",\"schemaVersion\":\"{}\",\"members\":[{member_json}]}}",
             escape_json_string(schema_id),
-            escape_json_string(schema_id)
+            escape_json_string(&version)
         ),
         vec![schema_id.to_string()],
         members.to_vec(),
@@ -5154,7 +5230,8 @@ fn resolve_registered_type(
 }
 
 fn escape_json_string(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    let json = serde_json::to_string(value).expect("string JSON serialization is infallible");
+    json[1..json.len() - 1].to_string()
 }
 
 fn temporary_path_for(path: &Path) -> PathBuf {
@@ -8526,10 +8603,49 @@ mod tests {
         let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/vectors/catalog-members/csharp-members-store.cc"))?;
         let csharp = decode_store_snapshot(&bytes)?.1.remove(0);
         assert_eq!(csharp.6.len(), 29);
-        let ours = described("tests.catalog_members", "tests.catalog_members".into(), &csharp.6);
+        let ours = described("tests.catalog_members", "tests.catalog_members".into(), &csharp.6, None);
         let members_of = |json: &str| json[json.find("\"members\":").expect("members")..].to_string();
         assert_eq!(members_of(&ours.4), members_of(&csharp.4));
         assert_eq!(ours.6, csharp.6);
+        Ok(())
+    }
+
+    #[test]
+    fn require_entry_type_refuses_mismatched_schema_version() -> Result<()> {
+        #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        struct VNone {
+            a: String,
+        }
+        impl DatabaseEntry for VNone {
+            const TYPE: &'static str = "tests.req_ver";
+            const SCHEMA_NAME: &'static str = "tests.req_ver";
+        }
+        #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        struct VExplicitDefault {
+            a: String,
+        }
+        impl DatabaseEntry for VExplicitDefault {
+            const TYPE: &'static str = "tests.req_ver";
+            const SCHEMA_NAME: &'static str = "tests.req_ver";
+            const SCHEMA_VERSION: Option<&'static str> = Some("tests.req_ver.v1");
+        }
+        #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        struct V2 {
+            a: String,
+        }
+        impl DatabaseEntry for V2 {
+            const TYPE: &'static str = "tests.req_ver";
+            const SCHEMA_NAME: &'static str = "tests.req_ver";
+            const SCHEMA_VERSION: Option<&'static str> = Some("tests.req_ver.v2");
+        }
+
+        let mut cache = CultCache::new();
+        cache.register_entry_type::<VNone>()?;
+        assert!(cache.require_entry_type::<VNone>().is_ok());
+        assert!(cache.require_entry_type::<VExplicitDefault>().is_err());
+        assert!(cache.require_entry_type::<V2>().is_err());
+        assert!(cache.get::<VExplicitDefault>("missing").is_err());
+        assert!(cache.get::<V2>("missing").is_err());
         Ok(())
     }
 

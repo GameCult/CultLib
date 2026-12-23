@@ -22,6 +22,7 @@ fn database_entry_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStr
     let ident = input.ident.clone();
     let mut entry_type: Option<LitStr> = None;
     let mut schema_name: Option<LitStr> = None;
+    let mut schema_version: Option<LitStr> = None;
     let mut global = false;
     let mut type_name: Option<LitStr> = None;
 
@@ -38,6 +39,17 @@ fn database_entry_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStr
             } else if meta.path.is_ident("schema") {
                 once(&schema_name, &meta, "schema")?;
                 schema_name = Some(meta.value()?.parse()?);
+                Ok(())
+            } else if meta.path.is_ident("version") {
+                once(&schema_version, &meta, "version")?;
+                let literal: LitStr = meta.value()?.parse()?;
+                if literal.value().trim().is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        &literal,
+                        "#[cultcache(version = ...)] is not blank: it names a schema version",
+                    ));
+                }
+                schema_version = Some(literal);
                 Ok(())
             } else if meta.path.is_ident("type_name") {
                 type_name = Some(parse_type_name(&meta, &type_name)?);
@@ -83,6 +95,9 @@ fn database_entry_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStr
         }
     });
     let index_rows: Vec<_> = index_rows.collect();
+    let schema_version_const = schema_version.as_ref().map(|version| {
+        quote! { const SCHEMA_VERSION: ::std::option::Option<&'static str> = ::std::option::Option::Some(#version); }
+    });
     let unique_indexes = (!index_rows.is_empty()).then(|| {
         quote! { const UNIQUE_INDEXES: &'static [::cultcache_rs::CultIndexMember<Self>] = &[#(#index_rows),*]; }
     });
@@ -91,6 +106,7 @@ fn database_entry_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStr
         impl ::cultcache_rs::DatabaseEntry for #ident {
             const TYPE: &'static str = #entry_type;
             const SCHEMA_NAME: &'static str = #schema_name;
+            #schema_version_const
             const GLOBAL: bool = #global;
             #unique_indexes
             #name_fn
@@ -1193,5 +1209,30 @@ mod tests {
         assert!(tokens.contains("\"Ns.Blob\"") && !tokens.contains("\"System.Byte[]\""), "{tokens}");
         let tokens = entry_tokens(r#"#[cultcache(type = "t")] struct S { #[cultcache(key = 0, bytes)] a: Vec<u8> }"#);
         assert!(tokens.contains("\"System.Byte[]\""), "{tokens}");
+    }
+
+    #[test]
+    fn schema_version_emits_option_some_and_rejects_blank_or_repeated() {
+        let tokens = entry_tokens(r#"#[cultcache(type = "t", version = "t.v2")] struct S { #[cultcache(key = 0)] a: String }"#);
+        assert!(
+            tokens.contains("constSCHEMA_VERSION:::std::option::Option<&'staticstr>=::std::option::Option::Some(\"t.v2\")"),
+            "{tokens}"
+        );
+        let omitted = entry_tokens(r#"#[cultcache(type = "t")] struct S { #[cultcache(key = 0)] a: String }"#);
+        assert!(!omitted.contains("SCHEMA_VERSION"), "{omitted}");
+        for source in [
+            r#"#[cultcache(type = "t", version = "")] struct S { #[cultcache(key = 0)] a: String }"#,
+            r#"#[cultcache(type = "t", version = "   ")] struct S { #[cultcache(key = 0)] a: String }"#,
+        ] {
+            let message = entry_error(source);
+            assert!(message.contains("not blank"), "{source}: {message}");
+        }
+        for source in [
+            r#"#[cultcache(type = "t", version = "v1", version = "v2")] struct S { #[cultcache(key = 0)] a: String }"#,
+            r#"#[cultcache(type = "t", version = "v1")] #[cultcache(version = "v2")] struct S { #[cultcache(key = 0)] a: String }"#,
+        ] {
+            let message = entry_error(source);
+            assert!(message.contains("repeated `version`"), "{source}: {message}");
+        }
     }
 }

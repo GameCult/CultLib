@@ -5,7 +5,8 @@
 use std::path::PathBuf;
 
 use cultcache_rs::{
-    CacheBackingStore, CultCache, DatabaseEntry, SchemaCatalogEntry, SingleFileMessagePackBackingStore, resolve_schema_entry,
+    CacheBackingStore, CultCache, CultCacheEnvelope, DatabaseEntry, SchemaCatalogEntry,
+    SingleFileMessagePackBackingStore, resolve_schema_entry,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
@@ -162,4 +163,262 @@ fn distinct_versions_come_through_with_the_decoders_resolution() {
     };
     let row = |k: &str, n: &str, v: &str| (k.to_string(), n.to_string(), v.to_string());
     assert_eq!(got, vec![row("r1", "N.a", "9.9.9"), row("r2", "N.c", "3"), row("r3", "N.b", "7.0"), row("r4", "N.a", "9.9.9")]);
+}
+
+type RawCatalogRow = (i64, String, String, bool, bool, Option<String>, bool, Option<String>);
+type RawCatalogEntry = (String, String, String, String, String, Vec<String>, Vec<RawCatalogRow>);
+
+fn raw_catalog(path: &std::path::Path) -> Vec<RawCatalogEntry> {
+    let bytes = std::fs::read(path).unwrap();
+    let (_header, catalog, _records): (String, Vec<RawCatalogEntry>, serde::de::IgnoredAny) =
+        rmp_serde::from_slice(&bytes).unwrap();
+    catalog
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
+#[cultcache(type = "tests.sc_ver", schema = "tests.sc_ver", version = "tests.sc_ver.v2")]
+struct ExplicitVersioned {
+    #[cultcache(key = 0)]
+    text: String,
+}
+
+#[test]
+fn explicit_version_stamps_catalog_slot_and_canonical_json_in_both_orders() {
+    assert_eq!(ExplicitVersioned::SCHEMA_VERSION, Some("tests.sc_ver.v2"));
+    assert_eq!(ExplicitVersioned::schema_version(), "tests.sc_ver.v2");
+
+    for type_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.cc");
+        let mut cache = CultCache::new();
+        if type_first {
+            cache.register_entry_type::<ExplicitVersioned>().unwrap();
+        }
+        cache
+            .add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))
+            .unwrap();
+        if !type_first {
+            cache.register_entry_type::<ExplicitVersioned>().unwrap();
+        }
+        cache.pull_all_backing_stores().unwrap();
+        cache.put("k1", &ExplicitVersioned { text: "hello".into() }).unwrap();
+        drop(cache);
+
+        let raw = raw_catalog(&path);
+        assert_eq!(raw.len(), 1, "type_first={type_first}");
+        assert_eq!(raw[0].0, "tests.sc_ver");
+        assert_eq!(raw[0].1, "tests.sc_ver");
+        assert_eq!(raw[0].2, "tests.sc_ver.v2");
+        let canonical: serde_json::Value = serde_json::from_str(&raw[0].4).unwrap();
+        assert_eq!(canonical["schemaName"], "tests.sc_ver");
+        assert_eq!(canonical["schemaVersion"], "tests.sc_ver.v2");
+
+        let consumer = SingleFileMessagePackBackingStore::new(&path);
+        assert_eq!(
+            versions(&consumer),
+            vec![("k1".to_string(), "tests.sc_ver".to_string(), "tests.sc_ver.v2".to_string())]
+        );
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct HandVersioned {
+    text: String,
+}
+
+impl DatabaseEntry for HandVersioned {
+    const TYPE: &'static str = "tests.hand";
+    const SCHEMA_NAME: &'static str = "tests.hand";
+    const SCHEMA_VERSION: Option<&'static str> = Some("tests.hand.v2");
+}
+
+#[test]
+fn unversioned_and_hand_impl_version_defaults() {
+    assert_eq!(One::SCHEMA_VERSION, None);
+    assert_eq!(One::schema_version(), "tests.sc_one.v1");
+    assert_eq!(HandVersioned::SCHEMA_VERSION, Some("tests.hand.v2"));
+    assert_eq!(HandVersioned::schema_version(), "tests.hand.v2");
+
+    // Fresh store: unversioned falls back to "{TYPE}.v1", hand impl stamps explicit SCHEMA_VERSION.
+    let dir = tempfile::tempdir().unwrap();
+    let fresh_path = dir.path().join("fresh.cc");
+    let mut cache = CultCache::new();
+    cache.register_entry_type::<One>().unwrap();
+    cache.register_entry_type::<HandVersioned>().unwrap();
+    cache
+        .add_generic_backing_store(SingleFileMessagePackBackingStore::new(&fresh_path))
+        .unwrap();
+    cache.pull_all_backing_stores().unwrap();
+    cache.put("o1", &One { text: "one".into() }).unwrap();
+    cache.put("h1", &HandVersioned { text: "hand".into() }).unwrap();
+    drop(cache);
+
+    let raw = raw_catalog(&fresh_path);
+    assert_eq!(raw.len(), 2);
+    let hand_entry = raw.iter().find(|e| e.0 == "tests.hand").unwrap();
+    assert_eq!(hand_entry.2, "tests.hand.v2");
+    let hand_json: serde_json::Value = serde_json::from_str(&hand_entry.4).unwrap();
+    assert_eq!(hand_json["schemaVersion"], "tests.hand.v2");
+    let one_entry = raw.iter().find(|e| e.0 == "tests.sc_one").unwrap();
+    assert_eq!(one_entry.2, "tests.sc_one.v1");
+
+    // Pre-existing .v1 store with held member rows: hand impl restamps slot 2 + slot 4 while preserving held.6.
+    let held_row: RawCatalogRow = (
+        0,
+        "Text".into(),
+        "System.String".into(),
+        false,
+        false,
+        None,
+        false,
+        None,
+    );
+    let pre_existing_path = dir.path().join("pre.cc");
+    let held_catalog: Vec<RawCatalogEntry> = vec![(
+        "tests.hand".into(),
+        "tests.hand".into(),
+        "tests.hand.v1".into(),
+        "tests.hand".into(),
+        r#"{"schemaName":"tests.hand","schemaVersion":"tests.hand.v1","members":[]}"#.into(),
+        vec!["tests.hand".into()],
+        vec![held_row.clone()],
+    )];
+    let existing_record = (
+        "h0".to_string(),
+        "tests.hand".to_string(),
+        "2026-11-13T00:00:00Z".to_string(),
+        rmp_serde::to_vec(&HandVersioned { text: "prior".into() }).unwrap(),
+    );
+    std::fs::write(
+        &pre_existing_path,
+        rmp_serde::to_vec(&("cultcache.store.v1", held_catalog, vec![existing_record])).unwrap(),
+    )
+    .unwrap();
+
+    let mut cache = CultCache::new();
+    cache.register_entry_type::<HandVersioned>().unwrap();
+    cache
+        .add_generic_backing_store(SingleFileMessagePackBackingStore::new(&pre_existing_path))
+        .unwrap();
+    cache.pull_all_backing_stores().unwrap();
+    cache.put("h2", &HandVersioned { text: "next".into() }).unwrap();
+    drop(cache);
+
+    let updated = raw_catalog(&pre_existing_path);
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].2, "tests.hand.v2");
+    let updated_json: serde_json::Value = serde_json::from_str(&updated[0].4).unwrap();
+    assert_eq!(updated_json["schemaVersion"], "tests.hand.v2");
+    assert_eq!(updated[0].6, vec![held_row]);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct BlankVersionHand {
+    text: String,
+}
+
+impl DatabaseEntry for BlankVersionHand {
+    const TYPE: &'static str = "tests.blank_hand";
+    const SCHEMA_NAME: &'static str = "tests.blank_hand";
+    const SCHEMA_VERSION: Option<&'static str> = Some("   ");
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OneExplicitV1 {
+    text: String,
+}
+
+impl DatabaseEntry for OneExplicitV1 {
+    const TYPE: &'static str = "tests.sc_one";
+    const SCHEMA_NAME: &'static str = "tests.sc_one";
+    const SCHEMA_VERSION: Option<&'static str> = Some("tests.sc_one.v1");
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct OneV2 {
+    text: String,
+}
+
+impl DatabaseEntry for OneV2 {
+    const TYPE: &'static str = "tests.sc_one";
+    const SCHEMA_NAME: &'static str = "tests.sc_one";
+    const SCHEMA_VERSION: Option<&'static str> = Some("tests.sc_one.v2");
+}
+
+#[test]
+fn rejects_blank_duplicate_and_conflicting_schema_version() {
+    let mut cache = CultCache::new();
+    assert!(cache.register_entry_type::<BlankVersionHand>().is_err());
+
+    cache.register_entry_type::<One>().unwrap();
+    // Strict equality: None != Some("{TYPE}.v1") and None != Some("v2").
+    assert!(cache.register_entry_type::<OneExplicitV1>().is_err());
+    assert!(cache.register_entry_type::<OneV2>().is_err());
+    assert!(cache.get::<OneExplicitV1>("missing").is_err());
+    assert!(cache.get_required::<OneExplicitV1>("missing").is_err());
+    assert!(cache.get_envelope::<OneExplicitV1>("missing").is_err());
+    assert!(cache.get_required_envelope::<OneExplicitV1>("missing").is_err());
+    assert!(cache.get_all::<OneV2>().is_err());
+    assert!(cache.get_all_with_keys::<OneV2>().is_err());
+    assert!(cache.get_global::<OneV2>().is_err());
+    assert!(cache.get_by_name::<OneV2>("n").is_err());
+    assert!(cache.get_by_index::<OneV2>("idx", "v").is_err());
+    assert!(cache.put("k", &OneV2 { text: "x".into() }).is_err());
+    assert!(cache.prepare_entry("k", &OneV2 { text: "x".into() }).is_err());
+    assert!(cache.delete::<OneV2>("missing").is_err());
+
+    // Same version re-registration succeeds; differing explicit version fails.
+    cache.register_entry_type::<ExplicitVersioned>().unwrap();
+    cache.register_entry_type::<ExplicitVersioned>().unwrap();
+    let mut cache2 = CultCache::new();
+    cache2.register_entry_type::<OneV2>().unwrap();
+    assert!(cache2.register_entry_type::<OneExplicitV1>().is_err());
+    assert!(cache2.register_entry_type::<One>().is_err());
+
+    // describe_schema_version ignores/clamps blank strings and does not clobber described members.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clamp.cc");
+    let mut store = SingleFileMessagePackBackingStore::new(&path);
+    store.describe("tests.blank_clamp", &ExplicitVersioned::schema_members());
+    store.describe_schema_version("tests.blank_clamp", Some("   "));
+    store
+        .push(&CultCacheEnvelope {
+            key: "k".into(),
+            r#type: "tests.blank_clamp".into(),
+            payload: b"x".to_vec(),
+            stored_at: "2026-11-13T00:00:00Z".into(),
+            schema_id: Some("tests.blank_clamp".into()),
+        })
+        .unwrap();
+    let raw = raw_catalog(&path);
+    assert_eq!(raw.len(), 1);
+    assert_eq!(raw[0].2, "tests.blank_clamp.v1");
+    assert_eq!(raw[0].6.len(), 1, "describe_schema_version must not clobber members");
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, DatabaseEntry)]
+#[cultcache(type = "tests.sc_esc", schema = "tests.sc_esc", version = "v\n\t\r\0\"\\")]
+struct EscapedVersion {
+    #[cultcache(key = 0)]
+    text: String,
+}
+
+#[test]
+fn escapes_schema_version_in_canonical_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("esc.cc");
+    let mut cache = CultCache::new();
+    cache.register_entry_type::<EscapedVersion>().unwrap();
+    cache
+        .add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))
+        .unwrap();
+    cache.pull_all_backing_stores().unwrap();
+    cache.put("k", &EscapedVersion { text: "ok".into() }).unwrap();
+    drop(cache);
+
+    let raw = raw_catalog(&path);
+    assert_eq!(raw.len(), 1);
+    assert_eq!(raw[0].2, "v\n\t\r\0\"\\");
+    let parsed: serde_json::Value = serde_json::from_str(&raw[0].4).unwrap();
+    assert_eq!(parsed["schemaVersion"].as_str(), Some(raw[0].2.as_str()));
 }
