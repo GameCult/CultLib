@@ -530,7 +530,7 @@ namespace GameCult.Einherjar.Policy
                     {
                         safePos = action.Position;
                     }
-                    else if (obs.Zone.HasActiveZone)
+                    else if (obs.Zone.HasActiveZone && obs.Zone.SignedDistanceToEdge < 35f)
                     {
                         safePos = BuiltinBrainHelpers.ComputeZoneEscapeGoal(in obs);
                     }
@@ -544,8 +544,30 @@ namespace GameCult.Einherjar.Policy
                         Vector3 dir = away.LengthSquared() > 1e-4f
                             ? Vector3.Normalize(away)
                             : new Vector3(1f, 0f, 0f);
-                        float step = MathF.Max(30f, obs.Self.MaxSpeed * 2.5f);
+                        float step = MathF.Max(45f, obs.Self.MaxSpeed * 3.0f);
                         safePos = obs.Self.Position + dir * step;
+                        if (obs.Zone.HasActiveZone && obs.Zone.SafeRadius > 10f)
+                        {
+                            Vector3 offset = safePos - obs.Zone.SafeCenter;
+                            if (!obs.Self.Is3D)
+                            {
+                                offset.Y = 0f;
+                            }
+                            float maxR = MathF.Max(5f, obs.Zone.SafeRadius - 12f);
+                            float len = offset.Length();
+                            if (len > maxR)
+                            {
+                                safePos = obs.Zone.SafeCenter + offset * (maxR / len);
+                                if (!obs.Self.Is3D)
+                                {
+                                    safePos.Y = obs.Self.Position.Y;
+                                }
+                            }
+                        }
+                    }
+                    else if (obs.Zone.HasActiveZone)
+                    {
+                        safePos = BuiltinBrainHelpers.ComputeZoneEscapeGoal(in obs);
                     }
                     else
                     {

@@ -865,7 +865,11 @@ namespace GameCult.Einherjar.Policy
                         {
                             break;
                         }
-                        if (dist < nearestLootDist)
+                        // Prefer positive-value loot over zero-value wrecks when both exist;
+                        // only fall back to <=0 value if no positive-value loot has been seen.
+                        bool cPositive = c.ValueScore > 0f;
+                        bool curPositive = hasLoot && nearestLoot.ValueScore > 0f;
+                        if (!hasLoot || (cPositive && !curPositive) || (cPositive == curPositive && dist < nearestLootDist))
                         {
                             hasLoot = true;
                             nearestLoot = c;
