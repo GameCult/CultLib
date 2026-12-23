@@ -1442,6 +1442,44 @@ namespace GameCult.Einherjar
         }
 
         /// <summary>
+        /// Appends plain C# schema descriptors for every archetype registered in this ontology into
+        /// <paramref name="archetypesOut"/>.
+        /// </summary>
+        public void Describe(List<SmartObjectArchetypeSchema> archetypesOut)
+        {
+            if (archetypesOut == null)
+            {
+                throw new ArgumentNullException(nameof(archetypesOut));
+            }
+
+            for (int i = 0; i < _archetypes.Length; i++)
+            {
+                ArchetypeDef arch = _archetypes[i];
+                var stateVars = new SmartObjectStateVarSchema[arch.StateVars.Length];
+                for (int v = 0; v < arch.StateVars.Length; v++)
+                {
+                    StateVarDef sv = arch.StateVars[v];
+                    var valuesCopy = new string[sv.ValueNames.Length];
+                    Array.Copy(sv.ValueNames, valuesCopy, sv.ValueNames.Length);
+                    stateVars[v] = new SmartObjectStateVarSchema(sv.VarName, valuesCopy);
+                }
+
+                var affordances = new SmartObjectAffordanceSchema[arch.AffordanceIndices.Length];
+                for (int a = 0; a < arch.AffordanceIndices.Length; a++)
+                {
+                    ref readonly AffordanceDef aff = ref _affordances[arch.AffordanceIndices[a]];
+                    affordances[a] = new SmartObjectAffordanceSchema(aff.Id.Name, aff.RequiredCapabilities);
+                }
+
+                archetypesOut.Add(new SmartObjectArchetypeSchema(
+                    arch.Name,
+                    arch.InteractionRange,
+                    stateVars,
+                    affordances));
+            }
+        }
+
+        /// <summary>
         /// Finds the first currently executable affordance handle on <paramref name="snap"/>
         /// for <paramref name="caps"/> and <paramref name="tags"/>.
         /// </summary>
@@ -1794,6 +1832,75 @@ namespace GameCult.Einherjar
                 EffectRules = effectRules;
                 AffordanceIndices = affordanceIndices;
             }
+        }
+    }
+
+    /// <summary>
+    /// Plain C# schema descriptor for a single SAS+ state variable on a smart-object archetype.
+    /// </summary>
+    public sealed class SmartObjectStateVarSchema
+    {
+        /// <summary>State variable wire name.</summary>
+        public string Name { get; }
+
+        /// <summary>Allowed state value wire names in declaration order.</summary>
+        public IReadOnlyList<string> Values { get; }
+
+        /// <summary>Initializes a <see cref="SmartObjectStateVarSchema"/>.</summary>
+        public SmartObjectStateVarSchema(string name, IReadOnlyList<string> values)
+        {
+            Name = name ?? throw new ArgumentNullException(nameof(name));
+            Values = values ?? throw new ArgumentNullException(nameof(values));
+        }
+    }
+
+    /// <summary>
+    /// Plain C# schema descriptor for a single affordance on a smart-object archetype.
+    /// </summary>
+    public sealed class SmartObjectAffordanceSchema
+    {
+        /// <summary>Canonical snake_case affordance wire name.</summary>
+        public string Name { get; }
+
+        /// <summary>Actor capabilities required to execute this affordance.</summary>
+        public EinheriCapabilities RequiredCapabilities { get; }
+
+        /// <summary>Initializes a <see cref="SmartObjectAffordanceSchema"/>.</summary>
+        public SmartObjectAffordanceSchema(string name, EinheriCapabilities requiredCapabilities)
+        {
+            Name = name ?? throw new ArgumentNullException(nameof(name));
+            RequiredCapabilities = requiredCapabilities;
+        }
+    }
+
+    /// <summary>
+    /// Plain C# schema descriptor for a smart-object archetype in a <see cref="SmartObjectOntology"/>.
+    /// </summary>
+    public sealed class SmartObjectArchetypeSchema
+    {
+        /// <summary>Archetype wire name.</summary>
+        public string Name { get; }
+
+        /// <summary>Nominal interaction range in meters.</summary>
+        public float InteractionRange { get; }
+
+        /// <summary>State variables defined on this archetype.</summary>
+        public IReadOnlyList<SmartObjectStateVarSchema> StateVars { get; }
+
+        /// <summary>Affordances defined on this archetype.</summary>
+        public IReadOnlyList<SmartObjectAffordanceSchema> Affordances { get; }
+
+        /// <summary>Initializes a <see cref="SmartObjectArchetypeSchema"/>.</summary>
+        public SmartObjectArchetypeSchema(
+            string name,
+            float interactionRange,
+            IReadOnlyList<SmartObjectStateVarSchema> stateVars,
+            IReadOnlyList<SmartObjectAffordanceSchema> affordances)
+        {
+            Name = name ?? throw new ArgumentNullException(nameof(name));
+            InteractionRange = interactionRange;
+            StateVars = stateVars ?? throw new ArgumentNullException(nameof(stateVars));
+            Affordances = affordances ?? throw new ArgumentNullException(nameof(affordances));
         }
     }
 }

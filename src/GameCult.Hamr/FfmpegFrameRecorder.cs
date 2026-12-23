@@ -13,17 +13,40 @@ namespace GameCult.Hamr
     public sealed class FfmpegFrameRecorder
     {
         private readonly int _timeoutMs;
+        private bool _probed;
+        private bool _isAvailable;
 
-        /// <summary>True if <c>ffmpeg -version</c> succeeded when this recorder was initialized.</summary>
-        public bool IsAvailable { get; }
+        /// <summary>True if <c>ffmpeg -version</c> succeeded when probed.</summary>
+        public bool IsAvailable => _isAvailable;
+
+        /// <summary>True once <c>ffmpeg</c> availability has been probed (at init or lazily via <see cref="EnsureProbed"/>).</summary>
+        public bool HasProbed => _probed;
 
         /// <summary>
         /// Initializes a <see cref="FfmpegFrameRecorder"/> and optionally probes <c>ffmpeg</c> on PATH.
+        /// When <paramref name="probeOnInit"/> is false, probing is deferred until <see cref="EnsureProbed"/> is called.
         /// </summary>
         public FfmpegFrameRecorder(bool probeOnInit = true, int timeoutMs = 30_000)
         {
             _timeoutMs = Math.Max(1000, timeoutMs);
-            IsAvailable = probeOnInit && ProbeAvailable();
+            if (probeOnInit)
+            {
+                _probed = true;
+                _isAvailable = ProbeAvailable();
+            }
+        }
+
+        /// <summary>
+        /// Probes <c>ffmpeg</c> availability on demand if it was not probed at construction time.
+        /// </summary>
+        public bool EnsureProbed()
+        {
+            if (!_probed)
+            {
+                _probed = true;
+                _isAvailable = ProbeAvailable();
+            }
+            return _isAvailable;
         }
 
         /// <summary>

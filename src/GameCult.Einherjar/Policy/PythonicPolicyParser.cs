@@ -627,12 +627,12 @@ namespace GameCult.Einherjar.Policy
                         return false;
                     }
 
-                    if (!TryLowerExpression(line, rhsStartInLine, rhsRaw, $"vars[{lhs}]", exprPosMaps, out string loweredExpr, out error))
+                    if (!TryRecordExpression(line, rhsStartInLine, rhsRaw, $"vars[{lhs}]", exprPosMaps, out string exprText, out error))
                     {
                         return false;
                     }
 
-                    vars.Add(new PolicyVarSpec { Name = lhs, Expr = loweredExpr });
+                    vars.Add(new PolicyVarSpec { Name = lhs, Expr = exprText });
                     scopePositions[$"vars[{lhs}]"] = rhsPos;
                     continue;
                 }
@@ -1214,7 +1214,7 @@ namespace GameCult.Einherjar.Policy
                 return false;
             }
 
-            if (!TryLowerExpression(line, idx, condRaw, $"branch[{branchName}].when", exprPosMaps, out whenExpr, out error))
+            if (!TryRecordExpression(line, idx, condRaw, $"branch[{branchName}].when", exprPosMaps, out whenExpr, out error))
             {
                 return false;
             }
@@ -1426,11 +1426,11 @@ namespace GameCult.Einherjar.Policy
                                 error = new PolicyCompileError("Branch 'when' expression cannot be empty.", $"{branchScope}.when", arg.ValueOffset, arg.ValuePos.Line, arg.ValuePos.Column);
                                 return false;
                             }
-                            if (!TryLowerExpression(line, arg.ValueOffset, arg.Value, $"{branchScope}.when", exprPosMaps, out string loweredWhen, out error))
+                            if (!TryRecordExpression(line, arg.ValueOffset, arg.Value, $"{branchScope}.when", exprPosMaps, out string whenText, out error))
                             {
                                 return false;
                             }
-                            branch.When = loweredWhen;
+                            branch.When = whenText;
                             scopePositions[$"{branchScope}.when"] = arg.ValuePos;
                             seenWhen = true;
                             break;
@@ -1676,14 +1676,14 @@ namespace GameCult.Einherjar.Policy
                 return false;
             }
 
-            if (!TryLowerExpression(line, exprOffset, exprText!, $"{hystScope}.expr", exprPosMaps, out string loweredHystExpr, out error))
+            if (!TryRecordExpression(line, exprOffset, exprText!, $"{hystScope}.expr", exprPosMaps, out string hystExprText, out error))
             {
                 return false;
             }
 
             hyst = new PolicyHysteresisSpec
             {
-                Expr = loweredHystExpr,
+                Expr = hystExprText,
                 Enter = enter.Value,
                 Exit = exit.Value
             };
@@ -2945,83 +2945,16 @@ namespace GameCult.Einherjar.Policy
         private static string TrimForError(string text)
             => text.Length <= 40 ? text : text.Substring(0, 40) + "...";
 
-        // =====================================================================
-        // Token-aware Pythonic expression lowering (never regex)
-        // =====================================================================
-
-        private enum ExprTokKind : byte
-        {
-            Eof = 0,
-            Number = 1,
-            Ident = 2,
-            String = 3,
-            LParen = 4,
-            RParen = 5,
-            Comma = 6,
-            Dot = 7,
-            Question = 8,
-            Colon = 9,
-            Plus = 10,
-            Minus = 11,
-            Star = 12,
-            Slash = 13,
-            Percent = 14,
-            Bang = 15,
-            Lt = 16,
-            Le = 17,
-            Gt = 18,
-            Ge = 19,
-            Eq = 20,
-            Ne = 21,
-            And = 22,
-            Or = 23,
-            KwNot = 24,
-            KwAnd = 25,
-            KwOr = 26,
-            KwIf = 27,
-            KwElse = 28
-        }
-
-        private readonly struct ExprTok
-        {
-            public readonly ExprTokKind Kind;
-            public readonly int Start;
-            public readonly int Length;
-            public readonly string Raw;
-
-            public ExprTok(ExprTokKind kind, int start, int length, string raw)
-            {
-                Kind = kind;
-                Start = start;
-                Length = length;
-                Raw = raw;
-            }
-        }
-
-        private readonly struct LoweredNode
-        {
-            public readonly string Text;
-            public readonly SourcePos[] Positions;
-            public readonly bool IsCompound;
-
-            public LoweredNode(string text, SourcePos[] positions, bool isCompound)
-            {
-                Text = text;
-                Positions = positions;
-                IsCompound = isCompound;
-            }
-        }
-
-        private static bool TryLowerExpression(
+        private static bool TryRecordExpression(
             LogicalLine line,
             int baseOffset,
             string exprText,
             string scope,
             Dictionary<string, SourcePos[]> exprPosMaps,
-            out string lowered,
+            out string expr,
             out PolicyCompileError error)
         {
-            lowered = string.Empty;
+            expr = string.Empty;
             if (string.IsNullOrWhiteSpace(exprText))
             {
                 SourcePos p = line.PosAt(baseOffset);
@@ -3029,625 +2962,16 @@ namespace GameCult.Einherjar.Policy
                 return false;
             }
 
-            if (!TokenizeExpression(line, baseOffset, exprText, scope, out List<ExprTok> tokens, out error))
+            var posMap = new SourcePos[exprText.Length];
+            for (int k = 0; k < exprText.Length; k++)
             {
-                return false;
-            }
-
-            var parser = new ExprLowerParser(line, baseOffset, tokens, scope);
-            if (!parser.LowerAll(out lowered, out SourcePos[] posMap, out error))
-            {
-                return false;
+                posMap[k] = line.PosAt(baseOffset + k);
             }
 
             exprPosMaps[scope] = posMap;
-            return true;
-        }
-
-        private static bool TokenizeExpression(
-            LogicalLine line,
-            int baseOffset,
-            string text,
-            string scope,
-            out List<ExprTok> tokens,
-            out PolicyCompileError error)
-        {
-            tokens = new List<ExprTok>(16);
-            int i = 0;
-            int n = text.Length;
-
-            while (i < n)
-            {
-                char c = text[i];
-                if (char.IsWhiteSpace(c))
-                {
-                    i++;
-                    continue;
-                }
-
-                // Number literal
-                if ((c >= '0' && c <= '9') || (c == '.' && i + 1 < n && text[i + 1] >= '0' && text[i + 1] <= '9'))
-                {
-                    int start = i;
-                    bool sawDot = false;
-                    if (c == '.')
-                    {
-                        sawDot = true;
-                        i++;
-                    }
-                    while (i < n && text[i] >= '0' && text[i] <= '9') i++;
-                    if (!sawDot && i < n && text[i] == '.')
-                    {
-                        i++;
-                        while (i < n && text[i] >= '0' && text[i] <= '9') i++;
-                    }
-                    if (i < n && (text[i] == 'e' || text[i] == 'E'))
-                    {
-                        i++;
-                        if (i < n && (text[i] == '+' || text[i] == '-')) i++;
-                        if (i >= n || text[i] < '0' || text[i] > '9')
-                        {
-                            SourcePos ep = line.PosAt(baseOffset + start);
-                            error = new PolicyCompileError("Malformed numeric exponent.", scope, start, ep.Line, ep.Column);
-                            return false;
-                        }
-                        while (i < n && text[i] >= '0' && text[i] <= '9') i++;
-                    }
-                    if (i < n && ((text[i] >= 'a' && text[i] <= 'z') || (text[i] >= 'A' && text[i] <= 'Z') || text[i] == '_'))
-                    {
-                        SourcePos sp = line.PosAt(baseOffset + start);
-                        error = new PolicyCompileError("Invalid numeric literal suffix.", scope, start, sp.Line, sp.Column);
-                        return false;
-                    }
-                    int len = i - start;
-                    tokens.Add(new ExprTok(ExprTokKind.Number, start, len, text.Substring(start, len)));
-                    continue;
-                }
-
-                // Identifier or Pythonic keyword
-                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')
-                {
-                    int start = i;
-                    i++;
-                    while (i < n && IsIdentChar(text[i])) i++;
-                    int len = i - start;
-                    string ident = text.Substring(start, len);
-                    ExprTokKind kind;
-                    string raw = ident;
-                    switch (ident)
-                    {
-                        case "and": kind = ExprTokKind.KwAnd; break;
-                        case "or": kind = ExprTokKind.KwOr; break;
-                        case "not": kind = ExprTokKind.KwNot; break;
-                        case "if": kind = ExprTokKind.KwIf; break;
-                        case "else": kind = ExprTokKind.KwElse; break;
-                        case "True": kind = ExprTokKind.Ident; raw = "true"; break;
-                        case "False": kind = ExprTokKind.Ident; raw = "false"; break;
-                        default: kind = ExprTokKind.Ident; break;
-                    }
-                    tokens.Add(new ExprTok(kind, start, len, raw));
-                    continue;
-                }
-
-                // String literal (preserved verbatim!)
-                if (c == '\'' || c == '"')
-                {
-                    char quote = c;
-                    int start = i;
-                    i++;
-                    bool closed = false;
-                    while (i < n)
-                    {
-                        char sc = text[i];
-                        if (sc == '\\')
-                        {
-                            i += 2;
-                            continue;
-                        }
-                        if (sc == quote)
-                        {
-                            closed = true;
-                            i++;
-                            break;
-                        }
-                        i++;
-                    }
-                    if (!closed)
-                    {
-                        SourcePos sp = line.PosAt(baseOffset + start);
-                        error = new PolicyCompileError("Unterminated string literal.", scope, start, sp.Line, sp.Column);
-                        return false;
-                    }
-                    int len = i - start;
-                    tokens.Add(new ExprTok(ExprTokKind.String, start, len, text.Substring(start, len)));
-                    continue;
-                }
-
-                // Two-character operators
-                if (i + 1 < n)
-                {
-                    char next = text[i + 1];
-                    if (c == '<' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Le, i, 2, "<=")); i += 2; continue; }
-                    if (c == '>' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Ge, i, 2, ">=")); i += 2; continue; }
-                    if (c == '=' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Eq, i, 2, "==")); i += 2; continue; }
-                    if (c == '!' && next == '=') { tokens.Add(new ExprTok(ExprTokKind.Ne, i, 2, "!=")); i += 2; continue; }
-                    if (c == '&' && next == '&') { tokens.Add(new ExprTok(ExprTokKind.And, i, 2, "&&")); i += 2; continue; }
-                    if (c == '|' && next == '|') { tokens.Add(new ExprTok(ExprTokKind.Or, i, 2, "||")); i += 2; continue; }
-                }
-
-                switch (c)
-                {
-                    case '(': tokens.Add(new ExprTok(ExprTokKind.LParen, i, 1, "(")); i++; break;
-                    case ')': tokens.Add(new ExprTok(ExprTokKind.RParen, i, 1, ")")); i++; break;
-                    case ',': tokens.Add(new ExprTok(ExprTokKind.Comma, i, 1, ",")); i++; break;
-                    case '.': tokens.Add(new ExprTok(ExprTokKind.Dot, i, 1, ".")); i++; break;
-                    case '?': tokens.Add(new ExprTok(ExprTokKind.Question, i, 1, "?")); i++; break;
-                    case ':': tokens.Add(new ExprTok(ExprTokKind.Colon, i, 1, ":")); i++; break;
-                    case '+': tokens.Add(new ExprTok(ExprTokKind.Plus, i, 1, "+")); i++; break;
-                    case '-': tokens.Add(new ExprTok(ExprTokKind.Minus, i, 1, "-")); i++; break;
-                    case '*': tokens.Add(new ExprTok(ExprTokKind.Star, i, 1, "*")); i++; break;
-                    case '/': tokens.Add(new ExprTok(ExprTokKind.Slash, i, 1, "/")); i++; break;
-                    case '%': tokens.Add(new ExprTok(ExprTokKind.Percent, i, 1, "%")); i++; break;
-                    case '!': tokens.Add(new ExprTok(ExprTokKind.Bang, i, 1, "!")); i++; break;
-                    case '<': tokens.Add(new ExprTok(ExprTokKind.Lt, i, 1, "<")); i++; break;
-                    case '>': tokens.Add(new ExprTok(ExprTokKind.Gt, i, 1, ">")); i++; break;
-                    default:
-                    {
-                        SourcePos up = line.PosAt(baseOffset + i);
-                        error = new PolicyCompileError($"Unexpected character '{c}'.", scope, i, up.Line, up.Column);
-                        return false;
-                    }
-                }
-            }
-
-            tokens.Add(new ExprTok(ExprTokKind.Eof, n, 0, string.Empty));
+            expr = exprText;
             error = default;
             return true;
-        }
-
-        private sealed class ExprLowerParser
-        {
-            private const int MaxDepth = 64;
-            private readonly LogicalLine _line;
-            private readonly int _baseOffset;
-            private readonly List<ExprTok> _tokens;
-            private readonly string _scope;
-            private int _pos;
-            private int _depth;
-            private PolicyCompileError _error;
-
-            public ExprLowerParser(LogicalLine line, int baseOffset, List<ExprTok> tokens, string scope)
-            {
-                _line = line;
-                _baseOffset = baseOffset;
-                _tokens = tokens;
-                _scope = scope;
-            }
-
-            private ExprTok Current => _tokens[_pos];
-
-            public bool LowerAll(out string lowered, out SourcePos[] posMap, out PolicyCompileError error)
-            {
-                if (!ParseConditional(out LoweredNode root))
-                {
-                    lowered = string.Empty;
-                    posMap = Array.Empty<SourcePos>();
-                    error = _error;
-                    return false;
-                }
-
-                if (Current.Kind != ExprTokKind.Eof)
-                {
-                    SourcePos p = _line.PosAt(_baseOffset + Current.Start);
-                    lowered = string.Empty;
-                    posMap = Array.Empty<SourcePos>();
-                    error = new PolicyCompileError(
-                        $"Unexpected token '{Current.Raw}' in expression.",
-                        _scope,
-                        Current.Start,
-                        p.Line,
-                        p.Column);
-                    return false;
-                }
-
-                lowered = root.Text;
-                posMap = root.Positions;
-                error = default;
-                return true;
-            }
-
-            private SourcePos PosOf(ExprTok tok) => _line.PosAt(_baseOffset + tok.Start);
-
-            private LoweredNode NodeFromToken(ExprTok tok)
-            {
-                var positions = new SourcePos[tok.Raw.Length];
-                if (tok.Raw.Length == tok.Length)
-                {
-                    for (int k = 0; k < tok.Raw.Length; k++)
-                    {
-                        positions[k] = _line.PosAt(_baseOffset + tok.Start + k);
-                    }
-                }
-                else
-                {
-                    SourcePos p = PosOf(tok);
-                    for (int k = 0; k < tok.Raw.Length; k++)
-                    {
-                        positions[k] = p;
-                    }
-                }
-                return new LoweredNode(tok.Raw, positions, isCompound: false);
-            }
-
-            private static LoweredNode Combine(
-                bool isCompound,
-                params (string? Literal, SourcePos Anchor, LoweredNode? Node)[] parts)
-            {
-                int totalLen = 0;
-                for (int i = 0; i < parts.Length; i++)
-                {
-                    if (parts[i].Node.HasValue) totalLen += parts[i].Node!.Value.Text.Length;
-                    else if (parts[i].Literal != null) totalLen += parts[i].Literal!.Length;
-                }
-
-                var sb = new StringBuilder(totalLen);
-                var positions = new SourcePos[totalLen];
-                int cursor = 0;
-                for (int i = 0; i < parts.Length; i++)
-                {
-                    if (parts[i].Node.HasValue)
-                    {
-                        LoweredNode n = parts[i].Node!.Value;
-                        sb.Append(n.Text);
-                        Array.Copy(n.Positions, 0, positions, cursor, n.Positions.Length);
-                        cursor += n.Positions.Length;
-                    }
-                    else if (parts[i].Literal != null)
-                    {
-                        string lit = parts[i].Literal!;
-                        SourcePos anc = parts[i].Anchor;
-                        sb.Append(lit);
-                        for (int k = 0; k < lit.Length; k++)
-                        {
-                            positions[cursor++] = anc;
-                        }
-                    }
-                }
-                return new LoweredNode(sb.ToString(), positions, isCompound);
-            }
-
-            private bool Fail(string msg, int offset)
-            {
-                if (!_error.HasError)
-                {
-                    SourcePos p = _line.PosAt(_baseOffset + offset);
-                    _error = new PolicyCompileError(msg, _scope, offset, p.Line, p.Column);
-                }
-                return false;
-            }
-
-            private bool EnterDepth(int offset)
-            {
-                _depth++;
-                if (_depth > MaxDepth)
-                {
-                    return Fail($"Expression nesting exceeds {MaxDepth}.", offset);
-                }
-                return true;
-            }
-
-            private void ExitDepth() => _depth--;
-
-            private bool ParseConditional(out LoweredNode node)
-            {
-                node = default;
-                if (!EnterDepth(Current.Start)) return false;
-                try
-                {
-                    if (!ParseOr(out LoweredNode first)) return false;
-
-                    if (Current.Kind == ExprTokKind.Question)
-                    {
-                        ExprTok qTok = Current;
-                        _pos++;
-                        if (!ParseConditional(out LoweredNode trueExpr)) return false;
-                        if (Current.Kind != ExprTokKind.Colon)
-                        {
-                            return Fail("Expected ':' in ternary conditional expression.", Current.Start);
-                        }
-                        ExprTok cTok = Current;
-                        _pos++;
-                        if (!ParseConditional(out LoweredNode falseExpr)) return false;
-                        node = Combine(true,
-                            (null, default, first),
-                            (" ? ", PosOf(qTok), null),
-                            (null, default, trueExpr),
-                            (" : ", PosOf(cTok), null),
-                            (null, default, falseExpr));
-                        return true;
-                    }
-
-                    if (Current.Kind == ExprTokKind.KwIf)
-                    {
-                        ExprTok ifTok = Current;
-                        _pos++;
-                        if (!ParseOr(out LoweredNode condExpr)) return false;
-                        if (Current.Kind != ExprTokKind.KwElse)
-                        {
-                            return Fail("Expected 'else' in conditional expression 'a if cond else b'.", Current.Start);
-                        }
-                        ExprTok elseTok = Current;
-                        _pos++;
-                        if (!ParseConditional(out LoweredNode falseExpr)) return false;
-                        node = Combine(true,
-                            (null, default, condExpr),
-                            (" ? ", PosOf(ifTok), null),
-                            (null, default, first),
-                            (" : ", PosOf(elseTok), null),
-                            (null, default, falseExpr));
-                        return true;
-                    }
-
-                    node = first;
-                    return true;
-                }
-                finally
-                {
-                    ExitDepth();
-                }
-            }
-
-            private bool ParseOr(out LoweredNode node)
-            {
-                node = default;
-                if (!ParseAnd(out node)) return false;
-
-                while (Current.Kind == ExprTokKind.Or || Current.Kind == ExprTokKind.KwOr)
-                {
-                    ExprTok opTok = Current;
-                    _pos++;
-                    if (!ParseAnd(out LoweredNode rhs)) return false;
-                    node = Combine(true,
-                        (null, default, node),
-                        (" || ", PosOf(opTok), null),
-                        (null, default, rhs));
-                }
-                return true;
-            }
-
-            private bool ParseAnd(out LoweredNode node)
-            {
-                node = default;
-                if (!ParseNot(out node)) return false;
-
-                while (Current.Kind == ExprTokKind.And || Current.Kind == ExprTokKind.KwAnd)
-                {
-                    ExprTok opTok = Current;
-                    _pos++;
-                    if (!ParseNot(out LoweredNode rhs)) return false;
-                    node = Combine(true,
-                        (null, default, node),
-                        (" && ", PosOf(opTok), null),
-                        (null, default, rhs));
-                }
-                return true;
-            }
-
-            private bool ParseNot(out LoweredNode node)
-            {
-                node = default;
-                if (Current.Kind == ExprTokKind.KwNot)
-                {
-                    if (!EnterDepth(Current.Start)) return false;
-                    try
-                    {
-                        ExprTok notTok = Current;
-                        SourcePos np = PosOf(notTok);
-                        _pos++;
-                        if (!ParseNot(out LoweredNode inner)) return false;
-                        node = inner.IsCompound
-                            ? Combine(false, ("!(", np, null), (null, default, inner), (")", np, null))
-                            : Combine(false, ("!", np, null), (null, default, inner));
-                        return true;
-                    }
-                    finally
-                    {
-                        ExitDepth();
-                    }
-                }
-                return ParseEquality(out node);
-            }
-
-            private bool ParseEquality(out LoweredNode node)
-            {
-                node = default;
-                if (!ParseRelational(out node)) return false;
-
-                while (Current.Kind == ExprTokKind.Eq || Current.Kind == ExprTokKind.Ne)
-                {
-                    ExprTok opTok = Current;
-                    _pos++;
-                    if (!ParseRelational(out LoweredNode rhs)) return false;
-                    node = Combine(true,
-                        (null, default, node),
-                        (" " + opTok.Raw + " ", PosOf(opTok), null),
-                        (null, default, rhs));
-                }
-                return true;
-            }
-
-            private bool ParseRelational(out LoweredNode node)
-            {
-                node = default;
-                if (!ParseAdditive(out node)) return false;
-
-                while (Current.Kind == ExprTokKind.Lt || Current.Kind == ExprTokKind.Le ||
-                       Current.Kind == ExprTokKind.Gt || Current.Kind == ExprTokKind.Ge)
-                {
-                    ExprTok opTok = Current;
-                    _pos++;
-                    if (!ParseAdditive(out LoweredNode rhs)) return false;
-                    node = Combine(true,
-                        (null, default, node),
-                        (" " + opTok.Raw + " ", PosOf(opTok), null),
-                        (null, default, rhs));
-                }
-                return true;
-            }
-
-            private bool ParseAdditive(out LoweredNode node)
-            {
-                node = default;
-                if (!ParseMultiplicative(out node)) return false;
-
-                while (Current.Kind == ExprTokKind.Plus || Current.Kind == ExprTokKind.Minus)
-                {
-                    ExprTok opTok = Current;
-                    _pos++;
-                    if (!ParseMultiplicative(out LoweredNode rhs)) return false;
-                    node = Combine(true,
-                        (null, default, node),
-                        (" " + opTok.Raw + " ", PosOf(opTok), null),
-                        (null, default, rhs));
-                }
-                return true;
-            }
-
-            private bool ParseMultiplicative(out LoweredNode node)
-            {
-                node = default;
-                if (!ParseUnary(out node)) return false;
-
-                while (Current.Kind == ExprTokKind.Star || Current.Kind == ExprTokKind.Slash || Current.Kind == ExprTokKind.Percent)
-                {
-                    ExprTok opTok = Current;
-                    _pos++;
-                    if (!ParseUnary(out LoweredNode rhs)) return false;
-                    node = Combine(true,
-                        (null, default, node),
-                        (" " + opTok.Raw + " ", PosOf(opTok), null),
-                        (null, default, rhs));
-                }
-                return true;
-            }
-
-            private bool ParseUnary(out LoweredNode node)
-            {
-                node = default;
-                if (!EnterDepth(Current.Start)) return false;
-                try
-                {
-                    if (Current.Kind == ExprTokKind.Plus || Current.Kind == ExprTokKind.Minus || Current.Kind == ExprTokKind.Bang)
-                    {
-                        ExprTok opTok = Current;
-                        SourcePos opPos = PosOf(opTok);
-                        _pos++;
-                        if (!ParseUnary(out LoweredNode rhs)) return false;
-                        node = rhs.IsCompound
-                            ? Combine(false, (opTok.Raw + "(", opPos, null), (null, default, rhs), (")", opPos, null))
-                            : Combine(false, (opTok.Raw, opPos, null), (null, default, rhs));
-                        return true;
-                    }
-                    return ParsePrimary(out node);
-                }
-                finally
-                {
-                    ExitDepth();
-                }
-            }
-
-            private bool ParsePrimary(out LoweredNode node)
-            {
-                node = default;
-                ExprTok tok = Current;
-                switch (tok.Kind)
-                {
-                    case ExprTokKind.Number:
-                    case ExprTokKind.String:
-                        _pos++;
-                        node = NodeFromToken(tok);
-                        return true;
-
-                    case ExprTokKind.LParen:
-                    {
-                        ExprTok lp = Current;
-                        _pos++;
-                        if (!ParseConditional(out LoweredNode inner)) return false;
-                        if (Current.Kind != ExprTokKind.RParen)
-                        {
-                            return Fail("Expected closing ')'.", Current.Start);
-                        }
-                        ExprTok rp = Current;
-                        _pos++;
-                        node = Combine(false, ("(", PosOf(lp), null), (null, default, inner), (")", PosOf(rp), null));
-                        return true;
-                    }
-
-                    case ExprTokKind.Ident:
-                        _pos++;
-                        LoweredNode identNode = NodeFromToken(tok);
-                        if (Current.Kind == ExprTokKind.LParen)
-                        {
-                            ExprTok lp = Current;
-                            _pos++;
-                            var parts = new List<(string? Literal, SourcePos Anchor, LoweredNode? Node)>
-                            {
-                                (null, default, identNode),
-                                ("(", PosOf(lp), null)
-                            };
-                            if (Current.Kind != ExprTokKind.RParen)
-                            {
-                                bool firstArg = true;
-                                while (true)
-                                {
-                                    if (!firstArg)
-                                    {
-                                        parts.Add((", ", PosOf(Current), null));
-                                    }
-                                    firstArg = false;
-                                    if (!ParseConditional(out LoweredNode argNode)) return false;
-                                    parts.Add((null, default, argNode));
-                                    if (Current.Kind == ExprTokKind.Comma)
-                                    {
-                                        _pos++;
-                                        continue;
-                                    }
-                                    if (Current.Kind == ExprTokKind.RParen)
-                                    {
-                                        break;
-                                    }
-                                    return Fail("Expected ',' or ')' in function call.", Current.Start);
-                                }
-                            }
-                            ExprTok rp = Current;
-                            _pos++;
-                            parts.Add((")", PosOf(rp), null));
-                            node = Combine(false, parts.ToArray());
-                            return true;
-                        }
-                        if (Current.Kind == ExprTokKind.Dot)
-                        {
-                            ExprTok dotTok = Current;
-                            _pos++;
-                            if (Current.Kind != ExprTokKind.Ident)
-                            {
-                                return Fail("Expected property identifier after '.'.", Current.Start);
-                            }
-                            ExprTok prop = Current;
-                            _pos++;
-                            node = Combine(false,
-                                (null, default, identNode),
-                                (".", PosOf(dotTok), null),
-                                (null, default, NodeFromToken(prop)));
-                            return true;
-                        }
-                        node = identNode;
-                        return true;
-
-                    default:
-                        return Fail($"Expected expression operand, got '{tok.Raw}'.", tok.Start);
-                }
-            }
         }
     }
 }

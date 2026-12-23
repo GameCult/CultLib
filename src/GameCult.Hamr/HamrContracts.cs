@@ -50,6 +50,334 @@ namespace GameCult.Hamr
     }
 
     /// <summary>
+    /// Visual capture mode controlling PNG/MP4 generation and render settling for a Hamr step.
+    /// </summary>
+    public enum HamrCaptureMode : byte
+    {
+        /// <summary>Headless visionless telemetry: skips render flushes, settle frames, PNGs, and FFmpeg.</summary>
+        None = 0,
+
+        /// <summary>Captures a single end-of-window PNG frame; skips mid-window sequence frames and FFmpeg.</summary>
+        FrameOnly = 1,
+
+        /// <summary>Captures mid-window sequence frames, muxes MP4 clip via FFmpeg, and captures end-of-window PNG.</summary>
+        VideoAndFrame = 2
+    }
+
+    /// <summary>
+    /// Rich semantic descriptor for the controlled actor or a sensed contact, supplied by
+    /// <see cref="IHamrRichTelemetryHost"/> and sanitized before serialization.
+    /// </summary>
+    public sealed class HamrContactDescriptor
+    {
+        /// <summary>Maximum tags retained after sanitization.</summary>
+        public const int MaxTags = 8;
+
+        /// <summary>Maximum stats entries retained after sanitization.</summary>
+        public const int MaxStats = 12;
+
+        /// <summary>Human- or agent-readable display name.</summary>
+        [JsonPropertyName("display_name")]
+        public string? DisplayName { get; set; }
+
+        /// <summary>Semantic category label (e.g. hull class, faction, item tier).</summary>
+        [JsonPropertyName("category")]
+        public string? Category { get; set; }
+
+        /// <summary>Bounded list of semantic tags (capped at <see cref="MaxTags"/>).</summary>
+        [JsonPropertyName("tags")]
+        public List<string>? Tags { get; set; }
+
+        /// <summary>Bounded dictionary of finite scalar stats (capped at <see cref="MaxStats"/>).</summary>
+        [JsonPropertyName("stats")]
+        public Dictionary<string, float>? Stats { get; set; }
+
+        /// <summary>
+        /// Returns a sanitized defensive copy enforcing tag/stat bounds and finite scalar values.
+        /// </summary>
+        public static HamrContactDescriptor? Sanitize(HamrContactDescriptor? raw)
+        {
+            if (raw == null)
+            {
+                return null;
+            }
+
+            List<string>? sanitizedTags = null;
+            if (raw.Tags != null && raw.Tags.Count > 0)
+            {
+                sanitizedTags = new List<string>(Math.Min(raw.Tags.Count, MaxTags));
+                for (int i = 0; i < raw.Tags.Count && sanitizedTags.Count < MaxTags; i++)
+                {
+                    string? tag = raw.Tags[i];
+                    if (!string.IsNullOrWhiteSpace(tag))
+                    {
+                        sanitizedTags.Add(tag!.Trim());
+                    }
+                }
+            }
+
+            Dictionary<string, float>? sanitizedStats = null;
+            if (raw.Stats != null && raw.Stats.Count > 0)
+            {
+                sanitizedStats = new Dictionary<string, float>(Math.Min(raw.Stats.Count, MaxStats), StringComparer.Ordinal);
+                foreach (KeyValuePair<string, float> kv in raw.Stats)
+                {
+                    if (sanitizedStats.Count >= MaxStats)
+                    {
+                        break;
+                    }
+                    if (string.IsNullOrWhiteSpace(kv.Key))
+                    {
+                        continue;
+                    }
+                    float safeVal = float.IsFinite(kv.Value) ? kv.Value : 0f;
+                    sanitizedStats[kv.Key.Trim()] = safeVal;
+                }
+            }
+
+            return new HamrContactDescriptor
+            {
+                DisplayName = string.IsNullOrWhiteSpace(raw.DisplayName) ? null : raw.DisplayName!.Trim(),
+                Category = string.IsNullOrWhiteSpace(raw.Category) ? null : raw.Category!.Trim(),
+                Tags = sanitizedTags,
+                Stats = sanitizedStats
+            };
+        }
+    }
+
+    /// <summary>
+    /// Scalar trajectory summary across a simulation window.
+    /// </summary>
+    public sealed class HamrScalarRangeDto
+    {
+        /// <summary>Value on the first tick of the window.</summary>
+        [JsonPropertyName("start")]
+        public float Start { get; set; }
+
+        /// <summary>Minimum value observed across the window.</summary>
+        [JsonPropertyName("min")]
+        public float Min { get; set; }
+
+        /// <summary>Maximum value observed across the window.</summary>
+        [JsonPropertyName("max")]
+        public float Max { get; set; }
+
+        /// <summary>Value on the final tick of the window.</summary>
+        [JsonPropertyName("end")]
+        public float End { get; set; }
+
+        /// <summary>Net change (<c>end - start</c>).</summary>
+        [JsonPropertyName("delta")]
+        public float Delta { get; set; }
+    }
+
+    /// <summary>
+    /// Structured notable event recorded within a <see cref="HamrWindowDigestDto"/>.
+    /// </summary>
+    public sealed class HamrDigestEventDto
+    {
+        /// <summary>Simulation timestamp in seconds when the event occurred.</summary>
+        [JsonPropertyName("sim_time_s")]
+        public double SimTimeS { get; set; }
+
+        /// <summary>Canonical event kind (e.g. <c>damage_taken</c>, <c>healed</c>, <c>overheat_warning</c>).</summary>
+        [JsonPropertyName("kind")]
+        public string Kind { get; set; } = string.Empty;
+
+        /// <summary>Optional entity handle associated with the event (0 if none).</summary>
+        [JsonPropertyName("subject_handle")]
+        public ulong SubjectHandle { get; set; }
+
+        /// <summary>Optional actor-relative bearing in degrees in <c>[-180, +180]</c> (0 = ahead, +90 = right, -90 = left).</summary>
+        [JsonPropertyName("bearing_deg")]
+        public float? BearingDeg { get; set; }
+
+        /// <summary>Optional distance in meters from the actor.</summary>
+        [JsonPropertyName("distance_m")]
+        public float? DistanceM { get; set; }
+
+        /// <summary>Optional signed scalar delta (e.g. health change).</summary>
+        [JsonPropertyName("delta")]
+        public float? Delta { get; set; }
+
+        /// <summary>Optional short detail string.</summary>
+        [JsonPropertyName("detail")]
+        public string? Detail { get; set; }
+    }
+
+    /// <summary>
+    /// Compact kinematic, survival, threat, and event digest aggregated across a simulation window.
+    /// </summary>
+    public sealed class HamrWindowDigestDto
+    {
+        /// <summary>Total simulated duration accumulated in this window (seconds).</summary>
+        [JsonPropertyName("sim_duration_s")]
+        public double SimDurationS { get; set; }
+
+        /// <summary>Total simulation ticks accumulated in this window.</summary>
+        [JsonPropertyName("ticks")]
+        public int Ticks { get; set; }
+
+        /// <summary>Straight-line distance between window start and end positions (meters).</summary>
+        [JsonPropertyName("net_displacement_m")]
+        public float NetDisplacementM { get; set; }
+
+        /// <summary>Total integrated path length traveled during the window (meters).</summary>
+        [JsonPropertyName("path_distance_m")]
+        public float PathDistanceM { get; set; }
+
+        /// <summary>Average speed (<c>path_distance_m / sim_duration_s</c>).</summary>
+        [JsonPropertyName("avg_speed")]
+        public float AvgSpeed { get; set; }
+
+        /// <summary>Health ratio trajectory across the window.</summary>
+        [JsonPropertyName("health")]
+        public HamrScalarRangeDto Health { get; set; } = new HamrScalarRangeDto();
+
+        /// <summary>Heat or resource load trajectory across the window.</summary>
+        [JsonPropertyName("heat_or_resource")]
+        public HamrScalarRangeDto HeatOrResource { get; set; } = new HamrScalarRangeDto();
+
+        /// <summary>Peak simultaneous engageable hostile combatant count observed in this window.</summary>
+        [JsonPropertyName("peak_hostile_count")]
+        public int PeakHostileCount { get; set; }
+
+        /// <summary>Minimum distance to an engageable hostile combatant observed in this window, or null if none.</summary>
+        [JsonPropertyName("min_hostile_dist_m")]
+        public float? MinHostileDistM { get; set; }
+
+        /// <summary>Cumulative simulated time spent in <see cref="EinheriIntentStatus.Blocked"/> during this window.</summary>
+        [JsonPropertyName("blocked_time_s")]
+        public float BlockedTimeS { get; set; }
+
+        /// <summary>Per-leaf-branch dwell time in seconds accumulated during this window.</summary>
+        [JsonPropertyName("branch_dwell_s")]
+        public Dictionary<string, float> BranchDwellS { get; set; } = new Dictionary<string, float>();
+
+        /// <summary>Capped list of notable events observed during this window.</summary>
+        [JsonPropertyName("notable_events")]
+        public List<HamrDigestEventDto> NotableEvents { get; set; } = new List<HamrDigestEventDto>();
+
+        /// <summary>Number of events dropped due to the digest event cap.</summary>
+        [JsonPropertyName("events_dropped")]
+        public int EventsDropped { get; set; }
+    }
+
+    /// <summary>Serializable sensor entry in <c>schema.json</c>.</summary>
+    public sealed class HamrSensorSchemaDto
+    {
+        /// <summary>Fully qualified sensor wire name (<c>namespace.property</c>).</summary>
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = string.Empty;
+
+        /// <summary>Sensor namespace prefix.</summary>
+        [JsonPropertyName("namespace")]
+        public string Namespace { get; set; } = string.Empty;
+
+        /// <summary>Sensor property name.</summary>
+        [JsonPropertyName("property")]
+        public string Property { get; set; } = string.Empty;
+
+        /// <summary>True when only valid inside policy branch expressions.</summary>
+        [JsonPropertyName("policy_only")]
+        public bool PolicyOnly { get; set; }
+    }
+
+    /// <summary>Serializable function entry in <c>schema.json</c>.</summary>
+    public sealed class HamrFunctionSchemaDto
+    {
+        /// <summary>Function wire name.</summary>
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = string.Empty;
+
+        /// <summary>Required argument count.</summary>
+        [JsonPropertyName("arity")]
+        public int Arity { get; set; }
+    }
+
+    /// <summary>Serializable smart-object state variable entry in <c>schema.json</c>.</summary>
+    public sealed class HamrOntologyStateVarSchemaDto
+    {
+        /// <summary>State variable wire name.</summary>
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = string.Empty;
+
+        /// <summary>Allowed value wire names.</summary>
+        [JsonPropertyName("values")]
+        public List<string> Values { get; set; } = new List<string>();
+    }
+
+    /// <summary>Serializable smart-object affordance entry in <c>schema.json</c>.</summary>
+    public sealed class HamrOntologyAffordanceSchemaDto
+    {
+        /// <summary>Canonical snake_case affordance wire name.</summary>
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = string.Empty;
+
+        /// <summary>Required actor capabilities.</summary>
+        [JsonPropertyName("required_capabilities")]
+        public EinheriCapabilities RequiredCapabilities { get; set; }
+    }
+
+    /// <summary>Serializable smart-object archetype entry in <c>schema.json</c>.</summary>
+    public sealed class HamrOntologyArchetypeSchemaDto
+    {
+        /// <summary>Archetype wire name.</summary>
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = string.Empty;
+
+        /// <summary>Nominal interaction range in meters.</summary>
+        [JsonPropertyName("interaction_range")]
+        public float InteractionRange { get; set; }
+
+        /// <summary>State variables declared on this archetype.</summary>
+        [JsonPropertyName("state_vars")]
+        public List<HamrOntologyStateVarSchemaDto> StateVars { get; set; } = new List<HamrOntologyStateVarSchemaDto>();
+
+        /// <summary>Affordances declared on this archetype.</summary>
+        [JsonPropertyName("affordances")]
+        public List<HamrOntologyAffordanceSchemaDto> Affordances { get; set; } = new List<HamrOntologyAffordanceSchemaDto>();
+    }
+
+    /// <summary>
+    /// Live compiler-backed session schema written to <c>schema.json</c> alongside <c>ready.json</c>.
+    /// </summary>
+    public sealed class HamrSchemaDto
+    {
+        /// <summary>All compiler-recognized sensors.</summary>
+        [JsonPropertyName("sensors")]
+        public List<HamrSensorSchemaDto> Sensors { get; set; } = new List<HamrSensorSchemaDto>();
+
+        /// <summary>All compiler-recognized numeric functions.</summary>
+        [JsonPropertyName("functions")]
+        public List<HamrFunctionSchemaDto> Functions { get; set; } = new List<HamrFunctionSchemaDto>();
+
+        /// <summary>Canonical snake_case names of <see cref="TacticalIntentKind"/>.</summary>
+        [JsonPropertyName("intent_kinds")]
+        public List<string> IntentKinds { get; set; } = new List<string>();
+
+        /// <summary>Canonical snake_case names of <see cref="EinheriLootFilter"/>.</summary>
+        [JsonPropertyName("loot_filters")]
+        public List<string> LootFilters { get; set; } = new List<string>();
+
+        /// <summary>Canonical snake_case names of <see cref="EinheriFirePolicy"/>.</summary>
+        [JsonPropertyName("fire_policies")]
+        public List<string> FirePolicies { get; set; } = new List<string>();
+
+        /// <summary>Registered brain wire names.</summary>
+        [JsonPropertyName("registered_brains")]
+        public List<string> RegisteredBrains { get; set; } = new List<string>();
+
+        /// <summary>Supported <see cref="HamrCaptureMode"/> wire names.</summary>
+        [JsonPropertyName("capture_modes")]
+        public List<string> CaptureModes { get; set; } = new List<string>();
+
+        /// <summary>Smart-object ontology archetypes registered by the host.</summary>
+        [JsonPropertyName("ontology_archetypes")]
+        public List<HamrOntologyArchetypeSchemaDto> OntologyArchetypes { get; set; } = new List<HamrOntologyArchetypeSchemaDto>();
+    }
+
+    /// <summary>
     /// Serializable DTO mapping 1:1 to <see cref="EinheriRawInput"/> (plus optional convenience axes)
     /// for low-level physics probes.
     /// </summary>
@@ -346,6 +674,10 @@ namespace GameCult.Hamr
         [JsonPropertyName("capture_fps")]
         public double? CaptureFps { get; set; }
 
+        /// <summary>Optional visual capture mode override for this step.</summary>
+        [JsonPropertyName("capture_mode")]
+        public HamrCaptureMode? CaptureMode { get; set; }
+
         /// <summary>Execution mode (<see cref="HamrMode.Intent"/>, <see cref="HamrMode.Brain"/>, <see cref="HamrMode.Raw"/>, or <see cref="HamrMode.Policy"/>).</summary>
         [JsonPropertyName("mode")]
         public HamrMode? Mode { get; set; }
@@ -562,6 +894,10 @@ namespace GameCult.Hamr
         [JsonPropertyName("can_fire")]
         public bool CanFire { get; set; }
 
+        /// <summary>Optional rich semantic descriptor supplied by <see cref="IHamrRichTelemetryHost"/>.</summary>
+        [JsonPropertyName("descriptor")]
+        public HamrContactDescriptor? Descriptor { get; set; }
+
         /// <summary>Creates a DTO from <see cref="EinheriSelfState"/>.</summary>
         public static HamrSelfStateDto From(in EinheriSelfState self) => new HamrSelfStateDto
         {
@@ -645,6 +981,14 @@ namespace GameCult.Hamr
         [JsonPropertyName("claimed_by_actor_id")]
         public ulong ClaimedByActorId { get; set; }
 
+        /// <summary>Loot category when <see cref="Kind"/> is <see cref="EinheriContactKind.LootDrop"/>.</summary>
+        [JsonPropertyName("loot_category")]
+        public EinheriLootFilter LootCategory { get; set; }
+
+        /// <summary>Optional rich semantic descriptor supplied by <see cref="IHamrRichTelemetryHost"/>.</summary>
+        [JsonPropertyName("descriptor")]
+        public HamrContactDescriptor? Descriptor { get; set; }
+
         /// <summary>Creates a DTO from an <see cref="EinheriContact"/> and optional <see cref="SmartObjectOntology"/>.</summary>
         public static HamrContactDto From(
             in EinheriContact contact,
@@ -688,7 +1032,8 @@ namespace GameCult.Hamr
                 ArchetypeName = archetypeName,
                 ActiveStates = activeStates,
                 AvailableAffordances = availableAffordances,
-                ClaimedByActorId = contact.ClaimedByActorId
+                ClaimedByActorId = contact.ClaimedByActorId,
+                LootCategory = contact.LootCategory
             };
         }
     }
@@ -940,6 +1285,10 @@ namespace GameCult.Hamr
         /// <summary>Policy runtime telemetry and compile error diagnostics when applicable.</summary>
         [JsonPropertyName("policy_telemetry")]
         public HamrPolicyTelemetryDto? PolicyTelemetry { get; set; }
+
+        /// <summary>Compact kinematic, survival, threat, and event digest aggregated across this step window.</summary>
+        [JsonPropertyName("window_digest")]
+        public HamrWindowDigestDto? WindowDigest { get; set; }
     }
 
     /// <summary>
@@ -1373,6 +1722,14 @@ namespace GameCult.Hamr
         [JsonPropertyName("active_time_s")]
         public float ActiveTimeS { get; set; }
 
+        /// <summary>Activations recorded during the latest step window.</summary>
+        [JsonPropertyName("window_activations")]
+        public uint WindowActivations { get; set; }
+
+        /// <summary>Active duration in seconds recorded during the latest step window.</summary>
+        [JsonPropertyName("window_active_time_s")]
+        public float WindowActiveTimeS { get; set; }
+
         /// <summary>Remaining minimum dwell time in seconds.</summary>
         [JsonPropertyName("dwell_remaining_s")]
         public float DwellRemainingS { get; set; }
@@ -1410,6 +1767,22 @@ namespace GameCult.Hamr
         /// <summary>Per-branch telemetry entries.</summary>
         [JsonPropertyName("branches")]
         public List<HamrPolicyBranchTelemetryDto> Branches { get; set; } = new List<HamrPolicyBranchTelemetryDto>();
+
+        /// <summary>Ticks evaluated during the latest step window.</summary>
+        [JsonPropertyName("ticks_evaluated")]
+        public uint TicksEvaluated { get; set; }
+
+        /// <summary>Cumulative ticks evaluated since policy activation or reset.</summary>
+        [JsonPropertyName("total_ticks_evaluated")]
+        public uint TotalTicksEvaluated { get; set; }
+
+        /// <summary>Leaf branch switches during the latest step window.</summary>
+        [JsonPropertyName("branch_switches")]
+        public uint BranchSwitches { get; set; }
+
+        /// <summary>Cumulative leaf branch switches since policy activation or reset.</summary>
+        [JsonPropertyName("total_branch_switches")]
+        public uint TotalBranchSwitches { get; set; }
 
         /// <summary>Compile error message when <see cref="HamrStepState.WindowEndReason"/> is <see cref="HamrWindowEndReason.PolicyCompileError"/>.</summary>
         [JsonPropertyName("compile_error")]
@@ -1616,6 +1989,14 @@ namespace GameCult.Hamr
         /// <summary>Canonical affordance wire names registered in <see cref="IHamrHost.Ontology"/>.</summary>
         [JsonPropertyName("registered_affordances")]
         public List<string> RegisteredAffordances { get; set; } = new List<string>();
+
+        /// <summary>Default visual capture mode configured for this session.</summary>
+        [JsonPropertyName("default_capture_mode")]
+        public HamrCaptureMode DefaultCaptureMode { get; set; } = HamrCaptureMode.VideoAndFrame;
+
+        /// <summary>Path to <c>schema.json</c> describing live sensors, functions, intents, and ontology.</summary>
+        [JsonPropertyName("schema_path")]
+        public string? SchemaPath { get; set; }
     }
 
     /// <summary>
@@ -1655,6 +2036,27 @@ namespace GameCult.Hamr
     }
 
     /// <summary>
+    /// Optional capability interface implemented by <see cref="IHamrHost"/> runtimes that can provide
+    /// rich semantic contact descriptors and structured per-tick events for visionless telemetry.
+    /// </summary>
+    public interface IHamrRichTelemetryHost
+    {
+        /// <summary>Returns a rich semantic descriptor for the controlled actor, or null.</summary>
+        HamrContactDescriptor? DescribeSelf();
+
+        /// <summary>
+        /// Returns a rich semantic descriptor for a sensor-gated contact handle, or null.
+        /// Callers MUST only pass handles already present in the actor's sensed observation.
+        /// </summary>
+        HamrContactDescriptor? DescribeContact(ulong handleId);
+
+        /// <summary>
+        /// Drains structured notable events accumulated since the previous tick into <paramref name="eventsOut"/>.
+        /// </summary>
+        void DrainStructuredEvents(List<HamrDigestEventDto> eventsOut);
+    }
+
+    /// <summary>
     /// Shared JSON serialization options and vector/enum helpers for Hamr IPC.
     /// </summary>
     public static class HamrJson
@@ -1675,12 +2077,14 @@ namespace GameCult.Hamr
             };
             opts.Converters.Add(new SnakeCaseEnumConverter<HamrMode>());
             opts.Converters.Add(new SnakeCaseEnumConverter<HamrWindowEndReason>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<HamrCaptureMode>());
             opts.Converters.Add(new SnakeCaseEnumConverter<TacticalIntentKind>());
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriIntentStatus>());
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriFailureReason>());
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriFirePolicy>());
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriContactKind>());
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriLootFilter>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<EinheriCapabilities>());
             return opts;
         }
 

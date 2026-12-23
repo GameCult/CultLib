@@ -1664,7 +1664,10 @@ namespace GameCult.Einherjar.Policy
             Eq = 20,
             Ne = 21,
             And = 22,
-            Or = 23
+            Or = 23,
+            KwNot = 24,
+            KwIf = 25,
+            KwElse = 26
         }
 
         private readonly struct Token
@@ -1793,6 +1796,13 @@ namespace GameCult.Einherjar.Policy
             {
                 case "true":
                 case "false":
+                case "True":
+                case "False":
+                case "and":
+                case "or":
+                case "not":
+                case "if":
+                case "else":
                 case "self":
                 case "zone":
                 case "window":
@@ -1921,7 +1931,33 @@ namespace GameCult.Einherjar.Policy
                         i++;
                     }
                     string ident = text.Substring(start, i - start);
-                    tokens.Add(new Token(TokenKind.Ident, start, i - start, 0f, ident));
+                    switch (ident)
+                    {
+                        case "and":
+                            tokens.Add(new Token(TokenKind.And, start, i - start, 0f, ident));
+                            break;
+                        case "or":
+                            tokens.Add(new Token(TokenKind.Or, start, i - start, 0f, ident));
+                            break;
+                        case "not":
+                            tokens.Add(new Token(TokenKind.KwNot, start, i - start, 0f, ident));
+                            break;
+                        case "if":
+                            tokens.Add(new Token(TokenKind.KwIf, start, i - start, 0f, ident));
+                            break;
+                        case "else":
+                            tokens.Add(new Token(TokenKind.KwElse, start, i - start, 0f, ident));
+                            break;
+                        case "True":
+                            tokens.Add(new Token(TokenKind.Ident, start, i - start, 0f, "true"));
+                            break;
+                        case "False":
+                            tokens.Add(new Token(TokenKind.Ident, start, i - start, 0f, "false"));
+                            break;
+                        default:
+                            tokens.Add(new Token(TokenKind.Ident, start, i - start, 0f, ident));
+                            break;
+                    }
                     continue;
                 }
 
@@ -2127,6 +2163,7 @@ namespace GameCult.Einherjar.Policy
                 if (!EnterDepth(Current.Start)) return false;
                 try
                 {
+                    int startOps = _ops.Count;
                     if (!ParseOr()) return false;
                     if (Current.Kind == TokenKind.Question)
                     {
@@ -2141,11 +2178,118 @@ namespace GameCult.Einherjar.Policy
                         if (!ParseTernary()) return false;
                         if (!Emit(new PolicyOp(PolicyOpCode.Select), pops: 3, pushes: 1, qOff)) return false;
                     }
+                    else if (Current.Kind == TokenKind.KwIf)
+                    {
+                        int ifOff = Current.Start;
+                        int trueEndOps = _ops.Count;
+                        _pos++;
+                        if (!ParseOr()) return false;
+                        int condEndOps = _ops.Count;
+                        if (Current.Kind != TokenKind.KwElse)
+                        {
+                            return Fail("Expected 'else' in conditional expression.", Current.Start);
+                        }
+                        _pos++;
+                        // Reorder ops from [a, cond] to [cond, a] so bytecode matches (cond ? a : b) byte-for-byte.
+                        int trueLen = trueEndOps - startOps;
+                        int condLen = condEndOps - trueEndOps;
+                        if (trueLen > 0 && condLen > 0)
+                        {
+                            ReverseOps(_ops, startOps, startOps + trueLen - 1);
+                            ReverseOps(_ops, trueEndOps, condEndOps - 1);
+                            ReverseOps(_ops, startOps, condEndOps - 1);
+                        }
+                        if (!ParseTernary()) return false;
+                        if (!Emit(new PolicyOp(PolicyOpCode.Select), pops: 3, pushes: 1, ifOff)) return false;
+                        if (!RecomputeStackDepth(ifOff)) return false;
+                    }
                     return true;
                 }
                 finally
                 {
                     ExitDepth();
+                }
+            }
+
+            private static void ReverseOps(List<PolicyOp> ops, int lo, int hi)
+            {
+                while (lo < hi)
+                {
+                    PolicyOp tmp = ops[lo];
+                    ops[lo] = ops[hi];
+                    ops[hi] = tmp;
+                    lo++;
+                    hi--;
+                }
+            }
+
+            private bool RecomputeStackDepth(int offset)
+            {
+                int cur = 0;
+                int max = 0;
+                for (int i = 0; i < _ops.Count; i++)
+                {
+                    GetOpStackEffect(_ops[i].Op, out int pops, out int pushes);
+                    cur -= pops;
+                    if (cur < 0)
+                    {
+                        return Fail("Internal stack underflow.", offset);
+                    }
+                    cur += pushes;
+                    if (cur > MaxStackDepth)
+                    {
+                        return Fail($"Expression stack depth exceeds {MaxStackDepth}.", offset);
+                    }
+                    if (cur > max)
+                    {
+                        max = cur;
+                    }
+                }
+                _curStack = cur;
+                _maxStack = (byte)max;
+                return true;
+            }
+
+            private static void GetOpStackEffect(PolicyOpCode op, out int pops, out int pushes)
+            {
+                switch (op)
+                {
+                    case PolicyOpCode.PushConst:
+                    case PolicyOpCode.LoadSensor:
+                    case PolicyOpCode.LoadVar:
+                    case PolicyOpCode.IsBranchActive:
+                        pops = 0;
+                        pushes = 1;
+                        return;
+
+                    case PolicyOpCode.Neg:
+                    case PolicyOpCode.Not:
+                    case PolicyOpCode.FnAbs:
+                    case PolicyOpCode.FnClamp01:
+                    case PolicyOpCode.FnSqrtSafe:
+                    case PolicyOpCode.QueryHostilesWithin:
+                    case PolicyOpCode.QueryThreatsWithin:
+                    case PolicyOpCode.QueryAlliesWithin:
+                    case PolicyOpCode.QueryLootWithin:
+                        pops = 1;
+                        pushes = 1;
+                        return;
+
+                    case PolicyOpCode.Select:
+                    case PolicyOpCode.FnClamp:
+                    case PolicyOpCode.FnNorm:
+                    case PolicyOpCode.FnInvNorm:
+                    case PolicyOpCode.FnLogistic:
+                    case PolicyOpCode.FnSmoothstep:
+                    case PolicyOpCode.QueryDistTo3D:
+                        pops = 3;
+                        pushes = 1;
+                        return;
+
+                    default:
+                        pops = 2;
+                        pushes = 1;
+                        return;
                 }
             }
 
@@ -2164,15 +2308,35 @@ namespace GameCult.Einherjar.Policy
 
             private bool ParseAnd()
             {
-                if (!ParseEquality()) return false;
+                if (!ParseNot()) return false;
                 while (Current.Kind == TokenKind.And)
                 {
                     int off = Current.Start;
                     _pos++;
-                    if (!ParseEquality()) return false;
+                    if (!ParseNot()) return false;
                     if (!Emit(new PolicyOp(PolicyOpCode.And), pops: 2, pushes: 1, off)) return false;
                 }
                 return true;
+            }
+
+            private bool ParseNot()
+            {
+                if (Current.Kind == TokenKind.KwNot)
+                {
+                    if (!EnterDepth(Current.Start)) return false;
+                    try
+                    {
+                        int off = Current.Start;
+                        _pos++;
+                        if (!ParseNot()) return false;
+                        return Emit(new PolicyOp(PolicyOpCode.Not), pops: 1, pushes: 1, off);
+                    }
+                    finally
+                    {
+                        ExitDepth();
+                    }
+                }
+                return ParseEquality();
             }
 
             private bool ParseEquality()
@@ -2446,130 +2610,285 @@ namespace GameCult.Einherjar.Policy
             }
         }
 
+        /// <summary>
+        /// Authoritative descriptor list for all functions recognized by <see cref="PolicyExpressionCompiler"/>.
+        /// Both the compiler and <see cref="PolicySchema.Describe"/> read from this array.
+        /// </summary>
+        public static readonly PolicyFunctionDescriptor[] AllFunctions =
+        {
+            new PolicyFunctionDescriptor("min", PolicyOpCode.FnMin, 2),
+            new PolicyFunctionDescriptor("max", PolicyOpCode.FnMax, 2),
+            new PolicyFunctionDescriptor("abs", PolicyOpCode.FnAbs, 1),
+            new PolicyFunctionDescriptor("clamp", PolicyOpCode.FnClamp, 3),
+            new PolicyFunctionDescriptor("clamp01", PolicyOpCode.FnClamp01, 1),
+            new PolicyFunctionDescriptor("sqrt", PolicyOpCode.FnSqrtSafe, 1),
+            new PolicyFunctionDescriptor("linear", PolicyOpCode.FnNorm, 3),
+            new PolicyFunctionDescriptor("norm", PolicyOpCode.FnNorm, 3),
+            new PolicyFunctionDescriptor("inv_linear", PolicyOpCode.FnInvNorm, 3),
+            new PolicyFunctionDescriptor("quad", PolicyOpCode.FnQuad, 2),
+            new PolicyFunctionDescriptor("logistic", PolicyOpCode.FnLogistic, 3),
+            new PolicyFunctionDescriptor("smoothstep", PolicyOpCode.FnSmoothstep, 3),
+            new PolicyFunctionDescriptor("hostiles_within", PolicyOpCode.QueryHostilesWithin, 1),
+            new PolicyFunctionDescriptor("threats_within", PolicyOpCode.QueryThreatsWithin, 1),
+            new PolicyFunctionDescriptor("allies_within", PolicyOpCode.QueryAlliesWithin, 1),
+            new PolicyFunctionDescriptor("loot_within", PolicyOpCode.QueryLootWithin, 1),
+            new PolicyFunctionDescriptor("dist_to", PolicyOpCode.QueryDistTo2D, 2),
+            new PolicyFunctionDescriptor("dist_to_3d", PolicyOpCode.QueryDistTo3D, 3)
+        };
+
+        /// <summary>
+        /// Authoritative descriptor list for all sensors recognized by <see cref="PolicyExpressionCompiler"/>.
+        /// Both the compiler and <see cref="PolicySchema.Describe"/> read from this array.
+        /// </summary>
+        public static readonly PolicySensorDescriptor[] AllSensors = BuildAllSensors();
+
+        private static readonly Dictionary<string, PolicyFunctionDescriptor> FunctionLookup = BuildFunctionLookup();
+        private static readonly Dictionary<string, PolicySensorDescriptor> SensorLookup = BuildSensorLookup();
+
+        private static PolicySensorDescriptor[] BuildAllSensors()
+        {
+            var list = new List<PolicySensorDescriptor>(128)
+            {
+                new PolicySensorDescriptor("self", "health", PolicySensorId.SelfHealth),
+                new PolicySensorDescriptor("self", "shield", PolicySensorId.SelfShield),
+                new PolicySensorDescriptor("self", "heat", PolicySensorId.SelfHeat),
+                new PolicySensorDescriptor("self", "speed", PolicySensorId.SelfSpeed),
+                new PolicySensorDescriptor("self", "speed_ratio", PolicySensorId.SelfSpeedRatio),
+                new PolicySensorDescriptor("self", "can_fire", PolicySensorId.SelfCanFire),
+                new PolicySensorDescriptor("self", "max_range", PolicySensorId.SelfMaxRange),
+                new PolicySensorDescriptor("self", "preferred_range", PolicySensorId.SelfPreferredRange),
+                new PolicySensorDescriptor("self", "x", PolicySensorId.SelfX),
+                new PolicySensorDescriptor("self", "y", PolicySensorId.SelfY),
+                new PolicySensorDescriptor("self", "z", PolicySensorId.SelfZ),
+
+                new PolicySensorDescriptor("zone", "active", PolicySensorId.ZoneActive),
+                new PolicySensorDescriptor("zone", "dist", PolicySensorId.ZoneDistToEdge),
+                new PolicySensorDescriptor("zone", "signed_dist", PolicySensorId.ZoneDistToEdge),
+                new PolicySensorDescriptor("zone", "urgency", PolicySensorId.ZoneUrgency),
+
+                new PolicySensorDescriptor("window", "elapsed", PolicySensorId.WindowElapsed),
+                new PolicySensorDescriptor("window", "remaining", PolicySensorId.WindowRemaining),
+
+                new PolicySensorDescriptor("sim", "time", PolicySensorId.SimTime),
+
+                new PolicySensorDescriptor("feedback", "completed", PolicySensorId.FeedbackCompleted),
+                new PolicySensorDescriptor("feedback", "blocked", PolicySensorId.FeedbackBlocked),
+                new PolicySensorDescriptor("feedback", "invalid_handle", PolicySensorId.FeedbackInvalidHandle),
+                new PolicySensorDescriptor("feedback", "terminal", PolicySensorId.FeedbackTerminal),
+                new PolicySensorDescriptor("feedback", "age", PolicySensorId.FeedbackAge),
+                new PolicySensorDescriptor("feedback", "blocker_dist", PolicySensorId.FeedbackBlockerDist)
+            };
+
+            (string Ns, PolicySensorId BaseId, bool PolicyOnly)[] contactSlots =
+            {
+                ("nearest_hostile", PolicySensorId.NearestHostileExists, false),
+                ("best_hostile", PolicySensorId.BestHostileExists, false),
+                ("nearest_structure", PolicySensorId.NearestStructureExists, false),
+                ("nearest_loot", PolicySensorId.NearestLootExists, false),
+                ("nearest_repair", PolicySensorId.NearestRepairExists, false),
+                ("nearest_objective", PolicySensorId.NearestObjectiveExists, false),
+                ("nearest_ordnance", PolicySensorId.NearestOrdnanceExists, false),
+                ("nearest_ally", PolicySensorId.NearestAllyExists, false),
+                ("pinned_target", PolicySensorId.PinnedTargetExists, true)
+            };
+
+            string[] contactProps =
+            {
+                "exists",
+                "dist",
+                "health",
+                "threat",
+                "value",
+                "has_los",
+                "can_engage",
+                "is_live",
+                "is_threatening",
+                "closing_speed",
+                "uncertainty"
+            };
+
+            for (int s = 0; s < contactSlots.Length; s++)
+            {
+                int slotBase = (int)contactSlots[s].BaseId;
+                for (int p = 0; p < contactProps.Length; p++)
+                {
+                    list.Add(new PolicySensorDescriptor(
+                        contactSlots[s].Ns,
+                        contactProps[p],
+                        (PolicySensorId)(slotBase + p),
+                        contactSlots[s].PolicyOnly));
+                }
+            }
+
+            return list.ToArray();
+        }
+
+        private static Dictionary<string, PolicyFunctionDescriptor> BuildFunctionLookup()
+        {
+            var map = new Dictionary<string, PolicyFunctionDescriptor>(AllFunctions.Length, StringComparer.Ordinal);
+            for (int i = 0; i < AllFunctions.Length; i++)
+            {
+                map[AllFunctions[i].Name] = AllFunctions[i];
+            }
+            return map;
+        }
+
+        private static Dictionary<string, PolicySensorDescriptor> BuildSensorLookup()
+        {
+            var map = new Dictionary<string, PolicySensorDescriptor>(AllSensors.Length, StringComparer.Ordinal);
+            for (int i = 0; i < AllSensors.Length; i++)
+            {
+                map[AllSensors[i].Name] = AllSensors[i];
+            }
+            return map;
+        }
+
         private static bool TryResolveFunction(string name, out PolicyOpCode opCode, out int argCount)
         {
-            switch (name)
+            if (FunctionLookup.TryGetValue(name, out PolicyFunctionDescriptor desc))
             {
-                case "min": opCode = PolicyOpCode.FnMin; argCount = 2; return true;
-                case "max": opCode = PolicyOpCode.FnMax; argCount = 2; return true;
-                case "abs": opCode = PolicyOpCode.FnAbs; argCount = 1; return true;
-                case "clamp": opCode = PolicyOpCode.FnClamp; argCount = 3; return true;
-                case "clamp01": opCode = PolicyOpCode.FnClamp01; argCount = 1; return true;
-                case "sqrt": opCode = PolicyOpCode.FnSqrtSafe; argCount = 1; return true;
-                case "linear":
-                case "norm": opCode = PolicyOpCode.FnNorm; argCount = 3; return true;
-                case "inv_linear": opCode = PolicyOpCode.FnInvNorm; argCount = 3; return true;
-                case "quad": opCode = PolicyOpCode.FnQuad; argCount = 2; return true;
-                case "logistic": opCode = PolicyOpCode.FnLogistic; argCount = 3; return true;
-                case "smoothstep": opCode = PolicyOpCode.FnSmoothstep; argCount = 3; return true;
-                case "hostiles_within": opCode = PolicyOpCode.QueryHostilesWithin; argCount = 1; return true;
-                case "threats_within": opCode = PolicyOpCode.QueryThreatsWithin; argCount = 1; return true;
-                case "allies_within": opCode = PolicyOpCode.QueryAlliesWithin; argCount = 1; return true;
-                case "loot_within": opCode = PolicyOpCode.QueryLootWithin; argCount = 1; return true;
-                case "dist_to": opCode = PolicyOpCode.QueryDistTo2D; argCount = 2; return true;
-                case "dist_to_3d": opCode = PolicyOpCode.QueryDistTo3D; argCount = 3; return true;
-                default:
-                    opCode = default;
-                    argCount = 0;
-                    return false;
+                opCode = desc.OpCode;
+                argCount = desc.Arity;
+                return true;
             }
+            opCode = default;
+            argCount = 0;
+            return false;
         }
 
         private static bool TryResolveSensor(string ns, string prop, out PolicySensorId id)
         {
-            switch (ns)
+            if (SensorLookup.TryGetValue(ns + "." + prop, out PolicySensorDescriptor desc))
             {
-                case "self":
-                    switch (prop)
-                    {
-                        case "health": id = PolicySensorId.SelfHealth; return true;
-                        case "shield": id = PolicySensorId.SelfShield; return true;
-                        case "heat": id = PolicySensorId.SelfHeat; return true;
-                        case "speed": id = PolicySensorId.SelfSpeed; return true;
-                        case "speed_ratio": id = PolicySensorId.SelfSpeedRatio; return true;
-                        case "can_fire": id = PolicySensorId.SelfCanFire; return true;
-                        case "max_range": id = PolicySensorId.SelfMaxRange; return true;
-                        case "preferred_range": id = PolicySensorId.SelfPreferredRange; return true;
-                        case "x": id = PolicySensorId.SelfX; return true;
-                        case "y": id = PolicySensorId.SelfY; return true;
-                        case "z": id = PolicySensorId.SelfZ; return true;
-                        default: id = default; return false;
-                    }
-
-                case "zone":
-                    switch (prop)
-                    {
-                        case "active": id = PolicySensorId.ZoneActive; return true;
-                        case "dist":
-                        case "signed_dist": id = PolicySensorId.ZoneDistToEdge; return true;
-                        case "urgency": id = PolicySensorId.ZoneUrgency; return true;
-                        default: id = default; return false;
-                    }
-
-                case "window":
-                    switch (prop)
-                    {
-                        case "elapsed": id = PolicySensorId.WindowElapsed; return true;
-                        case "remaining": id = PolicySensorId.WindowRemaining; return true;
-                        default: id = default; return false;
-                    }
-
-                case "sim":
-                    if (prop == "time") { id = PolicySensorId.SimTime; return true; }
-                    id = default;
-                    return false;
-
-                case "feedback":
-                    switch (prop)
-                    {
-                        case "completed": id = PolicySensorId.FeedbackCompleted; return true;
-                        case "blocked": id = PolicySensorId.FeedbackBlocked; return true;
-                        case "invalid_handle": id = PolicySensorId.FeedbackInvalidHandle; return true;
-                        case "terminal": id = PolicySensorId.FeedbackTerminal; return true;
-                        case "age": id = PolicySensorId.FeedbackAge; return true;
-                        case "blocker_dist": id = PolicySensorId.FeedbackBlockerDist; return true;
-                        default: id = default; return false;
-                    }
+                id = desc.Id;
+                return true;
             }
+            id = default;
+            return false;
+        }
+    }
 
-            int slotBase;
-            switch (ns)
+    /// <summary>
+    /// Metadata descriptor for a single sensor recognized by <see cref="PolicyExpressionCompiler"/>.
+    /// </summary>
+    public readonly struct PolicySensorDescriptor
+    {
+        /// <summary>Fully qualified sensor wire name (<c>namespace.property</c>).</summary>
+        public readonly string Name;
+
+        /// <summary>Sensor namespace prefix.</summary>
+        public readonly string Namespace;
+
+        /// <summary>Sensor property name.</summary>
+        public readonly string Property;
+
+        /// <summary>Compiled VM sensor identifier.</summary>
+        public readonly PolicySensorId Id;
+
+        /// <summary>True when this sensor is only valid inside policy branch expressions (not standalone <c>break_when</c>).</summary>
+        public readonly bool PolicyOnly;
+
+        /// <summary>Initializes a <see cref="PolicySensorDescriptor"/>.</summary>
+        public PolicySensorDescriptor(string ns, string prop, PolicySensorId id, bool policyOnly = false)
+        {
+            Namespace = ns ?? throw new ArgumentNullException(nameof(ns));
+            Property = prop ?? throw new ArgumentNullException(nameof(prop));
+            Name = ns + "." + prop;
+            Id = id;
+            PolicyOnly = policyOnly;
+        }
+    }
+
+    /// <summary>
+    /// Metadata descriptor for a single function recognized by <see cref="PolicyExpressionCompiler"/>.
+    /// </summary>
+    public readonly struct PolicyFunctionDescriptor
+    {
+        /// <summary>Function wire name.</summary>
+        public readonly string Name;
+
+        /// <summary>Compiled VM opcode.</summary>
+        public readonly PolicyOpCode OpCode;
+
+        /// <summary>Required argument count.</summary>
+        public readonly int Arity;
+
+        /// <summary>Initializes a <see cref="PolicyFunctionDescriptor"/>.</summary>
+        public PolicyFunctionDescriptor(string name, PolicyOpCode opCode, int arity)
+        {
+            Name = name ?? throw new ArgumentNullException(nameof(name));
+            OpCode = opCode;
+            Arity = arity;
+        }
+    }
+
+    /// <summary>
+    /// Plain C# metadata snapshot of the Einherjar policy expression and intent vocabulary.
+    /// </summary>
+    public sealed class PolicySchemaDescriptor
+    {
+        /// <summary>All compiler-recognized sensors.</summary>
+        public IReadOnlyList<PolicySensorDescriptor> Sensors { get; }
+
+        /// <summary>All compiler-recognized numeric functions.</summary>
+        public IReadOnlyList<PolicyFunctionDescriptor> Functions { get; }
+
+        /// <summary>Canonical snake_case names of <see cref="TacticalIntentKind"/>.</summary>
+        public IReadOnlyList<string> IntentKinds { get; }
+
+        /// <summary>Canonical snake_case names of <see cref="EinheriLootFilter"/>.</summary>
+        public IReadOnlyList<string> LootFilters { get; }
+
+        /// <summary>Canonical snake_case names of <see cref="EinheriFirePolicy"/>.</summary>
+        public IReadOnlyList<string> FirePolicies { get; }
+
+        internal PolicySchemaDescriptor(
+            IReadOnlyList<PolicySensorDescriptor> sensors,
+            IReadOnlyList<PolicyFunctionDescriptor> functions,
+            IReadOnlyList<string> intentKinds,
+            IReadOnlyList<string> lootFilters,
+            IReadOnlyList<string> firePolicies)
+        {
+            Sensors = sensors;
+            Functions = functions;
+            IntentKinds = intentKinds;
+            LootFilters = lootFilters;
+            FirePolicies = firePolicies;
+        }
+    }
+
+    /// <summary>
+    /// Describes the live compiler-backed policy expression and intent vocabulary.
+    /// </summary>
+    public static class PolicySchema
+    {
+        private static readonly string[] CachedIntentKinds = BuildEnumWireNames(typeof(TacticalIntentKind));
+        private static readonly string[] CachedLootFilters = BuildEnumWireNames(typeof(EinheriLootFilter));
+        private static readonly string[] CachedFirePolicies = BuildEnumWireNames(typeof(EinheriFirePolicy));
+
+        /// <summary>
+        /// Returns a <see cref="PolicySchemaDescriptor"/> backed directly by
+        /// <see cref="PolicyExpressionCompiler.AllSensors"/> and <see cref="PolicyExpressionCompiler.AllFunctions"/>.
+        /// </summary>
+        public static PolicySchemaDescriptor Describe()
+        {
+            return new PolicySchemaDescriptor(
+                PolicyExpressionCompiler.AllSensors,
+                PolicyExpressionCompiler.AllFunctions,
+                CachedIntentKinds,
+                CachedLootFilters,
+                CachedFirePolicies);
+        }
+
+        private static string[] BuildEnumWireNames(Type enumType)
+        {
+            string[] names = Enum.GetNames(enumType);
+            var wire = new string[names.Length];
+            for (int i = 0; i < names.Length; i++)
             {
-                case "nearest_hostile": slotBase = (int)PolicySensorId.NearestHostileExists; break;
-                case "best_hostile": slotBase = (int)PolicySensorId.BestHostileExists; break;
-                case "nearest_structure": slotBase = (int)PolicySensorId.NearestStructureExists; break;
-                case "nearest_loot": slotBase = (int)PolicySensorId.NearestLootExists; break;
-                case "nearest_repair": slotBase = (int)PolicySensorId.NearestRepairExists; break;
-                case "nearest_objective": slotBase = (int)PolicySensorId.NearestObjectiveExists; break;
-                case "nearest_ordnance": slotBase = (int)PolicySensorId.NearestOrdnanceExists; break;
-                case "nearest_ally": slotBase = (int)PolicySensorId.NearestAllyExists; break;
-                case "pinned_target": slotBase = (int)PolicySensorId.PinnedTargetExists; break;
-                default:
-                    id = default;
-                    return false;
+                wire[i] = EinheriAffordanceId.ToSnakeCase(names[i]);
             }
-
-            int propOffset;
-            switch (prop)
-            {
-                case "exists": propOffset = 0; break;
-                case "dist": propOffset = 1; break;
-                case "health": propOffset = 2; break;
-                case "threat": propOffset = 3; break;
-                case "value": propOffset = 4; break;
-                case "has_los": propOffset = 5; break;
-                case "can_engage": propOffset = 6; break;
-                case "is_live": propOffset = 7; break;
-                case "is_threatening": propOffset = 8; break;
-                case "closing_speed": propOffset = 9; break;
-                case "uncertainty": propOffset = 10; break;
-                default:
-                    id = default;
-                    return false;
-            }
-
-            id = (PolicySensorId)(slotBase + propOffset);
-            return true;
+            return wire;
         }
     }
 }

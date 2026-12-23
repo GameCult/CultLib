@@ -64,6 +64,9 @@ namespace GameCult.Hamr
         /// <summary>Whether to probe and invoke <c>ffmpeg</c> to mux frame sequences into MP4 clips.</summary>
         public bool EnableVideoEncoding { get; set; } = true;
 
+        /// <summary>Default visual capture mode when <see cref="HamrStepCommand.CaptureMode"/> is omitted.</summary>
+        public HamrCaptureMode DefaultCaptureMode { get; set; } = HamrCaptureMode.VideoAndFrame;
+
         /// <summary>Timeout in milliseconds for <c>ffmpeg</c> clip muxing.</summary>
         public int FfmpegTimeoutMs { get; set; } = 30_000;
 
@@ -87,9 +90,11 @@ namespace GameCult.Hamr
     public sealed class HamrSession
     {
         private readonly IHamrHost _host;
+        private readonly IHamrRichTelemetryHost? _richHost;
         private readonly HamrSessionOptions _options;
         private readonly EinherjarRegistry _brains;
         private readonly FfmpegFrameRecorder _recorder;
+        private readonly HamrWindowAccumulator _windowAccumulator = new HamrWindowAccumulator();
 
         private int _settleFramesRemaining;
         private int _nextStepIndex = 1;
@@ -125,7 +130,10 @@ namespace GameCult.Hamr
 
         private readonly List<CompiledBreakRule> _activeBreakRules = new List<CompiledBreakRule>(PolicyExpressionCompiler.MaxBreakRules);
         private readonly bool[] _prevBreakTruth = new bool[PolicyExpressionCompiler.MaxBreakRules];
+        private readonly bool[] _pendingBreakEdge = new bool[PolicyExpressionCompiler.MaxBreakRules];
         private HamrWindowEndReason _windowEndReason = HamrWindowEndReason.ZeroDuration;
+        private HamrCaptureMode _activeCaptureMode = HamrCaptureMode.VideoAndFrame;
+        private string? _schemaPath;
         private string? _breakRuleTriggered;
         private string? _interruptBranch;
 
@@ -174,17 +182,31 @@ namespace GameCult.Hamr
             FfmpegFrameRecorder? recorder = null)
         {
             _host = host ?? throw new ArgumentNullException(nameof(host));
+            _richHost = host as IHamrRichTelemetryHost;
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _brains = brains ?? EinherjarRegistry.Default;
             Directory.CreateDirectory(_options.SessionDir);
+            bool probeFfmpegOnInit = _options.EnableVideoEncoding &&
+                _options.DefaultCaptureMode == HamrCaptureMode.VideoAndFrame;
             _recorder = recorder ?? new FfmpegFrameRecorder(
-                probeOnInit: _options.EnableVideoEncoding,
+                probeOnInit: probeFfmpegOnInit,
                 timeoutMs: _options.FfmpegTimeoutMs);
+        }
+
+        private HamrCaptureMode ResolveCaptureMode(HamrCaptureMode? requested)
+        {
+            HamrCaptureMode mode = requested ?? _options.DefaultCaptureMode;
+            if (mode == HamrCaptureMode.VideoAndFrame && !_options.EnableVideoEncoding)
+            {
+                return HamrCaptureMode.FrameOnly;
+            }
+            return mode;
         }
 
         /// <summary>
         /// Transitions from <see cref="HamrSessionPhase.WaitingForHost"/> into initial settling,
-        /// pausing the host and flushing render state.
+        /// pausing the host and flushing render state (unless <see cref="HamrSessionOptions.DefaultCaptureMode"/>
+        /// is <see cref="HamrCaptureMode.None"/>).
         /// </summary>
         public void BeginSession()
         {
@@ -193,10 +215,16 @@ namespace GameCult.Hamr
                 return;
             }
 
-            _host.FlushRender();
+            _activeCaptureMode = ResolveCaptureMode(null);
+            if (_activeCaptureMode != HamrCaptureMode.None)
+            {
+                _host.FlushRender();
+            }
             IsSimulationPaused = true;
             _host.SyncPauseState(paused: true);
-            _settleFramesRemaining = Math.Max(0, _options.InitialSettleFrames);
+            _settleFramesRemaining = _activeCaptureMode == HamrCaptureMode.None
+                ? 0
+                : Math.Max(0, _options.InitialSettleFrames);
             Phase = HamrSessionPhase.SettlingInitial;
 
             if (_settleFramesRemaining == 0)
@@ -255,7 +283,8 @@ namespace GameCult.Hamr
                 case HamrSessionPhase.RunningWindow:
                 {
                     _windowRenderFrames++;
-                    if (_windowSimElapsedSec >= _windowNextCaptureSimSec)
+                    if (_activeCaptureMode == HamrCaptureMode.VideoAndFrame &&
+                        _windowSimElapsedSec >= _windowNextCaptureSimSec)
                     {
                         Directory.CreateDirectory(_windowFramesDir);
                         string seqPath = Path.Combine(_windowFramesDir, $"f_{_windowFrameIndex:D4}.png");
@@ -351,6 +380,11 @@ namespace GameCult.Hamr
             _host.DrainCollisions(_windowCollisions);
             _host.DrainEvents(_windowEvents);
 
+            int activeLeafIdx = _activeMode == HamrMode.Policy && _activePolicyBrain != null
+                ? _activePolicyBrain.ActiveLeafIndex
+                : -1;
+            _windowAccumulator.RecordTick(in obs, dt, activeLeafIdx, _richHost);
+
             _windowSimElapsedSec += dt;
 
             if (_activeMode == HamrMode.Policy &&
@@ -386,9 +420,17 @@ namespace GameCult.Hamr
                     bool prev = _prevBreakTruth[i];
                     _prevBreakTruth[i] = truth;
 
-                    if (_windowSimElapsedSec + 1e-6 >= rule.MinElapsedS &&
-                        (rule.OnEdge ? (!prev && truth) : truth))
+                    // Latch rising edges occurring before min_elapsed_s so they fire once min_elapsed_s is reached
+                    // instead of being silently swallowed.
+                    if (rule.OnEdge && !prev && truth)
                     {
+                        _pendingBreakEdge[i] = true;
+                    }
+
+                    bool triggered = rule.OnEdge ? _pendingBreakEdge[i] : truth;
+                    if (_windowSimElapsedSec + 1e-6 >= rule.MinElapsedS && triggered)
+                    {
+                        _pendingBreakEdge[i] = false;
                         _windowEndReason = HamrWindowEndReason.BreakWhen;
                         _breakRuleTriggered = rule.Name;
                         PauseForWindowEnd();
@@ -408,8 +450,18 @@ namespace GameCult.Hamr
         {
             IsSimulationPaused = true;
             _host.SyncPauseState(paused: true);
+            if (_activeCaptureMode == HamrCaptureMode.None)
+            {
+                _settleFramesRemaining = 0;
+                FinalizeWindow();
+                return;
+            }
             _settleFramesRemaining = Math.Max(0, _options.WindowEndSettleFrames);
             Phase = HamrSessionPhase.SettlingWindowEnd;
+            if (_settleFramesRemaining == 0)
+            {
+                FinalizeWindow();
+            }
         }
 
         private void FinalizeInitialSettle()
@@ -419,8 +471,13 @@ namespace GameCult.Hamr
             _host.DrainCollisions(_windowCollisions);
             _host.DrainEvents(_windowEvents);
 
-            string framePath = Path.Combine(_options.SessionDir, "frame_0000.png");
-            string? savedFrame = _host.CaptureFramePng(framePath);
+            HamrCaptureMode initialMode = ResolveCaptureMode(null);
+            string? savedFrame = null;
+            if (initialMode != HamrCaptureMode.None)
+            {
+                string framePath = Path.Combine(_options.SessionDir, "frame_0000.png");
+                savedFrame = _host.CaptureFramePng(framePath);
+            }
             string statePath = Path.Combine(_options.SessionDir, "state_0000.json");
 
             HamrStepState stateObj = BuildStateSnapshot(
@@ -428,7 +485,8 @@ namespace GameCult.Hamr
                 avgFps: 0.0,
                 clipPath: null,
                 lastFramePath: savedFrame,
-                quit: false);
+                quit: false,
+                includeWindowDigest: false);
             WriteJsonAtomic(statePath, stateObj);
 
             var registeredBrains = new List<string>();
@@ -444,6 +502,11 @@ namespace GameCult.Hamr
                 _host.Ontology.GetAllAffordanceWireNames(registeredAffordances);
             }
 
+            string schemaPath = Path.Combine(_options.SessionDir, "schema.json");
+            HamrSchemaDto schemaObj = BuildSchema(registeredBrains);
+            WriteJsonAtomic(schemaPath, schemaObj);
+            _schemaPath = schemaPath;
+
             var readyObj = new HamrReadyState
             {
                 Step = 0,
@@ -457,7 +520,9 @@ namespace GameCult.Hamr
                 CaptureWidth = _options.CaptureWidth,
                 CaptureHeight = _options.CaptureHeight,
                 RegisteredBrains = registeredBrains,
-                RegisteredAffordances = registeredAffordances
+                RegisteredAffordances = registeredAffordances,
+                DefaultCaptureMode = initialMode,
+                SchemaPath = schemaPath
             };
             WriteJsonAtomic(Path.Combine(_options.SessionDir, "ready.json"), readyObj);
 
@@ -465,6 +530,87 @@ namespace GameCult.Hamr
             _windowEvents.Clear();
             _idleElapsedSec = 0.0;
             Phase = HamrSessionPhase.IdleWaitingForCommand;
+        }
+
+        private HamrSchemaDto BuildSchema(List<string> registeredBrains)
+        {
+            PolicySchemaDescriptor policySchema = PolicySchema.Describe();
+
+            var sensors = new List<HamrSensorSchemaDto>(policySchema.Sensors.Count);
+            for (int i = 0; i < policySchema.Sensors.Count; i++)
+            {
+                PolicySensorDescriptor s = policySchema.Sensors[i];
+                sensors.Add(new HamrSensorSchemaDto
+                {
+                    Name = s.Name,
+                    Namespace = s.Namespace,
+                    Property = s.Property,
+                    PolicyOnly = s.PolicyOnly
+                });
+            }
+
+            var functions = new List<HamrFunctionSchemaDto>(policySchema.Functions.Count);
+            for (int i = 0; i < policySchema.Functions.Count; i++)
+            {
+                PolicyFunctionDescriptor f = policySchema.Functions[i];
+                functions.Add(new HamrFunctionSchemaDto
+                {
+                    Name = f.Name,
+                    Arity = f.Arity
+                });
+            }
+
+            var archetypesDto = new List<HamrOntologyArchetypeSchemaDto>();
+            if (_host.Ontology != null)
+            {
+                var archSchemas = new List<SmartObjectArchetypeSchema>();
+                _host.Ontology.Describe(archSchemas);
+                for (int i = 0; i < archSchemas.Count; i++)
+                {
+                    SmartObjectArchetypeSchema arch = archSchemas[i];
+                    var varsDto = new List<HamrOntologyStateVarSchemaDto>(arch.StateVars.Count);
+                    for (int v = 0; v < arch.StateVars.Count; v++)
+                    {
+                        SmartObjectStateVarSchema sv = arch.StateVars[v];
+                        varsDto.Add(new HamrOntologyStateVarSchemaDto
+                        {
+                            Name = sv.Name,
+                            Values = new List<string>(sv.Values)
+                        });
+                    }
+
+                    var affsDto = new List<HamrOntologyAffordanceSchemaDto>(arch.Affordances.Count);
+                    for (int a = 0; a < arch.Affordances.Count; a++)
+                    {
+                        SmartObjectAffordanceSchema aff = arch.Affordances[a];
+                        affsDto.Add(new HamrOntologyAffordanceSchemaDto
+                        {
+                            Name = aff.Name,
+                            RequiredCapabilities = aff.RequiredCapabilities
+                        });
+                    }
+
+                    archetypesDto.Add(new HamrOntologyArchetypeSchemaDto
+                    {
+                        Name = arch.Name,
+                        InteractionRange = arch.InteractionRange,
+                        StateVars = varsDto,
+                        Affordances = affsDto
+                    });
+                }
+            }
+
+            return new HamrSchemaDto
+            {
+                Sensors = sensors,
+                Functions = functions,
+                IntentKinds = new List<string>(policySchema.IntentKinds),
+                LootFilters = new List<string>(policySchema.LootFilters),
+                FirePolicies = new List<string>(policySchema.FirePolicies),
+                RegisteredBrains = new List<string>(registeredBrains),
+                CaptureModes = new List<string> { "none", "frame_only", "video_and_frame" },
+                OntologyArchetypes = archetypesDto
+            };
         }
 
         private bool TryLoadCommand(string cmdPath, out HamrStepCommand cmd, out string? loadError)
@@ -613,6 +759,11 @@ namespace GameCult.Hamr
             }
 
             _activeQuit = cmd.Quit;
+            _activeCaptureMode = ResolveCaptureMode(cmd.CaptureMode);
+            if (_activeCaptureMode == HamrCaptureMode.VideoAndFrame)
+            {
+                _recorder.EnsureProbed();
+            }
 
             if (cmd.DevOps != null)
             {
@@ -637,14 +788,20 @@ namespace GameCult.Hamr
                 _host.SetCamera(cmd.LookYawDeg, cmd.LookPitchDeg, cmd.CameraMode);
             }
 
-            _host.FlushRender();
+            if (_activeCaptureMode != HamrCaptureMode.None)
+            {
+                _host.FlushRender();
+            }
 
             EinheriObservation preObs = _host.Actor.Observe();
             RefreshObservationMetadata(in preObs);
             ConfigureModeAndPayload(cmd, resolvedMode, newlyCompiledPolicy, preObs.Self.PreferredRange);
+            _activePolicyBrain?.BeginWindowTelemetry();
+            _windowAccumulator.Reset();
 
             _activeBreakRules.Clear();
             Array.Clear(_prevBreakTruth, 0, _prevBreakTruth.Length);
+            Array.Clear(_pendingBreakEdge, 0, _pendingBreakEdge.Length);
             if (compiledBreaks != null && compiledBreaks.Count > 0)
             {
                 _activeBreakRules.AddRange(compiledBreaks);
@@ -692,15 +849,20 @@ namespace GameCult.Hamr
                 _host.DrainCollisions(_windowCollisions);
                 _host.DrainEvents(_windowEvents);
 
-                string framePath = Path.Combine(_options.SessionDir, $"frame_{stepIdx:D4}.png");
-                string? savedFrame = _host.CaptureFramePng(framePath);
+                string? savedFrame = null;
+                if (_activeCaptureMode != HamrCaptureMode.None)
+                {
+                    string framePath = Path.Combine(_options.SessionDir, $"frame_{stepIdx:D4}.png");
+                    savedFrame = _host.CaptureFramePng(framePath);
+                }
                 string statePath = Path.Combine(_options.SessionDir, $"state_{stepIdx:D4}.json");
                 HamrStepState stateObj = BuildStateSnapshot(
                     stepIdx,
                     avgFps: 0.0,
                     clipPath: null,
                     lastFramePath: savedFrame,
-                    quit: cmd.Quit);
+                    quit: cmd.Quit,
+                    includeWindowDigest: false);
                 WriteJsonAtomic(statePath, stateObj);
 
                 _nextStepIndex++;
@@ -846,14 +1008,21 @@ namespace GameCult.Hamr
         private void FinalizeWindow()
         {
             int stepIdx = _nextStepIndex;
-            string lastFramePath = Path.Combine(_options.SessionDir, $"frame_{stepIdx:D4}.png");
-            string? savedFrame = _host.CaptureFramePng(lastFramePath);
+            string? savedFrame = null;
+            if (_activeCaptureMode != HamrCaptureMode.None)
+            {
+                string lastFramePath = Path.Combine(_options.SessionDir, $"frame_{stepIdx:D4}.png");
+                savedFrame = _host.CaptureFramePng(lastFramePath);
+            }
 
             double wallSec = (Stopwatch.GetTimestamp() - _windowWallStartTicks) / (double)Stopwatch.Frequency;
             double avgFps = wallSec > 0.001 ? _windowRenderFrames / wallSec : 0.0;
 
             string? clipPath = null;
-            if (_windowFrameIndex > 0 && _options.EnableVideoEncoding && _recorder.IsAvailable)
+            if (_activeCaptureMode == HamrCaptureMode.VideoAndFrame &&
+                _windowFrameIndex > 0 &&
+                _options.EnableVideoEncoding &&
+                _recorder.IsAvailable)
             {
                 string candidateClip = Path.Combine(_options.SessionDir, $"clip_{stepIdx:D4}.mp4");
                 if (_recorder.TryMuxFramesToMp4(_windowFramesDir, _windowCaptureFps, candidateClip, out string? error))
@@ -870,7 +1039,13 @@ namespace GameCult.Hamr
             _host.DrainEvents(_windowEvents);
 
             string statePath = Path.Combine(_options.SessionDir, $"state_{stepIdx:D4}.json");
-            HamrStepState stateObj = BuildStateSnapshot(stepIdx, avgFps, clipPath, savedFrame, _activeQuit);
+            HamrStepState stateObj = BuildStateSnapshot(
+                stepIdx,
+                avgFps,
+                clipPath,
+                savedFrame,
+                _activeQuit,
+                includeWindowDigest: true);
             WriteJsonAtomic(statePath, stateObj);
 
             _nextStepIndex++;
@@ -899,11 +1074,24 @@ namespace GameCult.Hamr
             string? clipPath,
             string? lastFramePath,
             bool quit,
-            string? compileErrorOverride = null)
+            string? compileErrorOverride = null,
+            bool includeWindowDigest = false)
         {
             HamrObservationSummaryDto? obsDto = _latestSummary != null
                 ? HamrObservationSummaryDto.From(_latestSummary, _host.Ontology, _options.MaxObservationContacts)
                 : null;
+
+            // Fog-of-War invariant: only query _richHost.DescribeContact for handles already present
+            // in the sensor-gated observation_summary.contacts list.
+            if (obsDto != null && _richHost != null)
+            {
+                obsDto.Self.Descriptor = HamrContactDescriptor.Sanitize(_richHost.DescribeSelf());
+                for (int i = 0; i < obsDto.Contacts.Count; i++)
+                {
+                    HamrContactDto c = obsDto.Contacts[i];
+                    c.Descriptor = HamrContactDescriptor.Sanitize(_richHost.DescribeContact(c.HandleId));
+                }
+            }
 
             HamrPolicyTelemetryDto? policyTelemetry = null;
             if (!string.IsNullOrEmpty(compileErrorOverride))
@@ -927,6 +1115,8 @@ namespace GameCult.Hamr
                         Latched = bt.HysteresisLatched,
                         Activations = bt.Activations,
                         ActiveTimeS = MathF.Round(bt.ActiveTimeSec, 4),
+                        WindowActivations = bt.WindowActivations,
+                        WindowActiveTimeS = MathF.Round(bt.WindowActiveTimeSec, 4),
                         DwellRemainingS = MathF.Round(bt.DwellRemainingSec, 4),
                         CooldownRemainingS = MathF.Round(bt.CooldownRemainingSec, 4)
                     });
@@ -939,9 +1129,17 @@ namespace GameCult.Hamr
                     ActivePath = new List<string>(_telemetryPathScratch),
                     LastInterruptBranch = _activePolicyBrain.LastInterruptBranchName,
                     Vars = new Dictionary<string, float>(_telemetryVarsScratch, StringComparer.Ordinal),
-                    Branches = branchesDto
+                    Branches = branchesDto,
+                    TicksEvaluated = _activePolicyBrain.WindowTicksEvaluated,
+                    TotalTicksEvaluated = _activePolicyBrain.TicksEvaluated,
+                    BranchSwitches = _activePolicyBrain.WindowBranchSwitches,
+                    TotalBranchSwitches = _activePolicyBrain.BranchSwitches
                 };
             }
+
+            HamrWindowDigestDto? digest = includeWindowDigest && _windowAccumulator.Ticks > 0
+                ? _windowAccumulator.BuildDigest(_activeMode == HamrMode.Policy ? _activePolicyBrain?.Policy : null)
+                : null;
 
             return new HamrStepState
             {
@@ -964,7 +1162,8 @@ namespace GameCult.Hamr
                 WindowEndReason = _windowEndReason,
                 BreakRuleTriggered = _breakRuleTriggered,
                 InterruptBranch = _interruptBranch,
-                PolicyTelemetry = policyTelemetry
+                PolicyTelemetry = policyTelemetry,
+                WindowDigest = digest
             };
         }
 

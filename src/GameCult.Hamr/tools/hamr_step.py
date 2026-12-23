@@ -61,6 +61,7 @@ def _validate_vec(name: str, vals: list[float] | None) -> list[float] | None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Send one command step to a GameCult.Hamr session.")
     ap.add_argument("--session-dir", required=True, help="Session directory containing ready.json / cmd_NNNN.json")
+    ap.add_argument("--schema", action="store_true", help="Print session schema.json from ready.json and exit 0 without advancing step")
     ap.add_argument("--step", type=int, default=None, help="Explicit 1-based step index (default: auto)")
     ap.add_argument("--cmd-json", default=None, help="Raw JSON command object")
     ap.add_argument("--cmd-file", default=None, help="Path to JSON command file")
@@ -74,7 +75,8 @@ def main() -> int:
     ap.add_argument("--policy-json", default=None, help="Reactive policy DSL JSON object string")
     ap.add_argument("--policy-file", default=None, help="Path to reactive policy DSL JSON file")
     ap.add_argument("--policy-py", default=None, help="Path to reactive policy Pythonic DSL file")
-    ap.add_argument("--break-when", action="append", default=None, help="Early-exit break_when expression or JSON rule object (repeatable, <= 8)")
+    ap.add_argument("--break-when", action="append", default=None, help="Early-exit break_when expression (level-triggered default) or JSON rule object (repeatable, <= 8)")
+    ap.add_argument("--break-when-edge", action="append", default=None, help="Early-exit rising-edge break_when expression (emits {when, on_edge: true}; repeatable)")
 
     # Raw physics probe escape hatch
     ap.add_argument("--throttle", type=float, default=None, help="Raw forward throttle [-1, 1]")
@@ -94,6 +96,25 @@ def main() -> int:
     # Window & camera controls
     ap.add_argument("--duration", type=float, default=None, help="Simulated duration in seconds")
     ap.add_argument("--capture-fps", type=float, default=None, help="Capture FPS (default 10)")
+    capture_group = ap.add_mutually_exclusive_group()
+    capture_group.add_argument(
+        "--capture",
+        choices=("none", "frame_only", "video_and_frame"),
+        default=None,
+        help="Visual capture mode for this step",
+    )
+    capture_group.add_argument(
+        "--no-capture",
+        "--headless-telemetry",
+        dest="no_capture",
+        action="store_true",
+        help="Shorthand for --capture none (visionless telemetry)",
+    )
+    capture_group.add_argument(
+        "--no-video",
+        action="store_true",
+        help="Shorthand for --capture frame_only (1 end PNG, skip FFmpeg)",
+    )
     ap.add_argument("--look-yaw-deg", type=float, default=None, help="Camera yaw override in degrees")
     ap.add_argument("--look-pitch-deg", type=float, default=None, help="Camera pitch override in degrees")
     ap.add_argument("--camera-mode", default=None, help="Host camera mode override")
@@ -106,7 +127,14 @@ def main() -> int:
 
     session_dir = Path(args.session_dir).resolve()
     session_dir.mkdir(parents=True, exist_ok=True)
-    _wait_json(session_dir / "ready.json", args.timeout)
+    ready = _wait_json(session_dir / "ready.json", args.timeout)
+
+    if args.schema:
+        schema_path_raw = ready.get("schema_path")
+        schema_path = Path(schema_path_raw) if schema_path_raw else (session_dir / "schema.json")
+        schema = _wait_json(schema_path, args.timeout)
+        print(json.dumps(schema, indent=2))
+        return 0
 
     if args.cmd_file:
         cmd = json.loads(Path(args.cmd_file).read_text(encoding="utf-8"))
@@ -141,7 +169,7 @@ def main() -> int:
     if cmd.get("policy") is not None and cmd.get("policy_source") is not None:
         raise ValueError("Command cannot specify both 'policy' and 'policy_source'")
 
-    if args.break_when:
+    if args.break_when or args.break_when_edge:
         existing_breaks = cmd.get("break_when")
         if existing_breaks is None:
             break_list: list = []
@@ -149,7 +177,7 @@ def main() -> int:
             break_list = list(existing_breaks)
         else:
             break_list = [existing_breaks]
-        for entry in args.break_when:
+        for entry in args.break_when or []:
             stripped = entry.strip()
             if stripped.startswith("{"):
                 break_list.append(json.loads(stripped))
@@ -161,6 +189,8 @@ def main() -> int:
                     break_list.append(parsed_list)
             else:
                 break_list.append(entry)
+        for edge_expr in args.break_when_edge or []:
+            break_list.append({"when": edge_expr, "on_edge": True})
         cmd["break_when"] = break_list
 
     if args.mode is not None:
@@ -230,6 +260,12 @@ def main() -> int:
         cmd["duration_s"] = duration_s
     if args.capture_fps is not None:
         cmd["capture_fps"] = args.capture_fps
+    if args.capture is not None:
+        cmd["capture_mode"] = args.capture
+    elif args.no_capture:
+        cmd["capture_mode"] = "none"
+    elif args.no_video:
+        cmd["capture_mode"] = "frame_only"
     if args.look_yaw_deg is not None:
         cmd["look_yaw_deg"] = args.look_yaw_deg
     if args.look_pitch_deg is not None:

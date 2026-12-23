@@ -25,6 +25,12 @@ namespace GameCult.Einherjar.Policy
         /// <summary>Total cumulative active time in seconds.</summary>
         public readonly float ActiveTimeSec;
 
+        /// <summary>Number of times the branch activated within the current telemetry window.</summary>
+        public readonly uint WindowActivations;
+
+        /// <summary>Active time in seconds accumulated within the current telemetry window.</summary>
+        public readonly float WindowActiveTimeSec;
+
         /// <summary>Remaining minimum dwell time in seconds.</summary>
         public readonly float DwellRemainingSec;
 
@@ -37,6 +43,8 @@ namespace GameCult.Einherjar.Policy
             bool hysteresisLatched,
             uint activations,
             float activeTimeSec,
+            uint windowActivations,
+            float windowActiveTimeSec,
             float dwellRemainingSec,
             float cooldownRemainingSec)
         {
@@ -45,6 +53,8 @@ namespace GameCult.Einherjar.Policy
             HysteresisLatched = hysteresisLatched;
             Activations = activations;
             ActiveTimeSec = activeTimeSec;
+            WindowActivations = windowActivations;
+            WindowActiveTimeSec = windowActiveTimeSec;
             DwellRemainingSec = dwellRemainingSec;
             CooldownRemainingSec = cooldownRemainingSec;
         }
@@ -64,6 +74,8 @@ namespace GameCult.Einherjar.Policy
             public float CooldownRemainingSec;
             public uint Activations;
             public float ActiveTimeSec;
+            public uint WindowActivations;
+            public float WindowActiveTimeSec;
         }
 
         private readonly CompiledPolicy _policy;
@@ -80,6 +92,10 @@ namespace GameCult.Einherjar.Policy
         private bool _isInitialTick = true;
         private float _windowElapsedSec;
         private float _windowRemainingSec;
+        private uint _ticksEvaluated;
+        private uint _windowTicksEvaluated;
+        private uint _branchSwitches;
+        private uint _windowBranchSwitches;
 
         /// <summary>Compiled policy executed by this brain instance.</summary>
         public CompiledPolicy Policy => _policy;
@@ -96,8 +112,23 @@ namespace GameCult.Einherjar.Policy
                 ? _policy.Branches[_activeLeafIndex].Name
                 : null;
 
+        /// <summary>Index of the currently active leaf branch, or -1 if falling back to Hold.</summary>
+        public int ActiveLeafIndex => _activeLeafIndex;
+
         /// <summary>Name of the branch that most recently fired an interrupt, if any.</summary>
         public string? LastInterruptBranchName => _lastInterruptBranch;
+
+        /// <summary>Total ticks evaluated since the last <see cref="Reset"/>.</summary>
+        public uint TicksEvaluated => _ticksEvaluated;
+
+        /// <summary>Ticks evaluated since the last <see cref="BeginWindowTelemetry"/> or <see cref="Reset"/>.</summary>
+        public uint WindowTicksEvaluated => _windowTicksEvaluated;
+
+        /// <summary>Total leaf branch transitions since the last <see cref="Reset"/>.</summary>
+        public uint BranchSwitches => _branchSwitches;
+
+        /// <summary>Leaf branch transitions since the last <see cref="BeginWindowTelemetry"/> or <see cref="Reset"/>.</summary>
+        public uint WindowBranchSwitches => _windowBranchSwitches;
 
         /// <summary>
         /// Initializes an <see cref="EinherjarPolicyBrain"/> executing <paramref name="policy"/>.
@@ -136,6 +167,21 @@ namespace GameCult.Einherjar.Policy
         }
 
         /// <summary>
+        /// Resets per-window telemetry counters without disturbing cumulative totals or active branch state.
+        /// Zero-allocation.
+        /// </summary>
+        public void BeginWindowTelemetry()
+        {
+            _windowTicksEvaluated = 0u;
+            _windowBranchSwitches = 0u;
+            for (int i = 0; i < _branchStates.Length; i++)
+            {
+                _branchStates[i].WindowActivations = 0u;
+                _branchStates[i].WindowActiveTimeSec = 0f;
+            }
+        }
+
+        /// <summary>
         /// Copies current variable and branch telemetry into caller-owned collections (for Hamr snapshots).
         /// </summary>
         public void CopyTelemetry(
@@ -170,6 +216,8 @@ namespace GameCult.Einherjar.Policy
                     st.HysteresisLatched,
                     st.Activations,
                     st.ActiveTimeSec,
+                    st.WindowActivations,
+                    st.WindowActiveTimeSec,
                     st.DwellRemainingSec,
                     st.CooldownRemainingSec));
             }
@@ -190,12 +238,18 @@ namespace GameCult.Einherjar.Policy
             _isInitialTick = true;
             _windowElapsedSec = 0f;
             _windowRemainingSec = 0f;
+            _ticksEvaluated = 0u;
+            _windowTicksEvaluated = 0u;
+            _branchSwitches = 0u;
+            _windowBranchSwitches = 0u;
         }
 
         /// <inheritdoc />
         public TacticalIntent Decide(in EinheriObservation obs)
         {
             float dt = obs.Tick.Dt > 0f && float.IsFinite(obs.Tick.Dt) ? obs.Tick.Dt : 0f;
+            _ticksEvaluated++;
+            _windowTicksEvaluated++;
             if (_blocked.Update(dt, in obs.LastFeedback))
             {
                 _sideSign = -_sideSign;
@@ -212,16 +266,12 @@ namespace GameCult.Einherjar.Policy
                         st.CooldownRemainingSec = 0f;
                     }
                 }
-                if (st.IsActive)
+                if (st.IsActive && st.DwellRemainingSec > 0f)
                 {
-                    st.ActiveTimeSec += dt;
-                    if (st.DwellRemainingSec > 0f)
+                    st.DwellRemainingSec = MathF.Max(0f, st.DwellRemainingSec - dt);
+                    if (st.DwellRemainingSec <= 1e-6f)
                     {
-                        st.DwellRemainingSec = MathF.Max(0f, st.DwellRemainingSec - dt);
-                        if (st.DwellRemainingSec <= 1e-6f)
-                        {
-                            st.DwellRemainingSec = 0f;
-                        }
+                        st.DwellRemainingSec = 0f;
                     }
                 }
             }
@@ -242,6 +292,7 @@ namespace GameCult.Einherjar.Policy
             }
 
             ulong prevMask = _activeBranchMask;
+            int prevLeaf = _activeLeafIndex;
             ulong newMask = 0UL;
             int activeLeaf = -1;
             TacticalIntent result = TacticalIntent.Hold(
@@ -268,6 +319,26 @@ namespace GameCult.Einherjar.Policy
                         HaltSingleBranch(i);
                     }
                 }
+            }
+
+            // Accrue active time AFTER branch evaluation so a 1-tick activation records dt
+            // and an exiting branch is not over-credited.
+            if (newMask != 0UL)
+            {
+                for (int i = 0; i < _branchStates.Length; i++)
+                {
+                    if ((newMask & (1UL << i)) != 0UL)
+                    {
+                        _branchStates[i].ActiveTimeSec += dt;
+                        _branchStates[i].WindowActiveTimeSec += dt;
+                    }
+                }
+            }
+
+            if (activeLeaf != prevLeaf && prevLeaf >= 0)
+            {
+                _branchSwitches++;
+                _windowBranchSwitches++;
             }
 
             _activeBranchMask = newMask;
@@ -382,6 +453,7 @@ namespace GameCult.Einherjar.Policy
                 {
                     st.IsActive = true;
                     st.Activations++;
+                    st.WindowActivations++;
                     st.DwellRemainingSec = b.MinDwellSec;
                 }
                 st.HysteresisLatched = b.HasHysteresis;
@@ -411,6 +483,7 @@ namespace GameCult.Einherjar.Policy
             {
                 st.IsActive = true;
                 st.Activations++;
+                st.WindowActivations++;
                 st.DwellRemainingSec = b.MinDwellSec;
             }
             st.HysteresisLatched = b.HasHysteresis;
