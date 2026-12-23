@@ -477,9 +477,26 @@ namespace GameCult.Einherjar.Tests
                 .Should().BeFalse();
             lfErr.Line.Should().Be(2);
 
-            // Valid flags combination still accepted
+            // Valid flags combinations accepted (both capitalized and snake_case, with '|' or ',')
             PythonicPolicyParser.TryCompile("rule a:\n  loot_nearest(loot_filter=weapon|repair)\n", out _, out PolicyCompileError okFlags)
                 .Should().BeTrue(okFlags.ToString());
+
+            PythonicPolicyParser.TryParse("rule a:\n  loot_nearest(loot_filter=\"Weapon, AmmoOrEnergy\")\n", out EinherjarPolicySpec capFlagsSpec, out PolicyCompileError capFlagsErr)
+                .Should().BeTrue(capFlagsErr.ToString());
+            capFlagsSpec.Branches[0].Action!.LootFilter.Should().Be(EinheriLootFilter.Weapon | EinheriLootFilter.AmmoOrEnergy);
+
+            PythonicPolicyParser.TryParse("rule a:\n  loot_nearest(loot_filter=\"weapon, ammo_or_energy\")\n", out EinherjarPolicySpec snakeFlagsSpec, out PolicyCompileError snakeFlagsErr)
+                .Should().BeTrue(snakeFlagsErr.ToString());
+            snakeFlagsSpec.Branches[0].Action!.LootFilter.Should().Be(EinheriLootFilter.Weapon | EinheriLootFilter.AmmoOrEnergy);
+
+            // Non-[Flags] enum comma combination and partial undefined numeric flags rejected
+            PythonicPolicyParser.TryCompile("rule a:\n  hold(fire_policy=\"HoldFire, Burst\")\n", out _, out PolicyCompileError nonFlagsComboErr)
+                .Should().BeFalse();
+            nonFlagsComboErr.Line.Should().Be(2);
+
+            PythonicPolicyParser.TryCompile("rule a:\n  loot_nearest(loot_filter=\"Weapon, 200\")\n", out _, out PolicyCompileError partialNumErr)
+                .Should().BeFalse();
+            partialNumErr.Line.Should().Be(2);
 
             // Conflicting raw_override arguments rejected
             PythonicPolicyParser.TryCompile("rule a:\n  raw_override(move_axis=(0, 0, 0), throttle=1.0)\n", out _, out PolicyCompileError axisConflict)

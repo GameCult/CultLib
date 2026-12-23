@@ -2511,23 +2511,22 @@ namespace GameCult.Einherjar.Policy
             where TEnum : struct, Enum
         {
             string trimmed = raw.Trim();
-            if (Enum.TryParse(trimmed, ignoreCase: true, out value))
+            if (trimmed.IndexOf(',') < 0 && trimmed.IndexOf('|') < 0)
             {
-                if (Enum.IsDefined(typeof(TEnum), value))
+                if (Enum.TryParse(trimmed, ignoreCase: true, out value) && Enum.IsDefined(typeof(TEnum), value))
                 {
                     return true;
                 }
                 value = default;
-                return false;
-            }
 
-            string normalized = NormalizeEnumIdent(trimmed);
-            foreach (string name in Enum.GetNames(typeof(TEnum)))
-            {
-                if (string.Equals(NormalizeEnumIdent(name), normalized, StringComparison.OrdinalIgnoreCase))
+                string normalized = NormalizeEnumIdent(trimmed);
+                foreach (string name in Enum.GetNames(typeof(TEnum)))
                 {
-                    value = (TEnum)Enum.Parse(typeof(TEnum), name);
-                    return true;
+                    if (string.Equals(NormalizeEnumIdent(name), normalized, StringComparison.OrdinalIgnoreCase))
+                    {
+                        value = (TEnum)Enum.Parse(typeof(TEnum), name);
+                        return true;
+                    }
                 }
             }
 
