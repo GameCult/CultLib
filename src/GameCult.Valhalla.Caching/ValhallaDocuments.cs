@@ -92,6 +92,8 @@ namespace GameCult.Valhalla.Caching
         [Key(11)] public double Mu { get; set; }
         /// <summary>OpenSkill standard deviation <c>sigma</c>.</summary>
         [Key(12)] public double Sigma { get; set; }
+        /// <summary>CultCache list element identity.</summary>
+        [Key(13)] [CultElementId] public string ElementId { get; set; } = string.Empty;
     }
 
     /// <summary>
@@ -257,6 +259,8 @@ namespace GameCult.Valhalla.Caching
         [Key(17)] public bool Disqualified { get; set; }
         /// <summary>Generic numeric metrics.</summary>
         [Key(18)] public Dictionary<string, double> Metrics { get; set; } = new Dictionary<string, double>();
+        /// <summary>CultCache list element identity.</summary>
+        [Key(19)] [CultElementId] public string ElementId { get; set; } = string.Empty;
     }
 
     /// <summary>
@@ -285,6 +289,8 @@ namespace GameCult.Valhalla.Caching
         [Key(8)] public double MaxDecisionMs { get; set; }
         /// <summary>Generic numeric metrics.</summary>
         [Key(9)] public Dictionary<string, double> Metrics { get; set; } = new Dictionary<string, double>();
+        /// <summary>CultCache list element identity.</summary>
+        [Key(10)] [CultElementId] public string ElementId { get; set; } = string.Empty;
     }
 
     /// <summary>
@@ -319,6 +325,8 @@ namespace GameCult.Valhalla.Caching
         [Key(11)] public string? FaultMessage { get; set; }
         /// <summary>Slot results.</summary>
         [Key(12)] public ValhallaSlotMatchResultDto[] SlotResults { get; set; } = Array.Empty<ValhallaSlotMatchResultDto>();
+        /// <summary>CultCache list element identity.</summary>
+        [Key(13)] [CultElementId] public string ElementId { get; set; } = string.Empty;
     }
 
     /// <summary>
@@ -367,6 +375,8 @@ namespace GameCult.Valhalla.Caching
         [Key(18)] public double PostSigma { get; set; }
         /// <summary>Generic numeric metrics.</summary>
         [Key(19)] public Dictionary<string, double> Metrics { get; set; } = new Dictionary<string, double>();
+        /// <summary>CultCache list element identity.</summary>
+        [Key(20)] [CultElementId] public string ElementId { get; set; } = string.Empty;
     }
 
     /// <summary>
