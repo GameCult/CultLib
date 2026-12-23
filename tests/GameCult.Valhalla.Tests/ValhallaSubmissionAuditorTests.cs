@@ -1299,6 +1299,241 @@ public sealed class SibType { public string? Name { get; set; } }
                 ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(mainSibNullableIlDll, _testHostPolicy));
         }
 
+        [Test]
+        public void CutV1cS2_UnloadLeak_InvalidAsmName_CctorSig_And_GetHashCodeConstrained_AreEnforced()
+        {
+            // 1. Multi-assembly bundle with pre-loaded sibling must unload cleanly (WeakReference.IsAlive == false)
+            string unloadSibDir = CreateSubDir("unload_sib");
+            string unloadSibDll = CompileCSharpDll("UnloadSib", "public static class SibMath { public static int Add(int a, int b) => a + b; }", Array.Empty<string>(), outputDir: unloadSibDir);
+            string unloadMainDll = CompileCSharpDll("UnloadMain", @"
+using GameCult.Valhalla.Tests;
+public sealed class UnloadMainBot : ITestAuditBrain
+{
+    public int Evaluate(int x) => SibMath.Add(x, 5);
+}", new[] { _thisAsmPath, unloadSibDll }, outputDir: unloadSibDir);
+
+            WeakReference multiSibWeakRef = LoadExecuteAndUnload(unloadMainDll, _testHostPolicy, out int multiRes, out _);
+            multiRes.Should().Be(15);
+            for (int i = 0; i < 20 && multiSibWeakRef.IsAlive; i++)
+            {
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            }
+            multiSibWeakRef.IsAlive.Should().BeFalse("multi-assembly collectible ALC must not pin _loadedSiblings");
+
+            // 2. Sibling assembly names with ',' or '=' must fail closed with ValhallaAuditViolationException
+            foreach (string badRefName in new[] { "Weird,Bad", "Weird=Bad" })
+            {
+                string badNameDll = EmitCustomPe("BadSibRefName", (mb, il) =>
+                {
+                    EmitMinimalValidBody(mb, il);
+                    mb.AddAssemblyReference(mb.GetOrAddString(badRefName), new Version(1, 0, 0, 0), default, default, default, default);
+                });
+                Assert.Throws<ValhallaAuditViolationException>(() =>
+                    ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(badNameDll, _testHostPolicy));
+            }
+
+            // 3. HasThis and VarArgs .cctor signatures must be rejected by static .cctor validation
+            string hasThisCctorDll = EmitCustomPe("HasThisCctor", (mb, il) =>
+            {
+                EmitMinimalValidBody(mb, il);
+                var sig = new BlobBuilder();
+                new BlobEncoder(sig).MethodSignature(isInstanceMethod: true).Parameters(0, r => r.Void(), p => { });
+                mb.AddMethodDefinition(
+                    MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+                    MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                    mb.GetOrAddString(".cctor"),
+                    mb.GetOrAddBlob(sig),
+                    bodyOffset: WriteTinyMethodBody(il, new byte[] { 0x2A }),
+                    MetadataTokens.ParameterHandle(1));
+            });
+            var hasThisEx = Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(hasThisCctorDll, _testHostPolicy));
+            hasThisEx!.Message.Should().Contain(".cctor");
+
+            string varargCctorDll = EmitCustomPe("VarargCctor", (mb, il) =>
+            {
+                EmitMinimalValidBody(mb, il);
+                var sig = new BlobBuilder();
+                new BlobEncoder(sig).MethodSignature(SignatureCallingConvention.VarArgs, genericParameterCount: 0, isInstanceMethod: false).Parameters(0, r => r.Void(), p => { });
+                mb.AddMethodDefinition(
+                    MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+                    MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                    mb.GetOrAddString(".cctor"),
+                    mb.GetOrAddBlob(sig),
+                    bodyOffset: WriteTinyMethodBody(il, new byte[] { 0x2A }),
+                    MetadataTokens.ParameterHandle(1));
+            });
+            var varargCctorEx = Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(varargCctorDll, _testHostPolicy));
+            varargCctorEx!.Message.Should().Contain(".cctor");
+
+            // 4. Decoy generic / vararg / NewSlot GetHashCode overrides must NOT satisfy IsTypeWithoutGetHashCodeOverride
+            string genericSpoofDll = EmitCustomPe("GenericGetHashCodeSpoof", (mb, il) =>
+            {
+                AssemblyReferenceHandle sysRt = EmitMinimalValidBody(mb, il);
+                TypeReferenceHandle objRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("Object"));
+                var genSig = new BlobBuilder();
+                new BlobEncoder(genSig).MethodSignature(genericParameterCount: 1, isInstanceMethod: true).Parameters(0, r => r.Type().Int32(), p => { });
+                MethodDefinitionHandle spoofMethod = mb.AddMethodDefinition(
+                    MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig,
+                    MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                    mb.GetOrAddString("GetHashCode"),
+                    mb.GetOrAddBlob(genSig),
+                    bodyOffset: WriteTinyMethodBody(il, new byte[] { 0x17, 0x2A }),
+                    MetadataTokens.ParameterHandle(1));
+                mb.AddGenericParameter(spoofMethod, GenericParameterAttributes.None, mb.GetOrAddString("T"), 0);
+                TypeDefinitionHandle spoofType = mb.AddTypeDefinition(
+                    TypeAttributes.Public,
+                    default,
+                    mb.GetOrAddString("SpoofClass"),
+                    objRef,
+                    MetadataTokens.FieldDefinitionHandle(1),
+                    spoofMethod);
+                var mrSig = new BlobBuilder();
+                new BlobEncoder(mrSig).MethodSignature(isInstanceMethod: true).Parameters(0, r => r.Type().Int32(), p => { });
+                mb.AddMemberReference(spoofType, mb.GetOrAddString("GetHashCode"), mb.GetOrAddBlob(mrSig));
+            });
+            Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(genericSpoofDll, _testHostPolicy));
+
+            string varargSpoofDll = EmitCustomPe("VarargGetHashCodeSpoof", (mb, il) =>
+            {
+                AssemblyReferenceHandle sysRt = EmitMinimalValidBody(mb, il);
+                TypeReferenceHandle objRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("Object"));
+                var vSig = new BlobBuilder();
+                new BlobEncoder(vSig).MethodSignature(SignatureCallingConvention.VarArgs, genericParameterCount: 0, isInstanceMethod: true).Parameters(0, r => r.Type().Int32(), p => { });
+                MethodDefinitionHandle spoofMethod = mb.AddMethodDefinition(
+                    MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.HideBySig,
+                    MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                    mb.GetOrAddString("GetHashCode"),
+                    mb.GetOrAddBlob(vSig),
+                    bodyOffset: WriteTinyMethodBody(il, new byte[] { 0x17, 0x2A }),
+                    MetadataTokens.ParameterHandle(1));
+                TypeDefinitionHandle spoofType = mb.AddTypeDefinition(
+                    TypeAttributes.Public,
+                    default,
+                    mb.GetOrAddString("VarargSpoofClass"),
+                    objRef,
+                    MetadataTokens.FieldDefinitionHandle(1),
+                    spoofMethod);
+                var mrSig = new BlobBuilder();
+                new BlobEncoder(mrSig).MethodSignature(isInstanceMethod: true).Parameters(0, r => r.Type().Int32(), p => { });
+                mb.AddMemberReference(spoofType, mb.GetOrAddString("GetHashCode"), mb.GetOrAddBlob(mrSig));
+            });
+            Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(varargSpoofDll, _testHostPolicy));
+
+            string newSlotSpoofDll = EmitCustomPe("NewSlotGetHashCodeSpoof", (mb, il) =>
+            {
+                AssemblyReferenceHandle sysRt = EmitMinimalValidBody(mb, il);
+                TypeReferenceHandle vtRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("ValueType"));
+                var hcSig = new BlobBuilder();
+                new BlobEncoder(hcSig).MethodSignature(isInstanceMethod: true).Parameters(0, r => r.Type().Int32(), p => { });
+                BlobHandle hcBlob = mb.GetOrAddBlob(hcSig);
+                MethodDefinitionHandle newSlotMethod = mb.AddMethodDefinition(
+                    MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.NewSlot | MethodAttributes.HideBySig,
+                    MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                    mb.GetOrAddString("GetHashCode"),
+                    hcBlob,
+                    bodyOffset: WriteTinyMethodBody(il, new byte[] { 0x17, 0x2A }),
+                    MetadataTokens.ParameterHandle(1));
+                TypeDefinitionHandle spoofStruct = mb.AddTypeDefinition(
+                    TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.SequentialLayout,
+                    default,
+                    mb.GetOrAddString("NewSlotStruct"),
+                    vtRef,
+                    MetadataTokens.FieldDefinitionHandle(1),
+                    newSlotMethod);
+                mb.AddMemberReference(spoofStruct, mb.GetOrAddString("GetHashCode"), hcBlob);
+            });
+            Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(newSlotSpoofDll, _testHostPolicy));
+
+            // 5. Real C# Roslyn-compiled constrained.<T> + callvirt Object::GetHashCode MUST pass for TimeSpan, Vector3, UserStructOvr,
+            //    while unoverridden struct, class virtual dispatch, unconstrained ((object)x).GetHashCode(), generic T.GetHashCode(), and branch-into-prefix fail.
+            string constrainedAllowedDll = CompileCSharpDll("ConstrainedAllowedHash", @"
+using System;
+using System.Numerics;
+using GameCult.Valhalla.Tests;
+public struct UserStructOvr
+{
+    public int V;
+    public override int GetHashCode() => V * 31 + 7;
+}
+public sealed class ConstrainedAllowedHashBot : ITestAuditBrain
+{
+    public int Evaluate(int x)
+    {
+        var ts = TimeSpan.FromTicks(x);
+        var v3 = new Vector3(x, 1f, 2f);
+        var us = new UserStructOvr { V = x };
+        return ts.GetHashCode() ^ v3.GetHashCode() ^ us.GetHashCode() ^ x.GetHashCode();
+    }
+}", _thisAsmPath);
+            using (IsolatedSubmissionHandle<ITestAuditBrain> okConstrained =
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(constrainedAllowedDll, _testHostPolicy))
+            {
+                int r1 = okConstrained.CreateInstance().Evaluate(11);
+                int r2 = okConstrained.CreateInstance().Evaluate(11);
+                r1.Should().Be(r2);
+            }
+
+            string[] badCSharpGetHashCodes =
+            {
+                "public struct PlainS { public int V; } public sealed class B : ITestAuditBrain { public int Evaluate(int x) { var s = new PlainS { V = x }; return s.GetHashCode(); } }",
+                "public sealed class UserClassOvr { public override int GetHashCode() => 42; } public sealed class B : ITestAuditBrain { public int Evaluate(int x) => new UserClassOvr().GetHashCode(); }",
+                "public sealed class B : ITestAuditBrain { public int Evaluate(int x) => ((object)x).GetHashCode(); }",
+                "public sealed class B : ITestAuditBrain { private static int H<T>(T v) where T : notnull => v.GetHashCode(); public int Evaluate(int x) => H(x); }"
+            };
+            for (int i = 0; i < badCSharpGetHashCodes.Length; i++)
+            {
+                string badSrc = "using GameCult.Valhalla.Tests;\n" + badCSharpGetHashCodes[i];
+                string badDll = CompileCSharpDll($"BadCSharpHash_{i}", badSrc, _thisAsmPath);
+                Assert.Throws<ValhallaAuditViolationException>(() =>
+                    ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(badDll, _testHostPolicy),
+                    $"Expected GetHashCode rejection for C# case #{i}");
+            }
+
+            // Branch-into-prefix: br.s over constrained. TimeSpan directly to callvirt Object::GetHashCode must be rejected
+            string branchIntoPrefixDll = EmitCustomPe("BranchIntoConstrainedPrefix", (mb, il) =>
+            {
+                AssemblyReferenceHandle sysRt = mb.AddAssemblyReference(mb.GetOrAddString("System.Runtime"), new Version(8, 0, 0, 0), default, default, default, default);
+                TypeReferenceHandle objRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("Object"));
+                TypeReferenceHandle tsRef = mb.AddTypeReference(sysRt, mb.GetOrAddString("System"), mb.GetOrAddString("TimeSpan"));
+                var hcSig = new BlobBuilder();
+                new BlobEncoder(hcSig).MethodSignature(isInstanceMethod: true).Parameters(0, r => r.Type().Int32(), p => { });
+                MemberReferenceHandle objHc = mb.AddMemberReference(objRef, mb.GetOrAddString("GetHashCode"), mb.GetOrAddBlob(hcSig));
+                int tsTok = MetadataTokens.GetToken(tsRef);
+                int hcTok = MetadataTokens.GetToken(objHc);
+
+                mb.AddTypeDefinition(default, default, mb.GetOrAddString("<Module>"), default, MetadataTokens.FieldDefinitionHandle(1), MetadataTokens.MethodDefinitionHandle(1));
+                mb.AddTypeDefinition(TypeAttributes.Public | TypeAttributes.Sealed, mb.GetOrAddString("Dummy"), mb.GetOrAddString("Bot"), objRef, MetadataTokens.FieldDefinitionHandle(1), MetadataTokens.MethodDefinitionHandle(1));
+
+                // ldnull; br.s +6 (skips 6-byte constrained. TimeSpan); constrained. TimeSpan; callvirt Object::GetHashCode; pop; ret
+                byte[] badIl =
+                {
+                    0x14,
+                    0x2B, 0x06,
+                    0xFE, 0x16, (byte)tsTok, (byte)(tsTok >> 8), (byte)(tsTok >> 16), (byte)(tsTok >> 24),
+                    0x6F, (byte)hcTok, (byte)(hcTok >> 8), (byte)(hcTok >> 16), (byte)(hcTok >> 24),
+                    0x26, 0x2A
+                };
+                var runSig = new BlobBuilder();
+                new BlobEncoder(runSig).MethodSignature(isInstanceMethod: false).Parameters(0, r => r.Void(), p => { });
+                mb.AddMethodDefinition(
+                    MethodAttributes.Public | MethodAttributes.Static,
+                    MethodImplAttributes.IL | MethodImplAttributes.Managed,
+                    mb.GetOrAddString("Run"),
+                    mb.GetOrAddBlob(runSig),
+                    bodyOffset: WriteTinyMethodBody(il, badIl),
+                    MetadataTokens.ParameterHandle(1));
+            });
+            Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(branchIntoPrefixDll, _testHostPolicy));
+        }
+
         private enum ProbeState { Idle, Active }
         private enum ProbeVerb { Activate }
 

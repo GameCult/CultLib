@@ -50,6 +50,14 @@ namespace GameCult.Valhalla.Host
             }
 
             _loadedSiblings = new Dictionary<string, Assembly>(_preAuditedSiblings.Count, StringComparer.OrdinalIgnoreCase);
+
+            Unloading += _ =>
+            {
+                lock (_sync)
+                {
+                    _loadedSiblings.Clear();
+                }
+            };
         }
 
         /// <inheritdoc />

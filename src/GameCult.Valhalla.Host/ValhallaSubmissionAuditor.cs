@@ -200,6 +200,13 @@ namespace GameCult.Valhalla.Host
     /// hand-crafted unverifiable CIL (such as arbitrary pointer-conversion and indirect-store sequences)
     /// requires ILVerify or OS process isolation (deferred to a follow-up).
     /// </para>
+    /// <para>
+    /// Accepted residual: direct <c>MemberRef</c>s targeting <c>ToString</c> on <c>Exception</c> subtypes are
+    /// rejected, whereas virtual dispatch to <c>Exception.ToString()</c> through <c>System.Object::ToString()</c>
+    /// (including C# <c>ex.ToString()</c>, <c>string.Format(object)</c>, <c>string.Concat(object)</c>, and
+    /// <c>DefaultInterpolatedStringHandler.AppendFormatted&lt;object&gt;</c>) remains reachable as an accepted
+    /// consequence of <see cref="ValhallaAuditPolicy"/> allowing <c>System.Object.ToString</c>.
+    /// </para>
     /// </summary>
     public static class ValhallaSubmissionAuditor
     {
@@ -325,6 +332,16 @@ namespace GameCult.Valhalla.Host
                 {
                     throw ex.InnerException;
                 }
+                catch (FileLoadException ex)
+                {
+                    throw new ValhallaAuditViolationException(
+                        $"Failed to load sibling assembly of '{bundle.MainAssemblyName}': {ex.Message}", ex);
+                }
+                catch (ArgumentException ex)
+                {
+                    throw new ValhallaAuditViolationException(
+                        $"Invalid sibling assembly name in bundle '{bundle.MainAssemblyName}': {ex.Message}", ex);
+                }
 
                 Type resolvedType = ResolveUniqueBrainType<TBrain>(loadedAssembly, bundle.MainAssemblyName);
                 return new IsolatedSubmissionHandle<TBrain>(
@@ -363,6 +380,11 @@ namespace GameCult.Valhalla.Host
             catch (FileLoadException ex) when (ex.InnerException is ValhallaAuditViolationException)
             {
                 throw ex.InnerException;
+            }
+            catch (FileLoadException ex)
+            {
+                throw new ValhallaAuditViolationException(
+                    $"Failed to load dependency while inspecting '{mainAssemblyName}': {ex.Message}", ex);
             }
 
             var matches = new List<Type>();
@@ -437,7 +459,7 @@ namespace GameCult.Valhalla.Host
                     AssemblyReference asmRef = md.GetAssemblyReference(refHandle);
                     string refName = md.GetString(asmRef.Name);
 
-                    if (string.IsNullOrWhiteSpace(refName) || ContainsPathTraversal(refName))
+                    if (string.IsNullOrWhiteSpace(refName) || IsInvalidAssemblyName(refName))
                     {
                         throw new ValhallaAuditViolationException(
                             $"Assembly '{current.Name}' contains invalid AssemblyReference name '{refName}'.");
@@ -581,9 +603,9 @@ namespace GameCult.Valhalla.Host
             string refName,
             Dictionary<string, List<string>> diskDllIndex)
         {
-            if (ContainsPathTraversal(refName))
+            if (IsInvalidAssemblyName(refName))
             {
-                throw new ValhallaAuditViolationException($"Sibling assembly name '{refName}' contains invalid path characters.");
+                throw new ValhallaAuditViolationException($"Sibling assembly name '{refName}' contains invalid characters.");
             }
 
             string candidate = Path.GetFullPath(Path.Combine(baseDir, refName + ".dll"));
@@ -613,12 +635,16 @@ namespace GameCult.Valhalla.Host
             return candidate;
         }
 
-        private static bool ContainsPathTraversal(string name)
+        private static bool IsInvalidAssemblyName(string name)
         {
             return name.IndexOf('/') >= 0 ||
                    name.IndexOf('\\') >= 0 ||
                    name.IndexOf(':') >= 0 ||
                    name.IndexOf('\0') >= 0 ||
+                   name.IndexOf(',') >= 0 ||
+                   name.IndexOf('=') >= 0 ||
+                   name.IndexOf('"') >= 0 ||
+                   name.IndexOf('\'') >= 0 ||
                    name.Contains("..", StringComparison.Ordinal);
         }
 
@@ -688,9 +714,9 @@ namespace GameCult.Valhalla.Host
                 }
 
                 string actualName = md.GetString(md.GetAssemblyDefinition().Name);
-                if (string.IsNullOrWhiteSpace(actualName))
+                if (string.IsNullOrWhiteSpace(actualName) || IsInvalidAssemblyName(actualName))
                 {
-                    throw new ValhallaAuditViolationException($"Assembly '{Path.GetFileName(pathForError)}' has an empty AssemblyDefinition name.");
+                    throw new ValhallaAuditViolationException($"Assembly '{Path.GetFileName(pathForError)}' has an invalid or empty AssemblyDefinition name '{actualName}'.");
                 }
 
                 if (expectedExactName != null && !string.Equals(actualName, expectedExactName, StringComparison.Ordinal))
@@ -930,6 +956,7 @@ namespace GameCult.Valhalla.Host
             public readonly HashSet<TypeDefinitionHandle> ExemptedRoslynAttributeTypes = new HashSet<TypeDefinitionHandle>();
             public readonly HashSet<MethodDefinitionHandle> ExemptedRoslynAttributeCtors = new HashSet<MethodDefinitionHandle>();
             public readonly HashSet<MemberReferenceHandle> MetadataOnlyMemberRefs = new HashSet<MemberReferenceHandle>();
+            public readonly HashSet<MemberReferenceHandle> ObjectGetHashCodeMemberRefs = new HashSet<MemberReferenceHandle>();
             public readonly Dictionary<TypeDefinitionHandle, string> TypeDefFullNames = new Dictionary<TypeDefinitionHandle, string>();
             public readonly Dictionary<TypeDefinitionHandle, string?> TypeDefOuterNamespaces = new Dictionary<TypeDefinitionHandle, string?>();
 
@@ -1480,6 +1507,8 @@ namespace GameCult.Valhalla.Host
                                 method.Attributes.HasFlag(MethodAttributes.Static) &&
                                 method.Attributes.HasFlag(MethodAttributes.SpecialName) &&
                                 method.Attributes.HasFlag(MethodAttributes.RTSpecialName) &&
+                                !sig.Header.IsInstance &&
+                                sig.Header.CallingConvention == SignatureCallingConvention.Default &&
                                 sig.RequiredParameterCount == 0 &&
                                 sig.ParameterTypes.Length == 0 &&
                                 sig.GenericParameterCount == 0 &&
@@ -1534,12 +1563,14 @@ namespace GameCult.Valhalla.Host
 
                 // Decode MemberRef signature
                 string[]? paramTypeNames = null;
+                MethodSignature<TypeAuditResult>? decodedMethodSig = null;
                 bool allowMetadataOnlyInSig = parentType.IsMetadataOnly || parentType.IsExemptedRoslynAttribute;
                 var ctx = new EvalContext(asm, 0, allowMetadataOnly: allowMetadataOnlyInSig);
                 if (mr.GetKind() == MemberReferenceKind.Method)
                 {
                     MethodSignature<TypeAuditResult> msig = mr.DecodeMethodSignature(_typeProvider, ctx);
                     EnsureMethodSignatureSafe(msig, asm.Name, $"MemberRef({parentType.FullName}.{memberName})", allowMetadataOnly: allowMetadataOnlyInSig);
+                    decodedMethodSig = msig;
                     paramTypeNames = new string[msig.ParameterTypes.Length];
                     for (int i = 0; i < msig.ParameterTypes.Length; i++)
                     {
@@ -1557,6 +1588,25 @@ namespace GameCult.Valhalla.Host
                 {
                     throw new ValhallaAuditViolationException(
                         $"Assembly '{asm.Name}' calls forbidden universal Object member '{parentType.FullName}.{memberName}'.");
+                }
+
+                // Defer System.Object::GetHashCode to IL validation so constrained.<deterministicValueType> + callvirt is permitted while unconstrained/class calls remain rejected
+                if (string.Equals(parentType.FullName, "System.Object", StringComparison.Ordinal) &&
+                    string.Equals(memberName, "GetHashCode", StringComparison.Ordinal))
+                {
+                    if (!decodedMethodSig.HasValue ||
+                        !decodedMethodSig.Value.Header.IsInstance ||
+                        decodedMethodSig.Value.Header.CallingConvention != SignatureCallingConvention.Default ||
+                        decodedMethodSig.Value.GenericParameterCount != 0 ||
+                        decodedMethodSig.Value.RequiredParameterCount != 0 ||
+                        decodedMethodSig.Value.ParameterTypes.Length != 0 ||
+                        !string.Equals(decodedMethodSig.Value.ReturnType.FullName, "System.Int32", StringComparison.Ordinal))
+                    {
+                        throw new ValhallaAuditViolationException(
+                            $"Assembly '{asm.Name}' has invalid System.Object.GetHashCode MemberRef signature.");
+                    }
+                    state.ObjectGetHashCodeMemberRefs.Add(mrHandle);
+                    return;
                 }
 
                 // Subtype-aware Delegate / Exception / GetHashCode bans
@@ -1706,10 +1756,15 @@ namespace GameCult.Valhalla.Host
                         MethodDefinition m = md.GetMethodDefinition(mh);
                         if (!m.Attributes.HasFlag(MethodAttributes.Static) &&
                             m.Attributes.HasFlag(MethodAttributes.Virtual) &&
+                            !m.Attributes.HasFlag(MethodAttributes.NewSlot) &&
                             string.Equals(md.GetString(m.Name), "GetHashCode", StringComparison.Ordinal))
                         {
                             MethodSignature<TypeAuditResult> sig = m.DecodeSignature(_typeProvider, new EvalContext(currentAsm, 0, false));
-                            if (sig.RequiredParameterCount == 0 &&
+                            if (sig.Header.IsInstance &&
+                                sig.Header.CallingConvention == SignatureCallingConvention.Default &&
+                                sig.GenericParameterCount == 0 &&
+                                sig.RequiredParameterCount == 0 &&
+                                sig.ParameterTypes.Length == 0 &&
                                 string.Equals(sig.ReturnType.FullName, "System.Int32", StringComparison.Ordinal))
                             {
                                 return false;
@@ -1802,9 +1857,26 @@ namespace GameCult.Valhalla.Host
                 }
 
                 byte[] il = body.GetILBytes() ?? Array.Empty<byte>();
+                var branchTargets = new HashSet<int>();
+                for (int i = 0; i < regions.Length; i++)
+                {
+                    branchTargets.Add(regions[i].TryOffset);
+                    branchTargets.Add(regions[i].HandlerOffset);
+                    if (regions[i].Kind == ExceptionRegionKind.Filter)
+                    {
+                        branchTargets.Add(regions[i].FilterOffset);
+                    }
+                }
+
+                List<int>? constrainedObjectGetHashCodeOffsets = null;
+                TypeAuditResult? constrainedType = null;
                 int offset = 0;
                 while (offset < il.Length)
                 {
+                    int instrOffset = offset;
+                    TypeAuditResult? activeConstrainedType = constrainedType;
+                    constrainedType = null;
+
                     byte op = il[offset++];
 
                     if (op == 0xFE)
@@ -1844,7 +1916,7 @@ namespace GameCult.Valhalla.Host
                             case 0x07: // ldvirtftn
                             {
                                 int token = ReadInt32Token(il, ref offset, asm.Name, typeFullName, methodName, op2);
-                                ValidateIlMethodToken(asm, state, token, typeFullName, methodName);
+                                ValidateIlMethodToken(asm, state, token, typeFullName, methodName, isCallVirt: false, constrainedType: null, out _);
                                 break;
                             }
 
@@ -1857,8 +1929,19 @@ namespace GameCult.Valhalla.Host
                                 SkipBytes(il, ref offset, 2, asm.Name, typeFullName, methodName);
                                 break;
 
-                            case 0x15: // initobj
                             case 0x16: // constrained.
+                            {
+                                if (activeConstrainedType != null)
+                                {
+                                    throw new ValhallaAuditViolationException(
+                                        $"Method '{typeFullName}.{methodName}' in '{asm.Name}' contains consecutive constrained. prefixes.");
+                                }
+                                int token = ReadInt32Token(il, ref offset, asm.Name, typeFullName, methodName, op2);
+                                constrainedType = ValidateIlTypeToken(asm, state, token, typeFullName, methodName);
+                                break;
+                            }
+
+                            case 0x15: // initobj
                             case 0x1C: // sizeof
                             {
                                 int token = ReadInt32Token(il, ref offset, asm.Name, typeFullName, methodName, op2);
@@ -1906,7 +1989,20 @@ namespace GameCult.Valhalla.Host
                         case 0x73: // newobj
                         {
                             int token = ReadInt32Token(il, ref offset, asm.Name, typeFullName, methodName, op);
-                            ValidateIlMethodToken(asm, state, token, typeFullName, methodName);
+                            ValidateIlMethodToken(
+                                asm,
+                                state,
+                                token,
+                                typeFullName,
+                                methodName,
+                                isCallVirt: op == 0x6F,
+                                constrainedType: activeConstrainedType,
+                                out bool usedConstrainedObjectGetHashCode);
+                            if (usedConstrainedObjectGetHashCode)
+                            {
+                                constrainedObjectGetHashCodeOffsets ??= new List<int>(1);
+                                constrainedObjectGetHashCodeOffsets.Add(instrOffset);
+                            }
                             break;
                         }
 
@@ -1942,7 +2038,7 @@ namespace GameCult.Valhalla.Host
                                      handle.Kind == HandleKind.MemberReference ||
                                      handle.Kind == HandleKind.MethodSpecification)
                             {
-                                ValidateIlMethodToken(asm, state, token, typeFullName, methodName);
+                                ValidateIlMethodToken(asm, state, token, typeFullName, methodName, isCallVirt: false, constrainedType: null, out _);
                             }
                             else if (handle.Kind != HandleKind.FieldDefinition)
                             {
@@ -1952,13 +2048,6 @@ namespace GameCult.Valhalla.Host
                             break;
                         }
 
-                        case 0x72: // ldstr
-                        case 0x7B: // ldfld
-                        case 0x7C: // ldflda
-                        case 0x7D: // stfld
-                        case 0x7E: // ldsfld
-                        case 0x20: // ldc.i4
-                        case 0x22: // ldc.r4
                         case 0x38: // br
                         case 0x39: // brfalse
                         case 0x3A: // brtrue
@@ -1973,6 +2062,19 @@ namespace GameCult.Valhalla.Host
                         case 0x43: // ble.un
                         case 0x44: // blt.un
                         case 0xDD: // leave
+                        {
+                            int rel = ReadInt32Token(il, ref offset, asm.Name, typeFullName, methodName, op);
+                            branchTargets.Add(offset + rel);
+                            break;
+                        }
+
+                        case 0x72: // ldstr
+                        case 0x7B: // ldfld
+                        case 0x7C: // ldflda
+                        case 0x7D: // stfld
+                        case 0x7E: // ldsfld
+                        case 0x20: // ldc.i4
+                        case 0x22: // ldc.r4
                             SkipBytes(il, ref offset, 4, asm.Name, typeFullName, methodName);
                             break;
 
@@ -1981,13 +2083,6 @@ namespace GameCult.Valhalla.Host
                             SkipBytes(il, ref offset, 8, asm.Name, typeFullName, methodName);
                             break;
 
-                        case 0x0E: // ldarg.s
-                        case 0x0F: // ldarga.s
-                        case 0x10: // starg.s
-                        case 0x11: // ldloc.s
-                        case 0x12: // ldloca.s
-                        case 0x13: // stloc.s
-                        case 0x1F: // ldc.i4.s
                         case 0x2B: // br.s
                         case 0x2C: // brfalse.s
                         case 0x2D: // brtrue.s
@@ -2002,6 +2097,24 @@ namespace GameCult.Valhalla.Host
                         case 0x36: // ble.un.s
                         case 0x37: // blt.un.s
                         case 0xDE: // leave.s
+                        {
+                            if (offset >= il.Length)
+                            {
+                                throw new ValhallaAuditViolationException(
+                                    $"Method '{typeFullName}.{methodName}' in '{asm.Name}' has truncated IL operand.");
+                            }
+                            sbyte rel = unchecked((sbyte)il[offset++]);
+                            branchTargets.Add(offset + rel);
+                            break;
+                        }
+
+                        case 0x0E: // ldarg.s
+                        case 0x0F: // ldarga.s
+                        case 0x10: // starg.s
+                        case 0x11: // ldloc.s
+                        case 0x12: // ldloca.s
+                        case 0x13: // stloc.s
+                        case 0x1F: // ldc.i4.s
                             SkipBytes(il, ref offset, 1, asm.Name, typeFullName, methodName);
                             break;
 
@@ -2019,7 +2132,13 @@ namespace GameCult.Valhalla.Host
                                 throw new ValhallaAuditViolationException(
                                     $"Method '{typeFullName}.{methodName}' in '{asm.Name}' has oversized or truncated switch table (count={count}).");
                             }
-                            offset += (int)(count * 4);
+                            int tableEnd = offset + (int)(count * 4);
+                            for (uint c = 0; c < count; c++)
+                            {
+                                int rel = il[offset] | (il[offset + 1] << 8) | (il[offset + 2] << 16) | (il[offset + 3] << 24);
+                                offset += 4;
+                                branchTargets.Add(tableEnd + rel);
+                            }
                             break;
                         }
 
@@ -2030,6 +2149,24 @@ namespace GameCult.Valhalla.Host
                                     $"Method '{typeFullName}.{methodName}' in '{asm.Name}' uses unassigned CIL opcode 0x{op:X2}.");
                             }
                             break;
+                    }
+                }
+
+                if (constrainedType != null)
+                {
+                    throw new ValhallaAuditViolationException(
+                        $"Method '{typeFullName}.{methodName}' in '{asm.Name}' ends with a dangling constrained. prefix.");
+                }
+
+                if (constrainedObjectGetHashCodeOffsets != null)
+                {
+                    for (int i = 0; i < constrainedObjectGetHashCodeOffsets.Count; i++)
+                    {
+                        if (branchTargets.Contains(constrainedObjectGetHashCodeOffsets[i]))
+                        {
+                            throw new ValhallaAuditViolationException(
+                                $"Method '{typeFullName}.{methodName}' in '{asm.Name}' branches into a constrained. Object.GetHashCode callvirt sequence.");
+                        }
                     }
                 }
             }
@@ -2100,8 +2237,17 @@ namespace GameCult.Valhalla.Host
                 }
             }
 
-            private void ValidateIlMethodToken(BundleAssembly asm, AssemblyAuditState state, int token, string typeName, string methodName)
+            private void ValidateIlMethodToken(
+                BundleAssembly asm,
+                AssemblyAuditState state,
+                int token,
+                string typeName,
+                string methodName,
+                bool isCallVirt,
+                TypeAuditResult? constrainedType,
+                out bool usedConstrainedObjectGetHashCode)
             {
+                usedConstrainedObjectGetHashCode = false;
                 EntityHandle handle = MetadataTokens.EntityHandle(token);
                 if (handle.Kind == HandleKind.MethodSpecification)
                 {
@@ -2134,6 +2280,16 @@ namespace GameCult.Valhalla.Host
                         throw new ValhallaAuditViolationException(
                             $"Method '{typeName}.{methodName}' in '{asm.Name}' cannot invoke metadata-only MemberRef in IL.");
                     }
+                    if (state.ObjectGetHashCodeMemberRefs.Contains(mrHandle))
+                    {
+                        if (!isCallVirt || constrainedType == null || !IsAllowedConstrainedObjectGetHashCodeType(constrainedType))
+                        {
+                            throw new ValhallaAuditViolationException(
+                                $"Method '{typeName}.{methodName}' in '{asm.Name}' calls forbidden GetHashCode on '{constrainedType?.FullName ?? "System.Object"}'.");
+                        }
+                        usedConstrainedObjectGetHashCode = true;
+                        return;
+                    }
                     MemberReference targetMr = asm.MetadataReader.GetMemberReference(mrHandle);
                     if (string.Equals(asm.MetadataReader.GetString(targetMr.Name), ".cctor", StringComparison.Ordinal))
                     {
@@ -2147,11 +2303,47 @@ namespace GameCult.Valhalla.Host
                     $"Method '{typeName}.{methodName}' in '{asm.Name}' references invalid method token kind {handle.Kind}.");
             }
 
-            private void ValidateIlTypeToken(BundleAssembly asm, AssemblyAuditState state, int token, string typeName, string methodName)
+            private bool IsAllowedConstrainedObjectGetHashCodeType(TypeAuditResult constrainedType)
+            {
+                if (constrainedType.IsPointer ||
+                    constrainedType.IsTypedReference ||
+                    constrainedType.IsArray ||
+                    constrainedType.IsGenericParameter ||
+                    constrainedType.IsMetadataOnly ||
+                    constrainedType.IsExemptedRoslynAttribute)
+                {
+                    return false;
+                }
+
+                if (constrainedType.OwningAssembly == null || constrainedType.LocalOrSiblingTypeDef.IsNil)
+                {
+                    return s_getHashCodeAllowedExternalTypes.Contains(constrainedType.FullName);
+                }
+
+                return IsUserValueType(constrainedType) && !IsTypeWithoutGetHashCodeOverride(constrainedType);
+            }
+
+            private bool IsUserValueType(TypeAuditResult typeResult)
+            {
+                if (typeResult.OwningAssembly == null || typeResult.LocalOrSiblingTypeDef.IsNil)
+                {
+                    return false;
+                }
+                TypeDefinition td = typeResult.OwningAssembly.MetadataReader.GetTypeDefinition(typeResult.LocalOrSiblingTypeDef);
+                if (td.BaseType.IsNil)
+                {
+                    return false;
+                }
+                TypeAuditResult baseRes = ResolveEntityType(typeResult.OwningAssembly, td.BaseType, allowMetadataOnly: false);
+                return string.Equals(baseRes.FullName, "System.ValueType", StringComparison.Ordinal);
+            }
+
+            private TypeAuditResult ValidateIlTypeToken(BundleAssembly asm, AssemblyAuditState state, int token, string typeName, string methodName)
             {
                 EntityHandle handle = MetadataTokens.EntityHandle(token);
                 TypeAuditResult res = ResolveEntityType(asm, handle, allowMetadataOnly: false);
                 EnsureNoDisallowedTypeShape(res, asm.Name, $"IL({typeName}.{methodName})", allowMetadataOnly: false);
+                return res;
             }
 
             private static void EnsureNotMetadataOnlyMethodEntity(AssemblyAuditState state, EntityHandle handle, string asmName, string contextLabel)
@@ -2166,10 +2358,16 @@ namespace GameCult.Valhalla.Host
                 }
                 else if (handle.Kind == HandleKind.MemberReference)
                 {
-                    if (state.MetadataOnlyMemberRefs.Contains((MemberReferenceHandle)handle))
+                    MemberReferenceHandle mrHandle = (MemberReferenceHandle)handle;
+                    if (state.MetadataOnlyMemberRefs.Contains(mrHandle))
                     {
                         throw new ValhallaAuditViolationException(
                             $"Assembly '{asmName}' cannot reference metadata-only attribute constructor in {contextLabel}.");
+                    }
+                    if (state.ObjectGetHashCodeMemberRefs.Contains(mrHandle))
+                    {
+                        throw new ValhallaAuditViolationException(
+                            $"Assembly '{asmName}' cannot reference System.Object.GetHashCode in {contextLabel}.");
                     }
                 }
             }
