@@ -81,9 +81,17 @@ namespace GameCult.Valhalla.Host
                     }
 
                     using var stream = new MemoryStream(siblingBytes, writable: false);
-                    Assembly loaded = LoadFromStream(stream);
-                    _loadedSiblings.Add(name!, loaded);
-                    return loaded;
+                    try
+                    {
+                        Assembly loaded = LoadFromStream(stream);
+                        _loadedSiblings.Add(name!, loaded);
+                        return loaded;
+                    }
+                    catch (BadImageFormatException ex)
+                    {
+                        throw new ValhallaAuditViolationException(
+                            $"Malformed PE image in sibling assembly '{name}': {ex.Message}", ex);
+                    }
                 }
             }
 

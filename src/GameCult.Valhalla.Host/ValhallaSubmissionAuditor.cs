@@ -264,10 +264,11 @@ namespace GameCult.Valhalla.Host
             "GetBaseException",
             "get_HelpLink",
             "set_HelpLink",
-            "HelpLink"
+            "HelpLink",
+            "ToString"
         };
 
-        private static readonly HashSet<string> s_getHashCodeForbiddenTypes = BuildGetHashCodeForbiddenTypes();
+        private static readonly HashSet<string> s_getHashCodeAllowedExternalTypes = BuildGetHashCodeAllowedExternalTypes();
 
         /// <summary>
         /// Reads, audits, and loads an isolated bot DLL bundle into a collectible <see cref="IsolatedBotLoadContext"/>,
@@ -295,9 +296,34 @@ namespace GameCult.Valhalla.Host
             try
             {
                 Assembly loadedAssembly;
-                using (var mainStream = new MemoryStream(bundle.MainBytes, writable: false))
+                try
                 {
-                    loadedAssembly = alc.LoadFromStream(mainStream);
+                    using (var mainStream = new MemoryStream(bundle.MainBytes, writable: false))
+                    {
+                        loadedAssembly = alc.LoadFromStream(mainStream);
+                    }
+                }
+                catch (BadImageFormatException ex)
+                {
+                    throw new ValhallaAuditViolationException(
+                        $"Malformed PE image in assembly '{bundle.MainAssemblyName}': {ex.Message}", ex);
+                }
+
+                try
+                {
+                    foreach (string siblingName in bundle.SiblingsByName.Keys)
+                    {
+                        alc.LoadFromAssemblyName(new AssemblyName(siblingName));
+                    }
+                }
+                catch (BadImageFormatException ex)
+                {
+                    throw new ValhallaAuditViolationException(
+                        $"Malformed PE image in sibling assembly of '{bundle.MainAssemblyName}': {ex.Message}", ex);
+                }
+                catch (FileLoadException ex) when (ex.InnerException is ValhallaAuditViolationException)
+                {
+                    throw ex.InnerException;
                 }
 
                 Type resolvedType = ResolveUniqueBrainType<TBrain>(loadedAssembly, bundle.MainAssemblyName);
@@ -328,6 +354,15 @@ namespace GameCult.Valhalla.Host
             {
                 throw new ValhallaAuditViolationException(
                     $"Failed to load types from audited assembly '{mainAssemblyName}': {ex.Message}", ex);
+            }
+            catch (BadImageFormatException ex)
+            {
+                throw new ValhallaAuditViolationException(
+                    $"Malformed PE image while loading types from audited assembly '{mainAssemblyName}': {ex.Message}", ex);
+            }
+            catch (FileLoadException ex) when (ex.InnerException is ValhallaAuditViolationException)
+            {
+                throw ex.InnerException;
             }
 
             var matches = new List<Type>();
@@ -735,19 +770,32 @@ namespace GameCult.Valhalla.Host
             return set;
         }
 
-        private static HashSet<string> BuildGetHashCodeForbiddenTypes()
+        private static HashSet<string> BuildGetHashCodeAllowedExternalTypes()
         {
-            var set = new HashSet<string>(s_delegateTypeNames, StringComparer.Ordinal);
-            set.Add("System.Object");
-            set.Add("System.Runtime.CompilerServices.RuntimeHelpers");
-            set.Add("System.String");
-            set.Add("System.Array");
-            set.Add("System.StringComparer");
-            foreach (string exName in s_exceptionBaseTypeNames)
+            return new HashSet<string>(StringComparer.Ordinal)
             {
-                set.Add(exName);
-            }
-            return set;
+                "System.Boolean",
+                "System.Char",
+                "System.Byte",
+                "System.SByte",
+                "System.Int16",
+                "System.UInt16",
+                "System.Int32",
+                "System.UInt32",
+                "System.Int64",
+                "System.UInt64",
+                "System.Single",
+                "System.Double",
+                "System.Decimal",
+                "System.TimeSpan",
+                "System.Numerics.Vector2",
+                "System.Numerics.Vector3",
+                "System.Numerics.Vector4",
+                "System.Numerics.Quaternion",
+                "System.Numerics.Matrix3x2",
+                "System.Numerics.Matrix4x4",
+                "System.Numerics.Plane"
+            };
         }
 
         private sealed class BundleAssembly : IDisposable
@@ -1409,7 +1457,7 @@ namespace GameCult.Valhalla.Host
                         {
                             if (method.RelativeVirtualAddress != 0)
                             {
-                                InspectMethodBodyIl(asm, state, mh, method, fullName, methodName, isStaticConstructor: false);
+                                InspectMethodBodyIl(asm, state, tdHandle, mh, method, fullName, methodName, isStaticConstructor: false);
                             }
                             continue;
                         }
@@ -1425,6 +1473,24 @@ namespace GameCult.Valhalla.Host
                                 $"Finalizer/destructor method '{fullName}.Finalize' is forbidden in '{asm.Name}'.");
                         }
 
+                        bool isStaticCtorName = string.Equals(methodName, ".cctor", StringComparison.Ordinal);
+                        if (isStaticCtorName)
+                        {
+                            bool validStaticCtorShape =
+                                method.Attributes.HasFlag(MethodAttributes.Static) &&
+                                method.Attributes.HasFlag(MethodAttributes.SpecialName) &&
+                                method.Attributes.HasFlag(MethodAttributes.RTSpecialName) &&
+                                sig.RequiredParameterCount == 0 &&
+                                sig.ParameterTypes.Length == 0 &&
+                                sig.GenericParameterCount == 0 &&
+                                string.Equals(sig.ReturnType.FullName, "System.Void", StringComparison.Ordinal);
+                            if (!validStaticCtorShape)
+                            {
+                                throw new ValhallaAuditViolationException(
+                                    $"Static constructor '{fullName}.cctor' in '{asm.Name}' must be Static | SpecialName | RTSpecialName with 0 parameters and void return.");
+                            }
+                        }
+
                         foreach (GenericParameterHandle gpHandle in method.GetGenericParameters())
                         {
                             InspectGenericParamConstraints(asm, md, gpHandle, $"Method({fullName}.{methodName})");
@@ -1432,11 +1498,7 @@ namespace GameCult.Valhalla.Host
 
                         if (method.RelativeVirtualAddress != 0)
                         {
-                            bool isStaticCtor =
-                                string.Equals(methodName, ".cctor", StringComparison.Ordinal) &&
-                                method.Attributes.HasFlag(MethodAttributes.Static) &&
-                                method.Attributes.HasFlag(MethodAttributes.RTSpecialName);
-                            InspectMethodBodyIl(asm, state, mh, method, fullName, methodName, isStaticCtor);
+                            InspectMethodBodyIl(asm, state, tdHandle, mh, method, fullName, methodName, isStaticCtorName);
                         }
                     }
                 }
@@ -1569,8 +1631,7 @@ namespace GameCult.Valhalla.Host
                         parentType.IsArray ||
                         isDelegateParent ||
                         isExceptionParent ||
-                        s_getHashCodeForbiddenTypes.Contains(parentType.FullName) ||
-                        IsClassWithoutGetHashCodeOverride(parentType))
+                        IsTypeWithoutGetHashCodeOverride(parentType))
                     {
                         throw new ValhallaAuditViolationException(
                             $"Assembly '{asm.Name}' calls forbidden GetHashCode on '{parentType.FullName}'.");
@@ -1585,10 +1646,17 @@ namespace GameCult.Valhalla.Host
                     return false;
                 }
 
+                var visited = new HashSet<(BundleAssembly, TypeDefinitionHandle)>();
                 BundleAssembly currentAsm = typeResult.OwningAssembly;
                 TypeDefinitionHandle currentHandle = typeResult.LocalOrSiblingTypeDef;
                 for (int hops = 0; hops < 32; hops++)
                 {
+                    if (!visited.Add((currentAsm, currentHandle)))
+                    {
+                        throw new ValhallaAuditViolationException(
+                            $"Type '{typeResult.FullName}' contains a cyclic inheritance chain.");
+                    }
+
                     MetadataReader md = currentAsm.MetadataReader;
                     TypeDefinition td = md.GetTypeDefinition(currentHandle);
                     if (td.BaseType.IsNil)
@@ -1607,20 +1675,29 @@ namespace GameCult.Valhalla.Host
                     currentAsm = baseRes.OwningAssembly;
                     currentHandle = baseRes.LocalOrSiblingTypeDef;
                 }
-                return false;
+
+                throw new ValhallaAuditViolationException(
+                    $"Type '{typeResult.FullName}' exceeds maximum inheritance depth (32).");
             }
 
-            private bool IsClassWithoutGetHashCodeOverride(TypeAuditResult typeResult)
+            private bool IsTypeWithoutGetHashCodeOverride(TypeAuditResult typeResult)
             {
                 if (typeResult.OwningAssembly == null || typeResult.LocalOrSiblingTypeDef.IsNil)
                 {
-                    return false;
+                    return !s_getHashCodeAllowedExternalTypes.Contains(typeResult.FullName);
                 }
 
+                var visited = new HashSet<(BundleAssembly, TypeDefinitionHandle)>();
                 BundleAssembly currentAsm = typeResult.OwningAssembly;
                 TypeDefinitionHandle currentHandle = typeResult.LocalOrSiblingTypeDef;
                 for (int hops = 0; hops < 32; hops++)
                 {
+                    if (!visited.Add((currentAsm, currentHandle)))
+                    {
+                        throw new ValhallaAuditViolationException(
+                            $"Type '{typeResult.FullName}' contains a cyclic inheritance chain.");
+                    }
+
                     MetadataReader md = currentAsm.MetadataReader;
                     TypeDefinition td = md.GetTypeDefinition(currentHandle);
 
@@ -1648,10 +1725,6 @@ namespace GameCult.Valhalla.Host
                     TypeAuditResult baseRes = ResolveEntityType(currentAsm, td.BaseType, allowMetadataOnly: false);
                     if (string.Equals(baseRes.FullName, "System.ValueType", StringComparison.Ordinal) ||
                         string.Equals(baseRes.FullName, "System.Enum", StringComparison.Ordinal))
-                    {
-                        return false;
-                    }
-                    if (string.Equals(baseRes.FullName, "System.Object", StringComparison.Ordinal))
                     {
                         return true;
                     }
@@ -1700,6 +1773,7 @@ namespace GameCult.Valhalla.Host
             private void InspectMethodBodyIl(
                 BundleAssembly asm,
                 AssemblyAuditState state,
+                TypeDefinitionHandle declaringTypeHandle,
                 MethodDefinitionHandle methodHandle,
                 MethodDefinition method,
                 string typeFullName,
@@ -1823,7 +1897,7 @@ namespace GameCult.Valhalla.Host
                                     $"Method '{typeFullName}.{methodName}' in '{asm.Name}' uses stsfld outside a static constructor.");
                             }
                             int token = ReadInt32Token(il, ref offset, asm.Name, typeFullName, methodName, op);
-                            ValidateStsfldInCctor(asm, state, token, typeFullName, methodName);
+                            ValidateStsfldInCctor(asm, state, token, declaringTypeHandle, typeFullName, methodName);
                             break;
                         }
 
@@ -1999,7 +2073,13 @@ namespace GameCult.Valhalla.Host
                 offset += count;
             }
 
-            private static void ValidateStsfldInCctor(BundleAssembly asm, AssemblyAuditState state, int token, string typeName, string methodName)
+            private static void ValidateStsfldInCctor(
+                BundleAssembly asm,
+                AssemblyAuditState state,
+                int token,
+                TypeDefinitionHandle declaringTypeHandle,
+                string typeName,
+                string methodName)
             {
                 EntityHandle handle = MetadataTokens.EntityHandle(token);
                 if (handle.Kind != HandleKind.FieldDefinition)
@@ -2008,6 +2088,11 @@ namespace GameCult.Valhalla.Host
                         $"Static constructor '{typeName}.{methodName}' in '{asm.Name}' cannot stsfld non-local field kind {handle.Kind}.");
                 }
                 FieldDefinition fd = asm.MetadataReader.GetFieldDefinition((FieldDefinitionHandle)handle);
+                if (fd.GetDeclaringType() != declaringTypeHandle)
+                {
+                    throw new ValhallaAuditViolationException(
+                        $"Static constructor '{typeName}.{methodName}' in '{asm.Name}' cannot stsfld field '{asm.MetadataReader.GetString(fd.Name)}' declared on another type.");
+                }
                 if (!fd.Attributes.HasFlag(FieldAttributes.Static) || !fd.Attributes.HasFlag(FieldAttributes.InitOnly))
                 {
                     throw new ValhallaAuditViolationException(
@@ -2032,6 +2117,12 @@ namespace GameCult.Valhalla.Host
                         throw new ValhallaAuditViolationException(
                             $"Method '{typeName}.{methodName}' in '{asm.Name}' cannot invoke exempted Roslyn attribute constructor in IL.");
                     }
+                    MethodDefinition targetMethod = asm.MetadataReader.GetMethodDefinition(mh);
+                    if (string.Equals(asm.MetadataReader.GetString(targetMethod.Name), ".cctor", StringComparison.Ordinal))
+                    {
+                        throw new ValhallaAuditViolationException(
+                            $"Method '{typeName}.{methodName}' in '{asm.Name}' cannot reference static constructor '.cctor' in IL.");
+                    }
                     return;
                 }
 
@@ -2042,6 +2133,12 @@ namespace GameCult.Valhalla.Host
                     {
                         throw new ValhallaAuditViolationException(
                             $"Method '{typeName}.{methodName}' in '{asm.Name}' cannot invoke metadata-only MemberRef in IL.");
+                    }
+                    MemberReference targetMr = asm.MetadataReader.GetMemberReference(mrHandle);
+                    if (string.Equals(asm.MetadataReader.GetString(targetMr.Name), ".cctor", StringComparison.Ordinal))
+                    {
+                        throw new ValhallaAuditViolationException(
+                            $"Method '{typeName}.{methodName}' in '{asm.Name}' cannot reference static constructor '.cctor' in IL.");
                     }
                     return;
                 }
@@ -2138,7 +2235,7 @@ namespace GameCult.Valhalla.Host
                 {
                     case HandleKind.TypeReference:
                         TypeAuditResult tr = VisitTypeRef(asm, (TypeReferenceHandle)handle, 0);
-                        if (tr.IsMetadataOnly && !allowMetadataOnly)
+                        if ((tr.IsMetadataOnly || tr.IsExemptedRoslynAttribute) && !allowMetadataOnly)
                         {
                             throw new ValhallaAuditViolationException(
                                 $"Assembly '{asm.Name}' uses metadata-only TypeRef '{tr.FullName}' in non-metadata context.");
@@ -2150,7 +2247,7 @@ namespace GameCult.Valhalla.Host
 
                     case HandleKind.TypeSpecification:
                         TypeAuditResult ts = VisitTypeSpec(asm, (TypeSpecificationHandle)handle, 0);
-                        if (ts.IsMetadataOnly && !allowMetadataOnly)
+                        if ((ts.IsMetadataOnly || ts.IsExemptedRoslynAttribute) && !allowMetadataOnly)
                         {
                             throw new ValhallaAuditViolationException(
                                 $"Assembly '{asm.Name}' uses metadata-only TypeSpec '{ts.FullName}' in non-metadata context.");
@@ -2231,7 +2328,13 @@ namespace GameCult.Valhalla.Host
                             throw new ValhallaAuditViolationException(
                                 $"Sibling TypeRef '{fullName}' in '{asm.Name}' does not resolve to a concrete TypeDef in '{outer.OwningAssembly.Name}'.");
                         }
-                        result = new TypeAuditResult(fullName, outer.OuterNamespace, owningAssembly: outer.OwningAssembly, localOrSiblingTypeDef: nestedTd);
+                        bool isExemptedNested = GetState(outer.OwningAssembly).ExemptedRoslynAttributeTypes.Contains(nestedTd);
+                        result = new TypeAuditResult(
+                            fullName,
+                            outer.OuterNamespace,
+                            owningAssembly: outer.OwningAssembly,
+                            localOrSiblingTypeDef: nestedTd,
+                            isExemptedRoslynAttribute: isExemptedNested);
                     }
                     else
                     {
@@ -2261,7 +2364,13 @@ namespace GameCult.Valhalla.Host
                         {
                             throw new ValhallaAuditViolationException($"Forbidden sibling TypeRef '{fullName}'.");
                         }
-                        result = new TypeAuditResult(fullName, ns, owningAssembly: siblingAsm, localOrSiblingTypeDef: targetTd);
+                        bool isExemptedSibling = GetState(siblingAsm).ExemptedRoslynAttributeTypes.Contains(targetTd);
+                        result = new TypeAuditResult(
+                            fullName,
+                            ns,
+                            owningAssembly: siblingAsm,
+                            localOrSiblingTypeDef: targetTd,
+                            isExemptedRoslynAttribute: isExemptedSibling);
                     }
                     else
                     {
@@ -2288,7 +2397,13 @@ namespace GameCult.Valhalla.Host
                             $"Module TypeRef '{ns}.{name}' in '{asm.Name}' does not resolve to a local TypeDef.");
                     }
                     string fullName = string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
-                    result = new TypeAuditResult(fullName, ns, owningAssembly: asm, localOrSiblingTypeDef: localTd);
+                    bool isExemptedLocal = state.ExemptedRoslynAttributeTypes.Contains(localTd);
+                    result = new TypeAuditResult(
+                        fullName,
+                        ns,
+                        owningAssembly: asm,
+                        localOrSiblingTypeDef: localTd,
+                        isExemptedRoslynAttribute: isExemptedLocal);
                 }
                 else
                 {
@@ -2359,10 +2474,22 @@ namespace GameCult.Valhalla.Host
             private static string BuildTypeDefFullName(MetadataReader md, TypeDefinitionHandle tdHandle, out string? outerNs)
             {
                 var parts = new Stack<string>();
+                var visited = new HashSet<TypeDefinitionHandle>();
                 TypeDefinitionHandle cur = tdHandle;
                 outerNs = null;
+                int depth = 0;
                 while (!cur.IsNil)
                 {
+                    if (!visited.Add(cur))
+                    {
+                        throw new ValhallaAuditViolationException("Assembly contains a cyclic NestedClass TypeDefinition chain.");
+                    }
+                    if (++depth > MaxTypeRefDepth)
+                    {
+                        throw new ValhallaAuditViolationException(
+                            $"Assembly exceeds maximum nested TypeDefinition depth ({MaxTypeRefDepth}).");
+                    }
+
                     TypeDefinition td = md.GetTypeDefinition(cur);
                     string name = md.GetString(td.Name);
                     parts.Push(name);
