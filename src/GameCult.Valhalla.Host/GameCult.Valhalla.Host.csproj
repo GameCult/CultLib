@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework></TargetFramework>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RootNamespace>GameCult.Valhalla.Host</RootNamespace>
+    <PackageId>GameCult.Valhalla.Host</PackageId>
+    <Description>Host-side two-tier submission auditor (Pythonic Policy DSL + audited collectible AssemblyLoadContext) for GameCult.Valhalla</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GameCult.Valhalla\GameCult.Valhalla.csproj" />
+    <ProjectReference Include="..\GameCult.Einherjar\GameCult.Einherjar.csproj" />
+  </ItemGroup>
+</Project>
