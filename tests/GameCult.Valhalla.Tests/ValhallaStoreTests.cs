@@ -188,9 +188,18 @@ namespace GameCult.Valhalla.Tests
             void Populate(string path)
             {
                 using var s = new CultCacheValhallaStore(path, readOnly: false, clock: () => pinned);
+                var hc = HostDeterminismClass.Parse("net10-win-x64");
                 string dsl = "rule a:\n  hold()\n";
+                s.SeedChampion(new ChampionSlot("v1", "duelist", "arch", "strat", "b0", hc, 1, "c1", "k1", Sha("ont"), Sha("b0"), pinned, "", 0.0, 1200.0, 25.0, 8.0));
                 s.SaveCandidate(new BotCandidateSpec("c1", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, BotEntryMeta.ComputePolicyDslHash(dsl), pinned, dsl, "note"));
-                s.SaveRun(CreateSampleRun("v1", "duelist", "run-det", pinned, withReplay: true));
+                s.AppendHypothesis(new HypothesisRecord("h0", "v1", "duelist", pinned, "init", "sum", "c1"));
+                BenchmarkRunResult run = CreateSampleRun("v1", "duelist", "run-det", pinned, withReplay: true);
+                s.SaveRun(run);
+                var promoChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), pinned, "run-det", 5.0, 1300.0, 28.0, 6.0);
+                s.TryPromoteChampion("v1", "duelist", "arch", "strat", promoChamp, "b0",
+                    new HypothesisRecord("h-promo", "v1", "duelist", pinned, "promo", "sum", "c1", "b0", "run-det", true, "lift"));
+                s.SaveSubmission(new BenchmarkSubmissionReport("sub-det", "run-det", pinned, BenchmarkTrack.Eval, "v1", "duelist", hc,
+                    "c1", "b0", Sha("c1"), Sha("b0"), new PromotionVerdict(true, Array.Empty<string>(), 5.0, run.Leaderboard[0], run.Leaderboard[1], "c1", "b0"), "# ok"));
             }
 
             Populate(d1);
@@ -265,6 +274,83 @@ namespace GameCult.Valhalla.Tests
                     }
                 }
             });
+        }
+
+        [Test]
+        public void Regression_SaveRunScopeMismatch_PromoteHypOverwriteAndHistory_AndGetRunSideOrder()
+        {
+            string dir = NewStoreDir("regressions");
+            var ts = new DateTimeOffset(2026, 12, 23, 7, 0, 0, TimeSpan.Zero);
+            var hc = HostDeterminismClass.Parse("net10-win-x64");
+
+            using var store = new CultCacheValhallaStore(dir, readOnly: false, clock: () => ts);
+
+            // 1. SaveRun rejects inline replay whose VerseId or LeagueId does not match Metadata
+            var roster = VerseRosterSpec.Symmetric(2);
+            var fx = new MatchFixture(0, "scen", 7, "std", roster.Sides.ToArray(), new[] { "a", "b" });
+            var metrics = new Dictionary<string, double>(StringComparer.Ordinal);
+            var roleA = new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 1 };
+            var lb = new[]
+            {
+                new LeaderboardEntry("a", "arch", "strat", SubmissionKind.BuiltIn, Sha("a"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 2, 0.1, 0.2, 3.0, 1250.0, 26.0, 7.5, roleA, metrics),
+                new LeaderboardEntry("b", "arch", "strat", SubmissionKind.BuiltIn, Sha("b"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 2, 0.1, 0.2, 1.0, 1150.0, 24.0, 7.5, roleA, metrics)
+            };
+            var sideRes = new[]
+            {
+                new SideMatchResult(0, "contender", 1, "a", 1, false, false, null, 10, 2, 0.2, metrics),
+                new SideMatchResult(1, "contender", 1, "b", 2, false, false, null, 10, 2, 0.2, metrics)
+            };
+            var badScopeRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("bad-scope-run", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1),
+                lb,
+                new[] { new MatchFixtureResult(fx, MatchEndReason.Completed, 0.2, 2, 99UL, null, sideRes, CreateSampleReplay("v2", "l2", 7)) },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["a"] = Sha("a"), ["b"] = Sha("b") },
+                Array.Empty<string>());
+            Assert.Throws<ArgumentException>(() => store.SaveRun(badScopeRun));
+            store.GetRun("v1", "l1", "bad-scope-run").Should().BeNull();
+
+            // 2. TryPromoteChampion refuses to overwrite existing HypothesisRecord & never lets caller replace stored History
+            var seed = new ChampionSlot("v1", "l1", "arch", "strat", "b0", hc, 1, "c1", "k1", Sha("ont"), Sha("b0"), ts, "", 0.0, 1200.0, 25.0, 8.0);
+            store.SeedChampion(seed).Should().BeTrue();
+            var h1 = new HypothesisRecord("hyp-dup", "v1", "l1", ts, "first", "orig", "b1", "b0", "r1", true, "ok");
+            var c1 = new ChampionSlot("v1", "l1", "arch", "strat", "b1", hc, 1, "c1", "k1", Sha("ont"), Sha("b1"), ts.AddMinutes(1), "r1", 2.0, 1250.0, 26.0, 7.0);
+            store.TryPromoteChampion("v1", "l1", "arch", "strat", c1, "b0", h1).Should().BeTrue();
+
+            var hOverwrite = new HypothesisRecord("hyp-dup", "v1", "l1", ts.AddMinutes(2), "tampered", "tampered", "b2", "b1", "r2", false, "tampered");
+            var c2 = new ChampionSlot("v1", "l1", "arch", "strat", "b2", hc, 1, "c1", "k1", Sha("ont"), Sha("b2"), ts.AddMinutes(2), "r2", 3.0, 1280.0, 27.0, 6.5);
+            Assert.Throws<InvalidOperationException>(() => store.TryPromoteChampion("v1", "l1", "arch", "strat", c2, "b1", hOverwrite));
+            LeagueRosterState afterRefused = store.GetRoster("v1", "l1");
+            afterRefused.Champions[0].BotId.Should().Be("b1");
+            afterRefused.Hypotheses.Single(h => h.HypothesisId == "hyp-dup").Title.Should().Be("first");
+
+            // Longer fabricated history in nextChampion must be ignored; strictly append 1 entry onto currentChamp.History
+            var fabricatedHistory = new[]
+            {
+                new ChampionHistoryEntry(1, ts, ts.AddSeconds(1), "fake1", "r0", Sha("f1"), 0.0, 1200.0, 25.0, 8.0),
+                new ChampionHistoryEntry(2, ts, ts.AddSeconds(2), "fake2", "r0", Sha("f2"), 0.0, 1200.0, 25.0, 8.0),
+                new ChampionHistoryEntry(3, ts, ts.AddSeconds(3), "fake3", "r0", Sha("f3"), 0.0, 1200.0, 25.0, 8.0),
+                new ChampionHistoryEntry(4, ts, null, "fake4", "r0", Sha("f4"), 0.0, 1200.0, 25.0, 8.0)
+            };
+            var c2Fabricated = new ChampionSlot("v1", "l1", "arch", "strat", "b2", hc, 1, "c1", "k1", Sha("ont"), Sha("b2"), ts.AddMinutes(3), "r3", 4.0, 1300.0, 28.0, 6.0, fabricatedHistory);
+            var h3 = new HypothesisRecord("hyp-3", "v1", "l1", ts.AddMinutes(3), "promote b2", "sum", "b2", "b1", "r3", true, "ok");
+            store.TryPromoteChampion("v1", "l1", "arch", "strat", c2Fabricated, "b1", h3).Should().BeTrue();
+            ChampionSlot promoted = store.GetRoster("v1", "l1").Champions[0];
+            promoted.History.Select(e => e.BotId).Should().Equal("b1", "b2");
+            promoted.History.Select(e => e.Sequence).Should().Equal(1, 2);
+
+            // 3. SaveRun with out-of-order SideResults [side1, side0] rehydrates sorted by SideId [0, 1]
+            var reversedSideRes = new[] { sideRes[1], sideRes[0] };
+            var reversedRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("reversed-run", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1),
+                lb,
+                new[] { new MatchFixtureResult(fx, MatchEndReason.Completed, 0.2, 2, 99UL, null, reversedSideRes, null) },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["a"] = Sha("a"), ["b"] = Sha("b") },
+                Array.Empty<string>());
+            store.SaveRun(reversedRun);
+            BenchmarkRunResult loaded = store.GetRun("v1", "l1", "reversed-run")!;
+            loaded.Fixtures[0].Fixture.SideBotIds.Should().Equal("a", "b");
+            loaded.Fixtures[0].SideResults.Select(s => s.SideId).Should().Equal(0, 1);
+            loaded.Fixtures[0].SideResults.Select(s => s.BotId).Should().Equal("a", "b");
         }
     }
 }

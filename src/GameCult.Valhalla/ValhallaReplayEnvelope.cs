@@ -242,6 +242,8 @@ namespace GameCult.Valhalla
         /// <summary>Maximum allowed byte length of any single command or event payload.</summary>
         public const int MaxPayloadBytes = 16 * 1024 * 1024;
 
+        private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
         /// <summary>Verse identifier.</summary>
         public string VerseId { get; }
 
@@ -596,7 +598,7 @@ namespace GameCult.Valhalla
         public static ValhallaReplayEnvelope Read(Stream stream)
         {
             if (stream == null) throw new ArgumentNullException(nameof(stream));
-            using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+            using var reader = new BinaryReader(stream, StrictUtf8, leaveOpen: true);
             ValhallaReplayEnvelope envelope = Read(reader);
             if (!stream.CanSeek && stream.ReadByte() != -1)
             {
@@ -656,9 +658,11 @@ namespace GameCult.Valhalla
             if (verseRev < 0) throw new InvalidDataException("Negative replay VerseRev.");
             if (string.IsNullOrWhiteSpace(leagueId)) throw new InvalidDataException("Replay LeagueId cannot be empty.");
             if (string.IsNullOrWhiteSpace(scenarioId)) throw new InvalidDataException("Replay ScenarioId cannot be empty.");
-            if (!HostDeterminismClass.TryParse(hostClassRaw, out HostDeterminismClass? hostClass) || hostClass is null)
+            if (!HostDeterminismClass.TryParse(hostClassRaw, out HostDeterminismClass? hostClass) ||
+                hostClass is null ||
+                !string.Equals(hostClassRaw, hostClass.ToString(), StringComparison.Ordinal))
             {
-                throw new InvalidDataException($"Invalid replay HostClass '{hostClassRaw}'.");
+                throw new InvalidDataException($"Invalid or non-canonical replay HostClass '{hostClassRaw}'.");
             }
             if (!Enum.IsDefined(typeof(MatchEndReason), endReasonRaw))
             {
@@ -876,7 +880,14 @@ namespace GameCult.Valhalla
                 throw new EndOfStreamException("String length exceeds remaining stream bytes.");
             }
             byte[] bytes = ReadExactBoundedBytes(reader, byteCount);
-            return Encoding.UTF8.GetString(bytes);
+            try
+            {
+                return StrictUtf8.GetString(bytes);
+            }
+            catch (DecoderFallbackException ex)
+            {
+                throw new InvalidDataException("Invalid UTF-8 byte sequence in replay string.", ex);
+            }
         }
 
         private static int Read7BitEncodedLength(BinaryReader reader)
@@ -1287,6 +1298,17 @@ namespace GameCult.Valhalla
             if (!expected.Roster.Equals(config.Roster))
             {
                 return ReplayVerifyResult.MetadataMismatch("Roster mismatch against host Config.");
+            }
+            if (fixture.Sides.Length != config.Roster.SideCount)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"Fixture Sides count ({fixture.Sides.Length}) does not match host Roster.SideCount ({config.Roster.SideCount}).");
+            }
+            for (int s = 0; s < config.Roster.SideCount; s++)
+            {
+                if (!fixture.Sides[s].Equals(config.Roster.Sides[s]))
+                {
+                    return ReplayVerifyResult.MetadataMismatch($"Fixture Sides[{s}] ({fixture.Sides[s].RoleId}x{fixture.Sides[s].UnitCount}) does not match host Roster.Sides[{s}] ({config.Roster.Sides[s].RoleId}x{config.Roster.Sides[s].UnitCount}).");
+                }
             }
             if (!expected.MaxSimSeconds.Equals(config.MaxSimSeconds))
             {

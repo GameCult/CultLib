@@ -489,6 +489,68 @@ namespace GameCult.Valhalla.Tests
             divRes.FirstDivergentTick.Should().Be(3);
             divRes.ExpectedDigest.Should().Be(decoded.DigestFrames[2].Digest);
             divRes.ActualDigest.Should().NotBe(divRes.ExpectedDigest);
+
+            // Non-canonical uppercase HostClass and invalid UTF-8 bytes rejected in VHLR v2 Read
+            byte[] upperHostBytes;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
+            {
+                bw.Write(ValhallaReplayEnvelope.BinaryMagic);
+                bw.Write(ValhallaReplayEnvelope.FormatVersion);
+                bw.Write("v");
+                bw.Write(1);
+                bw.Write("duelist");
+                bw.Write("c");
+                bw.Write("k");
+                bw.Write("ont");
+                bw.Write("s");
+                bw.Write(42);
+                bw.Write("std");
+                bw.Write("NET10-WIN-X64");
+                bw.Write((int)MatchEndReason.Completed);
+                bw.Write(1.0);
+                bw.Write(0.5);
+                bw.Write(0L);
+                bw.Write(0.1);
+                bw.Write(0.0);
+                bw.Write((int)CpuBudgetPolicy.Advisory);
+                bw.Write(1);
+                bw.Write("contender");
+                bw.Write(1);
+                bw.Write("b0");
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0UL);
+                bw.Flush();
+                upperHostBytes = ms.ToArray();
+            }
+            Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(upperHostBytes));
+
+            byte[] invalidUtf8Bytes;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
+            {
+                bw.Write(ValhallaReplayEnvelope.BinaryMagic);
+                bw.Write(ValhallaReplayEnvelope.FormatVersion);
+                bw.Write((byte)2);
+                bw.Write((byte)0xFF);
+                bw.Write((byte)0xFE);
+                bw.Flush();
+                invalidUtf8Bytes = ms.ToArray();
+            }
+            Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(invalidUtf8Bytes));
+
+            // Verifier rejects role-swapped fixture.Sides against host.Config.Roster without running host
+            var asymRoster = VerseRosterSpec.Asymmetric(new SideSpec("convoy", 1), new SideSpec("raider", 1));
+            var asymCfg = new VerseConfig("escort-v1", 1, "escort", "abc123", "cat1", hc, asymRoster, 1.0, 0.1);
+            var asymGoodFixture = new MatchFixture(0, "escort_s", 42, "std", new[] { new SideSpec("convoy", 1), new SideSpec("raider", 1) }, new[] { "fast_a", "fast_b" });
+            var asymSwappedFixture = new MatchFixture(0, "escort_s", 42, "std", new[] { new SideSpec("raider", 1), new SideSpec("convoy", 1) }, new[] { "fast_a", "fast_b" });
+            ValhallaReplayEnvelope asymEnv = ValhallaMatchRunner.Run(new DeterministicTestHost(asymCfg, completeAtTick: 3), asymGoodFixture, normalBrains, captureReplay: true).Replay!;
+            var asymVerifyHost = new DeterministicTestHost(asymCfg, completeAtTick: 3);
+            ValhallaReplayVerifier.Verify(asymEnv, asymVerifyHost, asymSwappedFixture, normalBrains).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
+            asymVerifyHost.TickCount.Should().Be(0);
         }
 
         private sealed class NonSeekableStream : Stream

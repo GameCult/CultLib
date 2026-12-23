@@ -211,6 +211,12 @@ namespace GameCult.Valhalla.Caching
                         }
                     }
 
+                    if (currentHyp != null)
+                    {
+                        throw new InvalidOperationException(
+                            $"Hypothesis '{hypothesis.HypothesisId}' already exists in ({verseId}, {leagueId}); refusing to overwrite.");
+                    }
+
                     List<ValhallaChampionHistoryDto> mergedHistory = MergeChampionHistory(currentChamp, nextChampion);
                     ValhallaChampionDocument nextDoc = MapChampionToDoc(nextChampion, mergedHistory);
                     ValhallaHypothesisDocument hypDoc = MapHypothesisToDoc(hypothesis);
@@ -408,6 +414,13 @@ namespace GameCult.Valhalla.Caching
                 MatchFixtureResult fx = result.Fixtures[i];
                 if (fx.Replay != null)
                 {
+                    if (!string.Equals(fx.Replay.VerseId, m.VerseId, StringComparison.Ordinal) ||
+                        !string.Equals(fx.Replay.LeagueId, m.LeagueId, StringComparison.Ordinal))
+                    {
+                        throw new ArgumentException(
+                            $"Fixture {fx.Fixture.FixtureIndex} replay VerseId/LeagueId does not match run scope.",
+                            nameof(result));
+                    }
                     var rKey = new CultRecordKey(ValhallaKeyEncoding.ReplayKey(m.VerseId, m.LeagueId, m.RunId, fx.Fixture.FixtureIndex));
                     inlineReplays.Add((rKey, MapReplayToDoc(m.VerseId, m.LeagueId, m.RunId, fx.Fixture.FixtureIndex, fx.Replay)));
                 }
@@ -510,23 +523,20 @@ namespace GameCult.Valhalla.Caching
                 .Select(w => w.Message)
                 .ToArray();
 
-            var rosterSides = new SideSpec[meta.Roster.SideCount];
-            for (int s = 0; s < rosterSides.Length; s++)
-            {
-                rosterSides[s] = meta.Roster.Sides[s];
-            }
-
             var fixtures = new MatchFixtureResult[telemetry.Fixtures.Count];
             for (int i = 0; i < telemetry.Fixtures.Count; i++)
             {
                 ValhallaFixtureDto fDto = telemetry.Fixtures[i];
-                var sideBotIds = new string[fDto.SideResults.Count];
-                var sideSpecs = new SideSpec[fDto.SideResults.Count];
-                var sideResults = new SideMatchResult[fDto.SideResults.Count];
+                ValhallaFixtureSlotDto[] orderedSlots = fDto.SideResults
+                    .OrderBy(slot => slot.SideId)
+                    .ToArray();
+                var sideBotIds = new string[orderedSlots.Length];
+                var sideSpecs = new SideSpec[orderedSlots.Length];
+                var sideResults = new SideMatchResult[orderedSlots.Length];
 
-                for (int s = 0; s < fDto.SideResults.Count; s++)
+                for (int s = 0; s < orderedSlots.Length; s++)
                 {
-                    ValhallaFixtureSlotDto slotDto = fDto.SideResults[s];
+                    ValhallaFixtureSlotDto slotDto = orderedSlots[s];
                     sideBotIds[s] = slotDto.BotId;
                     sideSpecs[s] = new SideSpec(slotDto.RoleId, slotDto.UnitCount);
 
@@ -751,11 +761,6 @@ namespace GameCult.Valhalla.Caching
                 {
                     CreateHistoryDto(1, nextChampion.PromotedUtc, null, nextChampion)
                 };
-            }
-
-            if (nextChampion.History.Count > currentChamp.History.Count)
-            {
-                return MapHistoryToDtos(nextChampion.History);
             }
 
             List<ValhallaChampionHistoryDto> merged = CloneHistoryDtos(currentChamp.History);
@@ -1162,17 +1167,17 @@ namespace GameCult.Valhalla.Caching
         {
             BenchmarkRunMetadata m = result.Metadata;
             var fixtures = new List<ValhallaFixtureDto>(result.Fixtures.Count);
-            var telemetryIndex = new List<ValhallaTelemetryRowDto>();
 
             for (int i = 0; i < result.Fixtures.Count; i++)
             {
                 MatchFixtureResult fx = result.Fixtures[i];
                 string fxKey = fx.Fixture.FixtureIndex.ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
-                var slots = new List<ValhallaFixtureSlotDto>(fx.SideResults.Count);
+                List<SideMatchResult> orderedSides = fx.SideResults.OrderBy(sr => sr.SideId).ToList();
+                var slots = new List<ValhallaFixtureSlotDto>(orderedSides.Count);
 
-                for (int s = 0; s < fx.SideResults.Count; s++)
+                for (int s = 0; s < orderedSides.Count; s++)
                 {
-                    SideMatchResult sr = fx.SideResults[s];
+                    SideMatchResult sr = orderedSides[s];
                     string sideKey = sr.SideId.ToString("D4", System.Globalization.CultureInfo.InvariantCulture);
                     slots.Add(new ValhallaFixtureSlotDto
                     {
@@ -1190,15 +1195,6 @@ namespace GameCult.Valhalla.Caching
                         DecisionCalls = sr.DecisionCalls,
                         MaxDecisionMs = sr.MaxDecisionMs,
                         Metrics = MapSortedMetrics(sr.Metrics)
-                    });
-
-                    string telKey = $"{fxKey}/{sideKey}";
-                    telemetryIndex.Add(new ValhallaTelemetryRowDto
-                    {
-                        ElementId = telKey,
-                        ElementKey = telKey,
-                        FixtureIndex = fx.Fixture.FixtureIndex,
-                        SideId = sr.SideId
                     });
                 }
 
@@ -1224,8 +1220,7 @@ namespace GameCult.Valhalla.Caching
                 VerseId = m.VerseId,
                 LeagueId = m.LeagueId,
                 RunId = m.RunId,
-                Fixtures = fixtures,
-                TelemetryIndex = telemetryIndex
+                Fixtures = fixtures
             };
         }
 

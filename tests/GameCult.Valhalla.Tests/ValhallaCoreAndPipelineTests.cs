@@ -355,6 +355,47 @@ namespace GameCult.Valhalla.Tests
                 cfg.OntologyDigest, hc, cfg.CpuBudgetMs, CpuBudgetPolicy.Advisory, cfg.Roster, null, evalRun.Fixtures.Count, 2, 2);
             PromotionGate.Evaluate(new BenchmarkRunResult(advMeta, evalRun.Leaderboard, evalRun.Fixtures, evalRun.SubmissionHashesByBotId, evalRun.Warnings), "cand", matchingInc)
                 .Accepted.Should().BeFalse();
+
+            // Undefined CpuBudgetPolicy and non-positive CpuBudgetMs rejected
+            Assert.Throws<ArgumentOutOfRangeException>(() => new BenchmarkRunMetadata(
+                "r-bad-pol", ts, BenchmarkTrack.Eval, cfg.VerseId, cfg.LeagueId, cfg.Revision, cfg.CodeRev, cfg.CatalogRev,
+                cfg.OntologyDigest, hc, 10.0, (CpuBudgetPolicy)99, cfg.Roster, null, evalRun.Fixtures.Count, 2, 2));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new BenchmarkRunMetadata(
+                "r-bad-ms", ts, BenchmarkTrack.Eval, cfg.VerseId, cfg.LeagueId, cfg.Revision, cfg.CodeRev, cfg.CatalogRev,
+                cfg.OntologyDigest, hc, double.NaN, CpuBudgetPolicy.ForfeitSide, cfg.Roster, null, evalRun.Fixtures.Count, 2, 2));
+
+            var zeroBudgetMeta = new BenchmarkRunMetadata("r-zero", ts, BenchmarkTrack.Eval, cfg.VerseId, cfg.LeagueId, cfg.Revision, cfg.CodeRev, cfg.CatalogRev,
+                cfg.OntologyDigest, hc, 0.0, CpuBudgetPolicy.ForfeitSide, cfg.Roster, null, evalRun.Fixtures.Count, 2, 2);
+            PromotionGate.Evaluate(new BenchmarkRunResult(zeroBudgetMeta, evalRun.Leaderboard, evalRun.Fixtures, evalRun.SubmissionHashesByBotId, evalRun.Warnings), "cand", matchingInc)
+                .Accepted.Should().BeFalse();
+
+            // Non-finite Mu or Sigma rejected even when ConservativeScore is finite
+            var nanCandLb = evalRun.Leaderboard.Select(e =>
+                e.BotId == "cand"
+                    ? new LeaderboardEntry(e.BotId, e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256,
+                        e.Status, e.Matches, e.Wins, e.Losses, e.Draws, e.Disqualified, e.Faulted, e.DecisionCalls,
+                        e.AvgCpuMs, e.MaxCpuMs, 99.0, e.Elo, double.NaN, double.NaN, e.RoleCounts, e.Metrics)
+                    : e).ToArray();
+            PromotionGate.Evaluate(new BenchmarkRunResult(evalRun.Metadata, nanCandLb, evalRun.Fixtures, evalRun.SubmissionHashesByBotId, evalRun.Warnings), "cand", matchingInc)
+                .Accepted.Should().BeFalse();
+
+            var nanIncLb = evalRun.Leaderboard.Select(e =>
+                e.BotId == "inc"
+                    ? new LeaderboardEntry(e.BotId, e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256,
+                        e.Status, e.Matches, e.Wins, e.Losses, e.Draws, e.Disqualified, e.Faulted, e.DecisionCalls,
+                        e.AvgCpuMs, e.MaxCpuMs, 0.0, e.Elo, double.NaN, double.PositiveInfinity, e.RoleCounts, e.Metrics)
+                    : e).ToArray();
+            PromotionGate.Evaluate(new BenchmarkRunResult(evalRun.Metadata, nanIncLb, evalRun.Fixtures, evalRun.SubmissionHashesByBotId, evalRun.Warnings), "cand", matchingInc)
+                .Accepted.Should().BeFalse();
+
+            // ValhallaMatchRunner.Run rejects role-swapped fixture.Sides against host.Config.Roster
+            var swappedFixture = new MatchFixture(0, "s1", 1, "", new[] { new SideSpec("raider", 1), new SideSpec("convoy", 1) }, new[] { "inc", "cand" });
+            var asymBrains = new[]
+            {
+                new TestBrain("inc", 0, (t, s) => new[] { (byte)t }),
+                new TestBrain("cand", 0, (t, s) => new[] { (byte)t })
+            };
+            Assert.Throws<ArgumentException>(() => ValhallaMatchRunner.Run(new PipelineTestHost(cfg, completeAtTick: 3), swappedFixture, asymBrains));
         }
 
         [Test]

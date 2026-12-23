@@ -53,9 +53,13 @@ namespace GameCult.Valhalla
             {
                 reasons.Add($"Track must be BenchmarkTrack.Eval (actual {meta.Track}).");
             }
-            if (meta.CpuPolicy == CpuBudgetPolicy.Advisory)
+            if (meta.CpuPolicy != CpuBudgetPolicy.ForfeitSide && meta.CpuPolicy != CpuBudgetPolicy.AbortMatch)
             {
-                reasons.Add("CpuPolicy cannot be CpuBudgetPolicy.Advisory for promotion.");
+                reasons.Add($"CpuPolicy must be ForfeitSide or AbortMatch for promotion (actual {meta.CpuPolicy}).");
+            }
+            if (!double.IsFinite(meta.CpuBudgetMs) || meta.CpuBudgetMs <= 0.0)
+            {
+                reasons.Add($"CpuBudgetMs must be finite and > 0 for promotion (actual {meta.CpuBudgetMs}).");
             }
             if (runResult.Fixtures.Count == 0)
             {
@@ -306,6 +310,10 @@ namespace GameCult.Valhalla
             if (entry.DecisionCalls <= 0)
             {
                 reasons.Add($"{label} '{entry.BotId}' DecisionCalls={entry.DecisionCalls} (must be > 0).");
+            }
+            if (!double.IsFinite(entry.Mu) || !double.IsFinite(entry.Sigma))
+            {
+                reasons.Add($"{label} '{entry.BotId}' Mu/Sigma must be finite (Mu={entry.Mu}, Sigma={entry.Sigma}).");
             }
 
             if (!derivedByBot.TryGetValue(entry.BotId, out DerivedBotStats? derived))

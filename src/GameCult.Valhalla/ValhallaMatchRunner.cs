@@ -360,6 +360,15 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentException($"Fixture sides ({fixture.Sides.Length}) do not match VerseConfig.Roster.SideCount ({sideCount}).", nameof(fixture));
             }
+            for (int s = 0; s < sideCount; s++)
+            {
+                if (!fixture.Sides[s].Equals(config.Roster.Sides[s]))
+                {
+                    throw new ArgumentException(
+                        $"Fixture Sides[{s}] ({fixture.Sides[s].RoleId}x{fixture.Sides[s].UnitCount}) does not match VerseConfig.Roster.Sides[{s}] ({config.Roster.Sides[s].RoleId}x{config.Roster.Sides[s].UnitCount}).",
+                        nameof(fixture));
+                }
+            }
 
             host.InitializeForFixture(fixture, sideBrains);
 

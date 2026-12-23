@@ -420,22 +420,6 @@ namespace GameCult.Valhalla.Caching
         public List<ValhallaFixtureSlotDto> SideResults { get; set; } = new List<ValhallaFixtureSlotDto>();
     }
 
-    [MessagePackObject]
-    public sealed class ValhallaTelemetryRowDto
-    {
-        [Key(0), CultElementId(nameof(ElementKey))]
-        public string ElementId { get; set; } = string.Empty;
-
-        [Key(1)]
-        public string ElementKey { get; set; } = string.Empty;
-
-        [Key(2)]
-        public int FixtureIndex { get; set; }
-
-        [Key(3)]
-        public int SideId { get; set; }
-    }
-
     [CultDocument("valhalla.champion", "v1")]
     [MessagePackObject]
     public sealed class ValhallaChampionDocument
@@ -660,9 +644,6 @@ namespace GameCult.Valhalla.Caching
 
         [Key(3)]
         public List<ValhallaFixtureDto> Fixtures { get; set; } = new List<ValhallaFixtureDto>();
-
-        [Key(4)]
-        public List<ValhallaTelemetryRowDto> TelemetryIndex { get; set; } = new List<ValhallaTelemetryRowDto>();
     }
 
     [CultDocument("valhalla.replay", "v1")]
