@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RootNamespace>GameCult.Valhalla.Host.Einherjar</RootNamespace>
+    <PackageId>GameCult.Valhalla.Host.Einherjar</PackageId>
+    <Description>netstandard2.1 Einherjar Pythonic Policy DSL bridge and ontology digest binding for Valhalla hosts</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GameCult.Valhalla\GameCult.Valhalla.csproj" />
+    <ProjectReference Include="..\GameCult.Einherjar\GameCult.Einherjar.csproj" />
+  </ItemGroup>
+</Project>
