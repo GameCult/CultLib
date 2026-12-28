@@ -108,6 +108,8 @@ def main() -> int:
 
     # Window & camera controls
     ap.add_argument("--duration", type=float, default=None, help="Simulated duration in seconds")
+    ap.add_argument("--auto-hold", action="store_true", help="Hold across shorter peer windows until this seat's own duration elapses or an alert/interrupt wakes it")
+    ap.add_argument("--auto-hold-until", type=float, default=None, help="Absolute sim_time_s target to hold until across peer windows (mutually exclusive with --duration)")
     ap.add_argument("--capture-fps", type=float, default=None, help="Capture FPS (default 10)")
     capture_group = ap.add_mutually_exclusive_group()
     capture_group.add_argument(
@@ -304,7 +306,23 @@ def main() -> int:
     if dev_ops:
         cmd["dev_ops"] = dev_ops
 
-    duration_s = 0.0 if (args.quit and args.duration is None) else args.duration
+    if args.auto_hold_until is not None and args.duration is not None:
+        raise ValueError("Cannot combine --auto-hold-until with --duration")
+    if args.auto_hold_until is not None and cmd.get("duration_s") is not None:
+        raise ValueError("Cannot combine --auto-hold-until with 'duration_s' in --cmd-json/--cmd-file")
+    if args.duration is not None and cmd.get("auto_hold_until_s") is not None:
+        raise ValueError("Cannot combine --duration with 'auto_hold_until_s' in --cmd-json/--cmd-file")
+
+    if args.auto_hold:
+        cmd["auto_hold"] = True
+    if args.auto_hold_until is not None:
+        cmd["auto_hold_until_s"] = args.auto_hold_until
+
+    if cmd.get("duration_s") is not None and cmd.get("auto_hold_until_s") is not None:
+        raise ValueError("Command cannot specify both 'duration_s' and 'auto_hold_until_s'")
+
+    has_auto_hold_until = cmd.get("auto_hold_until_s") is not None
+    duration_s = 0.0 if (args.quit and args.duration is None and not has_auto_hold_until) else args.duration
     if duration_s is not None:
         cmd["duration_s"] = duration_s
     if args.capture_fps is not None:

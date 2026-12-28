@@ -134,9 +134,10 @@ namespace GameCult.Hamr
         private double _barrierWaitElapsedSec;
         private bool _sessionQuitAfterWindow;
 
+        private const double DurationEpsilon = 1e-6;
+
         private double _windowDurationSimSec;
         private double _windowSimElapsedSec;
-        private int _windowRenderFrames;
         private long _windowWallStartTicks;
 
         private readonly struct CompiledBreakRule
@@ -169,6 +170,7 @@ namespace GameCult.Hamr
             public string SeatId => "default";
             public IEinheri Actor => _legacy.Actor;
             public IHamrRichTelemetryHost? RichTelemetry => _legacy as IHamrRichTelemetryHost;
+            public IHamrAlertSeat? AlertSeat => _legacy as IHamrAlertSeat;
             public IHamrDirectorHost? DirectorHost => _legacy as IHamrDirectorHost;
             public IHamrRewindHost? RewindHost => _legacy as IHamrRewindHost;
             public IHamrCameraHost? CameraHost => _legacy as IHamrCameraHost;
@@ -190,11 +192,13 @@ namespace GameCult.Hamr
         private sealed class SeatRuntime
         {
             public readonly IHamrSeat HostSeat;
+            public readonly IHamrAlertSeat? AlertSeat;
             public readonly string SeatId;
             public readonly string SeatDir;
             public readonly HamrWindowAccumulator WindowAccumulator;
 
             public HamrSeatStatus Status = HamrSeatStatus.Active;
+            public int NextStepIndex = 1;
             public int CmdReadErrorCount;
 
             public HamrStepCommand? PendingCommand;
@@ -202,8 +206,18 @@ namespace GameCult.Hamr
             public string? PendingTimeoutMessage;
             public bool SubmittedThisStep;
             public bool RequestedQuitThisStep;
-            public double? RequestedDurationS;
             public bool TriggeredThisTick;
+
+            public double WindowTargetDurationS;
+            public double WindowSimElapsedSec;
+            public double RemainingDurationS => Math.Max(0.0, WindowTargetDurationS - WindowSimElapsedSec);
+            public bool HoldAcrossPeerWindows;
+            public bool IsHoldingCadence;
+            public bool HasActiveWindow;
+            public bool WakeAtWindowEnd;
+            public string? WindowBookmark;
+            public int WindowRenderFrames;
+            public long WindowWallTicks;
 
             public HamrMode ActiveMode = HamrMode.Intent;
             public string? ActiveBrainId;
@@ -222,6 +236,7 @@ namespace GameCult.Hamr
             public HamrCaptureMode ActiveCaptureMode = HamrCaptureMode.VideoAndFrame;
             public string? BreakRuleTriggered;
             public string? InterruptBranch;
+            public string? AlertTriggered;
 
             public readonly List<string> TelemetryPathScratch = new List<string>(PolicyExpressionCompiler.MaxBranches);
             public readonly Dictionary<string, float> TelemetryVarsScratch = new Dictionary<string, float>(PolicyExpressionCompiler.MaxVars);
@@ -250,24 +265,51 @@ namespace GameCult.Hamr
             public SeatRuntime(IHamrSeat hostSeat, string seatDir, HamrWindowAccumulator windowAccumulator)
             {
                 HostSeat = hostSeat;
+                AlertSeat = hostSeat is SingleSeatHostAdapter singleAdapter
+                    ? singleAdapter.AlertSeat
+                    : hostSeat as IHamrAlertSeat;
                 SeatId = hostSeat.SeatId;
                 SeatDir = seatDir;
                 WindowAccumulator = windowAccumulator;
             }
 
-            public void ClearPendingBarrierState()
+            public void ClearBarrierSubmissionState()
             {
                 PendingCommand = null;
                 PendingLoadError = null;
                 PendingTimeoutMessage = null;
                 SubmittedThisStep = false;
                 RequestedQuitThisStep = false;
-                RequestedDurationS = null;
                 TriggeredThisTick = false;
+                WakeAtWindowEnd = false;
+            }
+
+            public void ClearCompletedWindowState()
+            {
+                WindowTargetDurationS = 0.0;
+                WindowSimElapsedSec = 0.0;
+                HoldAcrossPeerWindows = false;
+                IsHoldingCadence = false;
+                HasActiveWindow = false;
+                WindowBookmark = null;
+                WindowRenderFrames = 0;
+                WindowWallTicks = 0L;
+                WindowNextCaptureSimSec = 0.0;
+                WindowFramesDir = string.Empty;
+                WindowFrameIndex = 0;
                 WindowExtraCameras.Clear();
                 WindowExtraCameraStates.Clear();
                 WindowExtraCameraClips = null;
                 WindowReshootOutputs = null;
+                ActiveBreakRules.Clear();
+                Array.Clear(PrevBreakTruth, 0, PrevBreakTruth.Length);
+                Array.Clear(PendingBreakEdge, 0, PendingBreakEdge.Length);
+                BreakRuleTriggered = null;
+                InterruptBranch = null;
+                AlertTriggered = null;
+                WindowCollisions.Clear();
+                WindowEvents.Clear();
+                WindowAccumulator.Reset();
             }
 
             public void ResetActiveExecutionState()
@@ -286,6 +328,7 @@ namespace GameCult.Hamr
                 Array.Clear(PendingBreakEdge, 0, PendingBreakEdge.Length);
                 BreakRuleTriggered = null;
                 InterruptBranch = null;
+                AlertTriggered = null;
                 WindowAccumulator.Reset();
             }
         }
@@ -328,6 +371,29 @@ namespace GameCult.Hamr
         /// </summary>
         public string GetSeatDir(string seatId)
         {
+            return GetSeatRuntime(seatId).SeatDir;
+        }
+
+        /// <summary>
+        /// Returns the 1-based index of the next expected <c>cmd_NNNN.json</c> / <c>state_NNNN.json</c>
+        /// file for <paramref name="seatId"/>.
+        /// </summary>
+        public int GetSeatNextStepIndex(string seatId)
+        {
+            return GetSeatRuntime(seatId).NextStepIndex;
+        }
+
+        /// <summary>
+        /// Returns true when <paramref name="seatId"/> is currently holding across peer windows
+        /// via <c>auto_hold</c> or <c>auto_hold_until_s</c>.
+        /// </summary>
+        public bool IsSeatHolding(string seatId)
+        {
+            return GetSeatRuntime(seatId).IsHoldingCadence;
+        }
+
+        private SeatRuntime GetSeatRuntime(string seatId)
+        {
             if (string.IsNullOrEmpty(seatId))
             {
                 throw new ArgumentException("Seat ID cannot be empty.", nameof(seatId));
@@ -336,7 +402,7 @@ namespace GameCult.Hamr
             {
                 if (string.Equals(_seats[i].SeatId, seatId, StringComparison.Ordinal))
                 {
-                    return _seats[i].SeatDir;
+                    return _seats[i];
                 }
             }
             throw new ArgumentException($"Unknown seat_id '{seatId}'.", nameof(seatId));
@@ -558,8 +624,9 @@ namespace GameCult.Hamr
                         return;
                     }
 
-                    int activeCount = 0;
+                    int awaitingCommandCount = 0;
                     int submittedCount = 0;
+                    int holdingCount = 0;
                     for (int i = 0; i < _seats.Count; i++)
                     {
                         SeatRuntime seat = _seats[i];
@@ -567,11 +634,16 @@ namespace GameCult.Hamr
                         {
                             continue;
                         }
-                        activeCount++;
+                        if (seat.IsHoldingCadence)
+                        {
+                            holdingCount++;
+                            continue;
+                        }
+                        awaitingCommandCount++;
 
                         if (!seat.SubmittedThisStep)
                         {
-                            string cmdPath = Path.Combine(seat.SeatDir, $"cmd_{_nextStepIndex:D4}.json");
+                            string cmdPath = Path.Combine(seat.SeatDir, $"cmd_{seat.NextStepIndex:D4}.json");
                             if (File.Exists(cmdPath) &&
                                 TryLoadCommand(seat, cmdPath, out HamrStepCommand cmd, out string? loadError))
                             {
@@ -587,20 +659,21 @@ namespace GameCult.Hamr
                         }
                     }
 
-                    if (activeCount == 0)
+                    if (awaitingCommandCount == 0 && holdingCount == 0)
                     {
                         Phase = HamrSessionPhase.Done;
                         _host.RequestQuit(0);
                         return;
                     }
 
-                    if (submittedCount == activeCount)
+                    if (submittedCount == awaitingCommandCount)
                     {
                         BeginSynchronizedCommands();
                         return;
                     }
 
                     bool shouldTrackBarrierTimeout = submittedCount > 0 ||
+                        holdingCount > 0 ||
                         (_isMultiSeat && _options.SeatTimeoutPolicy == HamrSeatTimeoutPolicy.Forfeit);
                     if (shouldTrackBarrierTimeout && _options.SeatCommandTimeoutSec > 0.0)
                     {
@@ -616,7 +689,7 @@ namespace GameCult.Hamr
                                     continue;
                                 }
 
-                                if (seat.SubmittedThisStep)
+                                if (seat.IsHoldingCadence || seat.SubmittedThisStep)
                                 {
                                     remainingActive++;
                                     continue;
@@ -633,7 +706,7 @@ namespace GameCult.Hamr
                                     };
                                     seat.PendingLoadError = null;
                                     seat.PendingTimeoutMessage =
-                                        $"Seat '{seat.SeatId}' command timeout ({_options.SeatCommandTimeoutSec:F1}s); holding for step {_nextStepIndex}.";
+                                        $"Seat '{seat.SeatId}' command timeout ({_options.SeatCommandTimeoutSec:F1}s); holding for step {seat.NextStepIndex}.";
                                 }
                                 else
                                 {
@@ -661,12 +734,12 @@ namespace GameCult.Hamr
 
                 case HamrSessionPhase.RunningWindow:
                 {
-                    _windowRenderFrames++;
                     for (int i = 0; i < _seats.Count; i++)
                     {
                         SeatRuntime seat = _seats[i];
+                        seat.WindowRenderFrames++;
                         if (seat.ActiveCaptureMode == HamrCaptureMode.VideoAndFrame &&
-                            _windowSimElapsedSec >= seat.WindowNextCaptureSimSec)
+                            seat.WindowSimElapsedSec >= seat.WindowNextCaptureSimSec)
                         {
                             Directory.CreateDirectory(seat.WindowFramesDir);
                             string seqPath = Path.Combine(seat.WindowFramesDir, $"f_{seat.WindowFrameIndex:D4}.png");
@@ -678,7 +751,7 @@ namespace GameCult.Hamr
                             {
                                 CaptureExtraCameraSequenceFrame(seat);
                             }
-                            while (seat.WindowNextCaptureSimSec <= _windowSimElapsedSec)
+                            while (seat.WindowNextCaptureSimSec <= seat.WindowSimElapsedSec)
                             {
                                 seat.WindowNextCaptureSimSec += seat.WindowCaptureIntervalSec;
                             }
@@ -761,8 +834,8 @@ namespace GameCult.Hamr
                                 seat.ResetPolicyOnNextTick = false;
                             }
                             seat.ActivePolicyBrain.SetWindowTiming(
-                                (float)_windowSimElapsedSec,
-                                (float)Math.Max(0.0, _windowDurationSimSec - _windowSimElapsedSec));
+                                (float)seat.WindowSimElapsedSec,
+                                (float)seat.RemainingDurationS);
                             intent = seat.ActivePolicyBrain.Decide(in preObs);
                             break;
                         }
@@ -781,11 +854,16 @@ namespace GameCult.Hamr
             // Pass 2: Advance shared world once per tick.
             _host.AdvanceSimulationTick(dt);
             _windowSimElapsedSec += dt;
+            for (int i = 0; i < _seats.Count; i++)
+            {
+                if (_seats[i].HasActiveWindow)
+                {
+                    _seats[i].WindowSimElapsedSec += dt;
+                }
+            }
 
-            // Pass 3: Drain collisions/events, observe postObs, record telemetry, and evaluate interrupts/break rules symmetrically.
+            // Pass 3: Drain collisions/events, observe postObs, record telemetry, and evaluate interrupts/break rules/alerts symmetrically.
             bool anyEarlyTrigger = false;
-            float elapsedF = (float)_windowSimElapsedSec;
-            float remainingF = (float)Math.Max(0.0, _windowDurationSimSec - _windowSimElapsedSec);
 
             for (int i = 0; i < _seats.Count; i++)
             {
@@ -817,12 +895,14 @@ namespace GameCult.Hamr
                     seat.WindowEndReason = HamrWindowEndReason.BranchInterrupt;
                     seat.InterruptBranch = interruptBranch;
                     seat.BreakRuleTriggered = null;
+                    seat.AlertTriggered = null;
                     seat.TriggeredThisTick = true;
                     anyEarlyTrigger = true;
-                    continue;
                 }
 
-                if (seat.Status == HamrSeatStatus.Active && seat.ActiveBreakRules.Count > 0)
+                if (!seat.TriggeredThisTick &&
+                    seat.Status == HamrSeatStatus.Active &&
+                    seat.ActiveBreakRules.Count > 0)
                 {
                     PolicySenseCache postSense = PolicySenseCache.Build(in postObs);
                     var breakCtx = new PolicyEvalContext(
@@ -831,8 +911,8 @@ namespace GameCult.Hamr
                         PolicyContactSlot.Missing,
                         ReadOnlySpan<float>.Empty,
                         seat.ActivePolicyBrain?.ActiveBranchMask ?? 0UL,
-                        elapsedF,
-                        remainingF);
+                        (float)seat.WindowSimElapsedSec,
+                        (float)seat.RemainingDurationS);
 
                     for (int r = 0; r < seat.ActiveBreakRules.Count; r++)
                     {
@@ -856,53 +936,88 @@ namespace GameCult.Hamr
                         }
 
                         bool triggered = rule.OnEdge ? seat.PendingBreakEdge[r] : truth;
-                        if (_windowSimElapsedSec + 1e-6 >= rule.MinElapsedS && triggered)
+                        if (seat.WindowSimElapsedSec + DurationEpsilon >= rule.MinElapsedS && triggered)
                         {
                             seat.PendingBreakEdge[r] = false;
                             seat.WindowEndReason = HamrWindowEndReason.BreakWhen;
                             seat.BreakRuleTriggered = rule.Name;
                             seat.InterruptBranch = null;
+                            seat.AlertTriggered = null;
                             seat.TriggeredThisTick = true;
                             anyEarlyTrigger = true;
                             break;
                         }
                     }
                 }
-            }
 
-            if (anyEarlyTrigger)
-            {
-                for (int i = 0; i < _seats.Count; i++)
+                if (seat.Status == HamrSeatStatus.Active &&
+                    seat.AlertSeat != null &&
+                    seat.AlertSeat.TryConsumeWakeAlert(out string? alertName))
                 {
-                    SeatRuntime seat = _seats[i];
+                    string normalizedAlert = string.IsNullOrWhiteSpace(alertName) ? "host_alert" : alertName!.Trim();
                     if (!seat.TriggeredThisTick)
                     {
-                        seat.WindowEndReason = HamrWindowEndReason.PeerWindowEnded;
+                        seat.WindowEndReason = HamrWindowEndReason.HostAlert;
+                        seat.AlertTriggered = normalizedAlert;
                         seat.BreakRuleTriggered = null;
                         seat.InterruptBranch = null;
-                    }
-                }
-                PauseForWindowEnd();
-                return;
-            }
-
-            if (_windowSimElapsedSec + 1e-6 >= _windowDurationSimSec)
-            {
-                for (int i = 0; i < _seats.Count; i++)
-                {
-                    SeatRuntime seat = _seats[i];
-                    if (_isMultiSeat &&
-                        seat.RequestedDurationS.HasValue &&
-                        seat.RequestedDurationS.Value > _windowDurationSimSec + 1e-6)
-                    {
-                        seat.WindowEndReason = HamrWindowEndReason.PeerWindowEnded;
+                        seat.TriggeredThisTick = true;
+                        anyEarlyTrigger = true;
                     }
                     else
                     {
-                        seat.WindowEndReason = HamrWindowEndReason.DurationElapsed;
+                        seat.WindowEvents.Add($"host_alert:{normalizedAlert}");
                     }
-                    seat.BreakRuleTriggered = null;
-                    seat.InterruptBranch = null;
+                }
+            }
+
+            if (anyEarlyTrigger || _windowSimElapsedSec + DurationEpsilon >= _windowDurationSimSec)
+            {
+                for (int i = 0; i < _seats.Count; i++)
+                {
+                    SeatRuntime seat = _seats[i];
+                    if (seat.TriggeredThisTick)
+                    {
+                        seat.WakeAtWindowEnd = true;
+                        seat.IsHoldingCadence = false;
+                    }
+                    else if (seat.Status != HamrSeatStatus.Active)
+                    {
+                        seat.WindowEndReason = anyEarlyTrigger
+                            ? HamrWindowEndReason.PeerWindowEnded
+                            : HamrWindowEndReason.DurationElapsed;
+                        seat.BreakRuleTriggered = null;
+                        seat.InterruptBranch = null;
+                        seat.AlertTriggered = null;
+                        seat.WakeAtWindowEnd = true;
+                        seat.IsHoldingCadence = false;
+                    }
+                    else if (seat.HasActiveWindow &&
+                             seat.WindowSimElapsedSec + DurationEpsilon >= seat.WindowTargetDurationS)
+                    {
+                        seat.WindowEndReason = HamrWindowEndReason.DurationElapsed;
+                        seat.BreakRuleTriggered = null;
+                        seat.InterruptBranch = null;
+                        seat.AlertTriggered = null;
+                        seat.WakeAtWindowEnd = true;
+                        seat.IsHoldingCadence = false;
+                    }
+                    else if (seat.HoldAcrossPeerWindows && !_sessionQuitAfterWindow)
+                    {
+                        seat.WakeAtWindowEnd = false;
+                        seat.IsHoldingCadence = true;
+                    }
+                    else
+                    {
+                        seat.WindowEndReason = _isMultiSeat
+                            ? HamrWindowEndReason.PeerWindowEnded
+                            : HamrWindowEndReason.DurationElapsed;
+                        seat.BreakRuleTriggered = null;
+                        seat.InterruptBranch = null;
+                        seat.AlertTriggered = null;
+                        seat.WakeAtWindowEnd = true;
+                        seat.IsHoldingCadence = false;
+                    }
                 }
                 PauseForWindowEnd();
             }
@@ -913,13 +1028,15 @@ namespace GameCult.Hamr
             IsSimulationPaused = true;
             _host.SyncPauseState(paused: true);
 
+            long elapsedWallTicks = Math.Max(0L, Stopwatch.GetTimestamp() - _windowWallStartTicks);
             bool anyCapture = false;
             for (int i = 0; i < _seats.Count; i++)
             {
-                if (_seats[i].ActiveCaptureMode != HamrCaptureMode.None)
+                SeatRuntime seat = _seats[i];
+                seat.WindowWallTicks += elapsedWallTicks;
+                if (seat.WakeAtWindowEnd && seat.ActiveCaptureMode != HamrCaptureMode.None)
                 {
                     anyCapture = true;
-                    break;
                 }
             }
 
@@ -1184,16 +1301,19 @@ namespace GameCult.Hamr
             _idleElapsedSec = 0.0;
             _barrierWaitElapsedSec = 0.0;
 
-            int stepIdx = _nextStepIndex;
             int seatCount = _seats.Count;
 
             for (int i = 0; i < seatCount; i++)
             {
                 SeatRuntime seat = _seats[i];
-                seat.WindowCollisions.Clear();
-                seat.WindowEvents.Clear();
-                seat.BreakRuleTriggered = null;
-                seat.InterruptBranch = null;
+                if (!seat.IsHoldingCadence)
+                {
+                    seat.WindowCollisions.Clear();
+                    seat.WindowEvents.Clear();
+                    seat.BreakRuleTriggered = null;
+                    seat.InterruptBranch = null;
+                    seat.AlertTriggered = null;
+                }
                 if (!string.IsNullOrEmpty(seat.PendingLoadError))
                 {
                     seat.WindowEvents.Add(seat.PendingLoadError!);
@@ -1225,7 +1345,15 @@ namespace GameCult.Hamr
                 resolvedModes[i] = resolvedMode;
 
                 string? compileError = null;
-                if (cmd.Policy != null && cmd.PolicySource != null)
+                if (cmd.DurationS.HasValue && cmd.AutoHoldUntilS.HasValue)
+                {
+                    compileError = "HamrStepCommand cannot specify both 'duration_s' and 'auto_hold_until_s'.";
+                }
+                else if (cmd.AutoHoldUntilS.HasValue && (!double.IsFinite(cmd.AutoHoldUntilS.Value) || cmd.AutoHoldUntilS.Value < 0.0))
+                {
+                    compileError = "HamrStepCommand 'auto_hold_until_s' must be finite and non-negative.";
+                }
+                else if (cmd.Policy != null && cmd.PolicySource != null)
                 {
                     compileError = "HamrStepCommand cannot specify both 'policy' and 'policy_source'.";
                 }
@@ -1307,8 +1435,7 @@ namespace GameCult.Hamr
                 }
             }
 
-            // Compute requested durations and quit flags for all participating active seats.
-            double minDurationS = double.PositiveInfinity;
+            // Compute quit flags for all participating active and holding seats.
             bool anyRequestedQuit = false;
             int survivingActiveSeats = 0;
 
@@ -1317,21 +1444,8 @@ namespace GameCult.Hamr
                 SeatRuntime seat = _seats[i];
                 if (seat.Status == HamrSeatStatus.Active && seat.SubmittedThisStep && seat.PendingCommand != null)
                 {
-                    HamrStepCommand cmd = seat.PendingCommand;
-                    double reqDur = cmd.DurationS.HasValue && double.IsFinite(cmd.DurationS.Value)
-                        ? Math.Max(0.0, cmd.DurationS.Value)
-                        : (cmd.Quit ? 0.0 : 1.0);
-                    if (_options.MaxWindowDurationSec > 0.0 && double.IsFinite(_options.MaxWindowDurationSec))
-                    {
-                        reqDur = Math.Min(reqDur, _options.MaxWindowDurationSec);
-                    }
-                    seat.RequestedDurationS = reqDur;
-                    seat.RequestedQuitThisStep = cmd.Quit;
-                    if (reqDur < minDurationS)
-                    {
-                        minDurationS = reqDur;
-                    }
-                    if (cmd.Quit)
+                    seat.RequestedQuitThisStep = seat.PendingCommand.Quit;
+                    if (seat.RequestedQuitThisStep)
                     {
                         anyRequestedQuit = true;
                     }
@@ -1342,9 +1456,9 @@ namespace GameCult.Hamr
                 }
                 else
                 {
-                    seat.RequestedDurationS = null;
                     seat.RequestedQuitThisStep = false;
-                    if (seat.Status == HamrSeatStatus.TimedOutHold)
+                    if ((seat.Status == HamrSeatStatus.Active && seat.IsHoldingCadence) ||
+                        seat.Status == HamrSeatStatus.TimedOutHold)
                     {
                         survivingActiveSeats++;
                     }
@@ -1366,19 +1480,54 @@ namespace GameCult.Hamr
 
             if (anyCompileError)
             {
+                if (_sessionQuitAfterWindow)
+                {
+                    bool needFlush = false;
+                    for (int i = 0; i < seatCount; i++)
+                    {
+                        SeatRuntime s = _seats[i];
+                        if (s.IsHoldingCadence &&
+                            s.WindowAccumulator.Ticks > 0 &&
+                            s.ActiveCaptureMode != HamrCaptureMode.None)
+                        {
+                            needFlush = true;
+                            break;
+                        }
+                    }
+                    if (needFlush)
+                    {
+                        _host.FlushRender();
+                    }
+                }
+
                 // Preserve prior valid modes, policies, and simulation pause state across all seats.
                 for (int i = 0; i < seatCount; i++)
                 {
                     SeatRuntime seat = _seats[i];
-                    string? err = compileErrors[i];
-
-                    if (seat.RequestedQuitThisStep)
+                    if (seat.IsHoldingCadence)
                     {
-                        seat.Status = HamrSeatStatus.Quit;
-                        _host.OnSeatStatusChanged(seat.SeatId, HamrSeatStatus.Quit);
+                        if (!_sessionQuitAfterWindow)
+                        {
+                            seat.ClearBarrierSubmissionState();
+                            continue;
+                        }
+
+                        bool hadTicks = seat.WindowAccumulator.Ticks > 0;
+                        seat.WindowEndReason = HamrWindowEndReason.PeerWindowEnded;
+                        seat.BreakRuleTriggered = null;
+                        seat.InterruptBranch = null;
+                        seat.AlertTriggered = null;
+                        FinalizeWakingSeat(
+                            seat,
+                            allowCaptureAndMux: hadTicks,
+                            includeWindowDigest: hadTicks,
+                            drainTrailingEvents: hadTicks,
+                            compileErrorOverride: null,
+                            suppressPolicyTelemetry: false);
+                        continue;
                     }
 
-                    bool seatQuit = _sessionQuitAfterWindow || seat.RequestedQuitThisStep;
+                    string? err = compileErrors[i];
                     if (err != null)
                     {
                         seat.WindowEvents.Add($"Policy compile error: {err}");
@@ -1390,25 +1539,15 @@ namespace GameCult.Hamr
                     }
                     seat.BreakRuleTriggered = null;
                     seat.InterruptBranch = null;
+                    seat.AlertTriggered = null;
 
-                    string errStatePath = Path.Combine(seat.SeatDir, $"state_{stepIdx:D4}.json");
-                    HamrStepState errState = BuildStateSnapshot(
+                    FinalizeWakingSeat(
                         seat,
-                        stepIdx,
-                        avgFps: 0.0,
-                        clipPath: null,
-                        lastFramePath: null,
-                        quit: seatQuit,
+                        allowCaptureAndMux: false,
+                        includeWindowDigest: false,
+                        drainTrailingEvents: false,
                         compileErrorOverride: err,
-                        suppressPolicyTelemetry: err == null,
-                        includeWindowDigest: false);
-                    WriteJsonAtomic(errStatePath, errState);
-
-                    if (seat.Status == HamrSeatStatus.TimedOutHold)
-                    {
-                        seat.Status = HamrSeatStatus.Active;
-                    }
-                    seat.ClearPendingBarrierState();
+                        suppressPolicyTelemetry: err == null);
                 }
 
                 _nextStepIndex++;
@@ -1420,37 +1559,10 @@ namespace GameCult.Hamr
                 return;
             }
 
-            double windowDurationS = double.IsFinite(minDurationS) ? minDurationS : 0.0;
-
-            // Resolve capture modes and probe ffmpeg lazily if any seat requests VideoAndFrame.
-            // Inactive seats (TimedOutHold / Forfeited / Quit / non-submitted) always resolve to None
-            // so they never force FlushRender, SettlingWindowEnd, CaptureFramePng, or FFmpeg muxing.
-            bool anyCapture = false;
-            bool anyVideo = false;
+            var wasHoldingBeforeReset = new bool[seatCount];
             for (int i = 0; i < seatCount; i++)
             {
-                SeatRuntime seat = _seats[i];
-                if (seat.Status == HamrSeatStatus.Active && seat.SubmittedThisStep && seat.PendingCommand != null)
-                {
-                    seat.ActiveCaptureMode = ResolveCaptureMode(seat.PendingCommand.CaptureMode);
-                }
-                else
-                {
-                    seat.ActiveCaptureMode = HamrCaptureMode.None;
-                }
-                if (seat.ActiveCaptureMode != HamrCaptureMode.None)
-                {
-                    anyCapture = true;
-                }
-                if (seat.ActiveCaptureMode == HamrCaptureMode.VideoAndFrame)
-                {
-                    anyVideo = true;
-                }
-            }
-
-            if (anyVideo)
-            {
-                _recorder.EnsureProbed();
+                wasHoldingBeforeReset[i] = _seats[i].IsHoldingCadence;
             }
 
             // Apply optional Director & Rewind operations in deterministic registration order BEFORE DevOps/SetCamera/preObs.
@@ -1530,6 +1642,8 @@ namespace GameCult.Hamr
                 for (int s = 0; s < seatCount; s++)
                 {
                     _seats[s].ResetActiveExecutionState();
+                    _seats[s].ClearCompletedWindowState();
+                    _seats[s].ActiveCaptureMode = HamrCaptureMode.None;
                     HamrStepCommand? seatCmd = _seats[s].PendingCommand;
                     if (seatCmd != null && !HasExplicitModeOrPayload(seatCmd))
                     {
@@ -1561,9 +1675,49 @@ namespace GameCult.Hamr
                         {
                             _seats[s].ResetBrainOnNextTick = true;
                             _seats[s].ResetPolicyOnNextTick = true;
+                            if (_seats[s].IsHoldingCadence)
+                            {
+                                _seats[s].ClearCompletedWindowState();
+                                _seats[s].ActiveCaptureMode = HamrCaptureMode.None;
+                                _seats[s].ActivePolicyBrain?.BeginWindowTelemetry();
+                            }
                         }
                     }
                 }
+            }
+
+            // Resolve capture modes and probe ffmpeg lazily AFTER Scenario/Rewind and DevOps so reset holding seats
+            // are cleanly wiped before capture flags are computed.
+            bool anyCapture = false;
+            bool anyVideo = false;
+            for (int i = 0; i < seatCount; i++)
+            {
+                SeatRuntime seat = _seats[i];
+                if (seat.IsHoldingCadence)
+                {
+                    // Preserve ActiveCaptureMode from the start of the holding window.
+                }
+                else if (seat.Status == HamrSeatStatus.Active && seat.SubmittedThisStep && seat.PendingCommand != null)
+                {
+                    seat.ActiveCaptureMode = ResolveCaptureMode(seat.PendingCommand.CaptureMode);
+                }
+                else
+                {
+                    seat.ActiveCaptureMode = HamrCaptureMode.None;
+                }
+                if (seat.ActiveCaptureMode != HamrCaptureMode.None)
+                {
+                    anyCapture = true;
+                }
+                if (seat.ActiveCaptureMode == HamrCaptureMode.VideoAndFrame)
+                {
+                    anyVideo = true;
+                }
+            }
+
+            if (anyVideo)
+            {
+                _recorder.EnsureProbed();
             }
 
             // Apply per-seat SetCamera, CameraRig, Reshoot, and ExtraCameras in deterministic registration order.
@@ -1610,30 +1764,33 @@ namespace GameCult.Hamr
                     }
                 }
 
-                seat.WindowExtraCameras.Clear();
-                seat.WindowExtraCameraStates.Clear();
-                seat.WindowExtraCameraClips = null;
-                if (cmd?.ExtraCameras != null && cmd.ExtraCameras.Count > 0)
+                if (!seat.IsHoldingCadence)
                 {
-                    if (_cameraHost == null)
+                    seat.WindowExtraCameras.Clear();
+                    seat.WindowExtraCameraStates.Clear();
+                    seat.WindowExtraCameraClips = null;
+                    if (cmd?.ExtraCameras != null && cmd.ExtraCameras.Count > 0)
                     {
-                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrCameraHost for 'extra_cameras'.");
-                    }
-                    else if (seat.ActiveCaptureMode != HamrCaptureMode.None)
-                    {
-                        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                        for (int c = 0; c < cmd.ExtraCameras.Count; c++)
+                        if (_cameraHost == null)
                         {
-                            HamrCameraRigDto rig = cmd.ExtraCameras[c];
-                            if (rig == null)
+                            seat.WindowEvents.Add("Unsupported: host does not implement IHamrCameraHost for 'extra_cameras'.");
+                        }
+                        else if (seat.ActiveCaptureMode != HamrCaptureMode.None)
+                        {
+                            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            for (int c = 0; c < cmd.ExtraCameras.Count; c++)
                             {
-                                continue;
+                                HamrCameraRigDto rig = cmd.ExtraCameras[c];
+                                if (rig == null)
+                                {
+                                    continue;
+                                }
+                                string camName = SanitizeUniqueCameraName(rig.Name, c, seenNames);
+                                string camDir = Path.Combine(seat.SeatDir, "cameras", camName);
+                                string framesDir = Path.Combine(camDir, $"frames_{seat.NextStepIndex:D4}");
+                                seat.WindowExtraCameras.Add(rig);
+                                seat.WindowExtraCameraStates.Add(new ExtraCameraRuntime(camName, camDir, framesDir));
                             }
-                            string camName = SanitizeUniqueCameraName(rig.Name, c, seenNames);
-                            string camDir = Path.Combine(seat.SeatDir, "cameras", camName);
-                            string framesDir = Path.Combine(camDir, $"frames_{stepIdx:D4}");
-                            seat.WindowExtraCameras.Add(rig);
-                            seat.WindowExtraCameraStates.Add(new ExtraCameraRuntime(camName, camDir, framesDir));
                         }
                     }
                 }
@@ -1644,18 +1801,71 @@ namespace GameCult.Hamr
                 _host.FlushRender();
             }
 
-            // Observe preObs, configure modes/payloads, and sample on_edge baselines per seat.
+            // Observe preObs, resolve target durations & minDurationS, configure modes/payloads, and sample on_edge baselines per seat.
+            double minDurationS = double.PositiveInfinity;
             for (int i = 0; i < seatCount; i++)
             {
                 SeatRuntime seat = _seats[i];
                 EinheriObservation preObs = seat.HostSeat.Actor.Observe();
                 RefreshObservationMetadata(seat, in preObs);
 
+                if (seat.IsHoldingCadence)
+                {
+                    double rem = seat.RemainingDurationS;
+                    if (rem < minDurationS)
+                    {
+                        minDurationS = rem;
+                    }
+                    continue;
+                }
+
                 if (seat.Status == HamrSeatStatus.Active && seat.SubmittedThisStep && seat.PendingCommand != null)
                 {
+                    HamrStepCommand cmd = seat.PendingCommand;
+                    double reqDur;
+                    if (cmd.AutoHoldUntilS.HasValue)
+                    {
+                        double rawDelta = cmd.AutoHoldUntilS.Value - seat.LatestSimTimeS;
+                        reqDur = rawDelta <= DurationEpsilon ? 0.0 : rawDelta;
+                    }
+                    else
+                    {
+                        reqDur = cmd.DurationS.HasValue && double.IsFinite(cmd.DurationS.Value)
+                            ? Math.Max(0.0, cmd.DurationS.Value)
+                            : (cmd.Quit ? 0.0 : 1.0);
+                    }
+
+                    if (_options.MaxWindowDurationSec > 0.0 && double.IsFinite(_options.MaxWindowDurationSec))
+                    {
+                        reqDur = Math.Min(reqDur, _options.MaxWindowDurationSec);
+                    }
+
+                    seat.WindowTargetDurationS = reqDur;
+                    seat.WindowSimElapsedSec = 0.0;
+                    seat.HoldAcrossPeerWindows = cmd.AutoHold || cmd.AutoHoldUntilS.HasValue;
+                    seat.HasActiveWindow = true;
+                    seat.WindowBookmark = !string.IsNullOrWhiteSpace(cmd.Bookmark) ? cmd.Bookmark!.Trim() : null;
+                    seat.WindowRenderFrames = 0;
+                    seat.WindowWallTicks = 0L;
+                    seat.AlertTriggered = null;
+
+                    double requestedFps = cmd.CaptureFps.HasValue && double.IsFinite(cmd.CaptureFps.Value)
+                        ? cmd.CaptureFps.Value
+                        : _options.DefaultCaptureFps;
+                    seat.WindowCaptureFps = Math.Clamp(requestedFps, 1.0, 120.0);
+                    seat.WindowCaptureIntervalSec = 1.0 / seat.WindowCaptureFps;
+                    seat.WindowNextCaptureSimSec = 0.0;
+                    seat.WindowFramesDir = Path.Combine(seat.SeatDir, $"frames_{seat.NextStepIndex:D4}");
+                    seat.WindowFrameIndex = 0;
+
+                    if (reqDur < minDurationS)
+                    {
+                        minDurationS = reqDur;
+                    }
+
                     ConfigureModeAndPayload(
                         seat,
-                        seat.PendingCommand,
+                        cmd,
                         resolvedModes[i],
                         newlyCompiledPolicies[i],
                         preObs.Self.PreferredRange);
@@ -1663,6 +1873,14 @@ namespace GameCult.Hamr
                 }
                 else
                 {
+                    seat.WindowTargetDurationS = 0.0;
+                    seat.WindowSimElapsedSec = 0.0;
+                    seat.HoldAcrossPeerWindows = false;
+                    seat.HasActiveWindow = false;
+                    seat.WindowBookmark = null;
+                    seat.WindowRenderFrames = 0;
+                    seat.WindowWallTicks = 0L;
+                    seat.AlertTriggered = null;
                     seat.ActiveIntentKind = TacticalIntentKind.Hold;
                 }
 
@@ -1684,7 +1902,7 @@ namespace GameCult.Hamr
                         ReadOnlySpan<float>.Empty,
                         seat.ActivePolicyBrain?.ActiveBranchMask ?? 0UL,
                         windowElapsedSec: 0f,
-                        windowRemainingSec: (float)windowDurationS);
+                        windowRemainingSec: (float)seat.WindowTargetDurationS);
                     for (int r = 0; r < seat.ActiveBreakRules.Count; r++)
                     {
                         CompiledBreakRule rule = seat.ActiveBreakRules[r];
@@ -1693,85 +1911,79 @@ namespace GameCult.Hamr
                 }
             }
 
+            double windowDurationS = double.IsFinite(minDurationS) ? minDurationS : 0.0;
+
             if (windowDurationS <= 0.0)
             {
                 for (int i = 0; i < seatCount; i++)
                 {
                     SeatRuntime seat = _seats[i];
-                    if (seat.Status != HamrSeatStatus.Active)
+                    if (seat.Status == HamrSeatStatus.Active &&
+                        seat.HoldAcrossPeerWindows &&
+                        seat.RemainingDurationS > DurationEpsilon &&
+                        !_sessionQuitAfterWindow)
                     {
-                        TacticalIntent holdIntent = TacticalIntent.Hold();
-                        seat.ActiveIntentKind = holdIntent.Kind;
-                        seat.LastAffordanceEstimate = seat.HostSeat.Actor.EstimateAffordance(in holdIntent);
+                        seat.IsHoldingCadence = true;
+                        seat.ClearBarrierSubmissionState();
+                        continue;
                     }
-                    else if (seat.ActiveMode == HamrMode.Intent)
+
+                    if (seat.WindowAccumulator.Ticks > 0)
                     {
-                        seat.ActiveIntentKind = seat.ConfiguredIntent.Kind;
-                        seat.LastAffordanceEstimate = seat.HostSeat.Actor.EstimateAffordance(in seat.ConfiguredIntent);
-                    }
-                    else if (seat.ActiveMode == HamrMode.Raw)
-                    {
-                        TacticalIntent rawIntent = TacticalIntent.RawOverride(seat.ConfiguredRawInput);
-                        seat.ActiveIntentKind = rawIntent.Kind;
-                        seat.LastAffordanceEstimate = seat.HostSeat.Actor.EstimateAffordance(in rawIntent);
+                        seat.WindowEndReason = seat.HasActiveWindow && seat.RemainingDurationS <= DurationEpsilon
+                            ? HamrWindowEndReason.DurationElapsed
+                            : HamrWindowEndReason.PeerWindowEnded;
+                        seat.BreakRuleTriggered = null;
+                        seat.InterruptBranch = null;
+                        seat.AlertTriggered = null;
+
+                        FinalizeWakingSeat(
+                            seat,
+                            allowCaptureAndMux: true,
+                            includeWindowDigest: true,
+                            drainTrailingEvents: true);
                     }
                     else
                     {
-                        TacticalIntent holdIntent = TacticalIntent.Hold();
-                        seat.ActiveIntentKind = holdIntent.Kind;
-                        seat.LastAffordanceEstimate = seat.HostSeat.Actor.EstimateAffordance(in holdIntent);
-                    }
-
-                    seat.WindowEndReason = _isMultiSeat &&
-                                           seat.RequestedDurationS.HasValue &&
-                                           seat.RequestedDurationS.Value > 1e-6
-                        ? HamrWindowEndReason.PeerWindowEnded
-                        : HamrWindowEndReason.ZeroDuration;
-                    seat.BreakRuleTriggered = null;
-                    seat.InterruptBranch = null;
-
-                    seat.HostSeat.DrainCollisions(seat.WindowCollisions);
-                    seat.HostSeat.DrainEvents(seat.WindowEvents);
-
-                    string? savedFrame = null;
-                    if (seat.ActiveCaptureMode != HamrCaptureMode.None)
-                    {
-                        string framePath = Path.Combine(seat.SeatDir, $"frame_{stepIdx:D4}.png");
-                        savedFrame = seat.HostSeat.CaptureFramePng(framePath);
-                        if (_cameraHost != null && seat.WindowExtraCameras.Count > 0)
+                        if (seat.Status != HamrSeatStatus.Active)
                         {
-                            CaptureAndSaveExtraCameraFrames(seat, stepIdx, muxClips: false);
+                            TacticalIntent holdIntent = TacticalIntent.Hold();
+                            seat.ActiveIntentKind = holdIntent.Kind;
+                            seat.LastAffordanceEstimate = seat.HostSeat.Actor.EstimateAffordance(in holdIntent);
                         }
-                    }
+                        else if (seat.ActiveMode == HamrMode.Intent)
+                        {
+                            seat.ActiveIntentKind = seat.ConfiguredIntent.Kind;
+                            seat.LastAffordanceEstimate = seat.HostSeat.Actor.EstimateAffordance(in seat.ConfiguredIntent);
+                        }
+                        else if (seat.ActiveMode == HamrMode.Raw)
+                        {
+                            TacticalIntent rawIntent = TacticalIntent.RawOverride(seat.ConfiguredRawInput);
+                            seat.ActiveIntentKind = rawIntent.Kind;
+                            seat.LastAffordanceEstimate = seat.HostSeat.Actor.EstimateAffordance(in rawIntent);
+                        }
+                        else
+                        {
+                            TacticalIntent holdIntent = TacticalIntent.Hold();
+                            seat.ActiveIntentKind = holdIntent.Kind;
+                            seat.LastAffordanceEstimate = seat.HostSeat.Actor.EstimateAffordance(in holdIntent);
+                        }
 
-                    if (seat.RequestedQuitThisStep)
-                    {
-                        seat.Status = HamrSeatStatus.Quit;
-                        _host.OnSeatStatusChanged(seat.SeatId, HamrSeatStatus.Quit);
-                    }
+                        seat.WindowEndReason = _isMultiSeat &&
+                                               ((seat.HasActiveWindow && seat.WindowTargetDurationS > DurationEpsilon) ||
+                                                (wasHoldingBeforeReset[i] && !seat.SubmittedThisStep))
+                            ? HamrWindowEndReason.PeerWindowEnded
+                            : HamrWindowEndReason.ZeroDuration;
+                        seat.BreakRuleTriggered = null;
+                        seat.InterruptBranch = null;
+                        seat.AlertTriggered = null;
 
-                    if (_rewindHost != null && !string.IsNullOrWhiteSpace(seat.PendingCommand?.Bookmark))
-                    {
-                        _rewindHost.RecordBookmark(seat.PendingCommand!.Bookmark!.Trim());
+                        FinalizeWakingSeat(
+                            seat,
+                            allowCaptureAndMux: true,
+                            includeWindowDigest: false,
+                            drainTrailingEvents: true);
                     }
-
-                    bool seatQuit = _sessionQuitAfterWindow || seat.RequestedQuitThisStep;
-                    string statePath = Path.Combine(seat.SeatDir, $"state_{stepIdx:D4}.json");
-                    HamrStepState stateObj = BuildStateSnapshot(
-                        seat,
-                        stepIdx,
-                        avgFps: 0.0,
-                        clipPath: null,
-                        lastFramePath: savedFrame,
-                        quit: seatQuit,
-                        includeWindowDigest: false);
-                    WriteJsonAtomic(statePath, stateObj);
-
-                    if (seat.Status == HamrSeatStatus.TimedOutHold)
-                    {
-                        seat.Status = HamrSeatStatus.Active;
-                    }
-                    seat.ClearPendingBarrierState();
                 }
 
                 _nextStepIndex++;
@@ -1785,25 +1997,18 @@ namespace GameCult.Hamr
 
             _windowDurationSimSec = windowDurationS;
             _windowSimElapsedSec = 0.0;
-            _windowRenderFrames = 0;
             _windowWallStartTicks = Stopwatch.GetTimestamp();
 
             for (int i = 0; i < seatCount; i++)
             {
                 SeatRuntime seat = _seats[i];
-                seat.WindowEndReason = HamrWindowEndReason.DurationElapsed;
-                seat.BreakRuleTriggered = null;
-                seat.InterruptBranch = null;
-
-                HamrStepCommand? cmd = seat.Status == HamrSeatStatus.Active ? seat.PendingCommand : null;
-                double requestedFps = cmd != null && cmd.CaptureFps.HasValue && double.IsFinite(cmd.CaptureFps.Value)
-                    ? cmd.CaptureFps.Value
-                    : _options.DefaultCaptureFps;
-                seat.WindowCaptureFps = Math.Clamp(requestedFps, 1.0, 120.0);
-                seat.WindowCaptureIntervalSec = 1.0 / seat.WindowCaptureFps;
-                seat.WindowNextCaptureSimSec = 0.0;
-                seat.WindowFramesDir = Path.Combine(seat.SeatDir, $"frames_{stepIdx:D4}");
-                seat.WindowFrameIndex = 0;
+                if (!seat.IsHoldingCadence)
+                {
+                    seat.WindowEndReason = HamrWindowEndReason.DurationElapsed;
+                    seat.BreakRuleTriggered = null;
+                    seat.InterruptBranch = null;
+                    seat.AlertTriggered = null;
+                }
             }
 
             IsSimulationPaused = false;
@@ -1931,36 +2136,45 @@ namespace GameCult.Hamr
             }
         }
 
-        private void FinalizeWindow()
+        private void FinalizeWakingSeat(
+            SeatRuntime seat,
+            bool allowCaptureAndMux,
+            bool includeWindowDigest,
+            bool drainTrailingEvents,
+            string? compileErrorOverride = null,
+            bool suppressPolicyTelemetry = false)
         {
-            int stepIdx = _nextStepIndex;
-            double wallSec = (Stopwatch.GetTimestamp() - _windowWallStartTicks) / (double)Stopwatch.Frequency;
-            double avgFps = wallSec > 0.001 ? _windowRenderFrames / wallSec : 0.0;
+            int seatStepIdx = seat.NextStepIndex;
+            bool hadAccumulatedTicks = seat.WindowAccumulator.Ticks > 0;
+            double wallSec = seat.WindowWallTicks / (double)Stopwatch.Frequency;
+            double avgFps = (includeWindowDigest || hadAccumulatedTicks) && wallSec > 0.001
+                ? seat.WindowRenderFrames / wallSec
+                : 0.0;
 
-            for (int i = 0; i < _seats.Count; i++)
+            string? savedFrame = null;
+            string? clipPath = null;
+            if (allowCaptureAndMux)
             {
-                SeatRuntime seat = _seats[i];
-                string? savedFrame = null;
                 if (seat.ActiveCaptureMode != HamrCaptureMode.None)
                 {
-                    string lastFramePath = Path.Combine(seat.SeatDir, $"frame_{stepIdx:D4}.png");
+                    string lastFramePath = Path.Combine(seat.SeatDir, $"frame_{seatStepIdx:D4}.png");
                     savedFrame = seat.HostSeat.CaptureFramePng(lastFramePath);
                     if (_cameraHost != null && seat.WindowExtraCameras.Count > 0)
                     {
                         bool muxExtraClips = seat.ActiveCaptureMode == HamrCaptureMode.VideoAndFrame &&
+                                             (includeWindowDigest || hadAccumulatedTicks) &&
                                              _options.EnableVideoEncoding &&
                                              _recorder.IsAvailable;
-                        CaptureAndSaveExtraCameraFrames(seat, stepIdx, muxExtraClips);
+                        CaptureAndSaveExtraCameraFrames(seat, seatStepIdx, muxExtraClips);
                     }
                 }
 
-                string? clipPath = null;
                 if (seat.ActiveCaptureMode == HamrCaptureMode.VideoAndFrame &&
                     seat.WindowFrameIndex > 0 &&
                     _options.EnableVideoEncoding &&
                     _recorder.IsAvailable)
                 {
-                    string candidateClip = Path.Combine(seat.SeatDir, $"clip_{stepIdx:D4}.mp4");
+                    string candidateClip = Path.Combine(seat.SeatDir, $"clip_{seatStepIdx:D4}.mp4");
                     if (_recorder.TryMuxFramesToMp4(seat.WindowFramesDir, seat.WindowCaptureFps, candidateClip, out string? error))
                     {
                         clipPath = candidateClip;
@@ -1982,38 +2196,66 @@ namespace GameCult.Hamr
                     {
                     }
                 }
+            }
 
+            if (drainTrailingEvents)
+            {
                 seat.HostSeat.DrainCollisions(seat.WindowCollisions);
                 seat.HostSeat.DrainEvents(seat.WindowEvents);
+            }
 
-                if (seat.RequestedQuitThisStep)
+            if (seat.RequestedQuitThisStep)
+            {
+                seat.Status = HamrSeatStatus.Quit;
+                _host.OnSeatStatusChanged(seat.SeatId, HamrSeatStatus.Quit);
+            }
+
+            if (_rewindHost != null && !string.IsNullOrWhiteSpace(seat.WindowBookmark))
+            {
+                _rewindHost.RecordBookmark(seat.WindowBookmark!);
+            }
+
+            bool seatQuit = _sessionQuitAfterWindow || seat.RequestedQuitThisStep;
+            string statePath = Path.Combine(seat.SeatDir, $"state_{seatStepIdx:D4}.json");
+            HamrStepState stateObj = BuildStateSnapshot(
+                seat,
+                seatStepIdx,
+                avgFps,
+                clipPath,
+                savedFrame,
+                seatQuit,
+                compileErrorOverride: compileErrorOverride,
+                suppressPolicyTelemetry: suppressPolicyTelemetry,
+                includeWindowDigest: includeWindowDigest || hadAccumulatedTicks);
+            WriteJsonAtomic(statePath, stateObj);
+
+            seat.NextStepIndex++;
+            if (seat.Status == HamrSeatStatus.TimedOutHold)
+            {
+                seat.Status = HamrSeatStatus.Active;
+            }
+            seat.ClearCompletedWindowState();
+            seat.ClearBarrierSubmissionState();
+        }
+
+        private void FinalizeWindow()
+        {
+            for (int i = 0; i < _seats.Count; i++)
+            {
+                SeatRuntime seat = _seats[i];
+                if (!seat.WakeAtWindowEnd)
                 {
-                    seat.Status = HamrSeatStatus.Quit;
-                    _host.OnSeatStatusChanged(seat.SeatId, HamrSeatStatus.Quit);
+                    seat.HostSeat.DrainCollisions(seat.WindowCollisions);
+                    seat.HostSeat.DrainEvents(seat.WindowEvents);
+                    seat.ClearBarrierSubmissionState();
+                    continue;
                 }
 
-                if (_rewindHost != null && !string.IsNullOrWhiteSpace(seat.PendingCommand?.Bookmark))
-                {
-                    _rewindHost.RecordBookmark(seat.PendingCommand!.Bookmark!.Trim());
-                }
-
-                bool seatQuit = _sessionQuitAfterWindow || seat.RequestedQuitThisStep;
-                string statePath = Path.Combine(seat.SeatDir, $"state_{stepIdx:D4}.json");
-                HamrStepState stateObj = BuildStateSnapshot(
+                FinalizeWakingSeat(
                     seat,
-                    stepIdx,
-                    avgFps,
-                    clipPath,
-                    savedFrame,
-                    seatQuit,
-                    includeWindowDigest: true);
-                WriteJsonAtomic(statePath, stateObj);
-
-                if (seat.Status == HamrSeatStatus.TimedOutHold)
-                {
-                    seat.Status = HamrSeatStatus.Active;
-                }
-                seat.ClearPendingBarrierState();
+                    allowCaptureAndMux: true,
+                    includeWindowDigest: true,
+                    drainTrailingEvents: true);
             }
 
             _nextStepIndex++;
@@ -2074,7 +2316,7 @@ namespace GameCult.Hamr
                 };
             }
             else if (!suppressPolicyTelemetry &&
-                     seat.SubmittedThisStep &&
+                     seat.HasActiveWindow &&
                      seat.ActiveMode == HamrMode.Policy &&
                      seat.ActivePolicyBrain != null)
             {
@@ -2151,6 +2393,7 @@ namespace GameCult.Hamr
                 WindowEndReason = seat.WindowEndReason,
                 BreakRuleTriggered = seat.BreakRuleTriggered,
                 InterruptBranch = seat.InterruptBranch,
+                AlertTriggered = seat.AlertTriggered,
                 PolicyTelemetry = policyTelemetry,
                 WindowDigest = digest,
                 SeatId = _isMultiSeat ? seat.SeatId : null,

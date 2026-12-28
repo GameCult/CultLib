@@ -52,7 +52,10 @@ namespace GameCult.Hamr
         /// Opaque early stop in a multi-seat session caused by another seat's shorter duration,
         /// interrupt, or compile error. Never leaks peer rule names, branches, or diagnostics.
         /// </summary>
-        PeerWindowEnded = 5
+        PeerWindowEnded = 5,
+
+        /// <summary>A seat-scoped host wake alert fired via <see cref="IHamrAlertSeat"/>.</summary>
+        HostAlert = 6
     }
 
     /// <summary>
@@ -718,6 +721,26 @@ namespace GameCult.Hamr
         [JsonPropertyName("duration_s")]
         public double? DurationS { get; set; }
 
+        /// <summary>
+        /// When true in a multi-seat session, this seat continues executing across shorter peer windows
+        /// without blocking intermediate barriers until its own window target elapses, an alert/interrupt fires,
+        /// or the session terminates.
+        /// </summary>
+        [JsonPropertyName("auto_hold")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool AutoHold { get; set; }
+
+        /// <summary>
+        /// Optional absolute simulation timestamp in seconds until which this seat holds across peer windows
+        /// (implies <see cref="AutoHold"/> behavior). Mutually exclusive with <see cref="DurationS"/>.
+        /// Deltas &lt;= 1e-6s snap to 0.0 (<see cref="HamrWindowEndReason.ZeroDuration"/>).
+        /// Because <see cref="EinheriTickContext.ElapsedTimeSec"/> is float32, ULP granularity at
+        /// <c>t &gt;= 256s</c> can add at most 1 tick after fractional wakes.
+        /// </summary>
+        [JsonPropertyName("auto_hold_until_s")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public double? AutoHoldUntilS { get; set; }
+
         /// <summary>Viewport frame capture rate in Hz while the window runs.</summary>
         [JsonPropertyName("capture_fps")]
         public double? CaptureFps { get; set; }
@@ -1369,6 +1392,14 @@ namespace GameCult.Hamr
         /// <summary>Name of the policy branch that triggered <see cref="HamrWindowEndReason.BranchInterrupt"/>, if any.</summary>
         [JsonPropertyName("interrupt_branch")]
         public string? InterruptBranch { get; set; }
+
+        /// <summary>
+        /// Name of the host wake alert that triggered <see cref="HamrWindowEndReason.HostAlert"/>, if any.
+        /// Always null on all other window end reasons and never leaked to peers.
+        /// </summary>
+        [JsonPropertyName("alert_triggered")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? AlertTriggered { get; set; }
 
         /// <summary>Policy runtime telemetry and compile error diagnostics when applicable.</summary>
         [JsonPropertyName("policy_telemetry")]
@@ -2639,6 +2670,24 @@ namespace GameCult.Hamr
 
         /// <summary>Drains diagnostic event strings accumulated for this seat since the previous call into <paramref name="destination"/>.</summary>
         void DrainEvents(List<string> destination);
+    }
+
+    /// <summary>
+    /// Opt-in capability interface implemented by an <see cref="IHamrSeat"/> (or legacy <see cref="IHamrHost"/>)
+    /// that can raise seat-scoped wake alerts to interrupt an active or holding command window.
+    /// </summary>
+    public interface IHamrAlertSeat
+    {
+        /// <summary>
+        /// Consumes a pending seat-scoped wake alert if one was raised during the current simulation tick.
+        /// Returning true wakes this seat with <see cref="HamrWindowEndReason.HostAlert"/> (unless a higher-priority
+        /// <see cref="HamrWindowEndReason.BranchInterrupt"/> or <see cref="HamrWindowEndReason.BreakWhen"/> already
+        /// triggered on the same tick, in which case the alert is still consumed and logged to <c>events</c> so no
+        /// phantom wake occurs on the next window's first tick).
+        /// Whitespace-only or null <paramref name="alertName"/> values are normalized to <c>"host_alert"</c>;
+        /// non-empty names are trimmed.
+        /// </summary>
+        bool TryConsumeWakeAlert(out string? alertName);
     }
 
     /// <summary>
