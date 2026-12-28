@@ -160,22 +160,32 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+#[cfg(feature = "store")]
 use anyhow::ensure;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+#[cfg(feature = "store")]
 use std::collections::HashMap;
+#[cfg(feature = "store")]
 use std::collections::HashSet;
+#[cfg(feature = "store")]
 use std::fs;
+#[cfg(feature = "store")]
 use std::fs::File;
+#[cfg(feature = "store")]
 use std::fs::OpenOptions;
 use std::marker::PhantomData;
+#[cfg(feature = "store")]
 use std::path::Path;
+#[cfg(feature = "store")]
 use std::path::PathBuf;
+#[cfg(feature = "store")]
 use std::sync::Arc;
 
+#[cfg(feature = "store")]
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 extern crate self as cultcache_rs;
@@ -599,6 +609,7 @@ impl CultCacheSoaTable {
     }
 }
 
+#[cfg(feature = "store")]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct PersistedStoreSnapshot(
     String,
@@ -606,6 +617,7 @@ struct PersistedStoreSnapshot(
     Vec<PersistedRecord>,
 );
 
+#[cfg(feature = "store")]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct PersistedSchemaCatalogEntry(
     String,
@@ -632,6 +644,7 @@ pub struct SchemaCatalogEntry {
     pub members: Vec<SchemaCatalogMember>,
 }
 
+#[cfg(feature = "store")]
 impl From<&PersistedSchemaCatalogEntry> for SchemaCatalogEntry {
     fn from(entry: &PersistedSchemaCatalogEntry) -> Self {
         Self {
@@ -668,6 +681,7 @@ pub struct SchemaCatalogMember {
     pub index_alias: Option<String>,
 }
 
+#[cfg(feature = "store")]
 #[derive(Clone, Debug, serde::Serialize)]
 struct PersistedRecord(
     String,
@@ -676,6 +690,7 @@ struct PersistedRecord(
     #[serde(with = "serde_bytes")] Vec<u8>,
 );
 
+#[cfg(feature = "store")]
 impl<'de> serde::Deserialize<'de> for PersistedRecord {
     /// Reads the four v1 slots and refuses a fifth, naming the record. No runtime reads a
     /// v1 store holding such a record, so the store is not a valid one.
@@ -709,11 +724,13 @@ impl<'de> serde::Deserialize<'de> for PersistedRecord {
     }
 }
 
+#[cfg(feature = "store")]
 const STORE_FORMAT_V1: &str = "cultcache.store.v1";
 
 /// A store that can hold element ids. A reader older than element ids refuses this header: it would skip the id
 /// slots of a nested element and rewrite the element without them. This runtime writes it back only for a file it
 /// found under it; it does not decide when a document carries ids.
+#[cfg(feature = "store")]
 const STORE_FORMAT_ELEMENT_IDS: &str = "cultcache.store.v3";
 
 /// Opens every refusal CultCache raises about one persisted record. The decoder's own
@@ -723,6 +740,7 @@ const RECORD_REFUSAL: &str = "CultCache record ";
 /// A store header as a refusal may show it: echoed when it has the shape
 /// `cultcache.store.v<digits>`, and otherwise described only by its length, since the
 /// bytes are the store's and an error text must not carry them.
+#[cfg(feature = "store")]
 fn describe_header(header: &str) -> String {
     let known_shape = header
         .strip_prefix("cultcache.store.v")
@@ -736,6 +754,7 @@ fn describe_header(header: &str) -> String {
 
 /// What a failed decode tells the operator: CultCache's own context and record
 /// refusals, and for a decoder failure only its kind, never a value from the bytes.
+#[cfg(feature = "store")]
 fn describe_undecodable(error: &anyhow::Error) -> String {
     let mut parts = Vec::new();
     for cause in error.chain() {
@@ -1211,12 +1230,14 @@ fn describe_serde_message(message: &str) -> String {
 /// MessagePack array: a truncated store or bytes after the array fail it, and are never taken for a legacy file. A store cut
 /// short after its header string still names its format, so `first` survives a failed `whole` and a newer store is refused
 /// as unsupported, not as damaged.
+#[cfg(feature = "store")]
 struct StoreHeader {
     first: Option<String>,
     whole: Result<()>,
 }
 
 /// The one reader of a store file's header. Nothing else classifies leading bytes.
+#[cfg(feature = "store")]
 fn store_header(bytes: &[u8]) -> StoreHeader {
     /// A string slot and only a string: MessagePack `bin` is not a header.
     fn text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<String, D::Error> {
@@ -1319,6 +1340,7 @@ impl std::error::Error for SchemaConflictError {}
 /// `error.downcast_ref::<CultCacheStoreUnreadable>()`. A failure to read the bytes
 /// at all stays a [`std::io::Error`] in the chain and never carries this type; the
 /// chain under this type never holds an `io::Error`, so the two never overlap.
+#[cfg(feature = "store")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CultCacheStoreUnreadable {
@@ -1326,6 +1348,7 @@ pub struct CultCacheStoreUnreadable {
     pub kind: CultCacheStoreUnreadableKind,
 }
 
+#[cfg(feature = "store")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CultCacheStoreUnreadableKind {
@@ -1337,6 +1360,7 @@ pub enum CultCacheStoreUnreadableKind {
     UnsupportedFormat,
 }
 
+#[cfg(feature = "store")]
 impl std::fmt::Display for CultCacheStoreUnreadable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self.kind {
@@ -1352,17 +1376,20 @@ impl std::fmt::Display for CultCacheStoreUnreadable {
     }
 }
 
+#[cfg(feature = "store")]
 impl std::error::Error for CultCacheStoreUnreadable {}
 
 /// A write was asked of a store path that is a link (a file or directory symbolic link, or a Windows
 /// junction): a replace there would swap the link for a regular file and detach the store from its
 /// target. Nothing was locked or written. Configure the link's target as the store path. Reads through
 /// a live link are unaffected. Find it with `error.downcast_ref::<StoreLinkedError>()`.
+#[cfg(feature = "store")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreLinkedError {
     pub path: PathBuf,
 }
 
+#[cfg(feature = "store")]
 impl std::fmt::Display for StoreLinkedError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -1373,9 +1400,11 @@ impl std::fmt::Display for StoreLinkedError {
     }
 }
 
+#[cfg(feature = "store")]
 impl std::error::Error for StoreLinkedError {}
 
 /// Refuses a write at a link. A path that cannot be inspected is left to the open that follows.
+#[cfg(feature = "store")]
 fn refuse_linked(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(StoreLinkedError { path: path.to_path_buf() }.into()),
@@ -1386,6 +1415,7 @@ fn refuse_linked(path: &Path) -> Result<()> {
 /// A write to a single-file store that failed, and what it left on disk. It sits in the
 /// error chain of every such failure, above the cause, so a consumer tells the outcomes
 /// apart with `error.downcast_ref::<CultCacheStoreWriteFailed>()`.
+#[cfg(feature = "store")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CultCacheStoreWriteFailed {
@@ -1393,6 +1423,7 @@ pub struct CultCacheStoreWriteFailed {
     pub kind: CultCacheStoreWriteFailedKind,
 }
 
+#[cfg(feature = "store")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CultCacheStoreWriteFailedKind {
@@ -1408,6 +1439,7 @@ pub enum CultCacheStoreWriteFailedKind {
     ReplacedNotDurable,
 }
 
+#[cfg(feature = "store")]
 impl std::fmt::Display for CultCacheStoreWriteFailed {
     fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self.kind {
@@ -1426,6 +1458,7 @@ impl std::fmt::Display for CultCacheStoreWriteFailed {
     }
 }
 
+#[cfg(feature = "store")]
 impl std::error::Error for CultCacheStoreWriteFailed {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1464,9 +1497,11 @@ pub enum CultPushUnchanged {
 
 /// What one store handle last read or wrote: key -> content version. It decides only whether a gated write may land, never a
 /// record's content. A clone starts empty (a clone is another reader), every handle compares equal, and it prints as a count.
+#[cfg(feature = "store")]
 #[derive(Default)]
 struct LastRead(std::sync::Mutex<BTreeMap<String, String>>);
 
+#[cfg(feature = "store")]
 impl LastRead {
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1500,20 +1535,24 @@ impl LastRead {
     }
 }
 
+#[cfg(feature = "store")]
 impl Clone for LastRead {
     fn clone(&self) -> Self {
         Self::default()
     }
 }
 
+#[cfg(feature = "store")]
 impl PartialEq for LastRead {
     fn eq(&self, _: &Self) -> bool {
         true
     }
 }
 
+#[cfg(feature = "store")]
 impl Eq for LastRead {}
 
+#[cfg(feature = "store")]
 impl std::fmt::Debug for LastRead {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "LastRead({})", self.lock().len())
@@ -1539,6 +1578,7 @@ pub struct CultUpdateResult<T> {
 /// One per-entry expectation for [`SingleFileMessagePackBackingStore::compare_exchange`].
 /// `current` is the envelope the caller believes is stored, or `None` when it
 /// believes the identity is absent.
+#[cfg(feature = "store")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct CultCacheExpectedEnvelope {
     pub key: String,
@@ -1549,6 +1589,7 @@ pub struct CultCacheExpectedEnvelope {
 /// Result of one nonblocking whole-snapshot compare-and-exchange. Contention is
 /// reported rather than waited on, so the caller keeps retry and scheduling
 /// authority instead of blocking inside the store.
+#[cfg(feature = "store")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TryCompareExchangeSnapshotOutcome {
     Exchanged,
@@ -1629,12 +1670,14 @@ pub trait CacheBackingStore: Send {
     }
 }
 
+#[cfg(feature = "store")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct DescribedSchema {
     schema_version: Option<String>,
     members: Vec<SchemaCatalogMember>,
 }
 
+#[cfg(feature = "store")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SingleFileMessagePackBackingStore {
     path: PathBuf,
@@ -1643,6 +1686,7 @@ pub struct SingleFileMessagePackBackingStore {
     described: BTreeMap<String, DescribedSchema>,
 }
 
+#[cfg(feature = "store")]
 impl SingleFileMessagePackBackingStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into(), last_read: LastRead::default(), described: BTreeMap::new() }
@@ -2258,6 +2302,7 @@ impl SingleFileMessagePackBackingStore {
     }
 }
 
+#[cfg(feature = "store")]
 struct ReadOnlySharedLockGuard<U, D>
 where
     U: FnOnce(&File) -> Result<()>,
@@ -2268,6 +2313,7 @@ where
     on_unlock_failure: Option<D>,
 }
 
+#[cfg(feature = "store")]
 impl<U, D> ReadOnlySharedLockGuard<U, D>
 where
     U: FnOnce(&File) -> Result<()>,
@@ -2282,6 +2328,7 @@ where
     }
 }
 
+#[cfg(feature = "store")]
 impl<U, D> Drop for ReadOnlySharedLockGuard<U, D>
 where
     U: FnOnce(&File) -> Result<()>,
@@ -2299,6 +2346,7 @@ where
     }
 }
 
+#[cfg(feature = "store")]
 fn unique_batch_ids(
     entries: &[CultCacheEnvelope],
     label: &str,
@@ -2312,6 +2360,7 @@ fn unique_batch_ids(
     Ok(ids)
 }
 
+#[cfg(feature = "store")]
 impl CacheBackingStore for SingleFileMessagePackBackingStore {
     fn describe(&mut self, entry_type: &str, members: &[SchemaCatalogMember]) {
         self.described.entry(entry_type.to_string()).or_default().members = members.to_vec();
@@ -2414,6 +2463,7 @@ impl CacheBackingStore for SingleFileMessagePackBackingStore {
     }
 }
 
+#[cfg(feature = "store")]
 impl SingleFileMessagePackBackingStore {
     /// `push_all`'s write, under the exclusive lock the caller holds.
     fn merge_unlocked(&self, entries: &[CultCacheEnvelope]) -> Result<Vec<String>> {
@@ -2441,17 +2491,20 @@ impl SingleFileMessagePackBackingStore {
     }
 }
 
+#[cfg(feature = "store")]
 const REDB_ENVELOPES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("cultcache_envelopes");
 
 /// Transactional keyed CultCache storage. Each polymorphic `(type, key)`
 /// identity is an independent redb row whose value is the exact MessagePack
 /// serialization of its `CultCacheEnvelope`.
+#[cfg(feature = "store")]
 #[derive(Clone)]
 pub struct RedbMessagePackBackingStore {
     path: PathBuf,
     last_read: LastRead,
 }
 
+#[cfg(feature = "store")]
 impl std::fmt::Debug for RedbMessagePackBackingStore {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2461,6 +2514,7 @@ impl std::fmt::Debug for RedbMessagePackBackingStore {
     }
 }
 
+#[cfg(feature = "store")]
 impl RedbMessagePackBackingStore {
     pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
@@ -2808,6 +2862,7 @@ impl RedbMessagePackBackingStore {
     }
 }
 
+#[cfg(feature = "store")]
 struct OwnedRedbInner {
     database: Database,
     _owner_lock: File,
@@ -2818,6 +2873,7 @@ struct OwnedRedbInner {
 /// redb store, this handle holds the CultCache external lock, an open file
 /// handle, and the redb database for its entire lifetime. Clones share that
 /// exact ownership authority.
+#[cfg(feature = "store")]
 #[derive(Clone)]
 pub struct OwnedRedbMessagePackBackingStore {
     path: PathBuf,
@@ -2825,6 +2881,7 @@ pub struct OwnedRedbMessagePackBackingStore {
     last_read: LastRead,
 }
 
+#[cfg(feature = "store")]
 impl std::fmt::Debug for OwnedRedbMessagePackBackingStore {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2835,6 +2892,7 @@ impl std::fmt::Debug for OwnedRedbMessagePackBackingStore {
     }
 }
 
+#[cfg(feature = "store")]
 impl OwnedRedbMessagePackBackingStore {
     pub fn new(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
@@ -3194,6 +3252,7 @@ impl OwnedRedbMessagePackBackingStore {
     }
 }
 
+#[cfg(feature = "store")]
 impl CacheBackingStore for OwnedRedbMessagePackBackingStore {
     fn pull_all(&self) -> Result<Vec<CultCacheEnvelope>> {
         let read = self.inner.database.begin_read()?;
@@ -3247,6 +3306,7 @@ impl CacheBackingStore for OwnedRedbMessagePackBackingStore {
 
 /// The gated batch write of both redb stores: the write transaction is the exclusion, the gate reads every row inside it, and a
 /// moved store aborts it.
+#[cfg(feature = "store")]
 fn push_all_unchanged_redb(database: &Database, last_read: &LastRead, entries: &[CultCacheEnvelope]) -> Result<CultPushUnchanged> {
     unique_batch_ids(entries, "push all")?;
     let write = database.begin_write()?;
@@ -3269,6 +3329,7 @@ fn push_all_unchanged_redb(database: &Database, last_read: &LastRead, entries: &
     Ok(CultPushUnchanged::Committed { stamps: entries.iter().map(|entry| entry.stored_at.clone()).collect() })
 }
 
+#[cfg(feature = "store")]
 fn redb_lock_path(path: &Path) -> PathBuf {
     let mut lock_name = path
         .file_name()
@@ -3278,7 +3339,7 @@ fn redb_lock_path(path: &Path) -> PathBuf {
     path.with_file_name(lock_name)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "store"))]
 fn file_identity_from_file(file: &File) -> Result<String> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
@@ -3289,7 +3350,7 @@ fn file_identity_from_file(file: &File) -> Result<String> {
     ))
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "store"))]
 fn file_identity_from_file(file: &File) -> Result<String> {
     use std::mem::zeroed;
     use std::os::windows::io::AsRawHandle;
@@ -3310,10 +3371,12 @@ fn file_identity_from_file(file: &File) -> Result<String> {
     ))
 }
 
+#[cfg(feature = "store")]
 fn redb_identity(entry: &CultCacheEnvelope) -> Result<Vec<u8>> {
     rmp_serde::to_vec(&entry_id(entry)).context("failed to encode CultCache identity")
 }
 
+#[cfg(feature = "store")]
 fn read_redb_entry(
     table: &impl ReadableTable<&'static [u8], &'static [u8]>,
     identity: &CultCacheEnvelope,
@@ -3332,6 +3395,7 @@ fn read_redb_entry(
 /// Every row a redb table holds at `key`, whatever its type. Identities sort by their encoded (type, key), and every row of one
 /// type shares the prefix `0x92` + msgpack str(type), so the types are walked by skip-scan: read the first row at or after a
 /// bound, point-get that type's row at `key`, then continue from the successor of the type's prefix. O(types x log n), not O(n).
+#[cfg(feature = "store")]
 fn rows_at_key(table: &impl ReadableTable<&'static [u8], &'static [u8]>, key: &str) -> Result<Vec<CultCacheEnvelope>> {
     let mut rows = Vec::new();
     let mut lower = Vec::<u8>::new();
@@ -3366,6 +3430,7 @@ fn rows_at_key(table: &impl ReadableTable<&'static [u8], &'static [u8]>, key: &s
 /// The one insert of a redb row, and the store's own judge of one record per key (the rule `settle_one_record_per_key` holds
 /// for the single-file store): the write transaction is the lock. A row at the key under another schema id refuses the write
 /// as a retype, nothing committed; a row under the same schema id and another type name (a rename) is replaced.
+#[cfg(feature = "store")]
 fn insert_redb_entry(
     table: &mut redb::Table<&[u8], &[u8]>,
     entry: &CultCacheEnvelope,
@@ -3385,6 +3450,7 @@ fn insert_redb_entry(
     Ok(())
 }
 
+#[cfg(feature = "store")]
 fn read_all_redb(
     table: &impl ReadableTable<&'static [u8], &'static [u8]>,
 ) -> Result<Vec<CultCacheEnvelope>> {
@@ -3401,6 +3467,7 @@ fn read_all_redb(
     Ok(entries)
 }
 
+#[cfg(feature = "store")]
 impl CacheBackingStore for RedbMessagePackBackingStore {
     fn pull_all(&self) -> Result<Vec<CultCacheEnvelope>> {
         self.with_database(|database| {
@@ -3930,7 +3997,7 @@ impl CultCache {
     /// its registered type's declared slots, at any depth, or cannot be read by this build at all (the record is
     /// read-only), when the cache holds no image of its stores (see [`CultCacheLoadRefused`]), when a store carries a foreign record at the key, or when another registered type holds it. True for a
     /// key nothing holds. An unregistered type is an error. It does not look at store paths: a link at a store path is not
-    /// predicted, and the write refuses it with [`StoreLinkedError`]. Advisory: the write entries ask the same checks themselves.
+    /// predicted, and the write refuses it with `StoreLinkedError`. Advisory: the write entries ask the same checks themselves.
     pub fn is_writable(&self, type_id: &str, key: &str) -> Result<bool> {
         if self.require_loaded().is_err() {
             return Ok(false);
@@ -4786,6 +4853,7 @@ fn entry_id_parts(r#type: &str, key: &str) -> (String, String) {
 
 /// The content version of a stored record: lowercase hex SHA-256 of the record exactly as the store file encodes it, so it
 /// covers the key, schema id, `stored_at` and payload. The only hash in this crate.
+#[cfg(feature = "store")]
 fn record_version(entry: &CultCacheEnvelope) -> String {
     use sha2::{Digest, Sha256};
     let record = PersistedRecord(
@@ -4800,6 +4868,7 @@ fn record_version(entry: &CultCacheEnvelope) -> String {
 
 /// The stamp one microsecond after `replaced` (truncated to the microsecond), or `None` when `replaced` does not parse. A
 /// successor past year 9999 does not exist as a stamp any runtime reads, so it is refused (C# `MintStoredAt` throws there).
+#[cfg(feature = "store")]
 fn successor_stamp(replaced: &str) -> Result<Option<String>> {
     use chrono::SubsecRound;
     let Ok(replaced) = chrono::DateTime::parse_from_rfc3339(replaced) else {
@@ -4816,6 +4885,7 @@ fn successor_stamp(replaced: &str) -> Result<Option<String>> {
 /// The stamp a replacing write carries, derived from the two stamps and no clock: `staged` stands only when both parse and it
 /// is strictly later than `replaced`; otherwise the replaced stamp plus one microsecond. A `replaced` that does not parse
 /// leaves nothing to be later than, so `staged` stands.
+#[cfg(feature = "store")]
 fn stored_at_over(staged: &str, replaced: &str) -> Result<String> {
     let later = matches!(
         (chrono::DateTime::parse_from_rfc3339(staged), chrono::DateTime::parse_from_rfc3339(replaced)),
@@ -4828,6 +4898,7 @@ fn stored_at_over(staged: &str, replaced: &str) -> Result<String> {
 }
 
 /// `entry` stamped later than the record the store holds at its key, of any type; unchanged where nothing is held.
+#[cfg(feature = "store")]
 fn restamped_over(entry: &CultCacheEnvelope, held: &[CultCacheEnvelope]) -> Result<CultCacheEnvelope> {
     let mut entry = entry.clone();
     if let Some(replaced) = held.iter().find(|candidate| candidate.key == entry.key) {
@@ -4907,6 +4978,7 @@ fn require_stored_at_stamp(entry: &CultCacheEnvelope) -> Result<()> {
 /// one the caller supplies is registered. Records of one tier under one id are one type. Across tiers a write may not
 /// retype what the file holds, unless the registered type owns the id (a registered type's id is its entry type): that is
 /// a rename under a stable id, and the registered type names the id.
+#[cfg(feature = "store")]
 fn encode_store_snapshot(
     entries: &[CultCacheEnvelope],
     disk: &DiskStore,
@@ -5009,6 +5081,7 @@ fn encode_store_snapshot(
 /// The entry this runtime writes for a schema id it describes itself: its entry type is the id and the schema's name, and its
 /// rows are the ones a registered type published (none for a type no registration describes). The canonical JSON spells them in
 /// C#'s grammar and key order.
+#[cfg(feature = "store")]
 fn described(
     schema_id: &str,
     document_type: String,
@@ -5054,6 +5127,7 @@ fn described(
     )
 }
 
+#[cfg(feature = "store")]
 fn readable_store_format(header: &str) -> Option<&'static str> {
     match header {
         STORE_FORMAT_V1 => Some(STORE_FORMAT_V1),
@@ -5065,6 +5139,7 @@ fn readable_store_format(header: &str) -> Option<&'static str> {
 /// One store file's bytes, decoded: the header it carries (the one a rewrite keeps) and its envelopes. `header` is
 /// [`store_header`]'s first slot and the bytes are already proven one complete array. An array whose first slot is not a
 /// store header is the legacy envelope array.
+#[cfg(feature = "store")]
 fn decode_store_file(bytes: &[u8], header: Option<&str>) -> Result<DiskStore> {
     match header {
         Some(header) => {
@@ -5079,6 +5154,7 @@ fn decode_store_file(bytes: &[u8], header: Option<&str>) -> Result<DiskStore> {
 
 /// What a store file holds, as its one reader decoded it: the header a rewrite keeps, its envelopes, and the catalog entries it
 /// publishes them by, which a rewrite lays back for the ids they name.
+#[cfg(feature = "store")]
 struct DiskStore {
     /// Nothing was at the path; the other fields describe an empty v1 store.
     absent: bool,
@@ -5087,6 +5163,7 @@ struct DiskStore {
     catalog: Vec<PersistedSchemaCatalogEntry>,
 }
 
+#[cfg(feature = "store")]
 impl DiskStore {
     /// Nothing at the path: an empty v1 store. A dangling link is something at the path and is refused, not read as this.
     fn absent() -> Self {
@@ -5096,6 +5173,7 @@ impl DiskStore {
 
 /// The legacy envelope array: an array of envelope maps. Its acceptance is the one verdict on an array whose first slot
 /// is not a store header, for reading it and for replacing it.
+#[cfg(feature = "store")]
 fn decode_legacy_envelopes(bytes: &[u8]) -> Result<Vec<CultCacheEnvelope>> {
     let envelopes: Vec<CultCacheEnvelope> =
         decode_grown(bytes).context("failed to decode legacy CultCache envelope array")?;
@@ -5105,6 +5183,7 @@ fn decode_legacy_envelopes(bytes: &[u8]) -> Result<Vec<CultCacheEnvelope>> {
 
 /// A record's identity in a store is its key string alone, compared ordinal: a store holding a key twice is unreadable,
 /// whatever the format of the file that holds it.
+#[cfg(feature = "store")]
 fn require_unique_keys(envelopes: &[CultCacheEnvelope]) -> Result<()> {
     let mut keys = HashSet::<&str>::new();
     for envelope in envelopes {
@@ -5145,6 +5224,7 @@ fn retype_conflict(held: &CultCacheEnvelope, written: &CultCacheEnvelope) -> any
 /// ids differ are a retype and are refused with the key and both types, nothing written. Two under one schema id are one
 /// record: a written entry replaces the held one it owns (a type renamed under a stable id), the held one being what the file
 /// already carries. The redb stores pass the same rule in `insert_redb_entry`.
+#[cfg(feature = "store")]
 fn settle_one_record_per_key(entries: &[CultCacheEnvelope], disk: &DiskStore) -> Result<Vec<CultCacheEnvelope>> {
     let arrived: BTreeMap<(String, String), &CultCacheEnvelope> = disk.envelopes.iter().map(|entry| (entry_id(entry), entry)).collect();
     let held = |entry: &CultCacheEnvelope| arrived.get(&entry_id(entry)) == Some(&entry);
@@ -5168,6 +5248,7 @@ fn settle_one_record_per_key(entries: &[CultCacheEnvelope], disk: &DiskStore) ->
 }
 
 /// Decodes a store whose header the caller has already read as a readable one: its envelopes and its catalog.
+#[cfg(feature = "store")]
 fn decode_store_snapshot(bytes: &[u8]) -> Result<(Vec<CultCacheEnvelope>, Vec<PersistedSchemaCatalogEntry>)> {
     let snapshot: PersistedStoreSnapshot =
         decode_grown(bytes).context("failed to decode CultCache v1 snapshot")?;
@@ -5229,11 +5310,13 @@ fn resolve_registered_type(
     schema_name_definitions.get(persisted_type).cloned()
 }
 
+#[cfg(feature = "store")]
 fn escape_json_string(value: &str) -> String {
     let json = serde_json::to_string(value).expect("string JSON serialization is infallible");
     json[1..json.len() - 1].to_string()
 }
 
+#[cfg(feature = "store")]
 fn temporary_path_for(path: &Path) -> PathBuf {
     let mut file_name = path
         .file_name()
@@ -5244,6 +5327,7 @@ fn temporary_path_for(path: &Path) -> PathBuf {
 }
 
 /// Writes and syncs the staged snapshot, closes it, and renames it over `destination`.
+#[cfg(feature = "store")]
 fn stage_and_replace(mut staged: File, staged_path: &Path, bytes: &[u8], destination: &Path) -> Result<()> {
     use std::io::Write;
     staged
@@ -5266,6 +5350,7 @@ fn stage_and_replace(mut staged: File, staged_path: &Path, bytes: &[u8], destina
 /// Dropping `lock` closes this descriptor, which releases the lock only when no other
 /// descriptor shares its open file description. A child forked without exec holds such a
 /// duplicate, and the lock then stays held until the child closes it or exits.
+#[cfg(feature = "store")]
 fn release_lock<T>(lock: File, result: Result<T>) -> Result<T> {
     let _unlock_failure_released_by_close =
         injected_write_fault(WriteStep::Unlock).and_then(|()| fs2::FileExt::unlock(&lock));
@@ -5276,6 +5361,7 @@ fn release_lock<T>(lock: File, result: Result<T>) -> Result<T> {
 /// True only when nothing is at `path`; a symbolic link, dangling or not, is something.
 /// A path that cannot be inspected (a file where a directory should be, no permission)
 /// is an error, never absent.
+#[cfg(feature = "store")]
 fn is_absent(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(false),
@@ -5284,6 +5370,7 @@ fn is_absent(path: &Path) -> Result<bool> {
     }
 }
 
+#[cfg(feature = "store")]
 fn remove_abandoned_staging_files(destination: &Path) -> Result<()> {
     let Some(parent) = destination.parent() else {
         return Ok(());
@@ -5321,7 +5408,7 @@ fn remove_abandoned_staging_files(destination: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "store"))]
 fn replace_file_atomically(staged: &Path, destination: &Path) -> Result<()> {
     injected_write_fault(WriteStep::Rename).and_then(|()| fs::rename(staged, destination)).with_context(|| {
         format!(
@@ -5332,7 +5419,7 @@ fn replace_file_atomically(staged: &Path, destination: &Path) -> Result<()> {
     })
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "store"))]
 fn replace_file_atomically(staged: &Path, destination: &Path) -> Result<()> {
     injected_write_fault(WriteStep::Rename).context("failed to atomically replace the store")?;
     replace_with(&WindowsKernel, staged, destination)
@@ -5340,6 +5427,7 @@ fn replace_file_atomically(staged: &Path, destination: &Path) -> Result<()> {
 
 /// The two Windows replace primitives, each answering 0 or a Win32 error code, and the wait
 /// between attempts. `replace_with` owns every decision about them.
+#[cfg(feature = "store")]
 #[cfg_attr(not(windows), allow(dead_code))]
 trait ReplaceKernel {
     /// CreateFileW(staged, DELETE|SYNCHRONIZE), then FileRenameInfoEx with
@@ -5351,6 +5439,7 @@ trait ReplaceKernel {
 }
 
 /// MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH.
+#[cfg(feature = "store")]
 #[cfg_attr(not(windows), allow(dead_code))]
 const MOVEFILE_REPLACE_WRITE_THROUGH: u32 = 0x9;
 
@@ -5364,6 +5453,7 @@ const MOVEFILE_REPLACE_WRITE_THROUGH: u32 = 0x9;
 /// transiently, and a daemon that treats that as fatal dies on the first overlap (Muninn serve
 /// did, 2026-09-11). Ruling `variants:ruling:windows-replace-posix-first`: cultcache-ts carries the
 /// same table on main; cultcache-cs carries it only once its pending PR lands.
+#[cfg(feature = "store")]
 #[cfg_attr(not(windows), allow(dead_code))]
 fn replace_with(kernel: &dyn ReplaceKernel, staged: &Path, destination: &Path) -> Result<()> {
     const ERROR_INVALID_FUNCTION: u32 = 1;
@@ -5406,16 +5496,16 @@ fn replace_with(kernel: &dyn ReplaceKernel, staged: &Path, destination: &Path) -
     ))
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "store"))]
 struct WindowsKernel;
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "store"))]
 fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "store"))]
 impl ReplaceKernel for WindowsKernel {
     fn rename_posix(&self, staged: &Path, destination: &Path) -> u32 {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
@@ -5477,6 +5567,7 @@ impl ReplaceKernel for WindowsKernel {
     }
 }
 
+#[cfg(feature = "store")]
 fn open_lock_once(lock_path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .create(true)
@@ -5488,17 +5579,18 @@ fn open_lock_once(lock_path: &Path) -> std::io::Result<File> {
 
 /// Windows ERROR_SHARING_VIOLATION (raw os error 32): another handle holds the lock file open without sharing. On Unix
 /// errno 32 is EPIPE and is never a busy file.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "store"))]
 fn is_sharing_violation(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(32)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), feature = "store"))]
 fn is_sharing_violation(_error: &std::io::Error) -> bool {
     false
 }
 
 /// Repeats `open` while it fails busy, sleeping between tries and without a bound, as the lock waits; any other error surfaces.
+#[cfg(feature = "store")]
 fn retry_while_busy<T>(
     mut open: impl FnMut() -> std::io::Result<T>,
     busy: impl Fn(&std::io::Error) -> bool,
@@ -5513,6 +5605,7 @@ fn retry_while_busy<T>(
 }
 
 /// One attempt: `None` when the open fails busy, any other error surfaces.
+#[cfg(feature = "store")]
 fn open_unless_busy<T>(
     open: impl FnOnce() -> std::io::Result<T>,
     busy: impl Fn(&std::io::Error) -> bool,
@@ -5524,7 +5617,7 @@ fn open_unless_busy<T>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "store"))]
 mod replace_with_tests {
     use super::{replace_with, ReplaceKernel};
     use std::cell::RefCell;
@@ -5655,7 +5748,7 @@ mod replace_with_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, feature = "store"))]
 mod windows_replace_tests {
     use super::replace_file_atomically;
     use std::os::windows::fs::OpenOptionsExt;
@@ -5716,7 +5809,7 @@ mod windows_replace_tests {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "store"))]
 fn sync_parent_directory(path: &Path) -> Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
@@ -5729,6 +5822,7 @@ fn sync_parent_directory(path: &Path) -> Result<()> {
 
 /// The steps no test can make fail for real: fsync and unlock do not fail on a healthy
 /// filesystem. Tests arm one step on their own thread; builds outside tests never fail here.
+#[cfg(feature = "store")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 enum WriteStep {
@@ -5738,12 +5832,12 @@ enum WriteStep {
     Unlock,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "store"))]
 thread_local! {
     static INJECTED_WRITE_FAULT: std::cell::Cell<Option<WriteStep>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "store"))]
 fn injected_write_fault(step: WriteStep) -> std::io::Result<()> {
     if INJECTED_WRITE_FAULT.with(|fault| fault.get()) == Some(step) {
         return Err(std::io::Error::other("injected write fault"));
@@ -5753,32 +5847,32 @@ fn injected_write_fault(step: WriteStep) -> std::io::Result<()> {
 
 // The one gap a test cannot hold open from outside: a try-lock never waits, so what happens between its pre-lock look and
 // the lock is only reachable by running the test's closure there.
-#[cfg(test)]
+#[cfg(all(test, feature = "store"))]
 thread_local! {
     static AFTER_PRE_LOCK_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "store"))]
 fn run_after_pre_lock_look() {
     if let Some(hook) = AFTER_PRE_LOCK_LOOK.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), feature = "store"))]
 #[inline(always)]
 fn injected_write_fault(_step: WriteStep) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "store"))]
 fn sync_parent_directory(_path: &Path) -> Result<()> {
     // Publication durability is the replace's: the MoveFileExW fallback writes through; the POSIX-semantics
     // rename has no write-through flag and its durability is unmeasured (follow-up windows-replace-run-and-durability).
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "store"))]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
