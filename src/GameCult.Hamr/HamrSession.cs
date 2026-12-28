@@ -120,6 +120,7 @@ namespace GameCult.Hamr
         private readonly IMultiSeatHamrHost _host;
         private readonly IHamrDirectorHost? _directorHost;
         private readonly IHamrRewindHost? _rewindHost;
+        private readonly IHamrCameraHost? _cameraHost;
         private readonly bool _isMultiSeat;
         private readonly List<SeatRuntime> _seats;
         private readonly string[] _seatIds;
@@ -170,6 +171,7 @@ namespace GameCult.Hamr
             public IHamrRichTelemetryHost? RichTelemetry => _legacy as IHamrRichTelemetryHost;
             public IHamrDirectorHost? DirectorHost => _legacy as IHamrDirectorHost;
             public IHamrRewindHost? RewindHost => _legacy as IHamrRewindHost;
+            public IHamrCameraHost? CameraHost => _legacy as IHamrCameraHost;
             public IReadOnlyList<IHamrSeat> Seats => _seats;
             public SmartObjectOntology? Ontology => _legacy.Ontology;
 
@@ -240,6 +242,11 @@ namespace GameCult.Hamr
             public readonly List<HamrCollisionEvent> WindowCollisions = new List<HamrCollisionEvent>(32);
             public readonly List<string> WindowEvents = new List<string>(16);
 
+            public readonly List<HamrCameraRigDto> WindowExtraCameras = new List<HamrCameraRigDto>();
+            public readonly List<ExtraCameraRuntime> WindowExtraCameraStates = new List<ExtraCameraRuntime>();
+            public List<HamrCameraClipDto>? WindowExtraCameraClips;
+            public List<HamrCameraClipDto>? WindowReshootOutputs;
+
             public SeatRuntime(IHamrSeat hostSeat, string seatDir, HamrWindowAccumulator windowAccumulator)
             {
                 HostSeat = hostSeat;
@@ -257,6 +264,10 @@ namespace GameCult.Hamr
                 RequestedQuitThisStep = false;
                 RequestedDurationS = null;
                 TriggeredThisTick = false;
+                WindowExtraCameras.Clear();
+                WindowExtraCameraStates.Clear();
+                WindowExtraCameraClips = null;
+                WindowReshootOutputs = null;
             }
 
             public void ResetActiveExecutionState()
@@ -276,6 +287,21 @@ namespace GameCult.Hamr
                 BreakRuleTriggered = null;
                 InterruptBranch = null;
                 WindowAccumulator.Reset();
+            }
+        }
+
+        private sealed class ExtraCameraRuntime
+        {
+            public readonly string Name;
+            public readonly string CameraDir;
+            public readonly string FramesDir;
+            public int FrameCount;
+
+            public ExtraCameraRuntime(string name, string cameraDir, string framesDir)
+            {
+                Name = name;
+                CameraDir = cameraDir;
+                FramesDir = framesDir;
             }
         }
 
@@ -387,11 +413,13 @@ namespace GameCult.Hamr
             {
                 _directorHost = singleAdapter.DirectorHost;
                 _rewindHost = singleAdapter.RewindHost;
+                _cameraHost = singleAdapter.CameraHost;
             }
             else
             {
                 _directorHost = _host as IHamrDirectorHost;
                 _rewindHost = _host as IHamrRewindHost;
+                _cameraHost = _host as IHamrCameraHost;
             }
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _brains = brains ?? EinherjarRegistry.Default;
@@ -645,6 +673,10 @@ namespace GameCult.Hamr
                             if (seat.HostSeat.CaptureFramePng(seqPath) != null)
                             {
                                 seat.WindowFrameIndex++;
+                            }
+                            if (_cameraHost != null && seat.WindowExtraCameras.Count > 0)
+                            {
+                                CaptureExtraCameraSequenceFrame(seat);
                             }
                             while (seat.WindowNextCaptureSimSec <= _windowSimElapsedSec)
                             {
@@ -1534,7 +1566,7 @@ namespace GameCult.Hamr
                 }
             }
 
-            // Apply per-seat SetCamera in deterministic registration order.
+            // Apply per-seat SetCamera, CameraRig, Reshoot, and ExtraCameras in deterministic registration order.
             for (int i = 0; i < seatCount; i++)
             {
                 SeatRuntime seat = _seats[i];
@@ -1543,6 +1575,67 @@ namespace GameCult.Hamr
                     (cmd.LookYawDeg.HasValue || cmd.LookPitchDeg.HasValue || !string.IsNullOrWhiteSpace(cmd.CameraMode)))
                 {
                     seat.HostSeat.SetCamera(cmd.LookYawDeg, cmd.LookPitchDeg, cmd.CameraMode);
+                }
+
+                if (cmd?.CameraRig != null)
+                {
+                    if (_cameraHost == null)
+                    {
+                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrCameraHost for 'camera_rig'.");
+                    }
+                    else
+                    {
+                        _cameraHost.SetCameraRig(cmd.CameraRig);
+                    }
+                }
+
+                if (cmd?.Reshoot != null)
+                {
+                    if (_cameraHost == null)
+                    {
+                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrCameraHost for 'reshoot'.");
+                    }
+                    else
+                    {
+                        string reshootDir = Path.Combine(seat.SeatDir, "reshoots");
+                        HamrReshootResult res = _cameraHost.Reshoot(cmd.Reshoot, reshootDir);
+                        if (!res.Succeeded)
+                        {
+                            seat.WindowEvents.Add($"Reshoot failed: {res.Error ?? "unknown error"}");
+                        }
+                        if (res.Outputs != null && res.Outputs.Count > 0)
+                        {
+                            seat.WindowReshootOutputs = new List<HamrCameraClipDto>(res.Outputs);
+                        }
+                    }
+                }
+
+                seat.WindowExtraCameras.Clear();
+                seat.WindowExtraCameraStates.Clear();
+                seat.WindowExtraCameraClips = null;
+                if (cmd?.ExtraCameras != null && cmd.ExtraCameras.Count > 0)
+                {
+                    if (_cameraHost == null)
+                    {
+                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrCameraHost for 'extra_cameras'.");
+                    }
+                    else if (seat.ActiveCaptureMode != HamrCaptureMode.None)
+                    {
+                        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        for (int c = 0; c < cmd.ExtraCameras.Count; c++)
+                        {
+                            HamrCameraRigDto rig = cmd.ExtraCameras[c];
+                            if (rig == null)
+                            {
+                                continue;
+                            }
+                            string camName = SanitizeUniqueCameraName(rig.Name, c, seenNames);
+                            string camDir = Path.Combine(seat.SeatDir, "cameras", camName);
+                            string framesDir = Path.Combine(camDir, $"frames_{stepIdx:D4}");
+                            seat.WindowExtraCameras.Add(rig);
+                            seat.WindowExtraCameraStates.Add(new ExtraCameraRuntime(camName, camDir, framesDir));
+                        }
+                    }
                 }
             }
 
@@ -1645,6 +1738,10 @@ namespace GameCult.Hamr
                     {
                         string framePath = Path.Combine(seat.SeatDir, $"frame_{stepIdx:D4}.png");
                         savedFrame = seat.HostSeat.CaptureFramePng(framePath);
+                        if (_cameraHost != null && seat.WindowExtraCameras.Count > 0)
+                        {
+                            CaptureAndSaveExtraCameraFrames(seat, stepIdx, muxClips: false);
+                        }
                     }
 
                     if (seat.RequestedQuitThisStep)
@@ -1848,6 +1945,13 @@ namespace GameCult.Hamr
                 {
                     string lastFramePath = Path.Combine(seat.SeatDir, $"frame_{stepIdx:D4}.png");
                     savedFrame = seat.HostSeat.CaptureFramePng(lastFramePath);
+                    if (_cameraHost != null && seat.WindowExtraCameras.Count > 0)
+                    {
+                        bool muxExtraClips = seat.ActiveCaptureMode == HamrCaptureMode.VideoAndFrame &&
+                                             _options.EnableVideoEncoding &&
+                                             _recorder.IsAvailable;
+                        CaptureAndSaveExtraCameraFrames(seat, stepIdx, muxExtraClips);
+                    }
                 }
 
                 string? clipPath = null;
@@ -2052,8 +2156,133 @@ namespace GameCult.Hamr
                 SeatId = _isMultiSeat ? seat.SeatId : null,
                 SeatStatus = _isMultiSeat ? seat.Status : (HamrSeatStatus?)null,
                 TakeId = takeId,
-                Bookmarks = bookmarks
+                Bookmarks = bookmarks,
+                ExtraCameraClips = seat.WindowExtraCameraClips != null && seat.WindowExtraCameraClips.Count > 0
+                    ? new List<HamrCameraClipDto>(seat.WindowExtraCameraClips)
+                    : null,
+                ReshootOutputs = seat.WindowReshootOutputs != null && seat.WindowReshootOutputs.Count > 0
+                    ? new List<HamrCameraClipDto>(seat.WindowReshootOutputs)
+                    : null
             };
+        }
+
+        private void CaptureExtraCameraSequenceFrame(SeatRuntime seat)
+        {
+            if (_cameraHost == null || seat.WindowExtraCameras.Count == 0)
+            {
+                return;
+            }
+
+            IReadOnlyList<byte[]?> batch = _cameraHost.CaptureCameraBatchPng(seat.WindowExtraCameras);
+            if (batch == null)
+            {
+                return;
+            }
+
+            int count = Math.Min(batch.Count, seat.WindowExtraCameraStates.Count);
+            for (int c = 0; c < count; c++)
+            {
+                byte[]? pngBytes = batch[c];
+                if (pngBytes == null || pngBytes.Length == 0)
+                {
+                    continue;
+                }
+                ExtraCameraRuntime cam = seat.WindowExtraCameraStates[c];
+                Directory.CreateDirectory(cam.FramesDir);
+                string seqPath = Path.Combine(cam.FramesDir, $"f_{cam.FrameCount:D4}.png");
+                File.WriteAllBytes(seqPath, pngBytes);
+                cam.FrameCount++;
+            }
+        }
+
+        private void CaptureAndSaveExtraCameraFrames(SeatRuntime seat, int stepIdx, bool muxClips)
+        {
+            if (_cameraHost == null || seat.WindowExtraCameras.Count == 0)
+            {
+                return;
+            }
+
+            IReadOnlyList<byte[]?> batch = _cameraHost.CaptureCameraBatchPng(seat.WindowExtraCameras);
+            var outputs = new List<HamrCameraClipDto>(seat.WindowExtraCameraStates.Count);
+
+            for (int c = 0; c < seat.WindowExtraCameraStates.Count; c++)
+            {
+                ExtraCameraRuntime cam = seat.WindowExtraCameraStates[c];
+                string? framePath = null;
+                byte[]? pngBytes = batch != null && c < batch.Count ? batch[c] : null;
+                if (pngBytes != null && pngBytes.Length > 0)
+                {
+                    Directory.CreateDirectory(cam.CameraDir);
+                    string candidateFrame = Path.Combine(cam.CameraDir, $"frame_{stepIdx:D4}.png");
+                    File.WriteAllBytes(candidateFrame, pngBytes);
+                    framePath = candidateFrame;
+                }
+
+                string? clipPath = null;
+                if (muxClips && cam.FrameCount > 0)
+                {
+                    string candidateClip = Path.Combine(cam.CameraDir, $"clip_{stepIdx:D4}.mp4");
+                    if (_recorder.TryMuxFramesToMp4(cam.FramesDir, seat.WindowCaptureFps, candidateClip, out string? error))
+                    {
+                        clipPath = candidateClip;
+                    }
+                    else if (!string.IsNullOrEmpty(error))
+                    {
+                        seat.WindowEvents.Add($"Extra camera '{cam.Name}': {error}");
+                    }
+                }
+                else if (cam.FrameCount == 0 && Directory.Exists(cam.FramesDir))
+                {
+                    try
+                    {
+                        Directory.Delete(cam.FramesDir, recursive: false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                int totalFrames = cam.FrameCount > 0 ? cam.FrameCount : (framePath != null ? 1 : 0);
+                outputs.Add(new HamrCameraClipDto
+                {
+                    Camera = cam.Name,
+                    ClipPath = clipPath,
+                    FramePath = framePath,
+                    FrameCount = totalFrames
+                });
+            }
+
+            if (outputs.Count > 0)
+            {
+                seat.WindowExtraCameraClips = outputs;
+            }
+        }
+
+        private static string SanitizeUniqueCameraName(string? rawName, int index, HashSet<string> seenNames)
+        {
+            string trimmed = string.IsNullOrWhiteSpace(rawName) ? $"cam_{index}" : rawName!.Trim();
+            char[] buffer = new char[Math.Min(trimmed.Length, 48)];
+            int len = 0;
+            for (int i = 0; i < trimmed.Length && len < buffer.Length; i++)
+            {
+                char ch = trimmed[i];
+                bool ok = (ch >= 'A' && ch <= 'Z') ||
+                          (ch >= 'a' && ch <= 'z') ||
+                          (ch >= '0' && ch <= '9') ||
+                          ch == '_' ||
+                          ch == '-';
+                buffer[len++] = ok ? ch : '_';
+            }
+
+            string baseName = len > 0 ? new string(buffer, 0, len) : $"cam_{index}";
+            string candidate = baseName;
+            int suffix = 2;
+            while (!seenNames.Add(candidate))
+            {
+                candidate = $"{baseName}_{suffix}";
+                suffix++;
+            }
+            return candidate;
         }
 
         /// <summary>

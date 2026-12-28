@@ -799,6 +799,21 @@ namespace GameCult.Hamr
         [JsonPropertyName("rewind")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public HamrRewindRequestDto? Rewind { get; set; }
+
+        /// <summary>Optional primary camera rig override applied via <see cref="IHamrCameraHost.SetCameraRig"/> before stepping.</summary>
+        [JsonPropertyName("camera_rig")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public HamrCameraRigDto? CameraRig { get; set; }
+
+        /// <summary>Optional extra camera rigs captured via <see cref="IHamrCameraHost.CaptureCameraBatchPng"/> during the step.</summary>
+        [JsonPropertyName("extra_cameras")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<HamrCameraRigDto>? ExtraCameras { get; set; }
+
+        /// <summary>Optional reshoot request executed via <see cref="IHamrCameraHost.Reshoot"/> before stepping.</summary>
+        [JsonPropertyName("reshoot")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public HamrReshootRequestDto? Reshoot { get; set; }
     }
 
     /// <summary>
@@ -1382,6 +1397,16 @@ namespace GameCult.Hamr
         [JsonPropertyName("bookmarks")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public List<HamrBookmarkDto>? Bookmarks { get; set; }
+
+        /// <summary>Captured extra camera clip metadata produced by <see cref="IHamrCameraHost.CaptureCameraBatchPng"/>; omitted when unsupported or empty.</summary>
+        [JsonPropertyName("extra_camera_clips")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<HamrCameraClipDto>? ExtraCameraClips { get; set; }
+
+        /// <summary>Reshoot clip outputs returned by <see cref="IHamrCameraHost.Reshoot"/>; omitted when unsupported or empty.</summary>
+        [JsonPropertyName("reshoot_outputs")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<HamrCameraClipDto>? ReshootOutputs { get; set; }
     }
 
     /// <summary>
@@ -2358,6 +2383,208 @@ namespace GameCult.Hamr
         /// <summary>Creates a failed rewind result with <paramref name="error"/>.</summary>
         public static HamrRewindResult Fail(string error) =>
             new HamrRewindResult(false, error, null, 0, 0.0);
+    }
+
+    /// <summary>
+    /// Serializable keyframe entry inside <see cref="HamrCameraRigDto.Keyframes"/>.
+    /// </summary>
+    public sealed class HamrCameraKeyframeDto
+    {
+        /// <summary>Keyframe timestamp in seconds.</summary>
+        [JsonPropertyName("t_s")]
+        public double TimeSec { get; set; }
+
+        /// <summary>Optional world-space camera position <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("position")]
+        public float[]? Position { get; set; }
+
+        /// <summary>Optional world-space look-at target position <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("look_at")]
+        public float[]? LookAt { get; set; }
+
+        /// <summary>Optional host-resolved target handle string.</summary>
+        [JsonPropertyName("target_handle")]
+        public string? TargetHandle { get; set; }
+
+        /// <summary>Optional host-resolved contender/actor target identifier.</summary>
+        [JsonPropertyName("target_contender_id")]
+        public int? TargetContenderId { get; set; }
+
+        /// <summary>Optional vertical field of view in degrees.</summary>
+        [JsonPropertyName("fov_deg")]
+        public float? FovDeg { get; set; }
+
+        /// <summary>Optional easing curve name (e.g. <c>linear</c>, <c>smoothstep</c>).</summary>
+        [JsonPropertyName("ease")]
+        public string? Ease { get; set; }
+    }
+
+    /// <summary>
+    /// Declarative camera rig specification applied via <see cref="IHamrCameraHost"/>.
+    /// </summary>
+    public sealed class HamrCameraRigDto
+    {
+        /// <summary>Optional camera name used for output directories and clip metadata.</summary>
+        [JsonPropertyName("name")]
+        public string? Name { get; set; }
+
+        /// <summary>Camera rig mode (<c>chase</c>, <c>orbit</c>, <c>free</c>, <c>look_at</c>, <c>dolly</c>, or <c>host_rig</c>).</summary>
+        [JsonPropertyName("mode")]
+        public string Mode { get; set; } = string.Empty;
+
+        /// <summary>Optional world-space camera position <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("position")]
+        public float[]? Position { get; set; }
+
+        /// <summary>Optional world-space look-at target position <c>[x, y, z]</c>.</summary>
+        [JsonPropertyName("look_at")]
+        public float[]? LookAt { get; set; }
+
+        /// <summary>Optional camera yaw angle in degrees.</summary>
+        [JsonPropertyName("yaw_deg")]
+        public float? YawDeg { get; set; }
+
+        /// <summary>Optional camera pitch angle in degrees.</summary>
+        [JsonPropertyName("pitch_deg")]
+        public float? PitchDeg { get; set; }
+
+        /// <summary>Optional orbit/chase distance from target in meters.</summary>
+        [JsonPropertyName("distance_m")]
+        public float? DistanceM { get; set; }
+
+        /// <summary>Optional orbit angular velocity in degrees per second.</summary>
+        [JsonPropertyName("orbit_speed_deg_s")]
+        public float? OrbitSpeedDegPerSec { get; set; }
+
+        /// <summary>Optional vertical field of view in degrees.</summary>
+        [JsonPropertyName("fov_deg")]
+        public float? FovDeg { get; set; }
+
+        /// <summary>Optional host-resolved target handle string.</summary>
+        [JsonPropertyName("target_handle")]
+        public string? TargetHandle { get; set; }
+
+        /// <summary>Optional host-resolved contender/actor target identifier.</summary>
+        [JsonPropertyName("target_contender_id")]
+        public int? TargetContenderId { get; set; }
+
+        /// <summary>Optional host-defined rig identifier (e.g. <c>patron_drone</c>).</summary>
+        [JsonPropertyName("rig_id")]
+        public string? RigId { get; set; }
+
+        /// <summary>Optional host-defined drone identifier.</summary>
+        [JsonPropertyName("drone_id")]
+        public int? DroneId { get; set; }
+
+        /// <summary>Optional ordered camera keyframes for animated rigs.</summary>
+        [JsonPropertyName("keyframes")]
+        public List<HamrCameraKeyframeDto>? Keyframes { get; set; }
+    }
+
+    /// <summary>
+    /// Request payload for <see cref="IHamrCameraHost.Reshoot"/>.
+    /// </summary>
+    public sealed class HamrReshootRequestDto
+    {
+        /// <summary>Optional take identifier to reshoot from.</summary>
+        [JsonPropertyName("take_id")]
+        public string? TakeId { get; set; }
+
+        /// <summary>Optional start simulation timestamp in seconds.</summary>
+        [JsonPropertyName("from_s")]
+        public double? FromSec { get; set; }
+
+        /// <summary>Optional end simulation timestamp in seconds.</summary>
+        [JsonPropertyName("to_s")]
+        public double? ToSec { get; set; }
+
+        /// <summary>Optional start simulation tick.</summary>
+        [JsonPropertyName("from_tick")]
+        public int? FromTick { get; set; }
+
+        /// <summary>Optional end simulation tick.</summary>
+        [JsonPropertyName("to_tick")]
+        public int? ToTick { get; set; }
+
+        /// <summary>Optional capture frame rate for the reshoot.</summary>
+        [JsonPropertyName("fps")]
+        public int? Fps { get; set; }
+
+        /// <summary>Optional list of camera rigs to render during the reshoot.</summary>
+        [JsonPropertyName("cameras")]
+        public List<HamrCameraRigDto>? Cameras { get; set; }
+    }
+
+    /// <summary>
+    /// Metadata describing a captured extra-camera or reshoot output.
+    /// </summary>
+    public sealed class HamrCameraClipDto
+    {
+        /// <summary>Camera name associated with this output.</summary>
+        [JsonPropertyName("camera")]
+        public string Camera { get; set; } = string.Empty;
+
+        /// <summary>Path to the muxed video clip, or null if only frames were written.</summary>
+        [JsonPropertyName("clip_path")]
+        public string? ClipPath { get; set; }
+
+        /// <summary>Path to the representative or final PNG frame, or null if none.</summary>
+        [JsonPropertyName("frame_path")]
+        public string? FramePath { get; set; }
+
+        /// <summary>Number of frames captured for this camera.</summary>
+        [JsonPropertyName("frame_count")]
+        public int FrameCount { get; set; }
+    }
+
+    /// <summary>
+    /// Result returned by <see cref="IHamrCameraHost.Reshoot"/>.
+    /// </summary>
+    public readonly struct HamrReshootResult
+    {
+        /// <summary>True when the reshoot succeeded.</summary>
+        public bool Succeeded { get; }
+
+        /// <summary>Error message when <see cref="Succeeded"/> is false.</summary>
+        public string? Error { get; }
+
+        /// <summary>Clip/frame outputs produced by the reshoot, if any.</summary>
+        public List<HamrCameraClipDto>? Outputs { get; }
+
+        /// <summary>Initializes a <see cref="HamrReshootResult"/>.</summary>
+        public HamrReshootResult(bool succeeded, string? error = null, List<HamrCameraClipDto>? outputs = null)
+        {
+            Succeeded = succeeded;
+            Error = error;
+            Outputs = outputs;
+        }
+
+        /// <summary>Creates a successful reshoot result with optional <paramref name="outputs"/>.</summary>
+        public static HamrReshootResult Ok(List<HamrCameraClipDto>? outputs = null) =>
+            new HamrReshootResult(true, null, outputs);
+
+        /// <summary>Creates a failed reshoot result with <paramref name="error"/>.</summary>
+        public static HamrReshootResult Fail(string error) =>
+            new HamrReshootResult(false, error, null);
+    }
+
+    /// <summary>
+    /// Optional capability interface implemented by <see cref="IHamrHost"/> or <see cref="IMultiSeatHamrHost"/>
+    /// runtimes supporting declarative camera rigs, multi-camera capture batches, and deterministic reshoots.
+    /// </summary>
+    public interface IHamrCameraHost
+    {
+        /// <summary>Applies or clears (when null) the active camera rig.</summary>
+        void SetCameraRig(HamrCameraRigDto? rig);
+
+        /// <summary>
+        /// Captures PNG-encoded frames for each rig in <paramref name="rigs"/> in order.
+        /// Entries may be null when a camera rig fails or is unavailable.
+        /// </summary>
+        IReadOnlyList<byte[]?> CaptureCameraBatchPng(IReadOnlyList<HamrCameraRigDto> rigs);
+
+        /// <summary>Executes a reshoot request writing outputs under <paramref name="outputDir"/>.</summary>
+        HamrReshootResult Reshoot(HamrReshootRequestDto request, string outputDir);
     }
 
     /// <summary>
