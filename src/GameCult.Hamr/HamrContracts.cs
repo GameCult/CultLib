@@ -774,6 +774,31 @@ namespace GameCult.Hamr
         /// <summary>When true, requests host shutdown after this step state is written.</summary>
         [JsonPropertyName("quit")]
         public bool Quit { get; set; }
+
+        /// <summary>Optional scenario file path applied via <see cref="IHamrDirectorHost.ApplyScenario"/> before stepping.</summary>
+        [JsonPropertyName("scenario_path")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? ScenarioPath { get; set; }
+
+        /// <summary>Optional inline scenario payload applied via <see cref="IHamrDirectorHost.ApplyScenario"/> before stepping.</summary>
+        [JsonPropertyName("scenario")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public JsonElement? Scenario { get; set; }
+
+        /// <summary>Optional timeline cues scheduled via <see cref="IHamrDirectorHost.ScheduleCues"/> before stepping.</summary>
+        [JsonPropertyName("cues")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<HamrTimelineCueDto>? Cues { get; set; }
+
+        /// <summary>Optional bookmark name recorded via <see cref="IHamrRewindHost.RecordBookmark"/> at the end of the step.</summary>
+        [JsonPropertyName("bookmark")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? Bookmark { get; set; }
+
+        /// <summary>Optional rewind request applied via <see cref="IHamrRewindHost.Rewind"/> before stepping.</summary>
+        [JsonPropertyName("rewind")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public HamrRewindRequestDto? Rewind { get; set; }
     }
 
     /// <summary>
@@ -1347,6 +1372,16 @@ namespace GameCult.Hamr
         [JsonPropertyName("seat_status")]
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public HamrSeatStatus? SeatStatus { get; set; }
+
+        /// <summary>Active take identifier reported by <see cref="IHamrRewindHost.ActiveTakeId"/>; omitted when unsupported or null.</summary>
+        [JsonPropertyName("take_id")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? TakeId { get; set; }
+
+        /// <summary>Recorded bookmarks reported by <see cref="IHamrRewindHost.Bookmarks"/>; omitted when unsupported or empty.</summary>
+        [JsonPropertyName("bookmarks")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<HamrBookmarkDto>? Bookmarks { get; set; }
     }
 
     /// <summary>
@@ -2156,6 +2191,173 @@ namespace GameCult.Hamr
 
         /// <summary>Requests host termination with <paramref name="exitCode"/>.</summary>
         void RequestQuit(int exitCode);
+    }
+
+    /// <summary>
+    /// Optional capability interface implemented by <see cref="IHamrHost"/> or <see cref="IMultiSeatHamrHost"/>
+    /// runtimes that support loading scenarios and scheduling game-agnostic timeline cues.
+    /// </summary>
+    public interface IHamrDirectorHost
+    {
+        /// <summary>Applies a scenario loaded from <paramref name="scenarioPath"/> or <paramref name="inlineScenario"/>.</summary>
+        HamrDirectorResult ApplyScenario(string? scenarioPath, JsonElement? inlineScenario);
+
+        /// <summary>Schedules a batch of timeline cues for the upcoming simulation window.</summary>
+        HamrDirectorResult ScheduleCues(IReadOnlyList<HamrTimelineCueDto> cues);
+    }
+
+    /// <summary>
+    /// Optional capability interface implemented by <see cref="IHamrHost"/> or <see cref="IMultiSeatHamrHost"/>
+    /// runtimes that support deterministic bookmarks, rewind, and branching takes.
+    /// </summary>
+    public interface IHamrRewindHost
+    {
+        /// <summary>Identifier of the currently active take, or null if none.</summary>
+        string? ActiveTakeId { get; }
+
+        /// <summary>Bookmarks recorded by the host.</summary>
+        IReadOnlyList<HamrBookmarkDto> Bookmarks { get; }
+
+        /// <summary>Rewinds simulation state according to <paramref name="request"/>.</summary>
+        HamrRewindResult Rewind(HamrRewindRequestDto request);
+
+        /// <summary>Records a named bookmark at the current simulation point, returning the stored DTO or null.</summary>
+        HamrBookmarkDto? RecordBookmark(string name);
+    }
+
+    /// <summary>
+    /// Game-agnostic timeline cue payload scheduled via <see cref="IHamrDirectorHost.ScheduleCues"/>.
+    /// </summary>
+    public sealed class HamrTimelineCueDto
+    {
+        /// <summary>Optional simulation tick at which this cue should trigger.</summary>
+        [JsonPropertyName("at_tick")]
+        public int? AtTick { get; set; }
+
+        /// <summary>Optional simulation time in seconds at which this cue should trigger.</summary>
+        [JsonPropertyName("at_s")]
+        public double? AtSec { get; set; }
+
+        /// <summary>Host-defined cue kind identifier.</summary>
+        [JsonPropertyName("kind")]
+        public string Kind { get; set; } = string.Empty;
+
+        /// <summary>Optional opaque JSON payload for the cue.</summary>
+        [JsonPropertyName("payload")]
+        public JsonElement? Payload { get; set; }
+    }
+
+    /// <summary>
+    /// Rewind request payload processed via <see cref="IHamrRewindHost.Rewind"/>.
+    /// </summary>
+    public sealed class HamrRewindRequestDto
+    {
+        /// <summary>Optional bookmark name to rewind to.</summary>
+        [JsonPropertyName("bookmark")]
+        public string? Bookmark { get; set; }
+
+        /// <summary>Optional simulation tick to rewind to.</summary>
+        [JsonPropertyName("to_tick")]
+        public int? ToTick { get; set; }
+
+        /// <summary>Optional simulation time in seconds to rewind to.</summary>
+        [JsonPropertyName("to_s")]
+        public double? ToSec { get; set; }
+
+        /// <summary>Optional name for the branched take created by this rewind.</summary>
+        [JsonPropertyName("new_take_name")]
+        public string? NewTakeName { get; set; }
+    }
+
+    /// <summary>
+    /// Serializable bookmark entry recorded by <see cref="IHamrRewindHost"/>.
+    /// </summary>
+    public sealed class HamrBookmarkDto
+    {
+        /// <summary>Bookmark name.</summary>
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = string.Empty;
+
+        /// <summary>Simulation tick index when the bookmark was recorded.</summary>
+        [JsonPropertyName("tick")]
+        public int Tick { get; set; }
+
+        /// <summary>Simulation time in seconds when the bookmark was recorded.</summary>
+        [JsonPropertyName("sim_time_s")]
+        public double SimTimeSec { get; set; }
+
+        /// <summary>Take identifier active when the bookmark was recorded.</summary>
+        [JsonPropertyName("take_id")]
+        public string TakeId { get; set; } = string.Empty;
+    }
+
+    /// <summary>
+    /// Result returned by <see cref="IHamrDirectorHost"/> operations.
+    /// </summary>
+    public readonly struct HamrDirectorResult
+    {
+        /// <summary>True when the operation succeeded.</summary>
+        public bool Succeeded { get; }
+
+        /// <summary>Error message when <see cref="Succeeded"/> is false.</summary>
+        public string? Error { get; }
+
+        /// <summary>Initializes a <see cref="HamrDirectorResult"/>.</summary>
+        public HamrDirectorResult(bool succeeded, string? error = null)
+        {
+            Succeeded = succeeded;
+            Error = error;
+        }
+
+        /// <summary>Creates a successful result.</summary>
+        public static HamrDirectorResult Ok() => new HamrDirectorResult(true, null);
+
+        /// <summary>Creates a failed result with <paramref name="error"/>.</summary>
+        public static HamrDirectorResult Fail(string error) => new HamrDirectorResult(false, error);
+    }
+
+    /// <summary>
+    /// Result returned by <see cref="IHamrRewindHost.Rewind"/>.
+    /// </summary>
+    public readonly struct HamrRewindResult
+    {
+        /// <summary>True when the rewind succeeded.</summary>
+        public bool Succeeded { get; }
+
+        /// <summary>Error message when <see cref="Succeeded"/> is false.</summary>
+        public string? Error { get; }
+
+        /// <summary>Take identifier active after the rewind.</summary>
+        public string? TakeId { get; }
+
+        /// <summary>Simulation tick landed on after the rewind.</summary>
+        public int LandedTick { get; }
+
+        /// <summary>Simulation time in seconds landed on after the rewind.</summary>
+        public double LandedSimTimeSec { get; }
+
+        /// <summary>Initializes a <see cref="HamrRewindResult"/>.</summary>
+        public HamrRewindResult(
+            bool succeeded,
+            string? error,
+            string? takeId,
+            int landedTick,
+            double landedSimTimeSec)
+        {
+            Succeeded = succeeded;
+            Error = error;
+            TakeId = takeId;
+            LandedTick = landedTick;
+            LandedSimTimeSec = landedSimTimeSec;
+        }
+
+        /// <summary>Creates a successful rewind result.</summary>
+        public static HamrRewindResult Ok(string? takeId, int landedTick, double landedSimTimeSec) =>
+            new HamrRewindResult(true, null, takeId, landedTick, landedSimTimeSec);
+
+        /// <summary>Creates a failed rewind result with <paramref name="error"/>.</summary>
+        public static HamrRewindResult Fail(string error) =>
+            new HamrRewindResult(false, error, null, 0, 0.0);
     }
 
     /// <summary>

@@ -118,6 +118,8 @@ namespace GameCult.Hamr
     public sealed class HamrSession
     {
         private readonly IMultiSeatHamrHost _host;
+        private readonly IHamrDirectorHost? _directorHost;
+        private readonly IHamrRewindHost? _rewindHost;
         private readonly bool _isMultiSeat;
         private readonly List<SeatRuntime> _seats;
         private readonly string[] _seatIds;
@@ -166,6 +168,8 @@ namespace GameCult.Hamr
             public string SeatId => "default";
             public IEinheri Actor => _legacy.Actor;
             public IHamrRichTelemetryHost? RichTelemetry => _legacy as IHamrRichTelemetryHost;
+            public IHamrDirectorHost? DirectorHost => _legacy as IHamrDirectorHost;
+            public IHamrRewindHost? RewindHost => _legacy as IHamrRewindHost;
             public IReadOnlyList<IHamrSeat> Seats => _seats;
             public SmartObjectOntology? Ontology => _legacy.Ontology;
 
@@ -253,6 +257,25 @@ namespace GameCult.Hamr
                 RequestedQuitThisStep = false;
                 RequestedDurationS = null;
                 TriggeredThisTick = false;
+            }
+
+            public void ResetActiveExecutionState()
+            {
+                ActiveMode = HamrMode.Intent;
+                ActiveBrain = null;
+                ActiveBrainId = null;
+                ResetBrainOnNextTick = false;
+                ActivePolicyBrain = null;
+                ResetPolicyOnNextTick = false;
+                ConfiguredIntent = TacticalIntent.Hold();
+                ConfiguredRawInput = EinheriRawInput.None;
+                ActiveIntentKind = TacticalIntentKind.Hold;
+                ActiveBreakRules.Clear();
+                Array.Clear(PrevBreakTruth, 0, PrevBreakTruth.Length);
+                Array.Clear(PendingBreakEdge, 0, PendingBreakEdge.Length);
+                BreakRuleTriggered = null;
+                InterruptBranch = null;
+                WindowAccumulator.Reset();
             }
         }
 
@@ -360,6 +383,16 @@ namespace GameCult.Hamr
             bool isMultiSeat)
         {
             _host = host ?? throw new ArgumentNullException(nameof(host));
+            if (_host is SingleSeatHostAdapter singleAdapter)
+            {
+                _directorHost = singleAdapter.DirectorHost;
+                _rewindHost = singleAdapter.RewindHost;
+            }
+            else
+            {
+                _directorHost = _host as IHamrDirectorHost;
+                _rewindHost = _host as IHamrRewindHost;
+            }
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _brains = brains ?? EinherjarRegistry.Default;
             _isMultiSeat = isMultiSeat;
@@ -1388,6 +1421,91 @@ namespace GameCult.Hamr
                 _recorder.EnsureProbed();
             }
 
+            // Apply optional Director & Rewind operations in deterministic registration order BEFORE DevOps/SetCamera/preObs.
+            bool resetExecutionState = false;
+            for (int i = 0; i < seatCount; i++)
+            {
+                SeatRuntime seat = _seats[i];
+                if (seat.Status != HamrSeatStatus.Active || !seat.SubmittedThisStep || seat.PendingCommand == null)
+                {
+                    continue;
+                }
+
+                HamrStepCommand cmd = seat.PendingCommand;
+                bool hasScenario = !string.IsNullOrWhiteSpace(cmd.ScenarioPath) ||
+                                   (cmd.Scenario.HasValue &&
+                                    cmd.Scenario.Value.ValueKind != JsonValueKind.Null &&
+                                    cmd.Scenario.Value.ValueKind != JsonValueKind.Undefined);
+                if (hasScenario)
+                {
+                    if (_directorHost == null)
+                    {
+                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrDirectorHost for 'scenario'.");
+                    }
+                    else
+                    {
+                        HamrDirectorResult res = _directorHost.ApplyScenario(cmd.ScenarioPath, cmd.Scenario);
+                        if (!res.Succeeded)
+                        {
+                            seat.WindowEvents.Add($"ApplyScenario failed: {res.Error ?? "unknown error"}");
+                        }
+                        else
+                        {
+                            resetExecutionState = true;
+                        }
+                    }
+                }
+
+                if (cmd.Rewind != null)
+                {
+                    if (_rewindHost == null)
+                    {
+                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrRewindHost for 'rewind'.");
+                    }
+                    else
+                    {
+                        HamrRewindResult res = _rewindHost.Rewind(cmd.Rewind);
+                        if (!res.Succeeded)
+                        {
+                            seat.WindowEvents.Add($"Rewind failed: {res.Error ?? "unknown error"}");
+                        }
+                        else
+                        {
+                            resetExecutionState = true;
+                        }
+                    }
+                }
+
+                if (cmd.Cues != null && cmd.Cues.Count > 0)
+                {
+                    if (_directorHost == null)
+                    {
+                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrDirectorHost for 'cues'.");
+                    }
+                    else
+                    {
+                        HamrDirectorResult res = _directorHost.ScheduleCues(cmd.Cues);
+                        if (!res.Succeeded)
+                        {
+                            seat.WindowEvents.Add($"ScheduleCues failed: {res.Error ?? "unknown error"}");
+                        }
+                    }
+                }
+            }
+
+            if (resetExecutionState)
+            {
+                for (int s = 0; s < seatCount; s++)
+                {
+                    _seats[s].ResetActiveExecutionState();
+                    HamrStepCommand? seatCmd = _seats[s].PendingCommand;
+                    if (seatCmd != null && !HasExplicitModeOrPayload(seatCmd))
+                    {
+                        resolvedModes[s] = HamrMode.Intent;
+                    }
+                }
+            }
+
             // Apply per-seat DevOps in deterministic registration order (propagating Reset to all seats).
             for (int i = 0; i < seatCount; i++)
             {
@@ -1535,6 +1653,11 @@ namespace GameCult.Hamr
                         _host.OnSeatStatusChanged(seat.SeatId, HamrSeatStatus.Quit);
                     }
 
+                    if (_rewindHost != null && !string.IsNullOrWhiteSpace(seat.PendingCommand?.Bookmark))
+                    {
+                        _rewindHost.RecordBookmark(seat.PendingCommand!.Bookmark!.Trim());
+                    }
+
                     bool seatQuit = _sessionQuitAfterWindow || seat.RequestedQuitThisStep;
                     string statePath = Path.Combine(seat.SeatDir, $"state_{stepIdx:D4}.json");
                     HamrStepState stateObj = BuildStateSnapshot(
@@ -1589,6 +1712,16 @@ namespace GameCult.Hamr
             IsSimulationPaused = false;
             _host.SyncPauseState(paused: false);
             Phase = HamrSessionPhase.RunningWindow;
+        }
+
+        private static bool HasExplicitModeOrPayload(HamrStepCommand cmd)
+        {
+            return cmd.Mode.HasValue ||
+                   cmd.Policy != null ||
+                   cmd.PolicySource != null ||
+                   cmd.Raw != null ||
+                   !string.IsNullOrWhiteSpace(cmd.BrainId) ||
+                   cmd.Intent != null;
         }
 
         private static HamrMode ResolveTargetMode(SeatRuntime seat, HamrStepCommand cmd)
@@ -1755,6 +1888,11 @@ namespace GameCult.Hamr
                     _host.OnSeatStatusChanged(seat.SeatId, HamrSeatStatus.Quit);
                 }
 
+                if (_rewindHost != null && !string.IsNullOrWhiteSpace(seat.PendingCommand?.Bookmark))
+                {
+                    _rewindHost.RecordBookmark(seat.PendingCommand!.Bookmark!.Trim());
+                }
+
                 bool seatQuit = _sessionQuitAfterWindow || seat.RequestedQuitThisStep;
                 string statePath = Path.Combine(seat.SeatDir, $"state_{stepIdx:D4}.json");
                 HamrStepState stateObj = BuildStateSnapshot(
@@ -1877,6 +2015,17 @@ namespace GameCult.Hamr
                 ? seat.WindowAccumulator.BuildDigest(seat.ActiveMode == HamrMode.Policy ? seat.ActivePolicyBrain?.Policy : null)
                 : null;
 
+            string? takeId = _rewindHost?.ActiveTakeId;
+            List<HamrBookmarkDto>? bookmarks = null;
+            if (_rewindHost != null)
+            {
+                IReadOnlyList<HamrBookmarkDto> hostBookmarks = _rewindHost.Bookmarks;
+                if (hostBookmarks != null && hostBookmarks.Count > 0)
+                {
+                    bookmarks = new List<HamrBookmarkDto>(hostBookmarks);
+                }
+            }
+
             return new HamrStepState
             {
                 Step = step,
@@ -1901,7 +2050,9 @@ namespace GameCult.Hamr
                 PolicyTelemetry = policyTelemetry,
                 WindowDigest = digest,
                 SeatId = _isMultiSeat ? seat.SeatId : null,
-                SeatStatus = _isMultiSeat ? seat.Status : (HamrSeatStatus?)null
+                SeatStatus = _isMultiSeat ? seat.Status : (HamrSeatStatus?)null,
+                TakeId = takeId,
+                Bookmarks = bookmarks
             };
         }
 
