@@ -46,7 +46,55 @@ namespace GameCult.Hamr
         PolicyCompileError = 3,
 
         /// <summary>Command specified <c>duration_s == 0</c> (immediate snapshot).</summary>
-        ZeroDuration = 4
+        ZeroDuration = 4,
+
+        /// <summary>
+        /// Opaque early stop in a multi-seat session caused by another seat's shorter duration,
+        /// interrupt, or compile error. Never leaks peer rule names, branches, or diagnostics.
+        /// </summary>
+        PeerWindowEnded = 5
+    }
+
+    /// <summary>
+    /// Participation status of a seat in a multi-seat <see cref="HamrSession"/>.
+    /// </summary>
+    public enum HamrSeatStatus : byte
+    {
+        /// <summary>Seat is participating in command barriers and executing its submitted commands.</summary>
+        Active = 0,
+
+        /// <summary>Seat missed a barrier timeout under <see cref="HamrSeatTimeoutPolicy.HoldOnce"/> and held for one step.</summary>
+        TimedOutHold = 1,
+
+        /// <summary>Seat forfeited under <see cref="HamrSeatTimeoutPolicy.Forfeit"/> and no longer blocks barriers.</summary>
+        Forfeited = 2,
+
+        /// <summary>Seat disconnected via <c>quit: true</c> and no longer blocks barriers.</summary>
+        Quit = 3
+    }
+
+    /// <summary>
+    /// Policy applied to seats that fail to submit a command before <see cref="HamrSessionOptions.SeatCommandTimeoutSec"/> elapses.
+    /// </summary>
+    public enum HamrSeatTimeoutPolicy : byte
+    {
+        /// <summary>Inject a deterministic Hold for the timed-out step and restore the seat to <see cref="HamrSeatStatus.Active"/> on the next step.</summary>
+        HoldOnce = 0,
+
+        /// <summary>Permanently mark the seat <see cref="HamrSeatStatus.Forfeited"/> so it runs Hold and no longer blocks barriers.</summary>
+        Forfeit = 1
+    }
+
+    /// <summary>
+    /// Policy applied when a seat submits <c>quit: true</c> in a multi-seat session.
+    /// </summary>
+    public enum HamrSeatQuitPolicy : byte
+    {
+        /// <summary>Disconnect only the quitting seat (which runs Hold afterward); exit the session when the last active seat quits.</summary>
+        SeatDisconnect = 0,
+
+        /// <summary>Terminate the entire multi-seat session immediately after the current step completes.</summary>
+        TerminateSession = 1
     }
 
     /// <summary>
@@ -1289,6 +1337,16 @@ namespace GameCult.Hamr
         /// <summary>Compact kinematic, survival, threat, and event digest aggregated across this step window.</summary>
         [JsonPropertyName("window_digest")]
         public HamrWindowDigestDto? WindowDigest { get; set; }
+
+        /// <summary>Seat identifier in multi-seat mode; omitted in legacy single-seat mode.</summary>
+        [JsonPropertyName("seat_id")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? SeatId { get; set; }
+
+        /// <summary>Current seat participation status in multi-seat mode; omitted in legacy single-seat mode.</summary>
+        [JsonPropertyName("seat_status")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public HamrSeatStatus? SeatStatus { get; set; }
     }
 
     /// <summary>
@@ -2001,6 +2059,67 @@ namespace GameCult.Hamr
         /// <summary>Path to <c>schema.json</c> describing live sensors, functions, intents, and ontology.</summary>
         [JsonPropertyName("schema_path")]
         public string? SchemaPath { get; set; }
+
+        /// <summary>Seat identifier when this <c>ready.json</c> belongs to a specific seat; omitted in legacy single-seat and root manifests.</summary>
+        [JsonPropertyName("seat_id")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? SeatId { get; set; }
+
+        /// <summary>True on multi-seat ready manifests (root and per-seat); omitted in legacy single-seat mode.</summary>
+        [JsonPropertyName("is_multi_seat")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool IsMultiSeat { get; set; }
+
+        /// <summary>
+        /// Public seat directory manifest populated ONLY in the root multi-seat <c>ready.json</c>.
+        /// MUST be null in per-seat <c>ready.json</c> so sandboxed seats never see peer paths.
+        /// </summary>
+        [JsonPropertyName("seats")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<HamrSeatReadySummary>? Seats { get; set; }
+    }
+
+    /// <summary>
+    /// Public per-seat entry included in the root multi-seat <c>ready.json</c> manifest.
+    /// Contains zero private observations, contacts, or diagnostics.
+    /// </summary>
+    public sealed class HamrSeatReadySummary
+    {
+        /// <summary>Unique seat identifier.</summary>
+        [JsonPropertyName("seat_id")]
+        public string SeatId { get; set; } = string.Empty;
+
+        /// <summary>Controlled actor ID for this seat.</summary>
+        [JsonPropertyName("actor_id")]
+        public uint ActorId { get; set; }
+
+        /// <summary>Team ID for this seat's controlled actor.</summary>
+        [JsonPropertyName("team_id")]
+        public uint TeamId { get; set; }
+
+        /// <summary>Bitmask of <see cref="EinheriCapabilities"/> advertised by this seat's actor.</summary>
+        [JsonPropertyName("capabilities")]
+        public uint Capabilities { get; set; }
+
+        /// <summary>Isolated IPC directory for this seat (<c>&lt;session-dir&gt;/seats/&lt;seat_id&gt;</c>).</summary>
+        [JsonPropertyName("seat_dir")]
+        public string SeatDir { get; set; } = string.Empty;
+
+        /// <summary>Path to this seat's <c>ready.json</c>.</summary>
+        [JsonPropertyName("ready_path")]
+        public string ReadyPath { get; set; } = string.Empty;
+
+        /// <summary>Path to this seat's initial <c>state_0000.json</c>.</summary>
+        [JsonPropertyName("state_path")]
+        public string StatePath { get; set; } = string.Empty;
+
+        /// <summary>Path to this seat's self-contained <c>schema.json</c>.</summary>
+        [JsonPropertyName("schema_path")]
+        public string SchemaPath { get; set; } = string.Empty;
+
+        /// <summary>Path to this seat's initial <c>frame_0000.png</c>, or null if headless.</summary>
+        [JsonPropertyName("frame_path")]
+        public string? FramePath { get; set; }
     }
 
     /// <summary>
@@ -2061,6 +2180,69 @@ namespace GameCult.Hamr
     }
 
     /// <summary>
+    /// One independently controlled seat in an <see cref="IMultiSeatHamrHost"/> session.
+    /// In multi-seat hosts, <see cref="Actor"/>.<see cref="IEinheri.Execute"/> stages or applies that seat's
+    /// input without advancing the shared world clock; <see cref="IMultiSeatHamrHost.AdvanceSimulationTick"/>
+    /// advances the shared world once per tick after all seats execute.
+    /// </summary>
+    public interface IHamrSeat
+    {
+        /// <summary>Stable seat identifier matching <c>^[A-Za-z0-9_-]{1,32}$</c>.</summary>
+        string SeatId { get; }
+
+        /// <summary>Controlled actor exposed through the locomotion-agnostic <see cref="IEinheri"/> contract.</summary>
+        IEinheri Actor { get; }
+
+        /// <summary>Optional seat-scoped rich semantic telemetry provider (strictly fog-of-war isolated per seat).</summary>
+        IHamrRichTelemetryHost? RichTelemetry { get; }
+
+        /// <summary>Applies a test-only developer operation scoped to this seat.</summary>
+        void ApplyDevOp(HamrDevOp op);
+
+        /// <summary>Updates this seat's camera look angles and/or camera mode.</summary>
+        void SetCamera(float? yawDeg, float? pitchDeg, string? mode);
+
+        /// <summary>Captures this seat's viewport to <paramref name="outPath"/> and returns the path, or null when headless.</summary>
+        string? CaptureFramePng(string outPath);
+
+        /// <summary>Drains collision events accumulated for this seat since the previous call into <paramref name="destination"/>.</summary>
+        void DrainCollisions(List<HamrCollisionEvent> destination);
+
+        /// <summary>Drains diagnostic event strings accumulated for this seat since the previous call into <paramref name="destination"/>.</summary>
+        void DrainEvents(List<string> destination);
+    }
+
+    /// <summary>
+    /// Multi-seat host boundary integrating <see cref="HamrSession"/> with a shared deterministic simulation
+    /// driven by 1..N synchronized seats. In multi-seat hosts, each <see cref="IHamrSeat.Actor"/>.<see cref="IEinheri.Execute"/>
+    /// stages/applies that seat's input without advancing the shared world clock, and
+    /// <see cref="AdvanceSimulationTick"/> advances the shared world once per tick.
+    /// </summary>
+    public interface IMultiSeatHamrHost
+    {
+        /// <summary>Ordered list of seats participating in this session. Registration order is the deterministic evaluation order.</summary>
+        IReadOnlyList<IHamrSeat> Seats { get; }
+
+        /// <summary>Optional SAS+ smart-object ontology shared across the simulation.</summary>
+        SmartObjectOntology? Ontology { get; }
+
+        /// <summary>Synchronizes simulation pause state with the host runtime.</summary>
+        void SyncPauseState(bool paused);
+
+        /// <summary>Flushes pending world transforms and visual state before frame capture.</summary>
+        void FlushRender();
+
+        /// <summary>Advances the shared simulation world by <paramref name="simDt"/> seconds once per tick after all seats execute.</summary>
+        void AdvanceSimulationTick(double simDt);
+
+        /// <summary>Notifies the host when a seat transitions participation status (e.g., <see cref="HamrSeatStatus.Forfeited"/> or <see cref="HamrSeatStatus.Quit"/>).</summary>
+        void OnSeatStatusChanged(string seatId, HamrSeatStatus status);
+
+        /// <summary>Requests host termination with <paramref name="exitCode"/>.</summary>
+        void RequestQuit(int exitCode);
+    }
+
+    /// <summary>
     /// Shared JSON serialization options and vector/enum helpers for Hamr IPC.
     /// </summary>
     public static class HamrJson
@@ -2082,6 +2264,9 @@ namespace GameCult.Hamr
             opts.Converters.Add(new SnakeCaseEnumConverter<HamrMode>());
             opts.Converters.Add(new SnakeCaseEnumConverter<HamrWindowEndReason>());
             opts.Converters.Add(new SnakeCaseEnumConverter<HamrCaptureMode>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<HamrSeatStatus>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<HamrSeatTimeoutPolicy>());
+            opts.Converters.Add(new SnakeCaseEnumConverter<HamrSeatQuitPolicy>());
             opts.Converters.Add(new SnakeCaseEnumConverter<TacticalIntentKind>());
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriIntentStatus>());
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriFailureReason>());

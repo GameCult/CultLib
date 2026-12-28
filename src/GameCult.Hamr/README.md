@@ -133,6 +133,28 @@ python tools/hamr_step.py --session-dir ./hamr_run --quit
 - **Resume vs reset:** Sending `mode: "policy"` without a `policy` payload resumes the live policy brain (preserving hysteresis, dwell, and cooldown timers; `dev_ops` with `reset: true` resets it). Switching to `intent`, `brain`, or `raw` clears it.
 - **Cross-mode `break_when`:** Accepts a single expression string, a rule object (`name`/`label`, `when`, `min_elapsed_s`, `on_edge`), or an array of up to 8 rules across *any* mode (`intent`, `brain`, `raw`, or `policy`). `on_edge: true` samples its baseline on `preObs` *after* `dev_ops` run so teleports, heals, and resets never poison edge detection.
 
+### 4. Multi-seat synchronized sessions (`IMultiSeatHamrHost` + `IHamrSeat`)
+
+`HamrSession` also supports deterministic 1..N synchronized multi-seat matches via `new HamrSession(IMultiSeatHamrHost host, HamrSessionOptions options, ...)`:
+
+- **Simultaneous ticking:** Each seat implements `IHamrSeat` (`SeatId`, `Actor`, `RichTelemetry`, `ApplyDevOp`, `SetCamera`, `CaptureFramePng`, `DrainCollisions`, `DrainEvents`). In multi-seat hosts, `IHamrSeat.Actor.Execute` stages/applies that seat's input without advancing the shared world clock; `IMultiSeatHamrHost.AdvanceSimulationTick(simDt)` advances the shared world once per tick after all seats execute in deterministic `Seats` registration order.
+- **Sandboxed per-seat IPC layout:** Root `<session-dir>/ready.json` publishes only public seat metadata (`is_multi_seat: true`, `seats: [...]`). Each seat gets an isolated `<session-dir>/seats/<seatId>/` directory containing its own self-contained `ready.json` (`seats` omitted), `schema.json`, `cmd_NNNN.json`, `state_NNNN.json`, `frame_NNNN.png`, and `clip_NNNN.mp4`—safe to bind-mount individually into sandboxed agent containers.
+- **Barrier sync, `Min` duration, and `peer_window_ended` fog-of-war:** `HamrSession` waits until all `Active` seats submit `cmd_NNNN.json`, compiles all policies/rules transactionally before executing anything, and runs for `Min(requested durations)` (optionally clamped by `MaxWindowDurationSec`). When one seat triggers `break_when`, `branch_interrupt`, a shorter `duration_s`, or a `policy_compile_error`, peers receive opaque `window_end_reason: "peer_window_ended"` with zero leaked peer rule names, branch names, or compile diagnostics.
+- **Timeout & quit policies (`HamrSessionOptions`):**
+  - `SeatCommandTimeoutSec` (`<= 0` waits up to `IdleTimeoutSec`) + `SeatTimeoutPolicy` (`HoldOnce` injects a 1-step deterministic Hold without shrinking peer duration and restores `Active` on step N+1; `Forfeit` marks the seat `Forfeited`, invokes `OnSeatStatusChanged`, stops blocking future barriers, and exits when all seats forfeit).
+  - `SeatQuitPolicy` (`SeatDisconnect` disconnects only the quitting seat and exits when the last active seat quits; `TerminateSession` exits immediately for all seats when any seat sends `quit: true`).
+
+```bash
+# List seats from a multi-seat session root
+python tools/hamr_step.py --session-dir ./hamr_arena --list-seats
+
+# Drive a specific seat from the session root
+python tools/hamr_step.py --session-dir ./hamr_arena --seat alpha --mode brain --brain goap --duration 4.0
+
+# Drive a bind-mounted sandboxed seat directory directly
+python tools/hamr_step.py --seat-dir /mnt/seat_alpha --mode intent --intent hold --duration 2.0
+```
+
 Every clip in the session directory (`clip_0001.mp4`, `clip_0002.mp4`, ...) can be concatenated directly with `ffmpeg -f concat` into a full playthrough video.
 
 ---

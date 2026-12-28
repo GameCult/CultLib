@@ -23,9 +23,18 @@ INTENT_CHOICES = (
 )
 
 
-def _next_step_index(session_dir: Path) -> int:
+_SEAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def _validate_seat_id(seat_id: str) -> str:
+    if not _SEAT_ID_RE.fullmatch(seat_id):
+        raise ValueError(f"Invalid --seat '{seat_id}'; must match ^[A-Za-z0-9_-]{{1,32}}$")
+    return seat_id
+
+
+def _next_step_index(target_dir: Path) -> int:
     highest = -1
-    for p in session_dir.glob("state_*.json"):
+    for p in target_dir.glob("state_*.json"):
         m = re.fullmatch(r"state_(\d{4})\.json", p.name)
         if m:
             highest = max(highest, int(m.group(1)))
@@ -60,7 +69,11 @@ def _validate_vec(name: str, vals: list[float] | None) -> list[float] | None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Send one command step to a GameCult.Hamr session.")
-    ap.add_argument("--session-dir", required=True, help="Session directory containing ready.json / cmd_NNNN.json")
+    dir_group = ap.add_mutually_exclusive_group(required=True)
+    dir_group.add_argument("--session-dir", default=None, help="Session directory containing ready.json / cmd_NNNN.json")
+    dir_group.add_argument("--seat-dir", default=None, help="Direct sandboxed per-seat directory (<session-dir>/seats/<seat_id>)")
+    ap.add_argument("--seat", default=None, help="Seat identifier inside a multi-seat --session-dir (resolves to <session-dir>/seats/<seat>)")
+    ap.add_argument("--list-seats", action="store_true", help="Print the seats array from root ready.json and exit 0")
     ap.add_argument("--schema", action="store_true", help="Print session schema.json from ready.json and exit 0 without advancing step")
     ap.add_argument("--step", type=int, default=None, help="Explicit 1-based step index (default: auto)")
     ap.add_argument("--cmd-json", default=None, help="Raw JSON command object")
@@ -125,16 +138,52 @@ def main() -> int:
     pos = _validate_vec("pos", args.pos)
     teleport = _validate_vec("teleport", args.teleport)
 
-    session_dir = Path(args.session_dir).resolve()
-    session_dir.mkdir(parents=True, exist_ok=True)
-    ready = _wait_json(session_dir / "ready.json", args.timeout)
+    if args.seat_dir is not None:
+        if args.seat is not None:
+            print("Error: --seat cannot be combined with --seat-dir.", file=sys.stderr)
+            return 2
+        if args.list_seats:
+            print("Error: --list-seats requires --session-dir (root manifest), not --seat-dir.", file=sys.stderr)
+            return 2
+        target_dir = Path(args.seat_dir).resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        session_dir = Path(args.session_dir).resolve()
+        session_dir.mkdir(parents=True, exist_ok=True)
+        if args.list_seats:
+            root_ready = _wait_json(session_dir / "ready.json", args.timeout)
+            seats = root_ready.get("seats") if isinstance(root_ready.get("seats"), list) else []
+            print(json.dumps(seats, indent=2))
+            return 0
+        if args.seat is not None:
+            seat_id = _validate_seat_id(args.seat)
+            target_dir = session_dir / "seats" / seat_id
+            target_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            target_dir = session_dir
+
+    ready = _wait_json(target_dir / "ready.json", args.timeout)
 
     if args.schema:
         schema_path_raw = ready.get("schema_path")
-        schema_path = Path(schema_path_raw) if schema_path_raw else (session_dir / "schema.json")
+        local_schema = target_dir / "schema.json"
+        if schema_path_raw:
+            candidate = Path(schema_path_raw)
+            schema_path = candidate if candidate.exists() else local_schema
+        else:
+            schema_path = local_schema
         schema = _wait_json(schema_path, args.timeout)
         print(json.dumps(schema, indent=2))
         return 0
+
+    if ready.get("is_multi_seat") and isinstance(ready.get("seats"), list):
+        avail = [s.get("seat_id", "?") for s in ready["seats"] if isinstance(s, dict)]
+        print(
+            f"Error: '{target_dir}' is a multi-seat session root. Pass --seat <seat_id> "
+            f"(available: {', '.join(avail)}) or target a seat directory with --seat-dir.",
+            file=sys.stderr,
+        )
+        return 2
 
     if args.cmd_file:
         cmd = json.loads(Path(args.cmd_file).read_text(encoding="utf-8"))
@@ -275,9 +324,9 @@ def main() -> int:
     if args.quit:
         cmd["quit"] = True
 
-    step = args.step if args.step is not None else _next_step_index(session_dir)
-    cmd_path = session_dir / f"cmd_{step:04d}.json"
-    state_path = session_dir / f"state_{step:04d}.json"
+    step = args.step if args.step is not None else _next_step_index(target_dir)
+    cmd_path = target_dir / f"cmd_{step:04d}.json"
+    state_path = target_dir / f"state_{step:04d}.json"
     _write_json_atomic(cmd_path, cmd)
     state = _wait_json(state_path, args.timeout)
 
