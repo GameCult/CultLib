@@ -826,7 +826,8 @@ namespace GameCult.Hamr
                 for (int i = 0; i < _seats.Count; i++)
                 {
                     SeatRuntime seat = _seats[i];
-                    if (seat.RequestedDurationS.HasValue &&
+                    if (_isMultiSeat &&
+                        seat.RequestedDurationS.HasValue &&
                         seat.RequestedDurationS.Value > _windowDurationSimSec + 1e-6)
                     {
                         seat.WindowEndReason = HamrWindowEndReason.PeerWindowEnded;
@@ -1255,6 +1256,10 @@ namespace GameCult.Hamr
                     double reqDur = cmd.DurationS.HasValue && double.IsFinite(cmd.DurationS.Value)
                         ? Math.Max(0.0, cmd.DurationS.Value)
                         : (cmd.Quit ? 0.0 : 1.0);
+                    if (_options.MaxWindowDurationSec > 0.0 && double.IsFinite(_options.MaxWindowDurationSec))
+                    {
+                        reqDur = Math.Min(reqDur, _options.MaxWindowDurationSec);
+                    }
                     seat.RequestedDurationS = reqDur;
                     seat.RequestedQuitThisStep = cmd.Quit;
                     if (reqDur < minDurationS)
@@ -1351,21 +1356,23 @@ namespace GameCult.Hamr
             }
 
             double windowDurationS = double.IsFinite(minDurationS) ? minDurationS : 0.0;
-            if (_options.MaxWindowDurationSec > 0.0 && double.IsFinite(_options.MaxWindowDurationSec))
-            {
-                windowDurationS = Math.Min(windowDurationS, _options.MaxWindowDurationSec);
-            }
 
             // Resolve capture modes and probe ffmpeg lazily if any seat requests VideoAndFrame.
+            // Inactive seats (TimedOutHold / Forfeited / Quit / non-submitted) always resolve to None
+            // so they never force FlushRender, SettlingWindowEnd, CaptureFramePng, or FFmpeg muxing.
             bool anyCapture = false;
             bool anyVideo = false;
             for (int i = 0; i < seatCount; i++)
             {
                 SeatRuntime seat = _seats[i];
-                HamrCaptureMode? reqCap = (seat.Status == HamrSeatStatus.Active && seat.PendingCommand != null)
-                    ? seat.PendingCommand.CaptureMode
-                    : null;
-                seat.ActiveCaptureMode = ResolveCaptureMode(reqCap);
+                if (seat.Status == HamrSeatStatus.Active && seat.SubmittedThisStep && seat.PendingCommand != null)
+                {
+                    seat.ActiveCaptureMode = ResolveCaptureMode(seat.PendingCommand.CaptureMode);
+                }
+                else
+                {
+                    seat.ActiveCaptureMode = HamrCaptureMode.None;
+                }
                 if (seat.ActiveCaptureMode != HamrCaptureMode.None)
                 {
                     anyCapture = true;
@@ -1504,7 +1511,9 @@ namespace GameCult.Hamr
                         seat.LastAffordanceEstimate = seat.HostSeat.Actor.EstimateAffordance(in holdIntent);
                     }
 
-                    seat.WindowEndReason = seat.RequestedDurationS.HasValue && seat.RequestedDurationS.Value > 1e-6
+                    seat.WindowEndReason = _isMultiSeat &&
+                                           seat.RequestedDurationS.HasValue &&
+                                           seat.RequestedDurationS.Value > 1e-6
                         ? HamrWindowEndReason.PeerWindowEnded
                         : HamrWindowEndReason.ZeroDuration;
                     seat.BreakRuleTriggered = null;
@@ -1822,7 +1831,10 @@ namespace GameCult.Hamr
                     CompileError = compileErrorOverride
                 };
             }
-            else if (!suppressPolicyTelemetry && seat.ActiveMode == HamrMode.Policy && seat.ActivePolicyBrain != null)
+            else if (!suppressPolicyTelemetry &&
+                     seat.SubmittedThisStep &&
+                     seat.ActiveMode == HamrMode.Policy &&
+                     seat.ActivePolicyBrain != null)
             {
                 seat.ActivePolicyBrain.CopyTelemetry(
                     seat.TelemetryPathScratch,
