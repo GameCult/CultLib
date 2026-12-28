@@ -1148,6 +1148,787 @@ namespace GameCult.Hamr.Tests
             return (new List<string>(host.Trace), ReadSeatState(session, "alpha", 1), ReadSeatState(session, "beta", 1));
         }
 
+        [Test]
+        public void MultiSeat_CadenceSkip_Strategic60sHold_WithTactical3sSubWindows_AndExactAccumulatorDigest()
+        {
+            // Variant A: auto_hold_until_s = 60.0 with VideoAndFrame capture pacing across 20x 3.0s sub-windows at 30Hz (1800 ticks).
+            RunStrategic60sHoldScenario(Path.Combine(_tempDir, "until_60"), useAbsoluteUntil: true);
+            // Variant B: relative auto_hold = true, duration_s = 60.0.
+            RunStrategic60sHoldScenario(Path.Combine(_tempDir, "rel_60"), useAbsoluteUntil: false);
+        }
+
+        private static void RunStrategic60sHoldScenario(string dir, bool useAbsoluteUntil)
+        {
+            var strategic = new FakeHamrSeat("strategic", actorId: 1u, teamId: 1u);
+            var tac1 = new FakeHamrSeat("tac1", actorId: 2u, teamId: 1u);
+            var tac2 = new FakeHamrSeat("tac2", actorId: 3u, teamId: 2u);
+            var host = new FakeMultiSeatHost(new[] { strategic, tac1, tac2 });
+            var options = new HamrSessionOptions(dir)
+            {
+                DefaultCaptureMode = HamrCaptureMode.None,
+                EnableVideoEncoding = true,
+                WindowEndSettleFrames = 0
+            };
+            var session = new HamrSession(host, options, EinherjarRegistry.Default, new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            var stratCmd = new HamrStepCommand
+            {
+                Mode = HamrMode.Intent,
+                Intent = new HamrIntentDto { Kind = TacticalIntentKind.MoveTo, Position = new[] { 500f, 0f, 0f } },
+                CaptureMode = HamrCaptureMode.VideoAndFrame,
+                CaptureFps = 1.0 // 1 frame per simulated second -> continuous across all 20 sub-windows
+            };
+            if (useAbsoluteUntil)
+            {
+                stratCmd.AutoHoldUntilS = 60.0;
+            }
+            else
+            {
+                stratCmd.AutoHold = true;
+                stratCmd.DurationS = 60.0;
+            }
+            WriteSeatCmd(session, "strategic", 1, stratCmd);
+
+            const double simDt = 1.0 / 30.0;
+            for (int sub = 1; sub <= 20; sub++)
+            {
+                WriteSeatCmd(session, "tac1", sub, new HamrStepCommand
+                {
+                    DurationS = 3.0,
+                    Mode = HamrMode.Intent,
+                    Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold },
+                    CaptureMode = HamrCaptureMode.None
+                });
+                WriteSeatCmd(session, "tac2", sub, new HamrStepCommand
+                {
+                    DurationS = 3.0,
+                    Mode = HamrMode.Intent,
+                    Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold },
+                    CaptureMode = HamrCaptureMode.None
+                });
+
+                PumpStep(session, host, simDt);
+
+                HamrStepState tac1State = ReadSeatState(session, "tac1", sub);
+                HamrStepState tac2State = ReadSeatState(session, "tac2", sub);
+                tac1State.Step.Should().Be(sub);
+                tac2State.Step.Should().Be(sub);
+                tac1State.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+                tac2State.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+
+                if (sub < 20)
+                {
+                    session.IsSeatHolding("strategic").Should().BeTrue();
+                    session.GetSeatNextStepIndex("strategic").Should().Be(1);
+                    File.Exists(Path.Combine(session.GetSeatDir("strategic"), "state_0001.json")).Should().BeFalse();
+                }
+            }
+
+            session.IsSeatHolding("strategic").Should().BeFalse();
+            session.GetSeatNextStepIndex("strategic").Should().Be(2);
+            session.GetSeatNextStepIndex("tac1").Should().Be(21);
+            session.GetSeatNextStepIndex("tac2").Should().Be(21);
+            session.NextStepIndex.Should().Be(21);
+
+            HamrStepState stratState = ReadSeatState(session, "strategic", 1);
+            stratState.Step.Should().Be(1);
+            stratState.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+            stratState.AlertTriggered.Should().BeNull();
+            stratState.WindowDigest.Should().NotBeNull();
+            stratState.WindowDigest!.Ticks.Should().Be(1800);
+            stratState.WindowDigest.SimDurationS.Should().BeApproximately(60.0, 0.05);
+            stratState.WindowDigest.PathDistanceM.Should().BeGreaterThan(250f);
+            stratState.LastFramePath.Should().NotBeNullOrEmpty();
+
+            // Blocker 5c: continuous capture pacing across sub-windows (60s at 1fps = ~60 sequence frames + 1 final frame).
+            string framesDir = Path.Combine(session.GetSeatDir("strategic"), "frames_0001");
+            Directory.Exists(framesDir).Should().BeTrue();
+            strategic.CaptureFrameCount.Should().BeGreaterThanOrEqualTo(60);
+        }
+
+        [Test]
+        public void MultiSeat_CadenceSkip_MidHoldHostAlert_WakesImmediately_WithFogOfWarOpacity()
+        {
+            var strategic = new FakeAlertHamrSeat("strategic", actorId: 1u, teamId: 1u);
+            var tactical = new FakeHamrSeat("tactical", actorId: 2u, teamId: 2u);
+            var host = new FakeMultiSeatHost(new[] { strategic, tactical });
+            var session = new HamrSession(
+                host,
+                new HamrSessionOptions(_tempDir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = false },
+                EinherjarRegistry.Default,
+                new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            // Raise padded alert on tick 35 (mid sub-window 2) and whitespace alert on tick 50.
+            strategic.ActorImpl.OnTick = (tick, _) =>
+            {
+                if (tick == 35)
+                {
+                    strategic.PendingAlert = "  station_under_attack  ";
+                }
+                else if (tick == 50)
+                {
+                    strategic.PendingAlert = "   \t  ";
+                }
+            };
+
+            WriteSeatCmd(session, "strategic", 1, new HamrStepCommand
+            {
+                AutoHoldUntilS = 10.0,
+                Mode = HamrMode.Intent,
+                Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }
+            });
+            WriteSeatCmd(session, "tactical", 1, new HamrStepCommand { DurationS = 0.5, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0); // 30 ticks
+            session.IsSeatHolding("strategic").Should().BeTrue();
+
+            // Sub-window 2: alert fires at tick 35 -> strategic wakes with trimmed "station_under_attack", tactical sees opaque PeerWindowEnded.
+            WriteSeatCmd(session, "tactical", 2, new HamrStepCommand { DurationS = 0.5, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+
+            session.IsSeatHolding("strategic").Should().BeFalse();
+            session.GetSeatNextStepIndex("strategic").Should().Be(2);
+            HamrStepState stratState1 = ReadSeatState(session, "strategic", 1);
+            stratState1.WindowEndReason.Should().Be(HamrWindowEndReason.HostAlert);
+            stratState1.AlertTriggered.Should().Be("station_under_attack");
+            stratState1.WindowDigest!.Ticks.Should().Be(35);
+
+            HamrStepState tacState2 = ReadSeatState(session, "tactical", 2);
+            tacState2.WindowEndReason.Should().Be(HamrWindowEndReason.PeerWindowEnded);
+            tacState2.AlertTriggered.Should().BeNull();
+            string tacRaw = File.ReadAllText(Path.Combine(session.GetSeatDir("tactical"), "state_0002.json"));
+            tacRaw.Should().NotContain("alert_triggered");
+            tacRaw.Should().NotContain("station_under_attack");
+
+            // Step 2 on strategic (cmd_0002.json): whitespace-only alert normalizes to "host_alert".
+            WriteSeatCmd(session, "strategic", 2, new HamrStepCommand { DurationS = 1.0, Mode = HamrMode.Intent });
+            WriteSeatCmd(session, "tactical", 3, new HamrStepCommand { DurationS = 1.0, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+
+            HamrStepState stratState2 = ReadSeatState(session, "strategic", 2);
+            stratState2.WindowEndReason.Should().Be(HamrWindowEndReason.HostAlert);
+            stratState2.AlertTriggered.Should().Be("host_alert");
+
+            // Step 3 on strategic: non-HostAlert wake clears AlertTriggered to null.
+            WriteSeatCmd(session, "strategic", 3, new HamrStepCommand { DurationS = 0.1, Mode = HamrMode.Intent });
+            WriteSeatCmd(session, "tactical", 4, new HamrStepCommand { DurationS = 0.1, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+
+            HamrStepState stratState3 = ReadSeatState(session, "strategic", 3);
+            stratState3.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+            stratState3.AlertTriggered.Should().BeNull();
+        }
+
+        [Test]
+        public void MultiSeat_CadenceSkip_SameTickBranchInterruptAndHostAlert_ConsumesAlertWithoutPhantomNextTurnWake()
+        {
+            var alpha = new FakeAlertHamrSeat("alpha", actorId: 1u, teamId: 1u);
+            var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+            var host = new FakeMultiSeatHost(new[] { alpha, beta });
+            var session = new HamrSession(
+                host,
+                new HamrSessionOptions(_tempDir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = false },
+                EinherjarRegistry.Default,
+                new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            // On tick 4 (before tick 5 Observe), drop health below 0.5 so BranchInterrupt fires on tick 5,
+            // AND raise a HostAlert on tick 5.
+            alpha.ActorImpl.OnTick = (tick, _) =>
+            {
+                if (tick == 4)
+                {
+                    alpha.ActorImpl.Health = 0.2f;
+                }
+                if (tick == 5)
+                {
+                    alpha.PendingAlert = "  convoy_ambushed  ";
+                }
+            };
+
+            var sameTickPolicy = new HamrPolicyDto
+            {
+                Name = "same_tick_test",
+                Branches = new List<HamrPolicyBranchDto>
+                {
+                    new HamrPolicyBranchDto
+                    {
+                        Name = "low_hp_interrupt",
+                        When = "self.health < 0.5",
+                        Interrupt = true,
+                        Action = new HamrPolicyActionDto { Kind = TacticalIntentKind.RetreatAndRepair }
+                    },
+                    new HamrPolicyBranchDto
+                    {
+                        Name = "fallback",
+                        Action = new HamrPolicyActionDto { Kind = TacticalIntentKind.Hold }
+                    }
+                }
+            };
+            WriteSeatCmd(session, "alpha", 1, new HamrStepCommand
+            {
+                AutoHold = true,
+                DurationS = 5.0,
+                Mode = HamrMode.Policy,
+                Policy = sameTickPolicy
+            });
+            WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 1.0, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+
+            HamrStepState alphaState1 = ReadSeatState(session, "alpha", 1);
+            alphaState1.WindowEndReason.Should().Be(HamrWindowEndReason.BranchInterrupt);
+            alphaState1.InterruptBranch.Should().NotBeNullOrEmpty();
+            alphaState1.AlertTriggered.Should().BeNull();
+            alphaState1.Events.Should().Contain("host_alert:convoy_ambushed");
+            alpha.PendingAlert.Should().BeNull("alert must be consumed on the same tick");
+
+            // Next window must NOT phantom-wake on tick 1.
+            alpha.ActorImpl.Health = 1.0f;
+            WriteSeatCmd(session, "alpha", 2, new HamrStepCommand { DurationS = 0.2, Mode = HamrMode.Intent });
+            WriteSeatCmd(session, "beta", 2, new HamrStepCommand { DurationS = 0.2, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+
+            HamrStepState alphaState2 = ReadSeatState(session, "alpha", 2);
+            alphaState2.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+            alphaState2.AlertTriggered.Should().BeNull();
+            alphaState2.WindowDigest!.Ticks.Should().Be(12);
+        }
+
+        [Test]
+        public void MultiSeat_CadenceSkip_MidHoldBreakWhenOnEdge_AndPolicyBranchInterrupt()
+        {
+            var alpha = new FakeHamrSeat("alpha", actorId: 1u, teamId: 1u);
+            var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+            var host = new FakeMultiSeatHost(new[] { alpha, beta });
+            var session = new HamrSession(
+                host,
+                new HamrSessionOptions(_tempDir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = false },
+                EinherjarRegistry.Default,
+                new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            // Blocker 5b pin: preBreakCtx samples against seat.WindowTargetDurationS (5.0), NOT peer windowDurationS (0.5).
+            // Rule `window.remaining < 4.2` is FALSE at preObs (remaining=5.0), stays FALSE during sub-window 1 (remaining 5.0->4.5),
+            // and triggers on rising edge during sub-window 2 when cumulative elapsed passes 0.8s (remaining < 4.2)!
+            var holdPolicy = new HamrPolicyDto
+            {
+                Name = "hold_policy",
+                Branches = new List<HamrPolicyBranchDto>
+                {
+                    new HamrPolicyBranchDto
+                    {
+                        Name = "fallback",
+                        Action = new HamrPolicyActionDto { Kind = TacticalIntentKind.Hold }
+                    }
+                }
+            };
+            WriteSeatCmd(session, "alpha", 1, new HamrStepCommand
+            {
+                AutoHold = true,
+                DurationS = 5.0,
+                Mode = HamrMode.Policy,
+                Policy = holdPolicy,
+                BreakWhen = new List<HamrBreakRuleDto>
+                {
+                    new HamrBreakRuleDto
+                    {
+                        Name = "rem_edge",
+                        When = "window.remaining < 4.2",
+                        OnEdge = true
+                    }
+                }
+            });
+            WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 0.5, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0); // 30 ticks (0.5s elapsed, 4.5s remaining)
+            session.IsSeatHolding("alpha").Should().BeTrue();
+
+            // Sub-window 2: beta submits 0.5s; at ~0.8167s cumulative elapsed (tick 49), remaining drops below 4.2 -> rising edge fires!
+            WriteSeatCmd(session, "beta", 2, new HamrStepCommand { DurationS = 0.5, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+
+            session.IsSeatHolding("alpha").Should().BeFalse();
+            HamrStepState alphaState = ReadSeatState(session, "alpha", 1);
+            alphaState.WindowEndReason.Should().Be(HamrWindowEndReason.BreakWhen);
+            alphaState.BreakRuleTriggered.Should().Be("rem_edge");
+            alphaState.WindowDigest!.Ticks.Should().BeGreaterThan(45);
+            alphaState.PolicyTelemetry.Should().NotBeNull();
+            alphaState.PolicyTelemetry!.TicksEvaluated.Should().Be((uint)alphaState.WindowDigest.Ticks);
+        }
+
+        [Test]
+        public void MultiSeat_CadenceSkip_PeerCompileError_AndPeerZeroDuration_DoNotWakeHoldingSeat_AndForcedQuitPreservesState()
+        {
+            // Part A: non-quitting peer compile error and peer duration_s == 0 do NOT wake holding seat or wipe ExtraCameras;
+            // forced wake on peer {quit:true} (duration_s=0) under TerminateSession preserves all state.
+            RunForcedWakeQuitScenario(Path.Combine(_tempDir, "forced_zero_quit"), peerCompileErrorOnQuit: false);
+
+            // Part B: forced wake on peer {policy_source:BAD, quit:true} under TerminateSession preserves all state.
+            RunForcedWakeQuitScenario(Path.Combine(_tempDir, "forced_compile_err_quit"), peerCompileErrorOnQuit: true);
+        }
+
+        private static void RunForcedWakeQuitScenario(string dir, bool peerCompileErrorOnQuit)
+        {
+            var alpha = new FakeHamrSeat("alpha", actorId: 1u, teamId: 1u);
+            var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+            var host = new FakeFullMultiSeatHost(new[] { alpha, beta });
+            var options = new HamrSessionOptions(dir)
+            {
+                DefaultCaptureMode = HamrCaptureMode.None,
+                EnableVideoEncoding = false,
+                SeatQuitPolicy = HamrSeatQuitPolicy.TerminateSession,
+                WindowEndSettleFrames = 0
+            };
+            var session = new HamrSession(host, options, EinherjarRegistry.Default, new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            var validPolicy = new HamrPolicyDto
+            {
+                Name = "strat_pol",
+                Branches = new List<HamrPolicyBranchDto>
+                {
+                    new HamrPolicyBranchDto
+                    {
+                        Name = "advance",
+                        Action = new HamrPolicyActionDto
+                        {
+                            Kind = TacticalIntentKind.MoveTo,
+                            Position = new[] { 100f, 0f, 0f }
+                        }
+                    }
+                }
+            };
+            WriteSeatCmd(session, "alpha", 1, new HamrStepCommand
+            {
+                AutoHold = true,
+                DurationS = 10.0,
+                Mode = HamrMode.Policy,
+                Policy = validPolicy,
+                CaptureMode = HamrCaptureMode.FrameOnly,
+                Bookmark = "bm_alpha_hold",
+                ExtraCameras = new List<HamrCameraRigDto> { new HamrCameraRigDto { Name = "overview" } }
+            });
+            WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 0.25, Mode = HamrMode.Intent });
+
+            // Pump sub-window 1 with a brief wall-clock tick so AvgFps > 0.
+            session.StepProcessFrame(1.0 / 60.0);
+            Thread.Sleep(5);
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+            session.IsSeatHolding("alpha").Should().BeTrue();
+
+            // Peer sends non-quitting compile error -> alpha must stay holding!
+            WriteSeatCmd(session, "beta", 2, new HamrStepCommand { PolicySource = "invalid syntax !!!", DurationS = 0.25 });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+            session.IsSeatHolding("alpha").Should().BeTrue();
+            ReadSeatState(session, "beta", 2).WindowEndReason.Should().Be(HamrWindowEndReason.PolicyCompileError);
+
+            // Peer sends non-quitting duration_s == 0 -> alpha must stay holding!
+            WriteSeatCmd(session, "beta", 3, new HamrStepCommand { DurationS = 0.0, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+            session.IsSeatHolding("alpha").Should().BeTrue();
+            ReadSeatState(session, "beta", 3).WindowEndReason.Should().Be(HamrWindowEndReason.ZeroDuration);
+
+            // Now peer forces session quit under TerminateSession.
+            if (peerCompileErrorOnQuit)
+            {
+                WriteSeatCmd(session, "beta", 4, new HamrStepCommand
+                {
+                    PolicySource = "BAD SYNTAX @@@",
+                    Quit = true
+                });
+            }
+            else
+            {
+                WriteSeatCmd(session, "beta", 4, new HamrStepCommand
+                {
+                    DurationS = 0.0,
+                    Quit = true
+                });
+            }
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+
+            session.Phase.Should().Be(HamrSessionPhase.Done);
+            host.QuitRequested.Should().BeTrue();
+            host.RecordedBookmarks.Should().Contain("bm_alpha_hold");
+
+            HamrStepState alphaState = ReadSeatState(session, "alpha", 1);
+            alphaState.Step.Should().Be(1);
+            alphaState.Quit.Should().BeTrue();
+            alphaState.WindowEndReason.Should().Be(HamrWindowEndReason.PeerWindowEnded);
+            alphaState.WindowDigest.Should().NotBeNull();
+            alphaState.WindowDigest!.Ticks.Should().Be(15);
+            alphaState.PolicyTelemetry.Should().NotBeNull();
+            alphaState.PolicyTelemetry!.PolicyName.Should().Be("strat_pol");
+            alphaState.PolicyTelemetry.TicksEvaluated.Should().Be(15u);
+            alphaState.ActiveIntentKind.Should().Be(TacticalIntentKind.MoveTo);
+            alphaState.AvgFps.Should().BeGreaterThan(0.0);
+            alphaState.LastFramePath.Should().NotBeNullOrEmpty();
+            alphaState.LastFramePath!.Should().EndWith("frame_0001.png");
+            alphaState.ExtraCameraClips.Should().NotBeNull();
+            alphaState.ExtraCameraClips!.Should().ContainSingle(c => c.Camera == "overview" && c.FramePath != null && c.FramePath.EndsWith("frame_0001.png"));
+        }
+
+        [Test]
+        public void MultiSeat_CadenceSkip_ScenarioRewind_AndDevOpReset_MidHold_WipeStaleCaptureAndWakeWithPeerWindowEnded()
+        {
+            RunMidHoldResetScenario(Path.Combine(_tempDir, "scenario_3s"), resetKind: "scenario", peerDurationS: 0.25);
+            RunMidHoldResetScenario(Path.Combine(_tempDir, "scenario_0s"), resetKind: "scenario", peerDurationS: 0.0);
+            RunMidHoldResetScenario(Path.Combine(_tempDir, "rewind_3s"), resetKind: "rewind", peerDurationS: 0.25);
+            RunMidHoldResetScenario(Path.Combine(_tempDir, "rewind_0s"), resetKind: "rewind", peerDurationS: 0.0);
+            RunMidHoldResetScenario(Path.Combine(_tempDir, "devop_3s"), resetKind: "devop", peerDurationS: 0.25);
+            RunMidHoldResetScenario(Path.Combine(_tempDir, "devop_0s"), resetKind: "devop", peerDurationS: 0.0);
+        }
+
+        private static void RunMidHoldResetScenario(string dir, string resetKind, double peerDurationS)
+        {
+            var alpha = new FakeHamrSeat("alpha", actorId: 1u, teamId: 1u);
+            var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+            var host = new FakeFullMultiSeatHost(new[] { alpha, beta });
+            var session = new HamrSession(
+                host,
+                new HamrSessionOptions(dir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = true, WindowEndSettleFrames = 0 },
+                EinherjarRegistry.Default,
+                new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            WriteSeatCmd(session, "alpha", 1, new HamrStepCommand
+            {
+                AutoHold = true,
+                DurationS = 10.0,
+                Mode = HamrMode.Intent,
+                Intent = new HamrIntentDto { Kind = TacticalIntentKind.MoveTo, Position = new[] { 100f, 0f, 0f } },
+                CaptureMode = HamrCaptureMode.VideoAndFrame,
+                CaptureFps = 10.0
+            });
+            WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 0.25, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+            session.IsSeatHolding("alpha").Should().BeTrue();
+            int preResetCaptures = alpha.CaptureFrameCount;
+            preResetCaptures.Should().BeGreaterThan(0);
+
+            var resetCmd = new HamrStepCommand { DurationS = peerDurationS, Mode = HamrMode.Intent };
+            if (resetKind == "scenario")
+            {
+                resetCmd.ScenarioPath = "arena_reset.json";
+            }
+            else if (resetKind == "rewind")
+            {
+                resetCmd.Rewind = new HamrRewindRequestDto { Bookmark = "start" };
+            }
+            else
+            {
+                resetCmd.DevOps = new List<HamrDevOp> { new HamrDevOp { Reset = true } };
+            }
+            WriteSeatCmd(session, "beta", 2, resetCmd);
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+
+            session.IsSeatHolding("alpha").Should().BeFalse();
+            session.GetSeatNextStepIndex("alpha").Should().Be(2);
+            HamrStepState alphaState = ReadSeatState(session, "alpha", 1);
+            alphaState.WindowEndReason.Should().Be(HamrWindowEndReason.PeerWindowEnded);
+            alphaState.LastFramePath.Should().BeNull("reset holding seat must have ActiveCaptureMode wiped to None");
+            alphaState.ClipPath.Should().BeNull();
+            alpha.CaptureFrameCount.Should().Be(preResetCaptures, "no spliced post-reset capture frames");
+
+            if (peerDurationS <= 0.0)
+            {
+                alphaState.WindowDigest.Should().BeNull();
+            }
+            else
+            {
+                alphaState.WindowDigest.Should().NotBeNull();
+                alphaState.WindowDigest!.Ticks.Should().Be(15, "pre-reset ticks must be wiped; only post-reset ticks recorded");
+            }
+
+            // Verify alpha can cleanly enter a new auto_hold on the next barrier (cmd_0002.json).
+            WriteSeatCmd(session, "alpha", 2, new HamrStepCommand { AutoHold = true, DurationS = 5.0, Mode = HamrMode.Intent });
+            WriteSeatCmd(session, "beta", 3, new HamrStepCommand { DurationS = 0.25, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+            session.IsSeatHolding("alpha").Should().BeTrue();
+        }
+
+        [Test]
+        public void MultiSeat_CadenceSkip_Float32ElapsedTimeSec_AutoHoldUntilAtCurrentSimTime_ZeroTicks()
+        {
+            var alpha = new FakeHamrSeat("alpha", actorId: 1u, teamId: 1u);
+            var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+            // Set fractional float32 timestamp t=17.3s where 17.3 - (double)(float)17.3 = +7.629e-7 > 0.
+            alpha.ActorImpl.SetSimTime(1038u, 17.3);
+            beta.ActorImpl.SetSimTime(1038u, 17.3);
+
+            var host = new FakeMultiSeatHost(new[] { alpha, beta });
+            var session = new HamrSession(
+                host,
+                new HamrSessionOptions(_tempDir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = false },
+                EinherjarRegistry.Default,
+                new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            WriteSeatCmd(session, "alpha", 1, new HamrStepCommand { AutoHoldUntilS = 17.3, Mode = HamrMode.Intent });
+            WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 1.0, Mode = HamrMode.Intent });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+
+            host.AdvanceTicks.Should().Be(0, "rawDelta <= 1e-6 must snap to 0.0 and advance 0 simulation ticks");
+            ReadSeatState(session, "alpha", 1).WindowEndReason.Should().Be(HamrWindowEndReason.ZeroDuration);
+            ReadSeatState(session, "beta", 1).WindowEndReason.Should().Be(HamrWindowEndReason.PeerWindowEnded);
+        }
+
+        [Test]
+        public void MultiSeat_CadenceSkip_Quit_Timeout_AndStaggeredMultiHold()
+        {
+            // 1. Timeout loop skips IsHoldingCadence seats under HoldOnce and Forfeit;
+            //    Branch 2 non-Active wake WindowEndReason matches anyEarlyTrigger ? PeerWindowEnded : DurationElapsed.
+            {
+                var dir = Path.Combine(_tempDir, "timeout_holdonce");
+                var alpha = new FakeHamrSeat("alpha", actorId: 1u, teamId: 1u);
+                var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+                var host = new FakeMultiSeatHost(new[] { alpha, beta });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false,
+                        SeatCommandTimeoutSec = 0.5,
+                        SeatTimeoutPolicy = HamrSeatTimeoutPolicy.HoldOnce
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                // Alpha holds for 1.0s; beta runs 0.25s.
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand { AutoHold = true, DurationS = 1.0, Mode = HamrMode.Intent });
+                WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 0.25, Mode = HamrMode.Intent });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+                session.IsSeatHolding("alpha").Should().BeTrue();
+
+                // Beta misses barrier timeout (0.5s) -> beta gets TimedOutHold, alpha is NOT timed out and finishes remaining 0.75s!
+                for (int f = 0; f < 40 && session.Phase == HamrSessionPhase.IdleWaitingForCommand; f++)
+                {
+                    session.StepProcessFrame(0.05);
+                }
+                session.Phase.Should().Be(HamrSessionPhase.RunningWindow);
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                host.StatusChanges.Should().NotContain(s => s.SeatId == "alpha");
+                ReadSeatState(session, "alpha", 1).WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+                HamrStepState betaTimeoutState = ReadSeatState(session, "beta", 2);
+                betaTimeoutState.SeatStatus.Should().Be(HamrSeatStatus.TimedOutHold);
+                betaTimeoutState.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+            }
+
+            // 2. Forfeit timeout skips IsHoldingCadence seat, forfeits missing peer, and auto-releases solo hold;
+            //    non-Active forfeited seat gets PeerWindowEnded when holding seat wakes on HostAlert (Branch 2).
+            {
+                var dir = Path.Combine(_tempDir, "timeout_forfeit_branch2");
+                var alpha = new FakeAlertHamrSeat("alpha", actorId: 1u, teamId: 1u);
+                var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+                var host = new FakeMultiSeatHost(new[] { alpha, beta });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false,
+                        SeatCommandTimeoutSec = 0.5,
+                        SeatTimeoutPolicy = HamrSeatTimeoutPolicy.Forfeit
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                alpha.ActorImpl.OnTick = (tick, _) =>
+                {
+                    if (tick == 20)
+                    {
+                        alpha.PendingAlert = "solo_alert";
+                    }
+                };
+
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand { AutoHold = true, DurationS = 1.0, Mode = HamrMode.Intent });
+                WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 0.25, Mode = HamrMode.Intent });
+                PumpStep(session, host, simDt: 1.0 / 60.0); // 15 ticks
+                session.IsSeatHolding("alpha").Should().BeTrue();
+
+                // Beta misses timeout -> beta forfeited, alpha continues solo and wakes on tick 20 alert.
+                for (int f = 0; f < 40 && session.Phase == HamrSessionPhase.IdleWaitingForCommand; f++)
+                {
+                    session.StepProcessFrame(0.05);
+                }
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                host.StatusChanges.Should().Contain(("beta", HamrSeatStatus.Forfeited));
+                host.StatusChanges.Should().NotContain(s => s.SeatId == "alpha");
+                ReadSeatState(session, "alpha", 1).WindowEndReason.Should().Be(HamrWindowEndReason.HostAlert);
+                ReadSeatState(session, "beta", 2).WindowEndReason.Should().Be(HamrWindowEndReason.PeerWindowEnded);
+            }
+
+            // 3. SeatDisconnect auto-releases solo hold.
+            {
+                var dir = Path.Combine(_tempDir, "seat_disconnect_solo");
+                var alpha = new FakeHamrSeat("alpha", actorId: 1u, teamId: 1u);
+                var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+                var host = new FakeMultiSeatHost(new[] { alpha, beta });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false,
+                        SeatQuitPolicy = HamrSeatQuitPolicy.SeatDisconnect
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand { AutoHold = true, DurationS = 0.5, Mode = HamrMode.Intent });
+                WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 0.25, Quit = true, Mode = HamrMode.Intent });
+                PumpStep(session, host, simDt: 1.0 / 60.0); // 15 ticks; beta quits, alpha auto-releases into solo sub-window 2
+                session.IsSeatHolding("alpha").Should().BeTrue();
+                session.Phase.Should().Be(HamrSessionPhase.RunningWindow);
+
+                // Finish solo sub-window 2 without any additional commands!
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+                session.IsSeatHolding("alpha").Should().BeFalse();
+                HamrStepState alphaState = ReadSeatState(session, "alpha", 1);
+                alphaState.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+                alphaState.WindowDigest!.Ticks.Should().Be(30);
+            }
+
+            // 4. Staggered 60s + 10s holds wake independently, MaxWindowDurationSec clamps target,
+            //    and same-tick own DurationElapsed beats peer BreakWhen.
+            {
+                var dir = Path.Combine(_tempDir, "staggered_clamp_tie");
+                var seatA = new FakeHamrSeat("seatA", actorId: 1u, teamId: 1u);
+                var seatB = new FakeHamrSeat("seatB", actorId: 2u, teamId: 2u);
+                var host = new FakeMultiSeatHost(new[] { seatA, seatB });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false,
+                        MaxWindowDurationSec = 1.0
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                // seatA requests 60s (clamped to 1.0s), seatB requests 0.5s (both holding).
+                // On tick 30 (t=0.5s), seatB's own duration elapses while seatA stays holding until 1.0s.
+                WriteSeatCmd(session, "seatA", 1, new HamrStepCommand { AutoHold = true, DurationS = 60.0, Mode = HamrMode.Intent });
+                WriteSeatCmd(session, "seatB", 1, new HamrStepCommand { AutoHold = true, DurationS = 0.5, Mode = HamrMode.Intent });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                session.IsSeatHolding("seatA").Should().BeTrue();
+                session.IsSeatHolding("seatB").Should().BeFalse();
+                ReadSeatState(session, "seatB", 1).WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+
+                // Next sub-window: seatB submits 1.0s with BreakWhen firing at t=0.5s (same tick seatA's clamped 1.0s elapses).
+                WriteSeatCmd(session, "seatB", 2, new HamrStepCommand
+                {
+                    DurationS = 1.0,
+                    Mode = HamrMode.Intent,
+                    BreakWhen = new List<HamrBreakRuleDto> { new HamrBreakRuleDto { Name = "half_s", When = "window.elapsed >= 0.5" } }
+                });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                session.IsSeatHolding("seatA").Should().BeFalse();
+                ReadSeatState(session, "seatB", 2).WindowEndReason.Should().Be(HamrWindowEndReason.BreakWhen);
+                // Branch 3: seatA's own duration elapsed on the exact same tick -> DurationElapsed beats peer BreakWhen!
+                HamrStepState seatAState = ReadSeatState(session, "seatA", 1);
+                seatAState.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+                seatAState.WindowDigest!.Ticks.Should().Be(60);
+            }
+        }
+
+        [Test]
+        public void HamrStepPy_AutoHoldFlags_AndContiguousPerSeatStepIndex()
+        {
+            string scriptPath = LocateHamrStepPy();
+            File.Exists(scriptPath).Should().BeTrue();
+
+            var strategic = new FakeHamrSeat("strategic", actorId: 1u, teamId: 1u);
+            var tactical = new FakeHamrSeat("tactical", actorId: 2u, teamId: 2u);
+            var host = new FakeMultiSeatHost(new[] { strategic, tactical });
+            var session = new HamrSession(
+                host,
+                new HamrSessionOptions(_tempDir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = false },
+                EinherjarRegistry.Default,
+                new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            // 1. All 4 duration_s / auto_hold_until_s conflict combinations must be rejected (non-zero exit).
+            var conflict1 = RunPython(scriptPath, $"--session-dir \"{_tempDir}\" --seat strategic --duration 5.0 --auto-hold-until 10.0");
+            conflict1.ExitCode.Should().NotBe(0);
+
+            var conflict2 = RunPython(scriptPath, $"--session-dir \"{_tempDir}\" --seat strategic --cmd-json \"{{\\\"duration_s\\\": 5.0}}\" --auto-hold-until 10.0");
+            conflict2.ExitCode.Should().NotBe(0);
+
+            var conflict3 = RunPython(scriptPath, $"--session-dir \"{_tempDir}\" --seat strategic --cmd-json \"{{\\\"auto_hold_until_s\\\": 10.0}}\" --duration 5.0");
+            conflict3.ExitCode.Should().NotBe(0);
+
+            var conflict4 = RunPython(scriptPath, $"--session-dir \"{_tempDir}\" --seat strategic --cmd-json \"{{\\\"duration_s\\\": 5.0, \\\"auto_hold_until_s\\\": 10.0}}\"");
+            conflict4.ExitCode.Should().NotBe(0);
+
+            // 2. Drive strategic with --auto-hold-until 0.5 and tactical with 2x 0.25s, then --quit --auto-hold-until 0.5 (must NOT synthesize duration_s=0.0).
+            var stratTask = Task.Run(() => RunPython(scriptPath, $"--session-dir \"{_tempDir}\" --seat strategic --mode intent --intent hold --auto-hold-until 0.5 --timeout 10"));
+            var tacTask1 = Task.Run(() => RunPython(scriptPath, $"--session-dir \"{_tempDir}\" --seat tactical --mode intent --intent hold --duration 0.25 --timeout 10"));
+
+            // Wait for cmd_0001.json from both seats and pump sub-window 1.
+            DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+            while (session.NextStepIndex < 2 && DateTime.UtcNow < deadline)
+            {
+                if (session.Phase == HamrSessionPhase.RunningWindow)
+                {
+                    session.StepSimulationTick(1.0 / 60.0);
+                }
+                session.StepProcessFrame(1.0 / 60.0);
+                Thread.Sleep(5);
+            }
+            session.NextStepIndex.Should().Be(2);
+            session.IsSeatHolding("strategic").Should().BeTrue();
+            tacTask1.GetAwaiter().GetResult().ExitCode.Should().Be(0);
+
+            // Sub-window 2: tactical submits 0.25s -> strategic wakes on state_0001.json.
+            var tacTask2 = Task.Run(() => RunPython(scriptPath, $"--session-dir \"{_tempDir}\" --seat tactical --mode intent --intent hold --duration 0.25 --timeout 10"));
+            deadline = DateTime.UtcNow.AddSeconds(10);
+            while (session.NextStepIndex < 3 && DateTime.UtcNow < deadline)
+            {
+                if (session.Phase == HamrSessionPhase.RunningWindow)
+                {
+                    session.StepSimulationTick(1.0 / 60.0);
+                }
+                session.StepProcessFrame(1.0 / 60.0);
+                Thread.Sleep(5);
+            }
+            session.NextStepIndex.Should().Be(3);
+            session.IsSeatHolding("strategic").Should().BeFalse();
+            stratTask.GetAwaiter().GetResult().ExitCode.Should().Be(0);
+            tacTask2.GetAwaiter().GetResult().ExitCode.Should().Be(0);
+
+            // Step 2 on strategic (contiguous cmd_0002.json): --quit --auto-hold-until 0.5 must succeed without synthesizing duration_s=0.0.
+            var stratQuitTask = Task.Run(() => RunPython(scriptPath, $"--session-dir \"{_tempDir}\" --seat strategic --quit --auto-hold-until 0.5 --timeout 10"));
+            var tacQuitTask = Task.Run(() => RunPython(scriptPath, $"--session-dir \"{_tempDir}\" --seat tactical --quit --timeout 10"));
+            deadline = DateTime.UtcNow.AddSeconds(10);
+            while (session.Phase != HamrSessionPhase.Done && DateTime.UtcNow < deadline)
+            {
+                if (session.Phase == HamrSessionPhase.RunningWindow)
+                {
+                    session.StepSimulationTick(1.0 / 60.0);
+                }
+                session.StepProcessFrame(1.0 / 60.0);
+                Thread.Sleep(5);
+            }
+            var stratQuitRes = stratQuitTask.GetAwaiter().GetResult();
+            stratQuitRes.ExitCode.Should().Be(0, stratQuitRes.StdErr);
+            tacQuitTask.GetAwaiter().GetResult().ExitCode.Should().Be(0);
+
+            string stratCmd2Raw = File.ReadAllText(Path.Combine(session.GetSeatDir("strategic"), "cmd_0002.json"));
+            stratCmd2Raw.Should().Contain("\"auto_hold_until_s\": 0.5");
+            stratCmd2Raw.Should().NotContain("\"duration_s\"");
+        }
+
         private static FakeMultiSeatHost CreateTwoSeatHost()
         {
             var alpha = new FakeHamrSeat("alpha", actorId: 10u, teamId: 1u);
@@ -1252,7 +2033,7 @@ namespace GameCult.Hamr.Tests
             return (proc.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
         }
 
-        private sealed class FakeMultiSeatHost : IMultiSeatHamrHost
+        private class FakeMultiSeatHost : IMultiSeatHamrHost
         {
             public readonly List<FakeHamrSeat> SeatList;
             public readonly List<string> Trace = new List<string>();
@@ -1296,7 +2077,51 @@ namespace GameCult.Hamr.Tests
             }
         }
 
-        private sealed class FakeHamrSeat : IHamrSeat
+        private sealed class FakeFullMultiSeatHost : FakeMultiSeatHost, IHamrDirectorHost, IHamrRewindHost, IHamrCameraHost
+        {
+            private static readonly byte[] TinyPng = new byte[] { 0x89, 0x50, 0x4E, 0x47 };
+            public List<string> RecordedBookmarks { get; } = new List<string>();
+            public List<HamrBookmarkDto> BookmarkList { get; } = new List<HamrBookmarkDto>();
+
+            public FakeFullMultiSeatHost(IEnumerable<FakeHamrSeat> seats) : base(seats) { }
+
+            public HamrDirectorResult ApplyScenario(string? scenarioPath, JsonElement? inlineScenario) =>
+                HamrDirectorResult.Ok();
+
+            public HamrDirectorResult ScheduleCues(IReadOnlyList<HamrTimelineCueDto> cues) =>
+                HamrDirectorResult.Ok();
+
+            public string? ActiveTakeId => "take_01";
+            public IReadOnlyList<HamrBookmarkDto> Bookmarks => BookmarkList;
+
+            public HamrBookmarkDto RecordBookmark(string name)
+            {
+                RecordedBookmarks.Add(name);
+                var dto = new HamrBookmarkDto { Name = name, TakeId = "take_01" };
+                BookmarkList.Add(dto);
+                return dto;
+            }
+
+            public HamrRewindResult Rewind(HamrRewindRequestDto request) =>
+                HamrRewindResult.Ok(ActiveTakeId, 0, 0.0);
+
+            public void SetCameraRig(HamrCameraRigDto? rig) { }
+
+            public IReadOnlyList<byte[]?> CaptureCameraBatchPng(IReadOnlyList<HamrCameraRigDto> rigs)
+            {
+                var result = new byte[]?[rigs.Count];
+                for (int i = 0; i < rigs.Count; i++)
+                {
+                    result[i] = TinyPng;
+                }
+                return result;
+            }
+
+            public HamrReshootResult Reshoot(HamrReshootRequestDto request, string outputDir) =>
+                HamrReshootResult.Ok(new List<HamrCameraClipDto>());
+        }
+
+        private class FakeHamrSeat : IHamrSeat
         {
             public string SeatId { get; }
             public FakeSeatActor ActorImpl { get; }
@@ -1336,6 +2161,28 @@ namespace GameCult.Hamr.Tests
             }
         }
 
+        private sealed class FakeAlertHamrSeat : FakeHamrSeat, IHamrAlertSeat
+        {
+            public string? PendingAlert { get; set; }
+
+            public FakeAlertHamrSeat(string seatId, uint actorId, uint teamId)
+                : base(seatId, actorId, teamId)
+            {
+            }
+
+            public bool TryConsumeWakeAlert(out string? alertName)
+            {
+                if (PendingAlert != null)
+                {
+                    alertName = PendingAlert;
+                    PendingAlert = null;
+                    return true;
+                }
+                alertName = null;
+                return false;
+            }
+        }
+
         private sealed class FakeRichTelemetry : IHamrRichTelemetryHost
         {
             public string SelfName { get; set; } = "Unit";
@@ -1362,9 +2209,16 @@ namespace GameCult.Hamr.Tests
             private TacticalIntent _stagedIntent = TacticalIntent.Hold();
 
             public List<string>? Trace { get; set; }
+            public Action<uint, double>? OnTick { get; set; }
             public float Health { get; set; } = 1.0f;
             public ulong? VisibleContactHandle { get; set; }
             public EinheriExecutionFeedback PostStepFeedback { get; set; } = EinheriExecutionFeedback.None;
+
+            public void SetSimTime(uint tick, double elapsed)
+            {
+                _tick = tick;
+                _elapsed = elapsed;
+            }
 
             public FakeSeatActor(string seatId, uint actorId, uint teamId)
             {
@@ -1428,6 +2282,7 @@ namespace GameCult.Hamr.Tests
             {
                 _tick++;
                 _elapsed += simDt;
+                OnTick?.Invoke(_tick, _elapsed);
                 if (_stagedIntent.Kind == TacticalIntentKind.MoveTo)
                 {
                     Vector3 delta = _stagedIntent.TargetPosition - _position;
