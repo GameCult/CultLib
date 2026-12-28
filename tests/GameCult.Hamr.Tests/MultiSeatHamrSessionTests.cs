@@ -1457,6 +1457,49 @@ namespace GameCult.Hamr.Tests
         }
 
         [Test]
+        public void MultiSeat_CadenceSkip_PreBreakCtxUsesOwnTargetDuration_NotShorterPeerDuration()
+        {
+            // Order the shorter peer (beta, 0.5s) BEFORE the holding seat (alpha, 5.0s) so minDurationS is already 0.5s
+            // when alpha's preBreakCtx is constructed. Rule `window.remaining > 2.0` with on_edge=true is TRUE at
+            // alpha's own target duration (5.0s) and FALSE at beta's shorter duration (0.5s). If preBreakCtx ever
+            // regresses to peer windowDurationS (0.5f), PrevBreakTruth starts false and tick 1 (4.9833 > 2.0) false-fires.
+            var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+            var alpha = new FakeHamrSeat("alpha", actorId: 1u, teamId: 1u);
+            var host = new FakeMultiSeatHost(new[] { beta, alpha });
+            var session = new HamrSession(
+                host,
+                new HamrSessionOptions(_tempDir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = false },
+                EinherjarRegistry.Default,
+                new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 0.5, Mode = HamrMode.Intent });
+            WriteSeatCmd(session, "alpha", 1, new HamrStepCommand
+            {
+                AutoHold = true,
+                DurationS = 5.0,
+                Mode = HamrMode.Intent,
+                Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold },
+                BreakWhen = new List<HamrBreakRuleDto>
+                {
+                    new HamrBreakRuleDto
+                    {
+                        Name = "rem_above_2",
+                        When = "window.remaining > 2.0",
+                        OnEdge = true
+                    }
+                }
+            });
+
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+
+            session.IsSeatHolding("alpha").Should().BeTrue("on_edge rule window.remaining > 2.0 must not false-fire on tick 1");
+            HamrStepState betaState = ReadSeatState(session, "beta", 1);
+            betaState.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+            betaState.WindowDigest!.Ticks.Should().Be(30);
+        }
+
+        [Test]
         public void MultiSeat_CadenceSkip_PeerCompileError_AndPeerZeroDuration_DoNotWakeHoldingSeat_AndForcedQuitPreservesState()
         {
             // Part A: non-quitting peer compile error and peer duration_s == 0 do NOT wake holding seat or wipe ExtraCameras;
@@ -1645,6 +1688,138 @@ namespace GameCult.Hamr.Tests
             WriteSeatCmd(session, "beta", 3, new HamrStepCommand { DurationS = 0.25, Mode = HamrMode.Intent });
             PumpStep(session, host, simDt: 1.0 / 60.0);
             session.IsSeatHolding("alpha").Should().BeTrue();
+        }
+
+        [Test]
+        public void MultiSeat_CadenceSkip_DevOpResetMidHold_WipedPolicyAndRawSeatsHoldCleanly()
+        {
+            // Part A: Wiped holding Policy seat with `window.remaining < 1.0` interrupt branch must NOT tick
+            // ActivePolicyBrain or fire BranchInterrupt during peer's post-reset window, must NOT abort peer's
+            // post-reset window, and must wake cleanly as PeerWindowEnded with Hold intent and null PolicyTelemetry.
+            {
+                string dir = Path.Combine(_tempDir, "devop_reset_policy");
+                var alpha = new FakeHamrSeat("alpha", actorId: 1u, teamId: 1u);
+                var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+                var host = new FakeFullMultiSeatHost(new[] { alpha, beta });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = false },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                var interruptPolicy = new HamrPolicyDto
+                {
+                    Name = "near_end_interrupt",
+                    InterruptOnInitialTick = true,
+                    Branches = new List<HamrPolicyBranchDto>
+                    {
+                        new HamrPolicyBranchDto
+                        {
+                            Name = "near_end",
+                            When = "window.remaining < 1.0",
+                            Interrupt = true,
+                            Action = new HamrPolicyActionDto { Kind = TacticalIntentKind.RetreatAndRepair }
+                        },
+                        new HamrPolicyBranchDto
+                        {
+                            Name = "advance",
+                            Action = new HamrPolicyActionDto
+                            {
+                                Kind = TacticalIntentKind.MoveTo,
+                                Position = new[] { 100f, 0f, 0f }
+                            }
+                        }
+                    }
+                };
+
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand
+                {
+                    AutoHold = true,
+                    DurationS = 5.0,
+                    Mode = HamrMode.Policy,
+                    Policy = interruptPolicy
+                });
+                WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 0.25, Mode = HamrMode.Intent });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+                session.IsSeatHolding("alpha").Should().BeTrue();
+                alpha.ActorImpl.ExecutedIntentKinds.Clear();
+
+                // Beta issues DevOp.Reset with a 1.0s post-reset window.
+                WriteSeatCmd(session, "beta", 2, new HamrStepCommand
+                {
+                    DurationS = 1.0,
+                    Mode = HamrMode.Intent,
+                    DevOps = new List<HamrDevOp> { new HamrDevOp { Reset = true } }
+                });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                session.IsSeatHolding("alpha").Should().BeFalse();
+                alpha.ActorImpl.ExecutedIntentKinds.Should().HaveCount(60);
+                alpha.ActorImpl.ExecutedIntentKinds.Should().OnlyContain(k => k == TacticalIntentKind.Hold);
+
+                HamrStepState alphaState = ReadSeatState(session, "alpha", 1);
+                alphaState.WindowEndReason.Should().Be(HamrWindowEndReason.PeerWindowEnded);
+                alphaState.InterruptBranch.Should().BeNull();
+                alphaState.ActiveIntentKind.Should().Be(TacticalIntentKind.Hold);
+                alphaState.PolicyTelemetry.Should().BeNull();
+                alphaState.WindowDigest.Should().NotBeNull();
+                alphaState.WindowDigest!.Ticks.Should().Be(60);
+                alphaState.WindowDigest.BranchDwellS.Should().BeNullOrEmpty();
+
+                HamrStepState betaState = ReadSeatState(session, "beta", 2);
+                betaState.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+                betaState.WindowDigest!.Ticks.Should().Be(60);
+            }
+
+            // Part B: Wiped holding Raw seat (Throttle=1, Fire=true) must execute Hold instead of RawOverride
+            // during peer's post-reset window.
+            {
+                string dir = Path.Combine(_tempDir, "devop_reset_raw");
+                var alpha = new FakeHamrSeat("alpha", actorId: 1u, teamId: 1u);
+                var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+                var host = new FakeFullMultiSeatHost(new[] { alpha, beta });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = false },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand
+                {
+                    AutoHold = true,
+                    DurationS = 5.0,
+                    Mode = HamrMode.Raw,
+                    Raw = new HamrRawInputDto { Throttle = 1.0f, Fire = true }
+                });
+                WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 0.25, Mode = HamrMode.Intent });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+                session.IsSeatHolding("alpha").Should().BeTrue();
+                alpha.ActorImpl.ExecutedIntentKinds.Should().OnlyContain(k => k == TacticalIntentKind.RawOverride);
+                alpha.ActorImpl.ExecutedIntentKinds.Clear();
+
+                WriteSeatCmd(session, "beta", 2, new HamrStepCommand
+                {
+                    DurationS = 0.25,
+                    Mode = HamrMode.Intent,
+                    DevOps = new List<HamrDevOp> { new HamrDevOp { Reset = true } }
+                });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                session.IsSeatHolding("alpha").Should().BeFalse();
+                alpha.ActorImpl.ExecutedIntentKinds.Should().HaveCount(15);
+                alpha.ActorImpl.ExecutedIntentKinds.Should().OnlyContain(k => k == TacticalIntentKind.Hold);
+
+                HamrStepState alphaState = ReadSeatState(session, "alpha", 1);
+                alphaState.WindowEndReason.Should().Be(HamrWindowEndReason.PeerWindowEnded);
+                alphaState.ActiveIntentKind.Should().Be(TacticalIntentKind.Hold);
+                alphaState.WindowDigest!.Ticks.Should().Be(15);
+
+                HamrStepState betaState = ReadSeatState(session, "beta", 2);
+                betaState.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+                betaState.WindowDigest!.Ticks.Should().Be(15);
+            }
         }
 
         [Test]
@@ -2209,6 +2384,7 @@ namespace GameCult.Hamr.Tests
             private TacticalIntent _stagedIntent = TacticalIntent.Hold();
 
             public List<string>? Trace { get; set; }
+            public List<TacticalIntentKind> ExecutedIntentKinds { get; } = new List<TacticalIntentKind>();
             public Action<uint, double>? OnTick { get; set; }
             public float Health { get; set; } = 1.0f;
             public ulong? VisibleContactHandle { get; set; }
@@ -2274,6 +2450,7 @@ namespace GameCult.Hamr.Tests
             public EinheriExecutionFeedback Execute(in TacticalIntent intent)
             {
                 _stagedIntent = intent;
+                ExecutedIntentKinds.Add(intent.Kind);
                 Trace?.Add($"exec:{_seatId}");
                 return EinheriExecutionFeedback.Accepted(intent.Kind, intent.TargetHandle);
             }

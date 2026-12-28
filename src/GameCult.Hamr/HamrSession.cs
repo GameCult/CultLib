@@ -793,7 +793,7 @@ namespace GameCult.Hamr
                 RefreshObservationMetadata(seat, in preObs);
 
                 TacticalIntent intent;
-                if (seat.Status != HamrSeatStatus.Active)
+                if (seat.Status != HamrSeatStatus.Active || !seat.HasActiveWindow)
                 {
                     intent = TacticalIntent.Hold();
                 }
@@ -881,6 +881,7 @@ namespace GameCult.Hamr
                 }
 
                 int activeLeafIdx = seat.Status == HamrSeatStatus.Active &&
+                                    seat.HasActiveWindow &&
                                     seat.ActiveMode == HamrMode.Policy &&
                                     seat.ActivePolicyBrain != null
                     ? seat.ActivePolicyBrain.ActiveLeafIndex
@@ -888,6 +889,7 @@ namespace GameCult.Hamr
                 seat.WindowAccumulator.RecordTick(in postObs, dt, activeLeafIdx, seat.HostSeat.RichTelemetry);
 
                 if (seat.Status == HamrSeatStatus.Active &&
+                    seat.HasActiveWindow &&
                     seat.ActiveMode == HamrMode.Policy &&
                     seat.ActivePolicyBrain != null &&
                     seat.ActivePolicyBrain.ConsumePendingInterrupt(out string? interruptBranch))
@@ -1679,7 +1681,6 @@ namespace GameCult.Hamr
                             {
                                 _seats[s].ClearCompletedWindowState();
                                 _seats[s].ActiveCaptureMode = HamrCaptureMode.None;
-                                _seats[s].ActivePolicyBrain?.BeginWindowTelemetry();
                             }
                         }
                     }
