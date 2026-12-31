@@ -168,5 +168,36 @@ namespace GameCult.Caching.Tests
             var deep = Assert.Throws<MessagePackSerializationException>(() => CultPayloadDepth.Check(Cat(Bytes(0x90), Chain(Limit + 10)), typeof(object), PayloadDirection.Read))!;
             Assert.That(deep.Message, Does.Not.Contain("the limit is"));
         }
+
+        [Test]
+        public void PublicSubjectOverloadIsExternalAccessibleAndPreservesAllContracts()
+        {
+            Assert.That(typeof(PayloadDirection).IsPublic, Is.True);
+            Assert.That(typeof(CultPayloadDepth).IsPublic, Is.True);
+            var subjectOverload = typeof(CultPayloadDepth).GetMethod(
+                nameof(CultPayloadDepth.Check),
+                new[] { typeof(ReadOnlySpan<byte>), typeof(string), typeof(PayloadDirection) });
+            Assert.That(subjectOverload, Is.Not.Null);
+            Assert.That(subjectOverload!.IsPublic, Is.True);
+
+            // Empty and truncated payloads pass through without throwing.
+            Assert.That(() => CultPayloadDepth.Check(Bytes(), "custom subject", PayloadDirection.Read), Throws.Nothing);
+            Assert.That(() => CultPayloadDepth.Check(Cat(Bytes(0x91, 0xa5), Bytes(0x41)), "custom subject", PayloadDirection.Read), Throws.Nothing);
+            Assert.That(() => CultPayloadDepth.Check(Bytes(0xc1), "custom subject", PayloadDirection.Read), Throws.Nothing);
+
+            // Depth > 256 names the custom subject.
+            var deep = Assert.Throws<MessagePackSerializationException>(
+                () => CultPayloadDepth.Check(Chain(Limit + 1), "custom subject", PayloadDirection.Read))!;
+            Assert.That(deep.Message, Is.EqualTo($"custom subject payload nests {Limit + 1} MessagePack containers deep; the limit is {Limit} (refused on read)."));
+
+            // Trailing bytes and 0xc1 bytes-after are refused by byte count, not rejected as 0xc1.
+            var trailing = Assert.Throws<MessagePackSerializationException>(
+                () => CultPayloadDepth.Check(Bytes(0x90, 0x01, 0x02), "custom subject", PayloadDirection.Read))!;
+            Assert.That(trailing.Message, Is.EqualTo("custom subject payload has 2 bytes after its first MessagePack value (refused on read)."));
+
+            var neverUsedAfter = Assert.Throws<MessagePackSerializationException>(
+                () => CultPayloadDepth.Check(Bytes(0xc0, 0xc1, 0xc1), "custom subject", PayloadDirection.Read))!;
+            Assert.That(neverUsedAfter.Message, Is.EqualTo("custom subject payload has 2 bytes after its first MessagePack value (refused on read)."));
+        }
     }
 }

@@ -4,20 +4,27 @@ using MessagePack;
 
 namespace GameCult.Caching.MessagePack;
 
-internal enum PayloadDirection { Read, Write }
+public enum PayloadDirection { Read, Write }
 
 /// <summary>
 /// The one walk of a payload's shape: its depth and its one value. Walks the MessagePack headers of a document payload iteratively, counting every array and
 /// map (read by a formatter or skipped past it; the outermost array is depth 1) and refusing the first container past
 /// <see cref="CultMessagePackSecurity.MaximumPayloadDepth"/>. Scalars are skipped by length, nothing is allocated per
-/// element, and the count stack is bounded by the limit. A refusal names the type, the depth reached and the limit,
+/// element, and the count stack is bounded by the limit. A refusal names the subject or type, the depth reached and the limit,
 /// never payload bytes. A payload that ends early is the deserializer's to refuse; bytes after the first value are refused
 /// with their count and never walked.
 /// </summary>
-internal static class CultPayloadDepth
+public static class CultPayloadDepth
 {
     public static void Check(ReadOnlySpan<byte> bytes, Type type, PayloadDirection direction)
     {
+        if (type is null) throw new ArgumentNullException(nameof(type));
+        Check(bytes, type.FullName ?? type.Name, direction);
+    }
+
+    public static void Check(ReadOnlySpan<byte> bytes, string subject, PayloadDirection direction)
+    {
+        if (string.IsNullOrWhiteSpace(subject)) throw new ArgumentException("Subject must not be null or whitespace.", nameof(subject));
         const int limit = CultMessagePackSecurity.MaximumPayloadDepth;
         Span<long> remaining = stackalloc long[limit];
         var depth = 0;
@@ -59,7 +66,7 @@ internal static class CultPayloadDepth
             {
                 if (depth == limit)
                     throw new MessagePackSerializationException(
-                        $"{type.FullName} payload nests {limit + 1} MessagePack containers deep; the limit is {limit} (refused on {(direction == PayloadDirection.Read ? "read" : "write")}).");
+                        $"{subject} payload nests {limit + 1} MessagePack containers deep; the limit is {limit} (refused on {(direction == PayloadDirection.Read ? "read" : "write")}).");
                 position += header;
                 if (children > 0)
                 {
@@ -72,13 +79,15 @@ internal static class CultPayloadDepth
                 position += skip;
             }
 
+            // A scalar whose declared length runs past the payload is an early end, not a value.
+            if (position > bytes.Length) return;
             // One element is complete; close every container it was the last element of.
             while (depth > 0 && --remaining[depth - 1] == 0) depth--;
             if (depth == 0)
             {
                 if (position < bytes.Length)
                     throw new MessagePackSerializationException(
-                        $"{type.FullName} payload has {bytes.Length - position} bytes after its first MessagePack value (refused on {(direction == PayloadDirection.Read ? "read" : "write")}).");
+                        $"{subject} payload has {bytes.Length - position} bytes after its first MessagePack value (refused on {(direction == PayloadDirection.Read ? "read" : "write")}).");
                 return;
             }
         }

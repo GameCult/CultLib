@@ -377,5 +377,14 @@ namespace GameCult.Caching.OutsideStoreTests
             Assert.That(() => cache.Update<OutA>(K, a => { calls++; return a; }), Throws.TypeOf<NotSupportedException>());
             Assert.That(calls, Is.EqualTo(0), "apply ran for a store that cannot serve Update");
         }
+
+        [Test]
+        public void CultPayloadDepthCheckIsCallableFromOutsideAssembly()
+        {
+            Assert.That(() => CultPayloadDepth.Check(new byte[] { 0x90 }, "custom subject", PayloadDirection.Read), Throws.Nothing);
+            var ex = Assert.Throws<MessagePackSerializationException>(
+                () => CultPayloadDepth.Check(new byte[] { 0xc0, 0xc1, 0xc1 }, "custom subject", PayloadDirection.Read))!;
+            Assert.That(ex.Message, Is.EqualTo("custom subject payload has 2 bytes after its first MessagePack value (refused on read)."));
+        }
     }
 }
