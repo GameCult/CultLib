@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use crate::emit::{GeneratedFile, csharp_catalog_type_name, domain_map, normalize_lf};
+use crate::emit::{GeneratedFile, csharp_catalog_type_name, domain_map, normalize_lf, to_snake_case};
 use crate::ir::{
     ConstructorMode, DomainBase, DomainDef, DomainRule, NormalizedDocument, NormalizedIr,
     NormalizedRecord, NormalizedSlot, NormalizedUnion, TypeRef,
@@ -436,7 +436,7 @@ fn rust_type_with_domains(
         TypeRef::List(inner) | TypeRef::ImmutableArray(inner) => {
             format!(
                 "::std::vec::Vec<{}>",
-                rust_type_with_domains(inner, domains, doc_map)
+                rust_collection_elem_ty(inner, domains, doc_map)
             )
         }
         TypeRef::Named(n) if domains.contains_key(n.as_str()) => format!("super::domain::{n}"),
@@ -471,20 +471,83 @@ fn is_copy_rust(ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>, boxed: bool)
     }
 }
 
-fn supports_rust_default(slot: &NormalizedSlot) -> bool {
+enum RustDefaultKind {
+    None,
+    Trait,
+    Fn { fn_name: String, expr: String },
+}
+
+fn rust_collection_elem_ty(
+    inner: &TypeRef,
+    domains: &BTreeMap<&str, &DomainDef>,
+    doc_map: &BTreeMap<&str, &NormalizedDocument>,
+) -> String {
+    match inner {
+        TypeRef::Bytes => "::cultcache_rs::BinBytes".to_string(),
+        other => rust_type_with_domains(other, domains, doc_map),
+    }
+}
+
+fn rust_default_kind(
+    owner_name: &str,
+    slot: &NormalizedSlot,
+    domains: &BTreeMap<&str, &DomainDef>,
+) -> RustDefaultKind {
     let Some(def) = &slot.default else {
-        return false;
+        return RustDefaultKind::None;
     };
     use crate::ir::DefaultValue;
     match (&slot.ty, def) {
-        (TypeRef::Option(_), DefaultValue::Null) => !slot.boxed_in_rust || matches!(&slot.ty, TypeRef::Option(_)),
-        (TypeRef::List(_) | TypeRef::ImmutableArray(_), DefaultValue::EmptyList) => true,
-        (TypeRef::Bytes, DefaultValue::EmptyBytes) => true,
-        (TypeRef::Bool, DefaultValue::Bool(false)) => true,
-        (TypeRef::I32 | TypeRef::I64 | TypeRef::I64Bits, DefaultValue::Int(0)) => true,
-        (TypeRef::F64, DefaultValue::Float(v)) if *v == 0.0 => true,
-        (TypeRef::String, DefaultValue::String(s)) if s.is_empty() => true,
-        _ => false,
+        (TypeRef::Option(_), DefaultValue::Null) => RustDefaultKind::Trait,
+        (TypeRef::Bool, DefaultValue::Bool(false)) if !slot.boxed_in_rust => RustDefaultKind::Trait,
+        (TypeRef::I32 | TypeRef::I64 | TypeRef::I64Bits, DefaultValue::Int(0))
+            if !slot.boxed_in_rust =>
+        {
+            RustDefaultKind::Trait
+        }
+        (TypeRef::F64, DefaultValue::Float(v)) if v.to_bits() == 0 && !slot.boxed_in_rust => {
+            RustDefaultKind::Trait
+        }
+        (TypeRef::String, DefaultValue::String(s)) if s.is_empty() && !slot.boxed_in_rust => {
+            RustDefaultKind::Trait
+        }
+        _ => {
+            let mut raw = match (&slot.ty, def) {
+                (TypeRef::Bool, DefaultValue::Bool(b)) => b.to_string(),
+                (TypeRef::I32 | TypeRef::I64 | TypeRef::I64Bits, DefaultValue::Int(n)) => {
+                    n.to_string()
+                }
+                (TypeRef::F64, DefaultValue::Float(v)) => format_float_lit(*v),
+                (TypeRef::String, DefaultValue::String(s)) => {
+                    format!("::std::string::String::from({s:?})")
+                }
+                (TypeRef::Named(d), _) if domains.contains_key(d.as_str()) => {
+                    let dom = domains[d.as_str()];
+                    let inner_arg = match (dom.base, def) {
+                        (DomainBase::I32 | DomainBase::I64, DefaultValue::Int(n)) => n.to_string(),
+                        (DomainBase::U8 | DomainBase::Channel, DefaultValue::Int(n)) => {
+                            format!("{n}u8")
+                        }
+                        (DomainBase::F64, DefaultValue::Float(v)) => format_float_lit(*v),
+                        (DomainBase::String | DomainBase::CharScalar, DefaultValue::String(s)) => {
+                            format!("::std::string::String::from({s:?})")
+                        }
+                        _ => return RustDefaultKind::None,
+                    };
+                    format!("super::domain::{d}::try_new({inner_arg}).expect(\"validated schema default\")")
+                }
+                _ => return RustDefaultKind::None,
+            };
+            if slot.boxed_in_rust {
+                raw = format!("::std::boxed::Box::new({raw})");
+            }
+            let fn_name = format!(
+                "__default_{}_{}",
+                to_snake_case(owner_name),
+                to_snake_case(&slot.name)
+            );
+            RustDefaultKind::Fn { fn_name, expr: raw }
+        }
     }
 }
 
@@ -502,6 +565,7 @@ fn needs_immutable_type_name_override(ty: &TypeRef) -> bool {
 
 fn emit_slot_attrs(
     buf: &mut String,
+    owner_name: &str,
     slot: &NormalizedSlot,
     is_database_entry: bool,
     ir: &NormalizedIr,
@@ -511,8 +575,10 @@ fn emit_slot_attrs(
     if is_non_optional_bytes(&slot.ty) {
         parts.push("bytes".to_string());
     }
-    if supports_rust_default(slot) {
-        parts.push("default".to_string());
+    match rust_default_kind(owner_name, slot, domains) {
+        RustDefaultKind::None => {}
+        RustDefaultKind::Trait => parts.push("default".to_string()),
+        RustDefaultKind::Fn { fn_name, .. } => parts.push(format!("default = {fn_name:?}")),
     }
     if is_database_entry {
         if let Some(explicit) = &slot.type_name {
@@ -523,6 +589,24 @@ fn emit_slot_attrs(
         }
     }
     let _ = writeln!(buf, "    #[cultcache({})]", parts.join(", "));
+}
+
+fn emit_default_helper_fns(
+    buf: &mut String,
+    owner_name: &str,
+    slots: &[NormalizedSlot],
+    domains: &BTreeMap<&str, &DomainDef>,
+    doc_map: &BTreeMap<&str, &NormalizedDocument>,
+) {
+    for slot in slots {
+        if let RustDefaultKind::Fn { fn_name, expr } = rust_default_kind(owner_name, slot, domains)
+        {
+            let fty = rust_field_ty(slot, domains, doc_map);
+            let _ = writeln!(buf, "fn {fn_name}() -> {fty} {{");
+            let _ = writeln!(buf, "    {expr}");
+            let _ = writeln!(buf, "}}\n");
+        }
+    }
 }
 
 fn emit_getter(
@@ -556,7 +640,7 @@ fn emit_getter(
             let _ = writeln!(buf, "    }}\n");
         }
         TypeRef::List(inner) | TypeRef::ImmutableArray(inner) => {
-            let ity = rust_type_with_domains(inner, domains, doc_map);
+            let ity = rust_collection_elem_ty(inner, domains, doc_map);
             let _ = writeln!(buf, "    pub fn {fname}(&self) -> &[{ity}] {{");
             let _ = writeln!(buf, "        &self.{fname}");
             let _ = writeln!(buf, "    }}\n");
@@ -680,11 +764,12 @@ fn emit_types_rs(
         let _ = writeln!(buf, "pub struct {} {{", rec.name);
         for slot in &rec.slots {
             push_doc_comments(&mut buf, "    ", &slot.doc);
-            emit_slot_attrs(&mut buf, slot, false, ir, domains);
+            emit_slot_attrs(&mut buf, &rec.name, slot, false, ir, domains);
             let fty = rust_field_ty(slot, domains, doc_map);
             let _ = writeln!(buf, "    {field_vis}{}: {fty},", slot.name);
         }
         let _ = writeln!(buf, "}}\n");
+        emit_default_helper_fns(&mut buf, &rec.name, &rec.slots, domains, doc_map);
 
         if rec.validate {
             let _ = writeln!(buf, "impl {} {{", rec.name);
@@ -768,11 +853,12 @@ fn emit_documents_rs(
         let _ = writeln!(buf, "pub struct {} {{", doc.name);
         for slot in &doc.slots {
             push_doc_comments(&mut buf, "    ", &slot.doc);
-            emit_slot_attrs(&mut buf, slot, true, ir, domains);
+            emit_slot_attrs(&mut buf, &doc.name, slot, true, ir, domains);
             let fty = rust_field_ty(slot, domains, doc_map);
             let _ = writeln!(buf, "    {field_vis}{}: {fty},", slot.name);
         }
         let _ = writeln!(buf, "}}\n");
+        emit_default_helper_fns(&mut buf, &doc.name, &doc.slots, domains, doc_map);
 
         if let ConstructorMode::FactoryOnly(factory_only) = &doc.constructor {
             let _ = writeln!(buf, "impl {} {{", doc.name);
@@ -885,24 +971,40 @@ fn emit_documents_rs(
                 };
                 slot_exprs.insert(factory.arm.slot as u16, arm_expr);
 
-                let _ = writeln!(
-                    buf,
-                    "    pub fn {}({}) -> Self {{",
-                    factory.name,
-                    fparams.join(", ")
-                );
-                let mut struct_fields = Vec::new();
-                for slot in &doc.slots {
-                    let expr = &slot_exprs[&slot.key];
-                    let wrapped = if slot.boxed_in_rust {
-                        format!("::std::boxed::Box::new({expr})")
-                    } else {
-                        expr.clone()
-                    };
-                    struct_fields.push(format!("{}: {wrapped}", slot.name));
+                let build_expr = {
+                    let mut struct_fields = Vec::new();
+                    for slot in &doc.slots {
+                        let expr = &slot_exprs[&slot.key];
+                        let wrapped = if slot.boxed_in_rust {
+                            format!("::std::boxed::Box::new({expr})")
+                        } else {
+                            expr.clone()
+                        };
+                        struct_fields.push(format!("{}: {wrapped}", slot.name));
+                    }
+                    format!("Self {{ {} }}", struct_fields.join(", "))
+                };
+                if doc.validate {
+                    let err_ty = rust_error_ty(ir);
+                    let vfn = doc.validate_fn.as_deref().unwrap_or("Self::validate");
+                    let _ = writeln!(
+                        buf,
+                        "    pub fn {}({}) -> ::std::result::Result<Self, {err_ty}> {{",
+                        factory.name,
+                        fparams.join(", ")
+                    );
+                    let _ = writeln!(buf, "        {vfn}({build_expr})");
+                    let _ = writeln!(buf, "    }}\n");
+                } else {
+                    let _ = writeln!(
+                        buf,
+                        "    pub fn {}({}) -> Self {{",
+                        factory.name,
+                        fparams.join(", ")
+                    );
+                    let _ = writeln!(buf, "        {build_expr}");
+                    let _ = writeln!(buf, "    }}\n");
                 }
-                let _ = writeln!(buf, "        Self {{ {} }}", struct_fields.join(", "));
-                let _ = writeln!(buf, "    }}\n");
             }
 
             if let Some(helper) = &factory_only.key_helper {

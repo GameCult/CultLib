@@ -211,6 +211,34 @@ fn emit_domain_cs(ir: &NormalizedIr) -> String {
     buf.push_str("            }\n");
     buf.push_str("            return value;\n");
     buf.push_str("        }\n");
+    let _ = writeln!(
+        buf,
+        "        public static List<ReadOnlyMemory<byte>> NonDefaultBytesItems(List<ReadOnlyMemory<byte>> value, string domain)"
+    );
+    buf.push_str("        {\n");
+    buf.push_str("            for (var i = 0; i < value.Count; i++)\n");
+    buf.push_str("            {\n");
+    let _ = writeln!(
+        buf,
+        "                if (value[i].Equals(default(ReadOnlyMemory<byte>))) throw new {ex}(domain, \"items\");"
+    );
+    buf.push_str("            }\n");
+    buf.push_str("            return value;\n");
+    buf.push_str("        }\n");
+    let _ = writeln!(
+        buf,
+        "        public static ImmutableArray<ReadOnlyMemory<byte>> NonDefaultBytesItems(ImmutableArray<ReadOnlyMemory<byte>> value, string domain)"
+    );
+    buf.push_str("        {\n");
+    buf.push_str("            for (var i = 0; i < value.Length; i++)\n");
+    buf.push_str("            {\n");
+    let _ = writeln!(
+        buf,
+        "                if (value[i].Equals(default(ReadOnlyMemory<byte>))) throw new {ex}(domain, \"items\");"
+    );
+    buf.push_str("            }\n");
+    buf.push_str("            return value;\n");
+    buf.push_str("        }\n");
 
     for domain in &ir.domains {
         emit_cs_domain_validator(&mut buf, domain, &ex);
@@ -455,7 +483,7 @@ fn emit_slot_validation_expr(
                     domains,
                     false,
                 );
-                format!("{var} is null ? null : {check}")
+                format!("{var} is {{ }} __l_{var} ? {check} : null")
             }
             TypeRef::ImmutableArray(elem) => {
                 let check = emit_list_items_check(
@@ -499,6 +527,9 @@ fn emit_list_items_check(
             return list_expr.to_string();
         }
         return list_expr.to_string();
+    }
+    if matches!(elem, TypeRef::Bytes) {
+        return format!("__CultgenDomain.NonDefaultBytesItems({list_expr}, \"{pascal_slot}\")");
     }
     if matches!(elem, TypeRef::Named(n) if domains.contains_key(n.as_str()))
         || !cs_is_value_type(elem, domains)
@@ -656,7 +687,7 @@ fn emit_cs_class(
     // Split private [SerializationConstructor] + public byte[] ctor ONLY when validate == true AND has_bytes,
     // or FactoryOnly (which always has AllowPrivate = true + private [SerializationConstructor]).
     let allow_private = is_factory_only || (spec.validate && has_bytes);
-    let needs_receiver = has_bytes || spec.validate;
+    let needs_receiver = has_bytes || (spec.validate && is_factory_only);
 
     push_xml_doc(buf, "    ", spec.doc);
     if let Some(doc) = spec.doc_meta {
@@ -708,12 +739,20 @@ fn emit_cs_class(
         && let ConstructorMode::FactoryOnly(factory_only) = &doc.constructor
         && let Some(helper) = &factory_only.key_helper
     {
-        let pkg_prefix = ir
-            .package
-            .split('.')
-            .next()
-            .map(to_pascal_case)
-            .unwrap_or_else(|| "Contract".to_string());
+        let keys_class = factory_only
+            .cs_keys_class
+            .as_deref()
+            .or(ir.cs_keys_class.as_deref())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                let pkg_prefix = ir
+                    .package
+                    .split('.')
+                    .next()
+                    .map(to_pascal_case)
+                    .unwrap_or_else(|| "Contract".to_string());
+                format!("{pkg_prefix}Keys")
+            });
         let helper_pascal = to_pascal_case(helper);
         let arm_slots: BTreeSet<u16> = factory_only
             .factories
@@ -730,33 +769,33 @@ fn emit_cs_class(
         buf.push_str("        [IgnoreMember]\n");
         let _ = writeln!(
             buf,
-            "        public string RecordKey => {pkg_prefix}Keys.{helper_pascal}({});",
+            "        public string RecordKey => {keys_class}.{helper_pascal}({});",
             key_args.join(", ")
         );
     }
 
-    // Determine contiguous trailing null defaults for [SerializationConstructor] = null.
-    let mut trailing_null_start = spec.slots.len();
+    // Determine contiguous trailing wire-defaulted slots for [SerializationConstructor] defaults.
+    let mut trailing_wire_default_start = spec.slots.len();
     for i in (0..spec.slots.len()).rev() {
-        let s = &spec.slots[i];
-        if matches!(s.ty, TypeRef::Option(_)) && matches!(s.default, Some(DefaultValue::Null)) {
-            trailing_null_start = i;
+        if spec.slots[i].default.is_some() {
+            trailing_wire_default_start = i;
         } else {
             break;
         }
     }
 
-    // Determine contiguous trailing defaulted slots for convenience overload (when at least one is non-Null).
-    let mut trailing_default_start = spec.slots.len();
+    // Determine contiguous trailing slots with wire default or convenience_default for convenience overload.
+    let mut trailing_conv_start = spec.slots.len();
     for i in (0..spec.slots.len()).rev() {
-        if spec.slots[i].default.is_some() {
-            trailing_default_start = i;
+        let s = &spec.slots[i];
+        if s.default.is_some() || s.convenience_default.is_some() {
+            trailing_conv_start = i;
         } else {
             break;
         }
     }
-    let has_non_null_trailing_default = (trailing_default_start..spec.slots.len())
-        .any(|i| !matches!(spec.slots[i].default, Some(DefaultValue::Null)));
+    let has_convenience_overload = (trailing_conv_start..spec.slots.len())
+        .any(|i| spec.slots[i].convenience_default.is_some());
 
     if !spec.slots.is_empty() || is_factory_only || !needs_receiver {
         let deser_params: Vec<String> = spec
@@ -766,8 +805,9 @@ fn emit_cs_class(
             .map(|(idx, s)| {
                 let pname = cs_ident_param(&s.name);
                 let cty = cs_type(&s.ty, domains);
-                if idx >= trailing_null_start && !is_factory_only {
-                    format!("{cty} {pname} = null")
+                if idx >= trailing_wire_default_start && !is_factory_only {
+                    let def = s.default.as_ref().expect("wire default present");
+                    format!("{cty} {pname} = {}", cs_default_expr(def, &s.ty, ir, domains))
                 } else {
                     format!("{cty} {pname}")
                 }
@@ -793,6 +833,12 @@ fn emit_cs_class(
                     buf,
                     "            _{camel}WasDefault = {pname}.Equals(default(ReadOnlyMemory<byte>));"
                 );
+                if !spec.validate && !is_factory_only {
+                    let _ = writeln!(
+                        buf,
+                        "            if (_{camel}WasDefault) throw new {ex}(\"{prop}\", \"present\");"
+                    );
+                }
                 let _ = writeln!(buf, "            {prop} = {pname}.ToArray();");
             } else {
                 let expr = emit_slot_validation_expr(&pname, &prop, &slot.ty, domains);
@@ -800,8 +846,8 @@ fn emit_cs_class(
                 emit_list_domain_loop(buf, "            ", &prop, &slot.ty, domains);
             }
         }
-        // When validate == true WITHOUT non-optional bytes, [SerializationConstructor] IS public and calls Validate() once.
-        if spec.validate && !has_bytes {
+        // When validate == true WITHOUT non-optional bytes (and not FactoryOnly), [SerializationConstructor] IS public and calls Validate() once.
+        if spec.validate && !has_bytes && !is_factory_only {
             buf.push_str("            Validate();\n");
         }
         buf.push_str("        }\n");
@@ -815,8 +861,9 @@ fn emit_cs_class(
                 .map(|(idx, s)| {
                     let pname = cs_ident_param(&s.name);
                     let cty = cs_public_ctor_type(&s.ty, domains);
-                    if idx >= trailing_null_start {
-                        format!("{cty} {pname} = null")
+                    if idx >= trailing_wire_default_start {
+                        let def = s.default.as_ref().expect("wire default present");
+                        format!("{cty} {pname} = {}", cs_default_expr(def, &s.ty, ir, domains))
                     } else {
                         format!("{cty} {pname}")
                     }
@@ -827,9 +874,8 @@ fn emit_cs_class(
                 .iter()
                 .map(|s| {
                     let pname = cs_ident_param(&s.name);
-                    let prop = to_pascal_case(&s.name);
                     if matches!(s.ty, TypeRef::Bytes) {
-                        format!("new ReadOnlyMemory<byte>(__CultgenDomain.Present({pname}, \"{prop}\"))")
+                        format!("{pname} is null ? default(ReadOnlyMemory<byte>) : new ReadOnlyMemory<byte>({pname})")
                     } else {
                         pname
                     }
@@ -844,6 +890,14 @@ fn emit_cs_class(
                 chain_args.join(", ")
             );
             buf.push_str("        {\n");
+            for slot in &non_opt_bytes {
+                let prop = to_pascal_case(&slot.name);
+                let camel = to_camel_case(&slot.name);
+                let _ = writeln!(
+                    buf,
+                    "            if (_{camel}WasDefault) throw new {ex}(\"{prop}\", \"present\");"
+                );
+            }
             buf.push_str("            Validate();\n");
             buf.push_str("        }\n");
 
@@ -851,7 +905,17 @@ fn emit_cs_class(
             let create_params: Vec<String> = spec
                 .slots
                 .iter()
-                .map(|s| format!("{} {}", cs_type(&s.ty, domains), cs_ident_param(&s.name)))
+                .enumerate()
+                .map(|(idx, s)| {
+                    let pname = cs_ident_param(&s.name);
+                    let cty = cs_type(&s.ty, domains);
+                    if idx >= trailing_wire_default_start {
+                        let def = s.default.as_ref().expect("wire default present");
+                        format!("{cty} {pname} = {}", cs_default_expr(def, &s.ty, ir, domains))
+                    } else {
+                        format!("{cty} {pname}")
+                    }
+                })
                 .collect();
             let create_args: Vec<String> = spec
                 .slots
@@ -885,9 +949,9 @@ fn emit_cs_class(
             buf.push_str("        }\n");
         }
 
-        // Convenience overload omitting trailing non-null defaulted slots.
-        if !is_factory_only && has_non_null_trailing_default {
-            let short_params: Vec<String> = spec.slots[..trailing_default_start]
+        // Convenience overload omitting trailing convenience-defaulted / wire-defaulted slots.
+        if !is_factory_only && has_convenience_overload {
+            let short_params: Vec<String> = spec.slots[..trailing_conv_start]
                 .iter()
                 .map(|s| {
                     let cty = if spec.validate && has_bytes {
@@ -898,12 +962,16 @@ fn emit_cs_class(
                     format!("{cty} {}", cs_ident_param(&s.name))
                 })
                 .collect();
-            let mut forward_args: Vec<String> = spec.slots[..trailing_default_start]
+            let mut forward_args: Vec<String> = spec.slots[..trailing_conv_start]
                 .iter()
                 .map(|s| cs_ident_param(&s.name))
                 .collect();
-            for s in &spec.slots[trailing_default_start..] {
-                let def = s.default.as_ref().expect("default present");
+            for s in &spec.slots[trailing_conv_start..] {
+                let def = s
+                    .convenience_default
+                    .as_ref()
+                    .or(s.default.as_ref())
+                    .expect("default or convenience_default present");
                 forward_args.push(cs_default_expr(def, &s.ty, ir, domains));
             }
             buf.push('\n');

@@ -17,6 +17,7 @@ fn base_schema() -> Schema {
         cs_namespace: "GameCult.Thing.Contract".to_string(),
         domain_exception: "GameCult.Thing.Contract.ThingDomainException".to_string(),
         rust_error_type: "ThingDomainError".to_string(),
+        cs_keys_class: None,
         list_mode: ListMode::Immutable,
         union_tag: "kind".to_string(),
         doc: Some("Thing contract schema".to_string()),
@@ -48,6 +49,7 @@ fn base_schema() -> Schema {
                     name: "path".to_string(),
                     ty: TypeRef::String,
                     default: None,
+                    convenience_default: None,
                     type_name: None,
                     doc: Some("Binding path".to_string()),
                 }],
@@ -65,6 +67,7 @@ fn base_schema() -> Schema {
                     name: "bind".to_string(),
                     ty: TypeRef::Ref("Bind".to_string()),
                     default: None,
+                    convenience_default: None,
                     type_name: None,
                     doc: None,
                 }],
@@ -83,6 +86,7 @@ fn base_schema() -> Schema {
                         name: "invocation_id".to_string(),
                         ty: TypeRef::String,
                         default: None,
+                        convenience_default: None,
                         type_name: None,
                         doc: None,
                     },
@@ -91,6 +95,7 @@ fn base_schema() -> Schema {
                         name: "seq".to_string(),
                         ty: TypeRef::Named("Seq".to_string()),
                         default: None,
+                        convenience_default: None,
                         type_name: None,
                         doc: None,
                     },
@@ -109,6 +114,7 @@ fn base_schema() -> Schema {
                     name: "label".to_string(),
                     ty: TypeRef::String,
                     default: None,
+                    convenience_default: None,
                     type_name: None,
                     doc: None,
                 }],
@@ -134,6 +140,7 @@ fn base_schema() -> Schema {
                                 name: "message".to_string(),
                                 ty: TypeRef::String,
                                 default: None,
+                                convenience_default: None,
                                 type_name: None,
                                 doc: None,
                             }],
@@ -181,6 +188,7 @@ fn base_schema() -> Schema {
                             name: "value".to_string(),
                             ty: TypeRef::Var("T".to_string()),
                             default: None,
+                            convenience_default: None,
                             type_name: None,
                             doc: None,
                         }],
@@ -234,6 +242,7 @@ fn base_schema() -> Schema {
                         name: "invocation_id".to_string(),
                         ty: TypeRef::String,
                         default: None,
+                        convenience_default: None,
                         type_name: None,
                         doc: None,
                     },
@@ -242,6 +251,7 @@ fn base_schema() -> Schema {
                         name: "seq".to_string(),
                         ty: TypeRef::Named("Seq".to_string()),
                         default: None,
+                        convenience_default: None,
                         type_name: None,
                         doc: None,
                     },
@@ -250,6 +260,7 @@ fn base_schema() -> Schema {
                         name: "outcome".to_string(),
                         ty: TypeRef::Named("Outcome".to_string()),
                         default: None,
+                        convenience_default: None,
                         type_name: None,
                         doc: None,
                     },
@@ -258,6 +269,7 @@ fn base_schema() -> Schema {
                 validate_fn: None,
                 constructor: ConstructorMode::FactoryOnly(FactoryOnlyDef {
                     key_helper: Some("result_key".to_string()),
+                    cs_keys_class: None,
                     factories: vec![
                         FactoryDef {
                             name: "pending".to_string(),
@@ -334,6 +346,7 @@ fn base_schema() -> Schema {
                         name: "id".to_string(),
                         ty: TypeRef::String,
                         default: None,
+                        convenience_default: None,
                         type_name: Some("System.String".to_string()),
                         doc: None,
                     },
@@ -342,6 +355,7 @@ fn base_schema() -> Schema {
                         name: "value".to_string(),
                         ty: TypeRef::Named("FloatVal".to_string()),
                         default: None,
+                        convenience_default: None,
                         type_name: None,
                         doc: None,
                     },
@@ -422,6 +436,7 @@ fn tarjan_scc_tags_boxed_in_rust_and_lazy_in_ts_accurately() {
             name: "inner".to_string(),
             ty: TypeRef::Option(Box::new(TypeRef::Ref("Node".to_string()))),
             default: None,
+            convenience_default: None,
             type_name: None,
             doc: None,
         }],
@@ -439,6 +454,7 @@ fn tarjan_scc_tags_boxed_in_rust_and_lazy_in_ts_accurately() {
             name: "children".to_string(),
             ty: TypeRef::List(Box::new(TypeRef::Ref("Node".to_string()))),
             default: None,
+            convenience_default: None,
             type_name: None,
             doc: None,
         }],
@@ -456,6 +472,7 @@ fn tarjan_scc_tags_boxed_in_rust_and_lazy_in_ts_accurately() {
             name: "next".to_string(),
             ty: TypeRef::Option(Box::new(TypeRef::Ref("SelfNode".to_string()))),
             default: None,
+            convenience_default: None,
             type_name: None,
             doc: None,
         }],
@@ -530,6 +547,7 @@ fn validator_catches_all_key_name_ref_u64_kind_and_cs_collisions() {
             name: "raw".to_string(),
             ty: TypeRef::U64,
             default: None,
+            convenience_default: None,
             type_name: None,
             doc: None,
         }],
@@ -543,6 +561,7 @@ fn validator_catches_all_key_name_ref_u64_kind_and_cs_collisions() {
         name: "dup".to_string(),
         ty: TypeRef::Bool,
         default: None,
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
@@ -607,6 +626,7 @@ fn validator_catches_all_key_name_ref_u64_kind_and_cs_collisions() {
             name: "kind".to_string(),
             ty: TypeRef::Var("T".to_string()),
             default: None,
+            convenience_default: None,
             type_name: None,
             doc: None,
         }],
@@ -706,14 +726,16 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
         name: "note".to_string(),
         ty: TypeRef::Option(Box::new(TypeRef::String)),
         default: None,
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
     allowed.documents[1].slots.push(SlotDef {
         key: 3,
         name: "tags".to_string(),
-        ty: TypeRef::ImmutableArray(Box::new(TypeRef::String)),
-        default: Some(DefaultValue::EmptyList),
+        ty: TypeRef::Option(Box::new(TypeRef::ImmutableArray(Box::new(TypeRef::String)))),
+        default: Some(DefaultValue::Null),
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
@@ -757,6 +779,7 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
         name: "reused".to_string(),
         ty: TypeRef::Option(Box::new(TypeRef::String)),
         default: None,
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
@@ -783,6 +806,7 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
         name: "before_two".to_string(),
         ty: TypeRef::Option(Box::new(TypeRef::String)),
         default: None,
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
@@ -796,6 +820,7 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
         name: "required_trailing".to_string(),
         ty: TypeRef::String,
         default: None,
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
@@ -807,7 +832,7 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
     assert_lock_err(bad, "wire type changed");
 
     let mut bad = allowed.clone();
-    bad.documents[1].slots[3].ty = TypeRef::List(Box::new(TypeRef::String));
+    bad.documents[1].slots[3].ty = TypeRef::Option(Box::new(TypeRef::List(Box::new(TypeRef::String))));
     assert_lock_err(bad, "wire type changed");
 
     let mut bad = allowed.clone();
@@ -854,6 +879,7 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
         name: "note_v5".to_string(),
         ty: TypeRef::I32,
         default: None,
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
@@ -880,6 +906,7 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
         name: "resurrected".to_string(),
         ty: TypeRef::String,
         default: None,
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
@@ -907,6 +934,7 @@ fn soul_cut1_findings_regressions() {
                 name: "message".to_string(),
                 ty: TypeRef::String,
                 default: None,
+                convenience_default: None,
                 type_name: None,
                 doc: None,
             },
@@ -915,6 +943,7 @@ fn soul_cut1_findings_regressions() {
                 name: "detail".to_string(),
                 ty: TypeRef::Option(Box::new(TypeRef::String)),
                 default: None,
+                convenience_default: None,
                 type_name: None,
                 doc: None,
             },
@@ -931,6 +960,7 @@ fn soul_cut1_findings_regressions() {
             name: "message".to_string(),
             ty: TypeRef::String,
             default: None,
+            convenience_default: None,
             type_name: None,
             doc: None,
         }],
@@ -946,6 +976,7 @@ fn soul_cut1_findings_regressions() {
                 name: "message".to_string(),
                 ty: TypeRef::String,
                 default: None,
+                convenience_default: None,
                 type_name: None,
                 doc: None,
             },
@@ -954,6 +985,7 @@ fn soul_cut1_findings_regressions() {
                 name: "reused_detail".to_string(),
                 ty: TypeRef::Option(Box::new(TypeRef::String)),
                 default: None,
+                convenience_default: None,
                 type_name: None,
                 doc: None,
             },
@@ -984,6 +1016,7 @@ fn soul_cut1_findings_regressions() {
         name: "nan_slot".to_string(),
         ty: TypeRef::F64,
         default: Some(DefaultValue::Float(f64::NAN)),
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
@@ -995,6 +1028,7 @@ fn soul_cut1_findings_regressions() {
         name: "inf_slot".to_string(),
         ty: TypeRef::Option(Box::new(TypeRef::F64)),
         default: Some(DefaultValue::Float(f64::INFINITY)),
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
@@ -1005,7 +1039,8 @@ fn soul_cut1_findings_regressions() {
         key: 2,
         name: "bad_variant".to_string(),
         ty: TypeRef::Named("Outcome".to_string()),
-        default: Some(DefaultValue::Variant {
+        default: None,
+        convenience_default: Some(DefaultValue::Variant {
             variant: "Pending".to_string(), // non-unit!
         }),
         type_name: None,
@@ -1018,7 +1053,8 @@ fn soul_cut1_findings_regressions() {
         key: 2,
         name: "missing_variant".to_string(),
         ty: TypeRef::Named("Outcome".to_string()),
-        default: Some(DefaultValue::Variant {
+        default: None,
+        convenience_default: Some(DefaultValue::Variant {
             variant: "Nope".to_string(),
         }),
         type_name: None,
@@ -1026,12 +1062,51 @@ fn soul_cut1_findings_regressions() {
     });
     assert_fails_with(&bad, "does not exist on union `Outcome`");
 
+    let mut bad_wire_variant = base_schema();
+    bad_wire_variant.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "unit_outcome".to_string(),
+        ty: TypeRef::Named("Outcome".to_string()),
+        default: Some(DefaultValue::Variant {
+            variant: "Cancelled".to_string(),
+        }),
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad_wire_variant, "convenience_default for C# constructor overloads");
+
+    let mut bad_wire_list = base_schema();
+    bad_wire_list.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "items".to_string(),
+        ty: TypeRef::List(Box::new(TypeRef::String)),
+        default: Some(DefaultValue::EmptyList),
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad_wire_list, "convenience_default for C# constructor overloads");
+
+    let mut bad_wire_bytes = base_schema();
+    bad_wire_bytes.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "payload".to_string(),
+        ty: TypeRef::Bytes,
+        default: Some(DefaultValue::EmptyBytes),
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad_wire_bytes, "convenience_default for C# constructor overloads");
+
     let mut ok_defaults = base_schema();
     ok_defaults.documents[1].slots.push(SlotDef {
         key: 2,
         name: "opt_seq".to_string(),
         ty: TypeRef::Option(Box::new(TypeRef::Named("Seq".to_string()))),
         default: Some(DefaultValue::Int(1)),
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
@@ -1040,6 +1115,7 @@ fn soul_cut1_findings_regressions() {
         name: "opt_null".to_string(),
         ty: TypeRef::Option(Box::new(TypeRef::Named("Seq".to_string()))),
         default: Some(DefaultValue::Null),
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
@@ -1047,7 +1123,8 @@ fn soul_cut1_findings_regressions() {
         key: 4,
         name: "unit_outcome".to_string(),
         ty: TypeRef::Named("Outcome".to_string()),
-        default: Some(DefaultValue::Variant {
+        default: None,
+        convenience_default: Some(DefaultValue::Variant {
             variant: "Cancelled".to_string(),
         }),
         type_name: None,
@@ -1131,6 +1208,7 @@ fn soul_cut1_findings_regressions() {
             name: "_kind".to_string(),
             ty: TypeRef::Var("T".to_string()),
             default: None,
+            convenience_default: None,
             type_name: None,
             doc: None,
         }],
@@ -1146,6 +1224,7 @@ fn soul_cut1_findings_regressions() {
             name: "myTag".to_string(),
             ty: TypeRef::Var("T".to_string()),
             default: None,
+            convenience_default: None,
             type_name: None,
             doc: None,
         }],
@@ -1382,6 +1461,101 @@ fn cli_emit_and_check_detect_one_byte_drift_missing_and_extra_files() {
     std::fs::write(&missing, &saved).unwrap();
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emitters_handle_wire_defaults_validated_factory_only_list_bytes_and_cs_keys_class() {
+    let mut schema = base_schema();
+    schema.cs_keys_class = Some("ThingKeys".to_string());
+    // CommandResult: make it FactoryOnly + validate = true to verify H2 in Rust & C#.
+    schema.documents[0].validate = true;
+    // SurfaceDocument: test non-zero scalar wire defaults, convenience_default overload, Option<List<String>>, List<Bytes>.
+    schema.records[2].validate = true;
+    schema.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "opt_tags".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::List(Box::new(TypeRef::String)))),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 3,
+        name: "chunks".to_string(),
+        ty: TypeRef::List(Box::new(TypeRef::Bytes)),
+        default: None,
+        convenience_default: Some(DefaultValue::EmptyList),
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 4,
+        name: "retries".to_string(),
+        ty: TypeRef::I32,
+        default: Some(DefaultValue::Int(42)),
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 5,
+        name: "tag_label".to_string(),
+        ty: TypeRef::String,
+        default: Some(DefaultValue::String("anon".to_string())),
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 6,
+        name: "min_seq".to_string(),
+        ty: TypeRef::Named("Seq".to_string()),
+        default: Some(DefaultValue::Int(7)),
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+
+    let ir = normalize_schema(&schema).expect("normalized");
+    let rs_files: BTreeMap<String, String> = cultgen::emit::rs::emit_rs(&ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+    let cs_files: BTreeMap<String, String> = cultgen::emit::cs::emit_cs(&ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+
+    let docs_rs = &rs_files["documents.rs"];
+    assert!(docs_rs.contains("Vec<::cultcache_rs::BinBytes>"));
+    assert!(docs_rs.contains("default = \"__default_surface_document_retries\""));
+    assert!(docs_rs.contains("fn __default_surface_document_retries() -> i32 {\n    42\n}"));
+    assert!(docs_rs.contains("default = \"__default_surface_document_tag_label\""));
+    assert!(docs_rs.contains("default = \"__default_surface_document_min_seq\""));
+    assert!(docs_rs.contains("pub fn pending(") && docs_rs.contains("-> ::std::result::Result<Self, super::domain::ThingDomainError>"));
+    assert!(docs_rs.contains("Self::validate(Self {"));
+
+    let docs_cs = &cs_files["Documents.g.cs"];
+    assert!(docs_cs.contains("public string RecordKey => ThingKeys.ResultKey(InvocationId, Seq);"));
+    // H3: Option<List<String>> uses C# 8 pattern binding `{ } __l_...`
+    assert!(docs_cs.contains("optTags is { } __l_optTags ?"));
+    // H1: [SerializationConstructor] emits compile-time wire defaults only on retries/tagLabel/minSeq, NOT chunks (convenience_default only)
+    assert!(docs_cs.contains("List<ReadOnlyMemory<byte>> chunks, int retries = 42, string tagLabel = \"anon\", int minSeq = 7)"));
+    assert!(docs_cs.contains("public SurfaceDocument(string id, FloatVal value, List<string>? optTags) : this(id, value, optTags, new List<ReadOnlyMemory<byte>>(), 42, \"anon\", 7) { }"));
+    // H2: FactoryOnly + validate = true: private ctor does NOT call Validate(), factory and OnAfterDeserialize do.
+    let cmd_section_start = docs_cs.find("public sealed partial class CommandResult").unwrap();
+    let cmd_section = &docs_cs[cmd_section_start..];
+    assert!(cmd_section.contains("var __result = new CommandResult("));
+    assert!(cmd_section.contains("__result.Validate();"));
+    let ctor_start = cmd_section.find("[SerializationConstructor]").unwrap();
+    let ctor_end = cmd_section[ctor_start..].find("public static CommandResult").unwrap() + ctor_start;
+    assert!(!cmd_section[ctor_start..ctor_end].contains("Validate();"), "private FactoryOnly ctor must not call Validate()");
+    // M2: validate = true record WITHOUT non-optional bytes must NOT emit empty IMessagePackSerializationCallbackReceiver
+    let types_cs = &cs_files["Types.g.cs"];
+    let arg_start = types_cs.find("public sealed partial class CommandInvocation").unwrap();
+    let arg_end = types_cs[arg_start..].find("public sealed partial class").map(|i| arg_start + i).unwrap_or(types_cs.len());
+    assert!(!types_cs[arg_start..arg_end].contains("IMessagePackSerializationCallbackReceiver"));
 }
 
 fn tempfile_dir(prefix: &str) -> std::path::PathBuf {

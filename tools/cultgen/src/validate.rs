@@ -177,6 +177,14 @@ fn validate_slots_pre(
                 message: "float default value must be finite (NaN/Infinity cannot be serialized)".to_string(),
             });
         }
+        if let Some(DefaultValue::Float(v)) = &slot.convenience_default
+            && !v.is_finite()
+        {
+            out.push(Diagnostic {
+                path: slot_path.clone(),
+                message: "float convenience_default value must be finite (NaN/Infinity cannot be serialized)".to_string(),
+            });
+        }
         validate_type_ref_pre(&slot.ty, &slot_path, template_params, out);
     }
 }
@@ -245,6 +253,22 @@ fn validate_arms_pre(
     }
 }
 
+fn check_cs_type_ref_opt(opt: &Option<String>, path: &str, label: &str, out: &mut Vec<Diagnostic>) {
+    if let Some(val) = opt {
+        if val.trim().is_empty() {
+            out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!("{label} must not be blank when specified"),
+            });
+        } else if !val.split('.').all(is_valid_ident) {
+            out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!("{label} `{val}` must be a valid C# type identifier"),
+            });
+        }
+    }
+}
+
 pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
     check_non_empty_str(&schema.package, "schema.package", "package", out);
     check_non_empty_str(&schema.cs_namespace, "schema.cs_namespace", "cs_namespace", out);
@@ -261,6 +285,7 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
         out,
     );
     check_valid_ident(&schema.union_tag, "schema.union_tag", "union_tag", out);
+    check_cs_type_ref_opt(&schema.cs_keys_class, "schema.cs_keys_class", "cs_keys_class", out);
     check_non_blank_opt(&schema.doc, "schema.doc", "schema doc", out);
 
     let mut top_names: BTreeMap<String, String> = BTreeMap::new();
@@ -539,6 +564,12 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
 
         if let ConstructorMode::FactoryOnly(factory_only) = &doc.constructor {
             let ctor_path = format!("{path}.constructor");
+            check_cs_type_ref_opt(
+                &factory_only.cs_keys_class,
+                &format!("{ctor_path}.cs_keys_class"),
+                "cs_keys_class",
+                out,
+            );
             if let Some(helper) = &factory_only.key_helper
                 && !is_valid_ident(helper)
             {
@@ -1089,10 +1120,44 @@ fn validate_slot_default(
     unions: &BTreeMap<&str, &NormalizedUnion>,
     out: &mut Vec<Diagnostic>,
 ) {
-    let Some(default) = &slot.default else {
-        return;
+    if let Some(default) = &slot.default {
+        validate_one_default(slot, default, false, domains, unions, out);
+    }
+    if let Some(conv) = &slot.convenience_default {
+        validate_one_default(slot, conv, true, domains, unions, out);
+    }
+}
+
+fn validate_one_default(
+    slot: &NormalizedSlot,
+    default: &DefaultValue,
+    is_convenience: bool,
+    domains: &BTreeMap<&str, &DomainDef>,
+    unions: &BTreeMap<&str, &NormalizedUnion>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let field_label = if is_convenience {
+        "convenience_default"
+    } else {
+        "default"
     };
-    let path = format!("{}.default", slot.origin_path);
+    let path = format!("{}.{field_label}", slot.origin_path);
+
+    if !is_convenience
+        && matches!(
+            default,
+            DefaultValue::EmptyList | DefaultValue::EmptyBytes | DefaultValue::Variant { .. }
+        )
+    {
+        out.push(Diagnostic {
+            path,
+            message: format!(
+                "wire slot.default does not support {:?} on `{}` (use Option<T> with Null for wire compatibility, or convenience_default for C# constructor overloads)",
+                default, slot.name
+            ),
+        });
+        return;
+    }
 
     let target_ty = match (&slot.ty, default) {
         (TypeRef::Option(_), DefaultValue::Null) => return,

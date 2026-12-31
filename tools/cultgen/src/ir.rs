@@ -43,6 +43,8 @@ pub struct Schema {
     #[serde(default = "default_union_tag")]
     pub union_tag: String,
     #[serde(default)]
+    pub cs_keys_class: Option<String>,
+    #[serde(default)]
     pub doc: Option<String>,
     #[serde(default)]
     pub domains: Vec<DomainDef>,
@@ -132,6 +134,8 @@ pub struct SlotDef {
     pub ty: TypeRef,
     #[serde(default)]
     pub default: Option<DefaultValue>,
+    #[serde(default)]
+    pub convenience_default: Option<DefaultValue>,
     #[serde(default)]
     pub type_name: Option<String>,
     #[serde(default)]
@@ -235,6 +239,8 @@ pub struct FactoryOnlyDef {
     #[serde(default)]
     pub key_helper: Option<String>,
     #[serde(default)]
+    pub cs_keys_class: Option<String>,
+    #[serde(default)]
     pub factories: Vec<FactoryDef>,
 }
 
@@ -308,6 +314,8 @@ pub struct NormalizedIr {
     pub rust_error_type: String,
     pub list_mode: ListMode,
     pub union_tag: String,
+    #[serde(default)]
+    pub cs_keys_class: Option<String>,
     pub doc: Option<String>,
     pub domains: Vec<DomainDef>,
     pub records: Vec<NormalizedRecord>,
@@ -336,6 +344,8 @@ pub struct NormalizedSlot {
     pub name: String,
     pub ty: TypeRef,
     pub default: Option<DefaultValue>,
+    #[serde(default)]
+    pub convenience_default: Option<DefaultValue>,
     pub type_name: Option<String>,
     pub doc: Option<String>,
     pub origin_path: String,

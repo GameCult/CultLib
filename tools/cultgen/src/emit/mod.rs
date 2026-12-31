@@ -35,6 +35,21 @@ pub fn normalize_lf(s: String) -> String {
     }
 }
 
+pub(super) fn to_snake_case(input: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in input.chars().enumerate() {
+        if ch.is_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.extend(ch.to_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub fn write_generated_dir(dir: &Path, files: &[GeneratedFile]) -> Result<(), String> {
     std::fs::create_dir_all(dir)
         .map_err(|err| format!("failed to create directory {}: {err}", dir.display()))?;

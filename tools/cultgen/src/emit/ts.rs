@@ -66,20 +66,7 @@ pub fn emit_ts(ir: &NormalizedIr, cfg: &EmitConfig) -> Vec<GeneratedFile> {
     files
 }
 
-fn to_snake_case(input: &str) -> String {
-    let mut out = String::new();
-    for (i, ch) in input.chars().enumerate() {
-        if ch.is_uppercase() {
-            if i > 0 {
-                out.push('_');
-            }
-            out.extend(ch.to_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
+use super::to_snake_case;
 
 fn push_jsdoc(buf: &mut String, indent: &str, doc: &Option<String>) {
     if let Some(text) = doc {

@@ -213,7 +213,7 @@ fn named_slots(data: Data, ident: &syn::Ident, owner: &str) -> syn::Result<Vec<C
             ));
         };
         let mut key: Option<usize> = None;
-        let mut default = false;
+        let mut default = DefaultKind::None;
         let mut bytes = false;
         let mut name = false;
         let mut index: Option<String> = None;
@@ -237,7 +237,27 @@ fn named_slots(data: Data, ident: &syn::Ident, owner: &str) -> syn::Result<Vec<C
                     key = Some(slot);
                     Ok(())
                 } else if meta.path.is_ident("default") {
-                    default = true;
+                    if default.is_some() {
+                        return Err(meta.error("repeated `default`: #[cultcache(default)] is given once"));
+                    }
+                    if meta.input.peek(syn::Token![=]) {
+                        let literal: LitStr = meta.value()?.parse()?;
+                        if literal.value().trim().is_empty() {
+                            return Err(syn::Error::new_spanned(
+                                &literal,
+                                "#[cultcache(default = ...)] is not blank: it names a default function",
+                            ));
+                        }
+                        let path = literal.parse::<syn::Path>().map_err(|err| {
+                            syn::Error::new_spanned(
+                                &literal,
+                                format!("#[cultcache(default = ...)] must be a Rust path: {err}"),
+                            )
+                        })?;
+                        default = DefaultKind::Fn(path);
+                    } else {
+                        default = DefaultKind::Trait;
+                    }
                     Ok(())
                 } else if meta.path.is_ident("bytes") {
                     bytes = true;
@@ -378,23 +398,30 @@ fn slot_codec(ident: &syn::Ident, slots: &[CultCacheSlot], validate: Option<&syn
     let build_fields = slots.iter().map(|field| {
         let field_ident = &field.ident;
         let variable = format_ident!("slot_{}", field.key);
-        if field.bytes && field.default {
-            quote! {
+        match (field.bytes, &field.default) {
+            (true, DefaultKind::Trait) => quote! {
                 #field_ident: #variable.unwrap_or_default().into_vec()
+            },
+            (true, DefaultKind::Fn(default_fn)) => quote! {
+                #field_ident: #variable.map(::cultcache_rs::BinBytes::into_vec).unwrap_or_else(#default_fn)
+            },
+            (true, DefaultKind::None) => {
+                let field_name = field_ident.to_string();
+                quote! {
+                    #field_ident: #variable.ok_or_else(|| ::serde::de::Error::missing_field(#field_name))?.into_vec()
+                }
             }
-        } else if field.bytes {
-            let field_name = field_ident.to_string();
-            quote! {
-                #field_ident: #variable.ok_or_else(|| ::serde::de::Error::missing_field(#field_name))?.into_vec()
-            }
-        } else if field.default {
-            quote! {
+            (false, DefaultKind::Trait) => quote! {
                 #field_ident: #variable.unwrap_or_default()
-            }
-        } else {
-            let field_name = field_ident.to_string();
-            quote! {
-                #field_ident: #variable.ok_or_else(|| ::serde::de::Error::missing_field(#field_name))?
+            },
+            (false, DefaultKind::Fn(default_fn)) => quote! {
+                #field_ident: #variable.unwrap_or_else(#default_fn)
+            },
+            (false, DefaultKind::None) => {
+                let field_name = field_ident.to_string();
+                quote! {
+                    #field_ident: #variable.ok_or_else(|| ::serde::de::Error::missing_field(#field_name))?
+                }
             }
         }
     });
@@ -613,11 +640,23 @@ fn arm_key(meta: &syn::meta::ParseNestedMeta) -> syn::Result<i32> {
         .map_err(|_| syn::Error::new_spanned(&literal, format!("CultUnion arm key {value} is outside Int32")))
 }
 
+enum DefaultKind {
+    None,
+    Trait,
+    Fn(syn::Path),
+}
+
+impl DefaultKind {
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 struct CultCacheSlot {
     key: usize,
     ident: syn::Ident,
     ty: Type,
-    default: bool,
+    default: DefaultKind,
     bytes: bool,
     /// `#[cultcache(name)]`: the member `get_by_name` finds the record by.
     name: bool,
@@ -1325,5 +1364,27 @@ mod tests {
             r#"#[cultcache(validate = "a")] #[cultcache(validate = "b")] struct S { #[cultcache(key = 0)] a: String }"#,
         ).unwrap_err().to_string();
         assert!(repeated_slots.contains("repeated `validate`"), "{repeated_slots}");
+    }
+
+    #[test]
+    fn default_fn_emits_unwrap_or_else_and_rejects_blank_bad_path_or_repeated() {
+        let tokens = entry_tokens(
+            r#"#[cultcache(type = "t")] struct S { #[cultcache(key = 0, default = "Self::def_a")] a: i32, #[cultcache(key = 1, default)] b: String }"#,
+        );
+        assert!(tokens.contains("unwrap_or_else(Self::def_a)"), "{tokens}");
+        assert!(tokens.contains("unwrap_or_default()"), "{tokens}");
+
+        for source in [
+            r#"struct S { #[cultcache(key = 0, default = "")] a: i32 }"#,
+            r#"struct S { #[cultcache(key = 0, default = "   ")] a: i32 }"#,
+        ] {
+            let msg = slots_error(source);
+            assert!(msg.contains("not blank"), "{source}: {msg}");
+        }
+        let bad_path = slots_error(r#"struct S { #[cultcache(key = 0, default = "not a path")] a: i32 }"#);
+        assert!(bad_path.contains("must be a Rust path"), "{bad_path}");
+
+        let repeated = slots_error(r#"struct S { #[cultcache(key = 0, default, default = "f")] a: i32 }"#);
+        assert!(repeated.contains("repeated `default`"), "{repeated}");
     }
 }
