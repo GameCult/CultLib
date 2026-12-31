@@ -309,6 +309,121 @@ impl CultTypeName for serde_bytes::ByteBuf {
     }
 }
 
+/// Strict bin-only byte buffer: serializes as MessagePack `bin` and deserializes ONLY from
+/// `visit_bytes` / `visit_byte_buf` (rejecting MessagePack arrays `[1, 2]` that `serde_bytes::ByteBuf` accepts).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BinBytes(pub Vec<u8>);
+
+impl BinBytes {
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
+        Self(bytes.into())
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl AsRef<[u8]> for BinBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl core::ops::Deref for BinBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for BinBytes {
+    fn from(value: Vec<u8>) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&[u8]> for BinBytes {
+    fn from(value: &[u8]) -> Self {
+        Self(value.to_vec())
+    }
+}
+
+impl From<BinBytes> for Vec<u8> {
+    fn from(value: BinBytes) -> Self {
+        value.0
+    }
+}
+
+impl CultTypeName for BinBytes {
+    fn cult_type_name() -> String {
+        "System.Byte[]".to_string()
+    }
+}
+
+impl serde::Serialize for BinBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BinBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct BinOnlyVisitor;
+        impl<'de> serde::de::Visitor<'de> for BinOnlyVisitor {
+            type Value = BinBytes;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("MessagePack binary bytes")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> std::result::Result<Self::Value, E> {
+                Ok(BinBytes(v.to_vec()))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> std::result::Result<Self::Value, E> {
+                Ok(BinBytes(v))
+            }
+        }
+        deserializer.deserialize_bytes(BinOnlyVisitor)
+    }
+}
+
+/// Strict bin-only serde helpers (`#[serde(with = "cultcache_rs::bin_bytes")]` or direct calls).
+pub mod bin_bytes {
+    use super::BinBytes;
+
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8], serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error> {
+        <BinBytes as serde::Deserialize>::deserialize(deserializer).map(BinBytes::into_vec)
+    }
+
+    pub fn serialize_opt<S: serde::Serializer>(
+        bytes: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match bytes {
+            Some(b) => serializer.serialize_some(&serde_bytes::Bytes::new(b)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize_opt<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<Vec<u8>>, D::Error> {
+        <Option<BinBytes> as serde::Deserialize>::deserialize(deserializer)
+            .map(|opt| opt.map(BinBytes::into_vec))
+    }
+}
+
 impl<T: CultTypeName> CultTypeName for Vec<T> {
     fn cult_type_name() -> String {
         format!("System.Collections.Generic.List<{}>", T::cult_type_name())

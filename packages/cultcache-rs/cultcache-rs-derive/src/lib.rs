@@ -340,7 +340,7 @@ fn slot_codec(ident: &syn::Ident, slots: &[CultCacheSlot], validate: Option<&syn
         let ty = &field.ty;
         if field.bytes {
             quote! {
-                let mut #variable: ::std::option::Option<::serde_bytes::ByteBuf> = ::std::option::Option::None;
+                let mut #variable: ::std::option::Option<::cultcache_rs::BinBytes> = ::std::option::Option::None;
             }
         } else {
             quote! {
@@ -356,7 +356,7 @@ fn slot_codec(ident: &syn::Ident, slots: &[CultCacheSlot], validate: Option<&syn
             if field.bytes {
                 quote! {
                     #slot => {
-                        #variable = seq.next_element::<::serde_bytes::ByteBuf>()?;
+                        #variable = seq.next_element::<::cultcache_rs::BinBytes>()?;
                     }
                 }
             } else {

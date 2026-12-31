@@ -665,7 +665,7 @@ pub fn validate_post_monomorph(
         }
     }
 
-    let normalized_tag = ir.union_tag.trim_start_matches('_').to_ascii_lowercase();
+    let normalized_tag = to_camel_case(&ir.union_tag).to_ascii_lowercase();
     for union in &ir.unions {
         for arm in &union.arms {
             if let Some(cs_name) = &arm.cs_type_name {
@@ -687,7 +687,9 @@ pub fn validate_post_monomorph(
             for slot in &arm.flattened_slots {
                 let norm_slot = slot.name.trim_start_matches('_').to_ascii_lowercase();
                 let camel_slot = to_camel_case(&slot.name).to_ascii_lowercase();
-                if norm_slot == normalized_tag || camel_slot == normalized_tag {
+                if !normalized_tag.is_empty()
+                    && (norm_slot == normalized_tag || camel_slot == normalized_tag)
+                {
                     out.push(Diagnostic {
                         path: slot.origin_path.clone(),
                         message: format!(

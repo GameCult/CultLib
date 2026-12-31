@@ -1121,7 +1121,7 @@ fn soul_cut1_findings_regressions() {
     bad.records[0].cs_type_name = Some("Bad Class".to_string());
     assert_fails_with(&bad, "record cs_type_name `Bad Class` must be a valid identifier");
 
-    // 8. Case-insensitive union_tag collision ("Kind" catches "kind" and "_kind").
+    // 8. Case-insensitive union_tag collision ("Kind" catches "kind" and "_kind", and "my_tag" catches "myTag").
     let mut bad = base_schema();
     bad.union_tag = "Kind".to_string();
     bad.templates[0].arms[0].payload = Some(ArmPayload::InlineStruct {
@@ -1136,6 +1136,21 @@ fn soul_cut1_findings_regressions() {
         }],
     });
     assert_fails_with(&bad, "collides with union_tag `Kind`");
+
+    let mut bad = base_schema();
+    bad.union_tag = "my_tag".to_string();
+    bad.templates[0].arms[0].payload = Some(ArmPayload::InlineStruct {
+        name: None,
+        slots: vec![SlotDef {
+            key: 0,
+            name: "myTag".to_string(),
+            ty: TypeRef::Var("T".to_string()),
+            default: None,
+            type_name: None,
+            doc: None,
+        }],
+    });
+    assert_fails_with(&bad, "collides with union_tag `my_tag`");
 
     // 9. UTF-8 BOM stripped in RON loader.
     let dir = tempfile_dir("cultgen_bom_test");
