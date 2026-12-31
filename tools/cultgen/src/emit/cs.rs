@@ -163,7 +163,8 @@ fn emit_domain_cs(ir: &NormalizedIr) -> String {
     buf.push_str("#nullable enable\n");
     buf.push_str("using System;\n");
     buf.push_str("using System.Collections.Generic;\n");
-    buf.push_str("using System.Collections.Immutable;\n\n");
+    buf.push_str("using System.Collections.Immutable;\n");
+    buf.push_str("using System.Linq;\n\n");
     let _ = writeln!(buf, "namespace {}", ir.cs_namespace);
     buf.push_str("{\n");
 
@@ -239,6 +240,115 @@ fn emit_domain_cs(ir: &NormalizedIr) -> String {
     buf.push_str("            }\n");
     buf.push_str("            return value;\n");
     buf.push_str("        }\n");
+    buf.push_str(
+        "        public static bool BytesEquals(ReadOnlyMemory<byte> left, ReadOnlyMemory<byte> right) => left.Span.SequenceEqual(right.Span);\n\
+         \x20       public static bool NullableBytesEquals(ReadOnlyMemory<byte>? left, ReadOnlyMemory<byte>? right) =>\n\
+         \x20           (!left.HasValue && !right.HasValue)\n\
+         \x20           || (left.HasValue && right.HasValue && left.Value.Span.SequenceEqual(right.Value.Span));\n\
+         \x20       public static int BytesHashCode(ReadOnlyMemory<byte> value)\n\
+         \x20       {\n\
+         \x20           var span = value.Span;\n\
+         \x20           var hash = new HashCode();\n\
+         \x20           hash.Add(span.Length);\n\
+         \x20           for (var i = 0; i < span.Length; i++)\n\
+         \x20           {\n\
+         \x20               hash.Add(span[i]);\n\
+         \x20           }\n\
+         \x20           return hash.ToHashCode();\n\
+         \x20       }\n\
+         \x20       public static int NullableBytesHashCode(ReadOnlyMemory<byte>? value) =>\n\
+         \x20           value is { } bytes ? BytesHashCode(bytes) : 0;\n\
+         \x20       public sealed class BytesEqualityComparer : IEqualityComparer<ReadOnlyMemory<byte>>\n\
+         \x20       {\n\
+         \x20           public static readonly BytesEqualityComparer Instance = new BytesEqualityComparer();\n\
+         \x20           public bool Equals(ReadOnlyMemory<byte> x, ReadOnlyMemory<byte> y) => BytesEquals(x, y);\n\
+         \x20           public int GetHashCode(ReadOnlyMemory<byte> obj) => BytesHashCode(obj);\n\
+         \x20       }\n\
+         \x20       public sealed class NullableBytesEqualityComparer : IEqualityComparer<ReadOnlyMemory<byte>?>\n\
+         \x20       {\n\
+         \x20           public static readonly NullableBytesEqualityComparer Instance = new NullableBytesEqualityComparer();\n\
+         \x20           public bool Equals(ReadOnlyMemory<byte>? x, ReadOnlyMemory<byte>? y) => NullableBytesEquals(x, y);\n\
+         \x20           public int GetHashCode(ReadOnlyMemory<byte>? obj) => NullableBytesHashCode(obj);\n\
+         \x20       }\n\
+         \x20       public sealed class NullableOrdinalStringEqualityComparer : IEqualityComparer<string?>\n\
+         \x20       {\n\
+         \x20           public static readonly NullableOrdinalStringEqualityComparer Instance = new NullableOrdinalStringEqualityComparer();\n\
+         \x20           public bool Equals(string? x, string? y) => string.Equals(x, y, StringComparison.Ordinal);\n\
+         \x20           public int GetHashCode(string? obj) => obj is null ? 0 : StringComparer.Ordinal.GetHashCode(obj);\n\
+         \x20       }\n\
+         \x20       public static bool ListEquals<T>(IReadOnlyList<T>? left, IReadOnlyList<T>? right, IEqualityComparer<T> comparer)\n\
+         \x20       {\n\
+         \x20           if (ReferenceEquals(left, right)) return true;\n\
+         \x20           if (left is null || right is null || left.Count != right.Count) return false;\n\
+         \x20           return left.SequenceEqual(right, comparer);\n\
+         \x20       }\n\
+         \x20       public static int ListHashCode<T>(IReadOnlyList<T>? list, IEqualityComparer<T> comparer)\n\
+         \x20       {\n\
+         \x20           if (list is null) return 0;\n\
+         \x20           var hash = new HashCode();\n\
+         \x20           hash.Add(list.Count);\n\
+         \x20           for (var i = 0; i < list.Count; i++)\n\
+         \x20           {\n\
+         \x20               var item = list[i];\n\
+         \x20               hash.Add(item is null ? 0 : comparer.GetHashCode(item));\n\
+         \x20           }\n\
+         \x20           return hash.ToHashCode();\n\
+         \x20       }\n\
+         \x20       public static bool ImmutableArrayEquals<T>(ImmutableArray<T> left, ImmutableArray<T> right, IEqualityComparer<T> comparer)\n\
+         \x20       {\n\
+         \x20           if (left.IsDefault || right.IsDefault) return left.IsDefault == right.IsDefault;\n\
+         \x20           if (left.Length != right.Length) return false;\n\
+         \x20           return left.SequenceEqual(right, comparer);\n\
+         \x20       }\n\
+         \x20       public static bool NullableImmutableArrayEquals<T>(ImmutableArray<T>? left, ImmutableArray<T>? right, IEqualityComparer<T> comparer)\n\
+         \x20       {\n\
+         \x20           if (!left.HasValue && !right.HasValue) return true;\n\
+         \x20           if (!left.HasValue || !right.HasValue) return false;\n\
+         \x20           return ImmutableArrayEquals(left.Value, right.Value, comparer);\n\
+         \x20       }\n\
+         \x20       public static int ImmutableArrayHashCode<T>(ImmutableArray<T> array, IEqualityComparer<T> comparer)\n\
+         \x20       {\n\
+         \x20           if (array.IsDefault) return 0;\n\
+         \x20           var hash = new HashCode();\n\
+         \x20           hash.Add(array.Length);\n\
+         \x20           for (var i = 0; i < array.Length; i++)\n\
+         \x20           {\n\
+         \x20               var item = array[i];\n\
+         \x20               hash.Add(item is null ? 0 : comparer.GetHashCode(item));\n\
+         \x20           }\n\
+         \x20           return hash.ToHashCode();\n\
+         \x20       }\n\
+         \x20       public static int NullableImmutableArrayHashCode<T>(ImmutableArray<T>? array, IEqualityComparer<T> comparer) =>\n\
+         \x20           array is { } value ? ImmutableArrayHashCode(value, comparer) : 0;\n\
+         \x20       public sealed class ListEqualityComparer<T> : IEqualityComparer<List<T>>\n\
+         \x20       {\n\
+         \x20           private readonly IEqualityComparer<T> _elem;\n\
+         \x20           public ListEqualityComparer(IEqualityComparer<T> elem) => _elem = elem;\n\
+         \x20           public bool Equals(List<T>? x, List<T>? y) => ListEquals(x, y, _elem);\n\
+         \x20           public int GetHashCode(List<T> obj) => ListHashCode(obj, _elem);\n\
+         \x20       }\n\
+         \x20       public sealed class NullableListEqualityComparer<T> : IEqualityComparer<List<T>?>\n\
+         \x20       {\n\
+         \x20           private readonly IEqualityComparer<T> _elem;\n\
+         \x20           public NullableListEqualityComparer(IEqualityComparer<T> elem) => _elem = elem;\n\
+         \x20           public bool Equals(List<T>? x, List<T>? y) => ListEquals(x, y, _elem);\n\
+         \x20           public int GetHashCode(List<T>? obj) => ListHashCode(obj, _elem);\n\
+         \x20       }\n\
+         \x20       public sealed class ImmutableArrayEqualityComparer<T> : IEqualityComparer<ImmutableArray<T>>\n\
+         \x20       {\n\
+         \x20           private readonly IEqualityComparer<T> _elem;\n\
+         \x20           public ImmutableArrayEqualityComparer(IEqualityComparer<T> elem) => _elem = elem;\n\
+         \x20           public bool Equals(ImmutableArray<T> x, ImmutableArray<T> y) => ImmutableArrayEquals(x, y, _elem);\n\
+         \x20           public int GetHashCode(ImmutableArray<T> obj) => ImmutableArrayHashCode(obj, _elem);\n\
+         \x20       }\n\
+         \x20       public sealed class NullableImmutableArrayEqualityComparer<T> : IEqualityComparer<ImmutableArray<T>?>\n\
+         \x20       {\n\
+         \x20           private readonly IEqualityComparer<T> _elem;\n\
+         \x20           public NullableImmutableArrayEqualityComparer(IEqualityComparer<T> elem) => _elem = elem;\n\
+         \x20           public bool Equals(ImmutableArray<T>? x, ImmutableArray<T>? y) => NullableImmutableArrayEquals(x, y, _elem);\n\
+         \x20           public int GetHashCode(ImmutableArray<T>? obj) => NullableImmutableArrayHashCode(obj, _elem);\n\
+         \x20       }\n",
+    );
 
     for domain in &ir.domains {
         emit_cs_domain_validator(&mut buf, domain, &ex);
@@ -296,6 +406,19 @@ fn emit_cs_domain_validator(buf: &mut String, domain: &DomainDef, ex: &str) {
                     let _ = writeln!(
                         buf,
                         "                if (value[i] > 0x7f) throw new {ex}(\"{name}\", \"ascii_len\");"
+                    );
+                    buf.push_str("            }\n");
+                }
+                DomainRule::PrintableAsciiLen { min, max } => {
+                    let _ = writeln!(
+                        buf,
+                        "            if (value.Length < {min} || value.Length > {max}) throw new {ex}(\"{name}\", \"printable_ascii_len\");"
+                    );
+                    buf.push_str("            for (var i = 0; i < value.Length; i++)\n");
+                    buf.push_str("            {\n");
+                    let _ = writeln!(
+                        buf,
+                        "                if (value[i] < 0x20 || value[i] > 0x7e) throw new {ex}(\"{name}\", \"printable_ascii_len\");"
                     );
                     buf.push_str("            }\n");
                 }
@@ -718,12 +841,7 @@ fn emit_cs_class(
 
     push_xml_doc(buf, "    ", spec.doc);
     if let Some(doc) = spec.doc_meta {
-        let _ = writeln!(
-            buf,
-            "    [CultDocument(\"{}\", \"{}\")]",
-            escape_cs_str(&doc.schema),
-            escape_cs_str(&doc.version)
-        );
+        buf.push_str("    [CultDocument(SchemaName, SchemaVersion)]\n");
         if doc.global {
             buf.push_str("    [CultGlobal]\n");
         }
@@ -734,14 +852,40 @@ fn emit_cs_class(
         buf.push_str("    [MessagePackObject]\n");
     }
 
-    let base_clause = match (spec.base_class, needs_receiver) {
-        (Some(b), true) => format!(" : {b}, IMessagePackSerializationCallbackReceiver"),
-        (Some(b), false) => format!(" : {b}"),
-        (None, true) => " : IMessagePackSerializationCallbackReceiver".to_string(),
-        (None, false) => String::new(),
-    };
-    let _ = writeln!(buf, "    public sealed partial class {}{base_clause}", spec.name);
+    let mut bases = Vec::new();
+    if let Some(b) = spec.base_class {
+        bases.push(b.to_string());
+    }
+    bases.push(format!("IEquatable<{}>", spec.name));
+    if needs_receiver {
+        bases.push("IMessagePackSerializationCallbackReceiver".to_string());
+    }
+    let _ = writeln!(
+        buf,
+        "    public sealed partial class {} : {}",
+        spec.name,
+        bases.join(", ")
+    );
     buf.push_str("    {\n");
+
+    if let Some(doc) = spec.doc_meta {
+        let _ = writeln!(
+            buf,
+            "        public const string DocumentType = \"{}\";",
+            escape_cs_str(&doc.type_id)
+        );
+        let _ = writeln!(
+            buf,
+            "        public const string SchemaName = \"{}\";",
+            escape_cs_str(&doc.schema)
+        );
+        let _ = writeln!(
+            buf,
+            "        public const string SchemaVersion = \"{}\";",
+            escape_cs_str(&doc.version)
+        );
+        buf.push('\n');
+    }
 
     for slot in &non_opt_bytes {
         let camel = to_camel_case(&slot.name);
@@ -1185,7 +1329,221 @@ fn emit_cs_class(
         buf.push_str("        partial void Validate();\n");
     }
 
+    emit_cs_equality_members(buf, spec.name, spec.slots, domains);
+
     buf.push_str("    }\n\n");
+}
+
+fn cs_equality_comparer_expr(ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>) -> String {
+    match ty {
+        TypeRef::String => "StringComparer.Ordinal".to_string(),
+        TypeRef::Named(n) if domains.contains_key(n.as_str()) => {
+            if matches!(domains[n.as_str()].base, DomainBase::String | DomainBase::CharScalar) {
+                "StringComparer.Ordinal".to_string()
+            } else {
+                format!("EqualityComparer<{}>.Default", cs_type(ty, domains))
+            }
+        }
+        TypeRef::Bytes => "__CultgenDomain.BytesEqualityComparer.Instance".to_string(),
+        TypeRef::Option(inner) => match inner.as_ref() {
+            TypeRef::String => "__CultgenDomain.NullableOrdinalStringEqualityComparer.Instance".to_string(),
+            TypeRef::Named(n)
+                if domains.get(n.as_str()).is_some_and(|d| matches!(d.base, DomainBase::String | DomainBase::CharScalar)) =>
+            {
+                "__CultgenDomain.NullableOrdinalStringEqualityComparer.Instance".to_string()
+            }
+            TypeRef::Bytes => "__CultgenDomain.NullableBytesEqualityComparer.Instance".to_string(),
+            TypeRef::List(elem) => {
+                let c = cs_equality_comparer_expr(elem, domains);
+                let elem_cs = cs_type(elem, domains);
+                format!("new __CultgenDomain.NullableListEqualityComparer<{elem_cs}>({c})")
+            }
+            TypeRef::ImmutableArray(elem) => {
+                let c = cs_equality_comparer_expr(elem, domains);
+                let elem_cs = cs_type(elem, domains);
+                format!("new __CultgenDomain.NullableImmutableArrayEqualityComparer<{elem_cs}>({c})")
+            }
+            _ => format!("EqualityComparer<{}>.Default", cs_type(ty, domains)),
+        },
+        TypeRef::List(elem) => {
+            let c = cs_equality_comparer_expr(elem, domains);
+            let elem_cs = cs_type(elem, domains);
+            format!("new __CultgenDomain.ListEqualityComparer<{elem_cs}>({c})")
+        }
+        TypeRef::ImmutableArray(elem) => {
+            let c = cs_equality_comparer_expr(elem, domains);
+            let elem_cs = cs_type(elem, domains);
+            format!("new __CultgenDomain.ImmutableArrayEqualityComparer<{elem_cs}>({c})")
+        }
+        _ => format!("EqualityComparer<{}>.Default", cs_type(ty, domains)),
+    }
+}
+
+fn cs_slot_equals_expr(prop: &str, ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>) -> String {
+    match ty {
+        TypeRef::Bool | TypeRef::I32 | TypeRef::I64 | TypeRef::I64Bits | TypeRef::U64 => {
+            format!("this.{prop} == other.{prop}")
+        }
+        TypeRef::F64 => format!("this.{prop}.Equals(other.{prop})"),
+        TypeRef::String => {
+            format!("string.Equals(this.{prop}, other.{prop}, StringComparison.Ordinal)")
+        }
+        TypeRef::Bytes => format!("__CultgenDomain.BytesEquals(this.{prop}, other.{prop})"),
+        TypeRef::Named(n) if domains.contains_key(n.as_str()) => match domains[n.as_str()].base {
+            DomainBase::String | DomainBase::CharScalar => {
+                format!("string.Equals(this.{prop}, other.{prop}, StringComparison.Ordinal)")
+            }
+            DomainBase::F64 => format!("this.{prop}.Equals(other.{prop})"),
+            _ => format!("this.{prop} == other.{prop}"),
+        },
+        TypeRef::Option(inner) => match inner.as_ref() {
+            TypeRef::Bool | TypeRef::I32 | TypeRef::I64 | TypeRef::I64Bits | TypeRef::U64 => {
+                format!("this.{prop} == other.{prop}")
+            }
+            TypeRef::F64 => format!("Nullable.Equals(this.{prop}, other.{prop})"),
+            TypeRef::String => {
+                format!("string.Equals(this.{prop}, other.{prop}, StringComparison.Ordinal)")
+            }
+            TypeRef::Bytes => {
+                format!("__CultgenDomain.NullableBytesEquals(this.{prop}, other.{prop})")
+            }
+            TypeRef::Named(n) if domains.contains_key(n.as_str()) => {
+                match domains[n.as_str()].base {
+                    DomainBase::String | DomainBase::CharScalar => {
+                        format!("string.Equals(this.{prop}, other.{prop}, StringComparison.Ordinal)")
+                    }
+                    DomainBase::F64 => format!("Nullable.Equals(this.{prop}, other.{prop})"),
+                    _ => format!("this.{prop} == other.{prop}"),
+                }
+            }
+            TypeRef::List(elem) => {
+                let cmp = cs_equality_comparer_expr(elem, domains);
+                format!("__CultgenDomain.ListEquals(this.{prop}, other.{prop}, {cmp})")
+            }
+            TypeRef::ImmutableArray(elem) => {
+                let cmp = cs_equality_comparer_expr(elem, domains);
+                format!("__CultgenDomain.NullableImmutableArrayEquals(this.{prop}, other.{prop}, {cmp})")
+            }
+            _ => format!("object.Equals(this.{prop}, other.{prop})"),
+        },
+        TypeRef::List(elem) => {
+            let cmp = cs_equality_comparer_expr(elem, domains);
+            format!("__CultgenDomain.ListEquals(this.{prop}, other.{prop}, {cmp})")
+        }
+        TypeRef::ImmutableArray(elem) => {
+            let cmp = cs_equality_comparer_expr(elem, domains);
+            format!("__CultgenDomain.ImmutableArrayEquals(this.{prop}, other.{prop}, {cmp})")
+        }
+        _ => format!("object.Equals(this.{prop}, other.{prop})"),
+    }
+}
+
+fn cs_slot_hash_stmt(prop: &str, ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>) -> String {
+    match ty {
+        TypeRef::String => {
+            format!("            __hash.Add(this.{prop}, StringComparer.Ordinal);")
+        }
+        TypeRef::Bytes => {
+            format!("            __hash.Add(__CultgenDomain.BytesHashCode(this.{prop}));")
+        }
+        TypeRef::Named(n)
+            if domains
+                .get(n.as_str())
+                .is_some_and(|d| matches!(d.base, DomainBase::String | DomainBase::CharScalar)) =>
+        {
+            format!("            __hash.Add(this.{prop}, StringComparer.Ordinal);")
+        }
+        TypeRef::Option(inner) => match inner.as_ref() {
+            TypeRef::String => format!(
+                "            __hash.Add(this.{prop} is null ? 0 : StringComparer.Ordinal.GetHashCode(this.{prop}));"
+            ),
+            TypeRef::Named(n)
+                if domains.get(n.as_str()).is_some_and(|d| {
+                    matches!(d.base, DomainBase::String | DomainBase::CharScalar)
+                }) =>
+            {
+                format!(
+                    "            __hash.Add(this.{prop} is null ? 0 : StringComparer.Ordinal.GetHashCode(this.{prop}));"
+                )
+            }
+            TypeRef::Bytes => {
+                format!("            __hash.Add(__CultgenDomain.NullableBytesHashCode(this.{prop}));")
+            }
+            TypeRef::List(elem) => {
+                let cmp = cs_equality_comparer_expr(elem, domains);
+                format!("            __hash.Add(__CultgenDomain.ListHashCode(this.{prop}, {cmp}));")
+            }
+            TypeRef::ImmutableArray(elem) => {
+                let cmp = cs_equality_comparer_expr(elem, domains);
+                format!(
+                    "            __hash.Add(__CultgenDomain.NullableImmutableArrayHashCode(this.{prop}, {cmp}));"
+                )
+            }
+            _ => format!("            __hash.Add(this.{prop});"),
+        },
+        TypeRef::List(elem) => {
+            let cmp = cs_equality_comparer_expr(elem, domains);
+            format!("            __hash.Add(__CultgenDomain.ListHashCode(this.{prop}, {cmp}));")
+        }
+        TypeRef::ImmutableArray(elem) => {
+            let cmp = cs_equality_comparer_expr(elem, domains);
+            format!(
+                "            __hash.Add(__CultgenDomain.ImmutableArrayHashCode(this.{prop}, {cmp}));"
+            )
+        }
+        _ => format!("            __hash.Add(this.{prop});"),
+    }
+}
+
+fn emit_cs_equality_members(
+    buf: &mut String,
+    name: &str,
+    slots: &[NormalizedSlot],
+    domains: &BTreeMap<&str, &DomainDef>,
+) {
+    buf.push('\n');
+    let _ = writeln!(buf, "        public bool Equals({name}? other)");
+    buf.push_str("        {\n");
+    if slots.is_empty() {
+        buf.push_str("            return other is not null;\n");
+    } else {
+        buf.push_str("            if (other is null) return false;\n");
+        buf.push_str("            if (ReferenceEquals(this, other)) return true;\n");
+        let checks: Vec<String> = slots
+            .iter()
+            .map(|s| cs_slot_equals_expr(&to_pascal_case(&s.name), &s.ty, domains))
+            .collect();
+        let _ = writeln!(buf, "            return {};", checks.join("\n                && "));
+    }
+    buf.push_str("        }\n\n");
+
+    let _ = writeln!(
+        buf,
+        "        public override bool Equals(object? obj) => obj is {name} other && Equals(other);\n"
+    );
+
+    buf.push_str("        public override int GetHashCode()\n");
+    buf.push_str("        {\n");
+    if slots.is_empty() {
+        let _ = writeln!(buf, "            return typeof({name}).GetHashCode();");
+    } else {
+        buf.push_str("            var __hash = new HashCode();\n");
+        for slot in slots {
+            let prop = to_pascal_case(&slot.name);
+            let _ = writeln!(buf, "{}", cs_slot_hash_stmt(&prop, &slot.ty, domains));
+        }
+        buf.push_str("            return __hash.ToHashCode();\n");
+    }
+    buf.push_str("        }\n\n");
+
+    let _ = writeln!(
+        buf,
+        "        public static bool operator ==({name}? left, {name}? right) => Equals(left, right);"
+    );
+    let _ = writeln!(
+        buf,
+        "        public static bool operator !=({name}? left, {name}? right) => !Equals(left, right);"
+    );
 }
 
 fn emit_factory_param_expr(
@@ -1235,9 +1593,50 @@ fn emit_types_cs(ir: &NormalizedIr, domains: &BTreeMap<&str, &DomainDef>) -> Str
                 .unwrap_or_else(|| format!("{}{}", union.name, arm.variant_name));
             let _ = writeln!(buf, "    [Union({}, typeof({cs_name}))]", arm.key);
         }
-        let _ = writeln!(buf, "    public abstract partial class {}", union.name);
+        let _ = writeln!(
+            buf,
+            "    public abstract partial class {} : IEquatable<{}>",
+            union.name, union.name
+        );
         buf.push_str("    {\n");
-        let _ = writeln!(buf, "        internal {}() {{ }}", union.name);
+        let unit_arms: Vec<_> = union
+            .arms
+            .iter()
+            .filter(|arm| arm.payload_record.is_none())
+            .collect();
+        for arm in &unit_arms {
+            let cs_name = arm
+                .cs_type_name
+                .clone()
+                .unwrap_or_else(|| format!("{}{}", union.name, arm.variant_name));
+            push_xml_doc(&mut buf, "        ", &arm.doc);
+            let _ = writeln!(
+                buf,
+                "        public static readonly {} {} = new {cs_name}();",
+                union.name, arm.variant_name
+            );
+        }
+        if !unit_arms.is_empty() {
+            buf.push('\n');
+        }
+        let _ = writeln!(buf, "        internal {}() {{ }}\n", union.name);
+        let _ = writeln!(
+            buf,
+            "        public bool Equals({}? other) => Equals((object?)other);",
+            union.name
+        );
+        buf.push_str("        public override bool Equals(object? obj) => ReferenceEquals(this, obj);\n");
+        buf.push_str("        public override int GetHashCode() => base.GetHashCode();\n");
+        let _ = writeln!(
+            buf,
+            "        public static bool operator ==({}? left, {}? right) => Equals(left, right);",
+            union.name, union.name
+        );
+        let _ = writeln!(
+            buf,
+            "        public static bool operator !=({}? left, {}? right) => !Equals(left, right);",
+            union.name, union.name
+        );
         buf.push_str("    }\n\n");
 
         for arm in &union.arms {

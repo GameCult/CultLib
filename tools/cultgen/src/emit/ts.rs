@@ -281,6 +281,12 @@ fn emit_one_domain_ts(buf: &mut String, domain: &DomainDef) {
                             "  if (!/^[\\x00-\\x7f]*$/.test(value) || value.length < {min} || value.length > {max}) throw new Error(\"{name}: must be ASCII with length {min}..={max}\");"
                         );
                     }
+                    DomainRule::PrintableAsciiLen { min, max } => {
+                        let _ = writeln!(
+                            buf,
+                            "  if (!/^[\\x20-\\x7e]*$/.test(value) || value.length < {min} || value.length > {max}) throw new Error(\"{name}: must be printable ASCII (0x20..=0x7e) with length {min}..={max}\");"
+                        );
+                    }
                     DomainRule::Forbid(forbidden) => {
                         let lit = serde_json::to_string(forbidden).unwrap();
                         let _ = writeln!(
@@ -562,11 +568,41 @@ fn ts_slots_spec_entries(
     domains: &BTreeMap<&str, &DomainDef>,
     union_tag: &str,
 ) -> Vec<String> {
+    ts_slots_spec_entries_in_scc(slots, domains, union_tag, None, &BTreeMap::new())
+}
+
+fn type_refs_scc(
+    ty: &TypeRef,
+    owner_scc: usize,
+    node_to_scc: &BTreeMap<&str, usize>,
+    domains: &BTreeMap<&str, &DomainDef>,
+) -> bool {
+    match ty {
+        TypeRef::Option(i) | TypeRef::List(i) | TypeRef::ImmutableArray(i) => {
+            type_refs_scc(i, owner_scc, node_to_scc, domains)
+        }
+        TypeRef::Named(n) | TypeRef::Ref(n) if !domains.contains_key(n.as_str()) => {
+            node_to_scc.get(n.as_str()).copied() == Some(owner_scc)
+        }
+        _ => false,
+    }
+}
+
+fn ts_slots_spec_entries_in_scc(
+    slots: &[NormalizedSlot],
+    domains: &BTreeMap<&str, &DomainDef>,
+    union_tag: &str,
+    owner_scc: Option<usize>,
+    node_to_scc: &BTreeMap<&str, usize>,
+) -> Vec<String> {
     slots
         .iter()
         .map(|s| {
             let fname = to_camel_case(&s.name);
-            let mut codec_expr = ts_slot_codec_expr(&s.ty, s.lazy_in_ts, domains);
+            let lazy = s.lazy_in_ts
+                || owner_scc
+                    .is_some_and(|scc| type_refs_scc(&s.ty, scc, node_to_scc, domains));
+            let mut codec_expr = ts_slot_codec_expr(&s.ty, lazy, domains);
             if let Some(tn) = &s.type_name {
                 codec_expr = format!("withTypeName({codec_expr}, {tn:?})");
             }
@@ -585,13 +621,20 @@ fn ts_slots_spec_entries(
         .collect()
 }
 
-fn collect_composite_deps(ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>, out: &mut BTreeSet<String>) {
+fn collect_composite_deps_ordered(
+    ty: &TypeRef,
+    domains: &BTreeMap<&str, &DomainDef>,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
     match ty {
         TypeRef::Option(i) | TypeRef::List(i) | TypeRef::ImmutableArray(i) => {
-            collect_composite_deps(i, domains, out);
+            collect_composite_deps_ordered(i, domains, seen, out);
         }
         TypeRef::Named(n) | TypeRef::Ref(n) if !domains.contains_key(n.as_str()) => {
-            out.insert(n.clone());
+            if seen.insert(n.clone()) {
+                out.push(n.clone());
+            }
         }
         _ => {}
     }
@@ -605,131 +648,220 @@ fn emit_codecs_ts(
     let tag = to_camel_case(&ir.union_tag);
     let mut body = String::new();
 
-    // Emit unions first (union arms inline their own slots specs, using codecs.lazy on cycles),
-    // then emit records in topological dependency order (with lazy edges skipped) so eager
-    // codec references like OutcomeBatch -> outcomeCodec or SelectNode -> bindCodec never hit TDZ.
-    for union in &ir.unions {
-        let camel = to_camel_case(&union.name);
-        let full_cs = format!("{}.{}", ir.cs_namespace, union.name);
-        let mut arm_entries = Vec::new();
-        for arm in &union.arms {
-            if let Some(payload_name) = &arm.payload_record {
-                let rec = rec_map[payload_name.as_str()];
-                let arm_cs = arm
-                    .cs_type_name
-                    .clone()
-                    .unwrap_or_else(|| format!("{}{}", union.name, arm.variant_name));
-                let full_arm_cs = format!("{}.{}", ir.cs_namespace, arm_cs);
-                let entries = ts_slots_spec_entries(&rec.slots, domains, &tag);
-                let arm_codec = format!(
-                    "codecs.slots({{\n    {}\n  }}, {:?})",
-                    entries.join(",\n    "),
-                    full_arm_cs
-                );
-                arm_entries.push(format!(
-                    "[{}]: [{:?}, {arm_codec}]",
-                    arm.key, arm.variant_name
-                ));
-            } else {
-                arm_entries.push(format!("[{}]: [{:?}, codecs.unit]", arm.key, arm.variant_name));
-            }
+    let mut node_to_scc: BTreeMap<&str, usize> = BTreeMap::new();
+    for (scc_id, scc) in ir.sccs.iter().enumerate() {
+        for node in scc {
+            node_to_scc.insert(node.as_str(), scc_id);
         }
-        let _ = writeln!(
-            body,
-            "export const {camel}Codec: Codec<{} | null> = codecs.union<{}>({:?}, {{\n  {}\n}}, {:?});\n",
-            union.name,
-            union.name,
-            union.name,
-            arm_entries.join(",\n  "),
-            full_cs
-        );
     }
 
-    // Topological sort of ir.records by non-lazy record dependencies.
+    // Unified topological sort across BOTH ir.unions and ir.records (skipping lazy/same-SCC edges),
+    // with deterministic declaration-order tie-breaking so unions referencing records or later-declared
+    // unions never hit a runtime TDZ ReferenceError on import.
+    #[derive(Clone, Copy)]
+    enum CodecItem<'a> {
+        Union(&'a NormalizedUnion),
+        Record(&'a NormalizedRecord),
+    }
+
+    let mut items: BTreeMap<&str, CodecItem<'_>> = BTreeMap::new();
+    let mut decl_order: Vec<&str> = Vec::with_capacity(ir.unions.len() + ir.records.len());
+    for union in &ir.unions {
+        items.insert(union.name.as_str(), CodecItem::Union(union));
+        decl_order.push(union.name.as_str());
+    }
+    for rec in &ir.records {
+        items.insert(rec.name.as_str(), CodecItem::Record(rec));
+        decl_order.push(rec.name.as_str());
+    }
+
     let mut emitted = BTreeSet::new();
     let mut visiting = BTreeSet::new();
-    let mut ordered_records: Vec<&NormalizedRecord> = Vec::with_capacity(ir.records.len());
-    fn visit_rec<'a>(
+    let mut ordered_items: Vec<CodecItem<'_>> = Vec::with_capacity(decl_order.len());
+
+    fn visit_item<'a>(
         name: &str,
+        items: &BTreeMap<&str, CodecItem<'a>>,
         rec_map: &BTreeMap<&str, &'a NormalizedRecord>,
         domains: &BTreeMap<&str, &DomainDef>,
+        node_to_scc: &BTreeMap<&str, usize>,
         visiting: &mut BTreeSet<String>,
         emitted: &mut BTreeSet<String>,
-        out: &mut Vec<&'a NormalizedRecord>,
+        out: &mut Vec<CodecItem<'a>>,
     ) {
         if emitted.contains(name) || visiting.contains(name) {
             return;
         }
-        let Some(&rec) = rec_map.get(name) else {
+        let Some(&item) = items.get(name) else {
             return;
         };
         visiting.insert(name.to_string());
-        let mut deps = BTreeSet::new();
-        for s in &rec.slots {
-            if !s.lazy_in_ts {
-                collect_composite_deps(&s.ty, domains, &mut deps);
+        let owner_scc = node_to_scc.get(name).copied();
+        let mut seen_deps = BTreeSet::new();
+        let mut deps = Vec::new();
+        match item {
+            CodecItem::Union(union) => {
+                for arm in &union.arms {
+                    if let Some(payload_name) = &arm.payload_record
+                        && let Some(&rec) = rec_map.get(payload_name.as_str())
+                    {
+                        for s in &rec.slots {
+                            let lazy = s.lazy_in_ts
+                                || owner_scc.is_some_and(|scc| {
+                                    type_refs_scc(&s.ty, scc, node_to_scc, domains)
+                                });
+                            if !lazy {
+                                collect_composite_deps_ordered(
+                                    &s.ty,
+                                    domains,
+                                    &mut seen_deps,
+                                    &mut deps,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            CodecItem::Record(rec) => {
+                for s in &rec.slots {
+                    let lazy = s.lazy_in_ts
+                        || owner_scc
+                            .is_some_and(|scc| type_refs_scc(&s.ty, scc, node_to_scc, domains));
+                    if !lazy {
+                        collect_composite_deps_ordered(&s.ty, domains, &mut seen_deps, &mut deps);
+                    }
+                }
             }
         }
         for dep in deps {
-            if rec_map.contains_key(dep.as_str()) {
-                visit_rec(&dep, rec_map, domains, visiting, emitted, out);
+            if items.contains_key(dep.as_str()) {
+                visit_item(
+                    &dep,
+                    items,
+                    rec_map,
+                    domains,
+                    node_to_scc,
+                    visiting,
+                    emitted,
+                    out,
+                );
             }
         }
         visiting.remove(name);
         emitted.insert(name.to_string());
-        out.push(rec);
+        out.push(item);
     }
-    for rec in &ir.records {
-        visit_rec(
-            &rec.name,
+
+    for name in decl_order {
+        visit_item(
+            name,
+            &items,
             rec_map,
             domains,
+            &node_to_scc,
             &mut visiting,
             &mut emitted,
-            &mut ordered_records,
+            &mut ordered_items,
         );
     }
 
-    for rec in ordered_records {
-        let entries = ts_slots_spec_entries(&rec.slots, domains, &tag);
-        let camel = to_camel_case(&rec.name);
-        let full_cs = format!("{}.{}", ir.cs_namespace, rec.cs_type_name);
-        if rec.validate {
-            let _ = writeln!(
-                body,
-                "const {camel}RawCodec: SlotsCodec<{}> = codecs.slots<{}>({{\n  {}\n}}, {:?});",
-                rec.name,
-                rec.name,
-                entries.join(",\n  "),
-                full_cs
-            );
-            let _ = writeln!(
-                body,
-                "export const {camel}Codec: SlotsCodec<{}> = {{\n\
-                 \x20 get members() {{ return {camel}RawCodec.members; }},\n\
-                 \x20 get names() {{ return {camel}RawCodec.names; }},\n\
-                 \x20 typeName: {camel}RawCodec.typeName,\n\
-                 \x20 encode(value) {{\n\
-                 \x20   validate{}(value);\n\
-                 \x20   return {camel}RawCodec.encode(value);\n\
-                 \x20 }},\n\
-                 \x20 decode(raw) {{\n\
-                 \x20   const value = {camel}RawCodec.decode(raw);\n\
-                 \x20   validate{}(value);\n\
-                 \x20   return value;\n\
-                 \x20 }},\n\
-                 }};\n",
-                rec.name, rec.name, rec.name
-            );
-        } else {
-            let _ = writeln!(
-                body,
-                "export const {camel}Codec: SlotsCodec<{}> = codecs.slots<{}>({{\n  {}\n}}, {:?});\n",
-                rec.name,
-                rec.name,
-                entries.join(",\n  "),
-                full_cs
-            );
+    for item in ordered_items {
+        match item {
+            CodecItem::Union(union) => {
+                let camel = to_camel_case(&union.name);
+                let full_cs = format!("{}.{}", ir.cs_namespace, union.name);
+                let owner_scc = node_to_scc.get(union.name.as_str()).copied();
+                let mut arm_entries = Vec::new();
+                for arm in &union.arms {
+                    if let Some(payload_name) = &arm.payload_record {
+                        let rec = rec_map[payload_name.as_str()];
+                        let arm_cs = arm
+                            .cs_type_name
+                            .clone()
+                            .unwrap_or_else(|| format!("{}{}", union.name, arm.variant_name));
+                        let full_arm_cs = format!("{}.{}", ir.cs_namespace, arm_cs);
+                        let entries = ts_slots_spec_entries_in_scc(
+                            &rec.slots,
+                            domains,
+                            &tag,
+                            owner_scc,
+                            &node_to_scc,
+                        );
+                        let arm_codec = format!(
+                            "codecs.slots({{\n    {}\n  }}, {:?})",
+                            entries.join(",\n    "),
+                            full_arm_cs
+                        );
+                        arm_entries.push(format!(
+                            "[{}]: [{:?}, {arm_codec}]",
+                            arm.key, arm.variant_name
+                        ));
+                    } else {
+                        arm_entries.push(format!(
+                            "[{}]: [{:?}, codecs.unit]",
+                            arm.key, arm.variant_name
+                        ));
+                    }
+                }
+                let _ = writeln!(
+                    body,
+                    "export const {camel}Codec: Codec<{} | null> = codecs.union<{}>({:?}, {{\n  {}\n}}, {:?});\n",
+                    union.name,
+                    union.name,
+                    union.name,
+                    arm_entries.join(",\n  "),
+                    full_cs
+                );
+            }
+            CodecItem::Record(rec) => {
+                let owner_scc = node_to_scc.get(rec.name.as_str()).copied();
+                let entries = ts_slots_spec_entries_in_scc(
+                    &rec.slots,
+                    domains,
+                    &tag,
+                    owner_scc,
+                    &node_to_scc,
+                );
+                let camel = to_camel_case(&rec.name);
+                let full_cs = format!("{}.{}", ir.cs_namespace, rec.cs_type_name);
+                if rec.validate {
+                    let _ = writeln!(
+                        body,
+                        "const {camel}RawCodec: SlotsCodec<{}> = codecs.slots<{}>({{\n  {}\n}}, {:?});",
+                        rec.name,
+                        rec.name,
+                        entries.join(",\n  "),
+                        full_cs
+                    );
+                    let _ = writeln!(
+                        body,
+                        "export const {camel}Codec: SlotsCodec<{}> = {{\n\
+                         \x20 get members() {{ return {camel}RawCodec.members; }},\n\
+                         \x20 get names() {{ return {camel}RawCodec.names; }},\n\
+                         \x20 typeName: {camel}RawCodec.typeName,\n\
+                         \x20 encode(value) {{\n\
+                         \x20   validate{}(value);\n\
+                         \x20   return {camel}RawCodec.encode(value);\n\
+                         \x20 }},\n\
+                         \x20 decode(raw) {{\n\
+                         \x20   const value = {camel}RawCodec.decode(raw);\n\
+                         \x20   validate{}(value);\n\
+                         \x20   return value;\n\
+                         \x20 }},\n\
+                         }};\n",
+                        rec.name, rec.name, rec.name
+                    );
+                } else {
+                    let _ = writeln!(
+                        body,
+                        "export const {camel}Codec: SlotsCodec<{}> = codecs.slots<{}>({{\n  {}\n}}, {:?});\n",
+                        rec.name,
+                        rec.name,
+                        entries.join(",\n  "),
+                        full_cs
+                    );
+                }
+            }
         }
     }
 
@@ -1005,6 +1137,9 @@ fn emit_factory_doc_ts(
 
     push_jsdoc(&mut body, "", &doc.doc);
     let _ = writeln!(body, "export class {doc_name} {{");
+    let _ = writeln!(body, "  static readonly DOCUMENT_TYPE = {:?};", doc.type_id);
+    let _ = writeln!(body, "  static readonly SCHEMA_NAME = {:?};", doc.schema);
+    let _ = writeln!(body, "  static readonly SCHEMA_VERSION = {:?};", doc.version);
     body.push_str("  #brand = true;\n");
     for slot in &doc.slots {
         push_jsdoc(&mut body, "  ", &slot.doc);
@@ -1147,7 +1282,7 @@ fn emit_factory_doc_ts(
            }},\n\
            codec: {camel_doc}Codec,\n\
          }});\n",
-        doc.type_id, doc.schema, doc.type_id, doc.version, doc.global
+        doc.type_id, doc.schema, doc.schema, doc.version, doc.global
     );
 
     let filtered_domain: Vec<String> = domain_imports
@@ -1269,6 +1404,11 @@ fn emit_documents_ts(
             );
         }
 
+        let upper = to_snake_case(doc_name).to_ascii_uppercase();
+        let _ = writeln!(body, "export const {upper}_DOCUMENT_TYPE = {:?};", doc.type_id);
+        let _ = writeln!(body, "export const {upper}_SCHEMA_NAME = {:?};", doc.schema);
+        let _ = writeln!(body, "export const {upper}_SCHEMA_VERSION = {:?};\n", doc.version);
+
         let _ = writeln!(
             body,
             "export const {camel}Document = defineDocumentType({{\n\
@@ -1286,7 +1426,7 @@ fn emit_documents_ts(
              \x20 }},\n\
              \x20 codec: {camel}Codec,\n\
              }});\n",
-            doc.type_id, doc.schema, doc.type_id, doc.version, doc.global
+            doc.type_id, doc.schema, doc.schema, doc.version, doc.global
         );
     }
 

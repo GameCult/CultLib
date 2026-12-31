@@ -206,6 +206,17 @@ fn emit_one_domain(buf: &mut String, domain: &DomainDef, err_ty: &str) {
                     );
                     let _ = writeln!(buf, "        }}");
                 }
+                DomainRule::PrintableAsciiLen { min, max } => {
+                    let _ = writeln!(
+                        buf,
+                        "        if value.len() < {min} || value.len() > {max} || !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {{"
+                    );
+                    let _ = writeln!(
+                        buf,
+                        "            return Err({err_ty}::new({name:?}, \"printable_ascii_len\", \"must be printable ASCII (0x20..=0x7e) with length in {min}..={max}\"));"
+                    );
+                    let _ = writeln!(buf, "        }}");
+                }
                 DomainRule::Forbid(forbidden) => {
                     let _ = writeln!(buf, "        if value.contains({forbidden:?}) {{");
                     let _ = writeln!(
@@ -469,6 +480,181 @@ fn is_copy_rust(ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>, boxed: bool)
         }),
         _ => false,
     }
+}
+
+fn slot_type_is_copy_rust(
+    ty: &TypeRef,
+    domains: &BTreeMap<&str, &DomainDef>,
+    boxed: bool,
+    copy_composites: &BTreeSet<String>,
+) -> bool {
+    if boxed {
+        return false;
+    }
+    match ty {
+        TypeRef::Bool | TypeRef::I32 | TypeRef::I64 | TypeRef::I64Bits | TypeRef::F64 => true,
+        TypeRef::Option(inner) => slot_type_is_copy_rust(inner, domains, false, copy_composites),
+        TypeRef::Named(n) | TypeRef::Ref(n) => {
+            if let Some(d) = domains.get(n.as_str()) {
+                matches!(
+                    d.base,
+                    DomainBase::I32
+                        | DomainBase::I64
+                        | DomainBase::F64
+                        | DomainBase::U8
+                        | DomainBase::Channel
+                )
+            } else {
+                copy_composites.contains(n.as_str())
+            }
+        }
+        _ => false,
+    }
+}
+
+fn slot_type_is_eq_hash_rust(
+    ty: &TypeRef,
+    domains: &BTreeMap<&str, &DomainDef>,
+    eq_hash_composites: &BTreeSet<String>,
+) -> bool {
+    match ty {
+        TypeRef::Bool
+        | TypeRef::I32
+        | TypeRef::I64
+        | TypeRef::I64Bits
+        | TypeRef::String
+        | TypeRef::Bytes => true,
+        TypeRef::Option(inner) | TypeRef::List(inner) | TypeRef::ImmutableArray(inner) => {
+            slot_type_is_eq_hash_rust(inner, domains, eq_hash_composites)
+        }
+        TypeRef::Named(n) | TypeRef::Ref(n) => {
+            if let Some(d) = domains.get(n.as_str()) {
+                d.base != DomainBase::F64
+            } else {
+                eq_hash_composites.contains(n.as_str())
+            }
+        }
+        TypeRef::F64 | TypeRef::U64 | TypeRef::Var(_) => false,
+    }
+}
+
+fn compute_rust_derive_sets(
+    ir: &NormalizedIr,
+    domains: &BTreeMap<&str, &DomainDef>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    // Least fixed point for Copy (cyclic types require Box/Vec and are never Copy).
+    let mut copy_set = BTreeSet::new();
+    loop {
+        let mut changed = false;
+        for rec in &ir.records {
+            if !copy_set.contains(&rec.name)
+                && rec
+                    .slots
+                    .iter()
+                    .all(|s| slot_type_is_copy_rust(&s.ty, domains, s.boxed_in_rust, &copy_set))
+            {
+                copy_set.insert(rec.name.clone());
+                changed = true;
+            }
+        }
+        for union in &ir.unions {
+            if !copy_set.contains(&union.name)
+                && union.arms.iter().all(|a| {
+                    a.payload_record
+                        .as_ref()
+                        .is_none_or(|p| copy_set.contains(p))
+                })
+            {
+                copy_set.insert(union.name.clone());
+                changed = true;
+            }
+        }
+        for doc in &ir.documents {
+            if !copy_set.contains(&doc.name)
+                && doc
+                    .slots
+                    .iter()
+                    .all(|s| slot_type_is_copy_rust(&s.ty, domains, s.boxed_in_rust, &copy_set))
+            {
+                copy_set.insert(doc.name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Greatest fixed point for Eq + Hash (cyclic types without floats ARE Eq + Hash).
+    let mut eq_hash_set: BTreeSet<String> = ir
+        .records
+        .iter()
+        .map(|r| r.name.clone())
+        .chain(ir.unions.iter().map(|u| u.name.clone()))
+        .chain(ir.documents.iter().map(|d| d.name.clone()))
+        .collect();
+    loop {
+        let mut changed = false;
+        for rec in &ir.records {
+            if eq_hash_set.contains(&rec.name)
+                && !rec
+                    .slots
+                    .iter()
+                    .all(|s| slot_type_is_eq_hash_rust(&s.ty, domains, &eq_hash_set))
+            {
+                eq_hash_set.remove(&rec.name);
+                changed = true;
+            }
+        }
+        for union in &ir.unions {
+            if eq_hash_set.contains(&union.name)
+                && !union.arms.iter().all(|a| {
+                    a.payload_record
+                        .as_ref()
+                        .is_none_or(|p| eq_hash_set.contains(p))
+                })
+            {
+                eq_hash_set.remove(&union.name);
+                changed = true;
+            }
+        }
+        for doc in &ir.documents {
+            if eq_hash_set.contains(&doc.name)
+                && !doc
+                    .slots
+                    .iter()
+                    .all(|s| slot_type_is_eq_hash_rust(&s.ty, domains, &eq_hash_set))
+            {
+                eq_hash_set.remove(&doc.name);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    (copy_set, eq_hash_set)
+}
+
+fn rust_derive_attr(
+    name: &str,
+    copy_set: &BTreeSet<String>,
+    eq_hash_set: &BTreeSet<String>,
+    extra_derive: &str,
+) -> String {
+    let mut derives = vec!["Clone"];
+    if copy_set.contains(name) {
+        derives.push("Copy");
+    }
+    derives.push("Debug");
+    derives.push("PartialEq");
+    if eq_hash_set.contains(name) {
+        derives.push("Eq");
+        derives.push("Hash");
+    }
+    derives.push(extra_derive);
+    format!("#[derive({})]", derives.join(", "))
 }
 
 enum RustDefaultKind {
@@ -741,13 +927,18 @@ fn emit_types_rs(
     _rec_map: &BTreeMap<&str, &NormalizedRecord>,
     doc_map: &BTreeMap<&str, &NormalizedDocument>,
 ) -> String {
+    let (copy_set, eq_hash_set) = compute_rust_derive_sets(ir, domains);
     let mut buf = String::new();
     buf.push_str("// Generated by cultgen. Do not edit manually.\n");
     buf.push_str("#![allow(dead_code)]\n\n");
 
     for rec in &ir.records {
         push_doc_comments(&mut buf, "", &rec.doc);
-        let _ = writeln!(buf, "#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]");
+        let _ = writeln!(
+            buf,
+            "{}",
+            rust_derive_attr(&rec.name, &copy_set, &eq_hash_set, "::cultcache_rs::CultSlots")
+        );
         let mut type_attrs = Vec::new();
         if rec.used_standalone {
             let full_cs = format!("{}.{}", ir.cs_namespace, rec.cs_type_name);
@@ -792,7 +983,11 @@ fn emit_types_rs(
     for union in &ir.unions {
         push_doc_comments(&mut buf, "", &union.doc);
         let full_cs = format!("{}.{}", ir.cs_namespace, union.name);
-        let _ = writeln!(buf, "#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultUnion)]");
+        let _ = writeln!(
+            buf,
+            "{}",
+            rust_derive_attr(&union.name, &copy_set, &eq_hash_set, "::cultcache_rs::CultUnion")
+        );
         let _ = writeln!(buf, "#[cultcache(type_name = {full_cs:?})]");
         let _ = writeln!(buf, "pub enum {} {{", union.name);
         for arm in &union.arms {
@@ -817,6 +1012,7 @@ fn emit_documents_rs(
     union_map: &BTreeMap<&str, &NormalizedUnion>,
     doc_map: &BTreeMap<&str, &NormalizedDocument>,
 ) -> String {
+    let (copy_set, eq_hash_set) = compute_rust_derive_sets(ir, domains);
     let mut buf = String::new();
     buf.push_str("// Generated by cultgen. Do not edit manually.\n");
     buf.push_str("#![allow(dead_code)]\n\n");
@@ -824,7 +1020,11 @@ fn emit_documents_rs(
     for doc in &ir.documents {
         let is_factory_only = matches!(doc.constructor, ConstructorMode::FactoryOnly(_));
         push_doc_comments(&mut buf, "", &doc.doc);
-        let _ = writeln!(buf, "#[derive(Clone, Debug, PartialEq, ::cultcache_rs::DatabaseEntry)]");
+        let _ = writeln!(
+            buf,
+            "{}",
+            rust_derive_attr(&doc.name, &copy_set, &eq_hash_set, "::cultcache_rs::DatabaseEntry")
+        );
 
         let full_cs = format!("{}.{}", ir.cs_namespace, doc.name);
         let mut attrs = vec![

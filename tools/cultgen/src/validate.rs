@@ -352,6 +352,20 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
                         });
                     }
                 }
+                DomainRule::PrintableAsciiLen { min, max } => {
+                    if !is_string {
+                        out.push(Diagnostic {
+                            path: rpath.clone(),
+                            message: "PrintableAsciiLen is only valid for string domains".to_string(),
+                        });
+                    }
+                    if min > max {
+                        out.push(Diagnostic {
+                            path: rpath,
+                            message: format!("PrintableAsciiLen min ({min}) exceeds max ({max})"),
+                        });
+                    }
+                }
                 DomainRule::Forbid(forbidden) => {
                     if !is_string {
                         out.push(Diagnostic {
@@ -1098,6 +1112,20 @@ fn validate_string_domain_default(
                         path: path.to_string(),
                         message: format!(
                             "default value {val:?} violates domain `{}` AsciiLen({min}..={max})",
+                            domain.name
+                        ),
+                    });
+                }
+            }
+            DomainRule::PrintableAsciiLen { min, max } => {
+                if val.len() < *min
+                    || val.len() > *max
+                    || !val.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                {
+                    out.push(Diagnostic {
+                        path: path.to_string(),
+                        message: format!(
+                            "default value {val:?} violates domain `{}` PrintableAsciiLen({min}..={max})",
                             domain.name
                         ),
                     });

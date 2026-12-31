@@ -1595,6 +1595,302 @@ fn emitters_handle_wire_defaults_validated_factory_only_list_bytes_and_cs_keys_c
     assert!(!types_cs[arg_start..arg_end].contains("IMessagePackSerializationCallbackReceiver"));
 }
 
+#[test]
+fn cut0_gaps_g1_g3_g4_g5_g9_behavior_and_evolution() {
+    let mut schema = base_schema();
+    schema.domains.push(DomainDef {
+        name: "Channel".to_string(),
+        base: DomainBase::Channel,
+        rules: vec![],
+        doc: None,
+    });
+    schema.domains.push(DomainDef {
+        name: "FontAxis".to_string(),
+        base: DomainBase::String,
+        rules: vec![DomainRule::PrintableAsciiLen { min: 4, max: 4 }],
+        doc: None,
+    });
+    schema.records.push(RecordDef {
+        name: "Rgba".to_string(),
+        slots: vec![
+            SlotDef {
+                key: 0,
+                name: "r".to_string(),
+                ty: TypeRef::Named("Channel".to_string()),
+                default: None,
+                convenience_default: None,
+                type_name: None,
+                doc: None,
+            },
+            SlotDef {
+                key: 1,
+                name: "a".to_string(),
+                ty: TypeRef::Named("Channel".to_string()),
+                default: None,
+                convenience_default: None,
+                type_name: None,
+                doc: None,
+            },
+        ],
+        validate: false,
+        validate_fn: None,
+        cs_type_name: None,
+        reserved_slots: vec![],
+        breaking_version: false,
+        doc: None,
+    });
+    schema.records.push(RecordDef {
+        name: "PointF64".to_string(),
+        slots: vec![SlotDef {
+            key: 0,
+            name: "x".to_string(),
+            ty: TypeRef::Named("FiniteF64".to_string()),
+            default: None,
+            convenience_default: None,
+            type_name: None,
+            doc: None,
+        }],
+        validate: false,
+        validate_fn: None,
+        cs_type_name: None,
+        reserved_slots: vec![],
+        breaking_version: false,
+        doc: None,
+    });
+    schema.unions.push(UnionDef {
+        name: "HitMode".to_string(),
+        arms: vec![
+            ArmDef {
+                key: 0,
+                variant_name: "None".to_string(),
+                payload: None,
+                cs_type_name: None,
+                doc: None,
+            },
+            ArmDef {
+                key: 1,
+                variant_name: "DropTarget".to_string(),
+                payload: None,
+                cs_type_name: None,
+                doc: None,
+            },
+        ],
+        reserved_arms: vec![],
+        breaking_version: false,
+        doc: None,
+    });
+    schema.unions.push(UnionDef {
+        name: "FillPaint".to_string(),
+        arms: vec![ArmDef {
+            key: 0,
+            variant_name: "Gradient".to_string(),
+            payload: Some(ArmPayload::InlineStruct {
+                name: None,
+                slots: vec![
+                    SlotDef {
+                        key: 0,
+                        name: "color".to_string(),
+                        ty: TypeRef::Named("Rgba".to_string()),
+                        default: None,
+                        convenience_default: None,
+                        type_name: None,
+                        doc: None,
+                    },
+                    SlotDef {
+                        key: 1,
+                        name: "weight".to_string(),
+                        ty: TypeRef::Named("FloatVal".to_string()),
+                        default: None,
+                        convenience_default: None,
+                        type_name: None,
+                        doc: None,
+                    },
+                ],
+            }),
+            cs_type_name: None,
+            doc: None,
+        }],
+        reserved_arms: vec![],
+        breaking_version: false,
+        doc: None,
+    });
+    schema.instantiations.push(TemplateInstantiation {
+        name: "RgbaVal".to_string(),
+        template: "Val".to_string(),
+        args: vec![TypeRef::Named("Rgba".to_string())],
+        cs_type_name_pattern: None,
+        arm_cs_type_names: BTreeMap::new(),
+        reserved_arms: vec![],
+        breaking_version: false,
+        doc: None,
+    });
+
+    let ir = normalize_schema(&schema).expect("cut0 test schema valid");
+    let rs_files: BTreeMap<String, String> = cultgen::emit::rs::emit_rs(&ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+    let cs_files: BTreeMap<String, String> = cultgen::emit::cs::emit_cs(&ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+    let ts_files: BTreeMap<String, String> =
+        cultgen::emit::ts::emit_ts(&ir, &cultgen::emit::EmitConfig::default())
+            .into_iter()
+            .map(|f| (f.rel_path, f.content))
+            .collect();
+
+    // G1: Unified TS topological sort puts rgbaCodec & floatValCodec before fillPaintCodec and rgbaValCodec.
+    let codecs_ts = &ts_files["codecs.ts"];
+    let rgba_pos = codecs_ts.find("export const rgbaCodec:").unwrap();
+    let float_val_pos = codecs_ts.find("export const floatValCodec:").unwrap();
+    let fill_paint_pos = codecs_ts.find("export const fillPaintCodec:").unwrap();
+    let rgba_val_pos = codecs_ts.find("export const rgbaValCodec:").unwrap();
+    assert!(rgba_pos < fill_paint_pos);
+    assert!(float_val_pos < fill_paint_pos);
+    assert!(rgba_pos < rgba_val_pos);
+
+    // G3: C# DocumentType/SchemaName/SchemaVersion & [CultDocument(SchemaName, SchemaVersion)] + TS alignment.
+    let docs_cs = &cs_files["Documents.g.cs"];
+    assert!(docs_cs.contains("[CultDocument(SchemaName, SchemaVersion)]"));
+    assert!(docs_cs.contains("public const string DocumentType = \"gamecult.thing.surface\";"));
+    assert!(docs_cs.contains("public const string SchemaName = \"gamecult.thing.surface.v3\";"));
+    assert!(docs_cs.contains("public const string SchemaVersion = \"gamecult.thing.surface.v3\";"));
+    let docs_ts = &ts_files["documents.ts"];
+    assert!(docs_ts.contains("schemaName: \"gamecult.thing.surface.v3\""));
+    assert!(docs_ts.contains("schemaVersion: \"gamecult.thing.surface.v3\""));
+    assert!(docs_ts.contains("SURFACE_DOCUMENT_DOCUMENT_TYPE = \"gamecult.thing.surface\""));
+    assert!(docs_ts.contains("SURFACE_DOCUMENT_SCHEMA_NAME = \"gamecult.thing.surface.v3\""));
+
+    // G4: Rust derives Copy+Eq+Hash on HitMode and Rgba, Copy without Eq+Hash on PointF64.
+    let types_rs = &rs_files["types.rs"];
+    assert!(types_rs.contains("#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]\n#[cultcache(type_name = \"GameCult.Thing.Contract.Rgba\")]\npub struct Rgba"));
+    assert!(types_rs.contains("#[derive(Clone, Copy, Debug, PartialEq, ::cultcache_rs::CultSlots)]\n#[cultcache(type_name = \"GameCult.Thing.Contract.PointF64\")]\npub struct PointF64"));
+    assert!(types_rs.contains("#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultUnion)]\n#[cultcache(type_name = \"GameCult.Thing.Contract.HitMode\")]\npub enum HitMode"));
+
+    // G5: C# unit-arm static singletons and IEquatable<T>.
+    let types_cs = &cs_files["Types.g.cs"];
+    assert!(types_cs.contains("public static readonly HitMode DropTarget = new HitModeDropTarget();"));
+    assert!(types_cs.contains("public sealed partial class Rgba : IEquatable<Rgba>"));
+    assert!(types_cs.contains("public abstract partial class HitMode : IEquatable<HitMode>"));
+
+    // G9: PrintableAsciiLen validation, defaults, lock tightening, and emitter checks.
+    assert!(rs_files["domain.rs"].contains("(0x20..=0x7e).contains(&b)"));
+    assert!(cs_files["Domain.g.cs"].contains("value[i] < 0x20 || value[i] > 0x7e"));
+    assert!(ts_files["domain.ts"].contains("^[\\x20-\\x7e]*$"));
+
+    let mut bad_range = schema.clone();
+    bad_range.domains.push(DomainDef {
+        name: "BadPrint".to_string(),
+        base: DomainBase::String,
+        rules: vec![DomainRule::PrintableAsciiLen { min: 5, max: 2 }],
+        doc: None,
+    });
+    assert_fails_with(&bad_range, "PrintableAsciiLen min (5) exceeds max (2)");
+
+    let mut bad_base = schema.clone();
+    bad_base.domains.push(DomainDef {
+        name: "BadBase".to_string(),
+        base: DomainBase::I32,
+        rules: vec![DomainRule::PrintableAsciiLen { min: 1, max: 4 }],
+        doc: None,
+    });
+    assert_fails_with(&bad_base, "PrintableAsciiLen is only valid for string domains");
+
+    let mut bad_def = schema.clone();
+    bad_def.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "axis".to_string(),
+        ty: TypeRef::Named("FontAxis".to_string()),
+        default: Some(DefaultValue::String("\x1fbad".to_string())),
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad_def, "PrintableAsciiLen(4..=4)");
+
+    let mut del_def = schema.clone();
+    del_def.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "axis".to_string(),
+        ty: TypeRef::Named("FontAxis".to_string()),
+        default: Some(DefaultValue::String("\x7fbad".to_string())),
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&del_def, "PrintableAsciiLen(4..=4)");
+
+    let mut lock_schema = schema.clone();
+    lock_schema.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "axis".to_string(),
+        ty: TypeRef::Named("FontAxis".to_string()),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    let ok_ir = normalize_schema(&lock_schema).expect("valid PrintableAsciiLen schema passes");
+    let ok_lock = initial_lock(&ok_ir);
+
+    // Increasing min or decreasing max fails without breaking_version = true.
+    let mut tighten_min = lock_schema.clone();
+    let axis_dom = tighten_min.domains.iter_mut().find(|d| d.name == "FontAxis").unwrap();
+    axis_dom.rules = vec![DomainRule::PrintableAsciiLen { min: 5, max: 6 }];
+    let errs = check_and_update_lock(&normalize_schema(&tighten_min).unwrap(), &ok_lock).unwrap_err();
+    assert!(errs.iter().any(|e| e.message.contains("min AsciiLen tightened")));
+
+    let mut tighten_max = lock_schema.clone();
+    let axis_dom = tighten_max.domains.iter_mut().find(|d| d.name == "FontAxis").unwrap();
+    axis_dom.rules = vec![DomainRule::PrintableAsciiLen { min: 1, max: 3 }];
+    let errs = check_and_update_lock(&normalize_schema(&tighten_max).unwrap(), &ok_lock).unwrap_err();
+    assert!(errs.iter().any(|e| e.message.contains("max AsciiLen tightened")));
+
+    // Tightening AsciiLen -> PrintableAsciiLen also requires breaking_version = true.
+    let mut ascii_base = lock_schema.clone();
+    ascii_base.domains.iter_mut().find(|d| d.name == "FontAxis").unwrap().rules =
+        vec![DomainRule::AsciiLen { min: 4, max: 4 }];
+    let ascii_lock = initial_lock(&normalize_schema(&ascii_base).unwrap());
+    let errs = check_and_update_lock(&ok_ir, &ascii_lock).unwrap_err();
+    assert!(errs.iter().any(|e| e.message.contains("tightened with PrintableAsciiLen")));
+
+    // Loosening PrintableAsciiLen(4..=4) -> PrintableAsciiLen(1..=8) succeeds without breaking_version.
+    let mut loosen = lock_schema;
+    loosen.domains.iter_mut().find(|d| d.name == "FontAxis").unwrap().rules =
+        vec![DomainRule::PrintableAsciiLen { min: 1, max: 8 }];
+    check_and_update_lock(&normalize_schema(&loosen).unwrap(), &ok_lock)
+        .expect("loosening PrintableAsciiLen bounds is allowed");
+
+    // Valid PrintableAsciiLen default "wght" passes.
+    let mut ok_def = schema;
+    ok_def.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "axis".to_string(),
+        ty: TypeRef::Named("FontAxis".to_string()),
+        default: Some(DefaultValue::String("wght".to_string())),
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    normalize_schema(&ok_def).expect("valid PrintableAsciiLen default passes");
+
+    // G1 fallback: if a NormalizedIr has an unannotated edge inside ir.sccs, emit_ts still wraps it in codecs.lazy.
+    let mut scc_ir = ir.clone();
+    scc_ir.sccs.push(vec!["Bind".to_string(), "SelectNode".to_string()]);
+    for r in &mut scc_ir.records {
+        if r.name == "SelectNode" {
+            r.slots[0].lazy_in_ts = false;
+        }
+    }
+    let scc_ts: BTreeMap<String, String> =
+        cultgen::emit::ts::emit_ts(&scc_ir, &cultgen::emit::EmitConfig::default())
+            .into_iter()
+            .map(|f| (f.rel_path, f.content))
+            .collect();
+    assert!(scc_ts["codecs.ts"].contains("codecs.lazy(() => bindCodec)"));
+}
+
 fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

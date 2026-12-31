@@ -362,54 +362,65 @@ pub fn write_lock_file(path: &Path, lock: &LockFile) -> Result<(), String> {
         .map_err(|err| format!("failed to write lockfile {}: {err}", path.display()))
 }
 
-fn effective_bounds(rules: &[DomainRule]) -> (Option<f64>, Option<f64>, Option<usize>, Option<usize>, bool, bool, bool, bool, BTreeSet<String>) {
-    let mut min_num: Option<f64> = None;
-    let mut max_num: Option<f64> = None;
-    let mut min_len: Option<usize> = None;
-    let mut max_len: Option<usize> = None;
-    let mut non_empty = false;
-    let mut finite = false;
-    let mut single_scalar = false;
-    let mut non_negative = false;
-    let mut forbid = BTreeSet::new();
+struct DomainBounds {
+    min_num: Option<f64>,
+    max_num: Option<f64>,
+    min_len: Option<usize>,
+    max_len: Option<usize>,
+    printable_ascii: bool,
+    non_empty: bool,
+    finite: bool,
+    single_scalar: bool,
+    non_negative: bool,
+    forbid: BTreeSet<String>,
+}
+
+fn effective_bounds(rules: &[DomainRule]) -> DomainBounds {
+    let mut b = DomainBounds {
+        min_num: None,
+        max_num: None,
+        min_len: None,
+        max_len: None,
+        printable_ascii: false,
+        non_empty: false,
+        finite: false,
+        single_scalar: false,
+        non_negative: false,
+        forbid: BTreeSet::new(),
+    };
 
     for r in rules {
         match r {
             DomainRule::Present => {}
-            DomainRule::NonEmpty => non_empty = true,
-            DomainRule::Min(v) => min_num = Some(min_num.map_or(*v, |cur| cur.max(*v))),
-            DomainRule::Max(v) => max_num = Some(max_num.map_or(*v, |cur| cur.min(*v))),
+            DomainRule::NonEmpty => b.non_empty = true,
+            DomainRule::Min(v) => b.min_num = Some(b.min_num.map_or(*v, |cur| cur.max(*v))),
+            DomainRule::Max(v) => b.max_num = Some(b.max_num.map_or(*v, |cur| cur.min(*v))),
             DomainRule::Range { min, max } => {
-                min_num = Some(min_num.map_or(*min, |cur| cur.max(*min)));
-                max_num = Some(max_num.map_or(*max, |cur| cur.min(*max)));
+                b.min_num = Some(b.min_num.map_or(*min, |cur| cur.max(*min)));
+                b.max_num = Some(b.max_num.map_or(*max, |cur| cur.min(*max)));
             }
-            DomainRule::Finite => finite = true,
+            DomainRule::Finite => b.finite = true,
             DomainRule::AsciiLen { min, max } => {
-                min_len = Some(min_len.map_or(*min, |cur| cur.max(*min)));
-                max_len = Some(max_len.map_or(*max, |cur| cur.min(*max)));
+                b.min_len = Some(b.min_len.map_or(*min, |cur| cur.max(*min)));
+                b.max_len = Some(b.max_len.map_or(*max, |cur| cur.min(*max)));
+            }
+            DomainRule::PrintableAsciiLen { min, max } => {
+                b.printable_ascii = true;
+                b.min_len = Some(b.min_len.map_or(*min, |cur| cur.max(*min)));
+                b.max_len = Some(b.max_len.map_or(*max, |cur| cur.min(*max)));
             }
             DomainRule::Forbid(s) => {
-                forbid.insert(s.clone());
+                b.forbid.insert(s.clone());
             }
-            DomainRule::SingleScalar => single_scalar = true,
+            DomainRule::SingleScalar => b.single_scalar = true,
             DomainRule::NonNegative => {
-                non_negative = true;
-                min_num = Some(min_num.map_or(0.0, |cur| cur.max(0.0)));
+                b.non_negative = true;
+                b.min_num = Some(b.min_num.map_or(0.0, |cur| cur.max(0.0)));
             }
         }
     }
 
-    (
-        min_num,
-        max_num,
-        min_len,
-        max_len,
-        non_empty,
-        finite,
-        single_scalar,
-        non_negative,
-        forbid,
-    )
+    b
 }
 
 fn check_domain_not_tightened(
@@ -446,36 +457,40 @@ fn check_domain_not_tightened(
                 });
                 return;
             }
-            let (p_min, p_max, p_lmin, p_lmax, p_ne, p_fin, p_ss, p_nn, p_forbid) =
-                effective_bounds(&p.rules);
-            let (c_min, c_max, c_lmin, c_lmax, c_ne, c_fin, c_ss, c_nn, c_forbid) =
-                effective_bounds(&c.rules);
+            let pb = effective_bounds(&p.rules);
+            let cb = effective_bounds(&c.rules);
 
-            if !p_ne && c_ne {
+            if !pb.non_empty && cb.non_empty {
                 out.push(Diagnostic {
                     path: path.to_string(),
                     message: "domain tightened with NonEmpty without breaking_version = true".to_string(),
                 });
             }
-            if !p_fin && c_fin {
+            if !pb.finite && cb.finite {
                 out.push(Diagnostic {
                     path: path.to_string(),
                     message: "domain tightened with Finite without breaking_version = true".to_string(),
                 });
             }
-            if !p_ss && c_ss {
+            if !pb.single_scalar && cb.single_scalar {
                 out.push(Diagnostic {
                     path: path.to_string(),
                     message: "domain tightened with SingleScalar without breaking_version = true".to_string(),
                 });
             }
-            if !p_nn && c_nn && p_min.is_none_or(|m| m < 0.0) {
+            if !pb.printable_ascii && cb.printable_ascii {
+                out.push(Diagnostic {
+                    path: path.to_string(),
+                    message: "domain tightened with PrintableAsciiLen without breaking_version = true".to_string(),
+                });
+            }
+            if !pb.non_negative && cb.non_negative && pb.min_num.is_none_or(|m| m < 0.0) {
                 out.push(Diagnostic {
                     path: path.to_string(),
                     message: "domain tightened with NonNegative without breaking_version = true".to_string(),
                 });
             }
-            match (p_min, c_min) {
+            match (pb.min_num, cb.min_num) {
                 (None, Some(cm)) => out.push(Diagnostic {
                     path: path.to_string(),
                     message: format!("domain added minimum bound {cm} without breaking_version = true"),
@@ -486,7 +501,7 @@ fn check_domain_not_tightened(
                 }),
                 _ => {}
             }
-            match (p_max, c_max) {
+            match (pb.max_num, cb.max_num) {
                 (None, Some(cm)) => out.push(Diagnostic {
                     path: path.to_string(),
                     message: format!("domain added maximum bound {cm} without breaking_version = true"),
@@ -497,7 +512,7 @@ fn check_domain_not_tightened(
                 }),
                 _ => {}
             }
-            match (p_lmin, c_lmin) {
+            match (pb.min_len, cb.min_len) {
                 (None, Some(cm)) => out.push(Diagnostic {
                     path: path.to_string(),
                     message: format!("domain added min AsciiLen {cm} without breaking_version = true"),
@@ -508,7 +523,7 @@ fn check_domain_not_tightened(
                 }),
                 _ => {}
             }
-            match (p_lmax, c_lmax) {
+            match (pb.max_len, cb.max_len) {
                 (None, Some(cm)) => out.push(Diagnostic {
                     path: path.to_string(),
                     message: format!("domain added max AsciiLen {cm} without breaking_version = true"),
@@ -519,7 +534,7 @@ fn check_domain_not_tightened(
                 }),
                 _ => {}
             }
-            for added in c_forbid.difference(&p_forbid) {
+            for added in cb.forbid.difference(&pb.forbid) {
                 out.push(Diagnostic {
                     path: path.to_string(),
                     message: format!(
