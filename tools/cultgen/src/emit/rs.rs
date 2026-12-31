@@ -225,6 +225,14 @@ fn emit_one_domain(buf: &mut String, domain: &DomainDef, err_ty: &str) {
                     );
                     let _ = writeln!(buf, "        }}");
                 }
+                DomainRule::NoControl => {
+                    let _ = writeln!(buf, "        if value.chars().any(char::is_control) {{");
+                    let _ = writeln!(
+                        buf,
+                        "            return Err({err_ty}::new({name:?}, \"no_control\", \"must not contain control characters\"));"
+                    );
+                    let _ = writeln!(buf, "        }}");
+                }
                 _ => {}
             }
         }

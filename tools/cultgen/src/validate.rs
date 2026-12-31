@@ -330,7 +330,7 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
             let rpath = format!("{path}.rule[{ridx}]");
             match rule {
                 DomainRule::Present => {}
-                DomainRule::NonEmpty | DomainRule::SingleScalar => {
+                DomainRule::NonEmpty | DomainRule::SingleScalar | DomainRule::NoControl => {
                     if !is_string {
                         out.push(Diagnostic {
                             path: rpath,
@@ -1169,6 +1169,15 @@ fn validate_string_domain_default(
                     path: path.to_string(),
                     message: format!(
                         "default value {val:?} violates domain `{}` Forbid({forbidden:?})",
+                        domain.name
+                    ),
+                });
+            }
+            DomainRule::NoControl if val.chars().any(char::is_control) => {
+                out.push(Diagnostic {
+                    path: path.to_string(),
+                    message: format!(
+                        "default value {val:?} violates domain `{}` NoControl",
                         domain.name
                     ),
                 });

@@ -84,6 +84,7 @@ return n;
  */
 export type Seq = number;
 export function assertSeq(value: number): Seq {
+  if (typeof value !== "number" || !Number.isInteger(value)) throw new Error("Seq: expected an integer");
   if (!(value >= 1)) throw new Error("Seq: below minimum 1");
   return value;
 }
@@ -104,6 +105,7 @@ export const seqCodec: Codec<Seq> = {
  */
 export type BoundedPct = number;
 export function assertBoundedPct(value: number): BoundedPct {
+  if (typeof value !== "number" || !Number.isInteger(value)) throw new Error("BoundedPct: expected an integer");
   if (!(value >= 0 && value <= 100)) throw new Error("BoundedPct: outside range 0..=100");
   return value;
 }
@@ -124,6 +126,7 @@ export const boundedPctCodec: Codec<BoundedPct> = {
  */
 export type CapMax = number;
 export function assertCapMax(value: number): CapMax {
+  if (typeof value !== "number" || !Number.isInteger(value)) throw new Error("CapMax: expected an integer");
   if (!(value <= 1000)) throw new Error("CapMax: exceeds maximum 1000");
   return value;
 }
@@ -144,6 +147,7 @@ export const capMaxCodec: Codec<CapMax> = {
  */
 export type NonNegCount = number | bigint;
 export function assertNonNegCount(value: number | bigint): NonNegCount {
+  if (typeof value !== "bigint" && (typeof value !== "number" || !Number.isInteger(value))) throw new Error("NonNegCount: expected an integer");
   const v = typeof value === "bigint" ? value : BigInt(value);
   if (v < 0n) throw new Error("NonNegCount: must be non-negative");
   return value;

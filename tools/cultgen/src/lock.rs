@@ -368,6 +368,7 @@ struct DomainBounds {
     min_len: Option<usize>,
     max_len: Option<usize>,
     printable_ascii: bool,
+    no_control: bool,
     non_empty: bool,
     finite: bool,
     single_scalar: bool,
@@ -382,6 +383,7 @@ fn effective_bounds(rules: &[DomainRule]) -> DomainBounds {
         min_len: None,
         max_len: None,
         printable_ascii: false,
+        no_control: false,
         non_empty: false,
         finite: false,
         single_scalar: false,
@@ -409,6 +411,7 @@ fn effective_bounds(rules: &[DomainRule]) -> DomainBounds {
                 b.min_len = Some(b.min_len.map_or(*min, |cur| cur.max(*min)));
                 b.max_len = Some(b.max_len.map_or(*max, |cur| cur.min(*max)));
             }
+            DomainRule::NoControl => b.no_control = true,
             DomainRule::Forbid(s) => {
                 b.forbid.insert(s.clone());
             }
@@ -482,6 +485,12 @@ fn check_domain_not_tightened(
                 out.push(Diagnostic {
                     path: path.to_string(),
                     message: "domain tightened with PrintableAsciiLen without breaking_version = true".to_string(),
+                });
+            }
+            if !pb.no_control && cb.no_control {
+                out.push(Diagnostic {
+                    path: path.to_string(),
+                    message: "domain tightened with NoControl without breaking_version = true".to_string(),
                 });
             }
             if !pb.non_negative && cb.non_negative && pb.min_num.is_none_or(|m| m < 0.0) {

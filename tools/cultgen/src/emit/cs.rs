@@ -437,6 +437,15 @@ fn emit_cs_domain_validator(buf: &mut String, domain: &DomainDef, ex: &str) {
                         "            if (value.IndexOf(\"{esc}\", StringComparison.Ordinal) >= 0) throw new {ex}(\"{name}\", \"forbid\");"
                     );
                 }
+                DomainRule::NoControl => {
+                    buf.push_str("            foreach (var c in value)\n");
+                    buf.push_str("            {\n");
+                    let _ = writeln!(
+                        buf,
+                        "                if (char.IsControl(c)) throw new {ex}(\"{name}\", \"no_control\");"
+                    );
+                    buf.push_str("            }\n");
+                }
                 _ => {}
             }
         }

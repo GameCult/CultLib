@@ -81,6 +81,7 @@ pub enum DomainRule {
     Finite,
     AsciiLen { min: usize, max: usize },
     PrintableAsciiLen { min: usize, max: usize },
+    NoControl,
     Forbid(String),
     SingleScalar,
     NonNegative,

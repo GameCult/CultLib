@@ -1937,6 +1937,93 @@ fn cut0_gaps_g1_g3_g4_g5_g9_behavior_and_evolution() {
     assert_fails_with(&bad_unit_equals, "collides with reserved C# member `Equals`");
 }
 
+#[test]
+fn no_control_domain_rule_and_ts_integer_assertions() {
+    let mut schema = base_schema();
+    schema.domains.push(DomainDef {
+        name: "NoCtrlText".to_string(),
+        base: DomainBase::String,
+        rules: vec![DomainRule::Present, DomainRule::NoControl],
+        doc: None,
+    });
+    schema.domains.push(DomainDef {
+        name: "Count".to_string(),
+        base: DomainBase::I64,
+        rules: vec![DomainRule::NonNegative],
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "clean_text".to_string(),
+        ty: TypeRef::Named("NoCtrlText".to_string()),
+        default: Some(DefaultValue::String("hello é".to_string())),
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+
+    let ir = normalize_schema(&schema).expect("NoControl schema valid");
+    let rs_files: BTreeMap<String, String> = cultgen::emit::rs::emit_rs(&ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+    let cs_files: BTreeMap<String, String> = cultgen::emit::cs::emit_cs(&ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+    let ts_files: BTreeMap<String, String> =
+        cultgen::emit::ts::emit_ts(&ir, &cultgen::emit::EmitConfig::default())
+            .into_iter()
+            .map(|f| (f.rel_path, f.content))
+            .collect();
+
+    assert!(rs_files["domain.rs"].contains("value.chars().any(char::is_control)"));
+    assert!(cs_files["Domain.g.cs"].contains("char.IsControl(c)"));
+    assert!(ts_files["domain.ts"].contains("[\\u0000-\\u001F\\u007F-\\u009F]"));
+
+    // TS integer checks on I32 (Seq) and I64 (Count).
+    let domain_ts = &ts_files["domain.ts"];
+    let seq_start = domain_ts.find("export function assertSeq(").unwrap();
+    let seq_end = domain_ts[seq_start..].find("export const seqCodec").unwrap() + seq_start;
+    assert!(domain_ts[seq_start..seq_end].contains("!Number.isInteger(value)"));
+
+    let count_start = domain_ts.find("export function assertCount(").unwrap();
+    let count_end = domain_ts[count_start..].find("export const countCodec").unwrap() + count_start;
+    assert!(domain_ts[count_start..count_end].contains("typeof value !== \"bigint\" && (typeof value !== \"number\" || !Number.isInteger(value))"));
+
+    // Validation rejects NoControl on numeric domain and control chars in default literal (0x1f, 0x7f, 0x85).
+    let mut bad_num = schema.clone();
+    bad_num.domains.push(DomainDef {
+        name: "BadCtrl".to_string(),
+        base: DomainBase::I32,
+        rules: vec![DomainRule::NoControl],
+        doc: None,
+    });
+    assert_fails_with(&bad_num, "NoControl is only valid for string/char domains");
+
+    for ctrl in ["\u{0000}", "\u{001f}", "\u{007f}", "\u{0085}"] {
+        let mut bad_def = schema.clone();
+        bad_def.documents[1].slots[2].default = Some(DefaultValue::String(format!("a{ctrl}b")));
+        assert_fails_with(&bad_def, "NoControl");
+    }
+
+    // Lock evolution: adding NoControl requires breaking_version = true; removing it is allowed.
+    let lock_with_ctrl = initial_lock(&ir);
+    let mut without_ctrl = schema.clone();
+    without_ctrl
+        .domains
+        .iter_mut()
+        .find(|d| d.name == "NoCtrlText")
+        .unwrap()
+        .rules = vec![DomainRule::Present];
+    let ir_without = normalize_schema(&without_ctrl).unwrap();
+    let lock_without = check_and_update_lock(&ir_without, &lock_with_ctrl)
+        .expect("removing NoControl is widening and allowed");
+
+    let errs = check_and_update_lock(&ir, &lock_without).unwrap_err();
+    assert!(errs.iter().any(|e| e.message.contains("tightened with NoControl")));
+}
+
 fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

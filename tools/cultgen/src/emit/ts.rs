@@ -294,11 +294,21 @@ fn emit_one_domain_ts(buf: &mut String, domain: &DomainDef) {
                             "  if (value.includes({lit})) throw new Error(\"{name}: contains forbidden substring\");"
                         );
                     }
+                    DomainRule::NoControl => {
+                        let _ = writeln!(
+                            buf,
+                            "  if (/[\\u0000-\\u001F\\u007F-\\u009F]/.test(value)) throw new Error(\"{name}: must not contain control characters\");"
+                        );
+                    }
                     _ => {}
                 }
             }
         }
         DomainBase::I64 => {
+            let _ = writeln!(
+                buf,
+                "  if (typeof value !== \"bigint\" && (typeof value !== \"number\" || !Number.isInteger(value))) throw new Error(\"{name}: expected an integer\");"
+            );
             buf.push_str("  const v = typeof value === \"bigint\" ? value : BigInt(value);\n");
             for rule in &domain.rules {
                 match rule {
@@ -339,6 +349,11 @@ fn emit_one_domain_ts(buf: &mut String, domain: &DomainDef) {
                 let _ = writeln!(
                     buf,
                     "  if (typeof value !== \"number\" || !Number.isInteger(value) || value < 0 || value > 255) throw new Error(\"{name}: expected a byte in 0..=255\");"
+                );
+            } else if domain.base == DomainBase::I32 {
+                let _ = writeln!(
+                    buf,
+                    "  if (typeof value !== \"number\" || !Number.isInteger(value)) throw new Error(\"{name}: expected an integer\");"
                 );
             }
             for rule in &domain.rules {

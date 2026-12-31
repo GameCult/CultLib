@@ -213,6 +213,8 @@ test("CommandResult #brand refuses direct constructor, codec.encode, and schema.
 
 test("all 9 domain rules and nonNullList/immutableArray/validate guards enforce contracts", () => {
   assert.throws(() => assertSeq(0));
+  assert.throws(() => assertSeq(1.5));
+  assert.throws(() => assertSeq(Number.NaN));
   assert.equal(assertSeq(1), 1);
 
   assert.throws(() => assertBoundedPct(-1));
@@ -223,6 +225,8 @@ test("all 9 domain rules and nonNullList/immutableArray/validate guards enforce 
   assert.equal(assertCapMax(1000), 1000);
 
   assert.throws(() => assertNonNegCount(-1));
+  assert.throws(() => assertNonNegCount(1.5));
+  assert.throws(() => assertNonNegCount(Number.NaN));
   assert.equal(assertNonNegCount(9_007_199_254_740_995n), 9_007_199_254_740_995n);
 
   assert.throws(() => assertFiniteWeight(Number.NaN));
