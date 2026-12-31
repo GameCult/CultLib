@@ -1,0 +1,783 @@
+{
+  "lock_version": 1,
+  "package": "parity.contract",
+  "families": {
+    "parity.command_result": {
+      "kind": "Document",
+      "schema": "parity.command_result.v1",
+      "schema_version": "parity.command_result.v1",
+      "cs_type_name": "CommandResult",
+      "validate": false,
+      "slots": {
+        "0": {
+          "name": "invocation_id",
+          "wire_type": "string",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.String",
+          "domain": null
+        },
+        "1": {
+          "name": "seq",
+          "wire_type": "i32",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Int32",
+          "domain": {
+            "name": "Seq",
+            "base": "I32",
+            "rules": [
+              {
+                "Min": 1.0
+              }
+            ]
+          }
+        },
+        "2": {
+          "name": "outcome",
+          "wire_type": "ref:Outcome",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "CultgenParity.Contract.Outcome",
+          "domain": null
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::ArgValue": {
+      "kind": "Union",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "ArgValue",
+      "validate": false,
+      "slots": {},
+      "arms": {
+        "0": {
+          "variant_name": "Bind",
+          "cs_type_name": "ArgValueBind",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "path",
+                  "wire_type": "string",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "System.String",
+                  "domain": null
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        },
+        "1": {
+          "variant_name": "Lit",
+          "cs_type_name": "ArgLit",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "text",
+                  "wire_type": "string",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "System.String",
+                  "domain": null
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        }
+      },
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::Bind": {
+      "kind": "Record",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "Bind",
+      "validate": false,
+      "slots": {
+        "0": {
+          "name": "path",
+          "wire_type": "string",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.String",
+          "domain": null
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::CommandInvocation": {
+      "kind": "Record",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "CommandInvocation",
+      "validate": false,
+      "slots": {
+        "0": {
+          "name": "invocation_id",
+          "wire_type": "string",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.String",
+          "domain": null
+        },
+        "1": {
+          "name": "seq",
+          "wire_type": "i32",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Int32",
+          "domain": {
+            "name": "Seq",
+            "base": "I32",
+            "rules": [
+              {
+                "Min": 1.0
+              }
+            ]
+          }
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::DefaultProbe": {
+      "kind": "Record",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "DefaultProbe",
+      "validate": false,
+      "slots": {
+        "0": {
+          "name": "tag",
+          "wire_type": "string",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.String",
+          "domain": null
+        },
+        "1": {
+          "name": "hint",
+          "wire_type": "option<i32>",
+          "nullable": true,
+          "default": "Null",
+          "catalog_type_name": "System.Nullable<System.Int32>",
+          "domain": null
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::FloatVal": {
+      "kind": "Union",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "FloatVal",
+      "validate": false,
+      "slots": {},
+      "arms": {
+        "-1": {
+          "variant_name": "Unset",
+          "cs_type_name": null,
+          "payload": "Unit"
+        },
+        "0": {
+          "variant_name": "Const",
+          "cs_type_name": "FloatValConst",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "value",
+                  "wire_type": "f64",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "System.Double",
+                  "domain": {
+                    "name": "FiniteWeight",
+                    "base": "F64",
+                    "rules": [
+                      "Finite"
+                    ]
+                  }
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        },
+        "1": {
+          "variant_name": "Bind",
+          "cs_type_name": "FloatValBind",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "path",
+                  "wire_type": "string",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "System.String",
+                  "domain": null
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        }
+      },
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::LabelVal": {
+      "kind": "Union",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "LabelVal",
+      "validate": false,
+      "slots": {},
+      "arms": {
+        "-1": {
+          "variant_name": "Unset",
+          "cs_type_name": null,
+          "payload": "Unit"
+        },
+        "0": {
+          "variant_name": "Const",
+          "cs_type_name": "LabelValConst",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "value",
+                  "wire_type": "string",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "System.String",
+                  "domain": {
+                    "name": "Segment",
+                    "base": "String",
+                    "rules": [
+                      "Present",
+                      "NonEmpty",
+                      {
+                        "Forbid": "."
+                      }
+                    ]
+                  }
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        },
+        "1": {
+          "variant_name": "Bind",
+          "cs_type_name": "LabelValBind",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "path",
+                  "wire_type": "string",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "System.String",
+                  "domain": null
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        }
+      },
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::Outcome": {
+      "kind": "Union",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "Outcome",
+      "validate": false,
+      "slots": {},
+      "arms": {
+        "-1": {
+          "variant_name": "Cancelled",
+          "cs_type_name": null,
+          "payload": "Unit"
+        },
+        "0": {
+          "variant_name": "Pending",
+          "cs_type_name": "PendingOutcome",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "message",
+                  "wire_type": "string",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "System.String",
+                  "domain": null
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        },
+        "1": {
+          "variant_name": "Completed",
+          "cs_type_name": "OutcomeCompleted",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "source_version",
+                  "wire_type": "option<i64>",
+                  "nullable": true,
+                  "default": null,
+                  "catalog_type_name": "System.Nullable<System.Int64>",
+                  "domain": {
+                    "name": "NonNegCount",
+                    "base": "I64",
+                    "rules": [
+                      "NonNegative"
+                    ]
+                  }
+                },
+                "1": {
+                  "name": "clear_drafts",
+                  "wire_type": "bool",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "System.Boolean",
+                  "domain": null
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        }
+      },
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::OutcomeBatch": {
+      "kind": "Record",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "OutcomeBatch",
+      "validate": false,
+      "slots": {
+        "0": {
+          "name": "outcomes",
+          "wire_type": "list<ref:Outcome>",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Collections.Generic.List<CultgenParity.Contract.Outcome>",
+          "domain": null
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::ParityNode": {
+      "kind": "Union",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "ParityNode",
+      "validate": false,
+      "slots": {},
+      "arms": {
+        "0": {
+          "variant_name": "Leaf",
+          "cs_type_name": "ParityNodeLeaf",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "text",
+                  "wire_type": "string",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "System.String",
+                  "domain": null
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        },
+        "1": {
+          "variant_name": "Branch",
+          "cs_type_name": "ParityNodeBranch",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "child",
+                  "wire_type": "option<ref:ParityNode>",
+                  "nullable": true,
+                  "default": null,
+                  "catalog_type_name": "CultgenParity.Contract.ParityNode",
+                  "domain": null
+                },
+                "1": {
+                  "name": "children",
+                  "wire_type": "immutable_array<ref:ParityNode>",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "System.Collections.Immutable.ImmutableArray<CultgenParity.Contract.ParityNode>",
+                  "domain": null
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        }
+      },
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::SelectNode": {
+      "kind": "Record",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "SelectNode",
+      "validate": false,
+      "slots": {
+        "0": {
+          "name": "bind",
+          "wire_type": "ref:Bind",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "CultgenParity.Contract.Bind",
+          "domain": null
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::ValidatedPayload": {
+      "kind": "Record",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "ValidatedPayload",
+      "validate": true,
+      "slots": {
+        "0": {
+          "name": "label",
+          "wire_type": "string",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.String",
+          "domain": null
+        },
+        "1": {
+          "name": "raw",
+          "wire_type": "bytes",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Byte[]",
+          "domain": null
+        },
+        "2": {
+          "name": "note",
+          "wire_type": "option<bytes>",
+          "nullable": true,
+          "default": null,
+          "catalog_type_name": "System.Byte[]",
+          "domain": null
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.document": {
+      "kind": "Document",
+      "schema": "parity.document.v1",
+      "schema_version": "parity.document.v1",
+      "cs_type_name": "ParityDocument",
+      "validate": false,
+      "slots": {
+        "0": {
+          "name": "id",
+          "wire_type": "string",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.String",
+          "domain": {
+            "name": "Segment",
+            "base": "String",
+            "rules": [
+              "Present",
+              "NonEmpty",
+              {
+                "Forbid": "."
+              }
+            ]
+          }
+        },
+        "1": {
+          "name": "seq",
+          "wire_type": "i32",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Int32",
+          "domain": {
+            "name": "Seq",
+            "base": "I32",
+            "rules": [
+              {
+                "Min": 1.0
+              }
+            ]
+          }
+        },
+        "2": {
+          "name": "pct",
+          "wire_type": "i32",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Int32",
+          "domain": {
+            "name": "BoundedPct",
+            "base": "I32",
+            "rules": [
+              {
+                "Range": {
+                  "min": 0.0,
+                  "max": 100.0
+                }
+              }
+            ]
+          }
+        },
+        "3": {
+          "name": "cap",
+          "wire_type": "i32",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Int32",
+          "domain": {
+            "name": "CapMax",
+            "base": "I32",
+            "rules": [
+              {
+                "Max": 1000.0
+              }
+            ]
+          }
+        },
+        "4": {
+          "name": "count",
+          "wire_type": "i64",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Int64",
+          "domain": {
+            "name": "NonNegCount",
+            "base": "I64",
+            "rules": [
+              "NonNegative"
+            ]
+          }
+        },
+        "5": {
+          "name": "weight",
+          "wire_type": "f64",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Double",
+          "domain": {
+            "name": "FiniteWeight",
+            "base": "F64",
+            "rules": [
+              "Finite"
+            ]
+          }
+        },
+        "6": {
+          "name": "font",
+          "wire_type": "string",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.String",
+          "domain": {
+            "name": "FontTag",
+            "base": "String",
+            "rules": [
+              {
+                "AsciiLen": {
+                  "min": 1,
+                  "max": 16
+                }
+              }
+            ]
+          }
+        },
+        "7": {
+          "name": "key_char",
+          "wire_type": "string",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.String",
+          "domain": {
+            "name": "CharKey",
+            "base": "CharScalar",
+            "rules": [
+              "SingleScalar"
+            ]
+          }
+        },
+        "8": {
+          "name": "channel",
+          "wire_type": "u8",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Byte",
+          "domain": {
+            "name": "ChannelByte",
+            "base": "Channel",
+            "rules": []
+          }
+        },
+        "9": {
+          "name": "raw",
+          "wire_type": "bytes",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.ReadOnlyMemory<System.Byte>",
+          "domain": null
+        },
+        "10": {
+          "name": "opt_raw",
+          "wire_type": "option<bytes>",
+          "nullable": true,
+          "default": null,
+          "catalog_type_name": "System.Nullable<System.ReadOnlyMemory<System.Byte>>",
+          "domain": null
+        },
+        "11": {
+          "name": "select",
+          "wire_type": "ref:SelectNode",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "CultgenParity.Contract.SelectNode",
+          "domain": null
+        },
+        "12": {
+          "name": "arg",
+          "wire_type": "ref:ArgValue",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "CultgenParity.Contract.ArgValue",
+          "domain": null
+        },
+        "13": {
+          "name": "float_val",
+          "wire_type": "ref:FloatVal",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "CultgenParity.Contract.FloatVal",
+          "domain": null
+        },
+        "14": {
+          "name": "label_val",
+          "wire_type": "ref:LabelVal",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "CultgenParity.Contract.LabelVal",
+          "domain": null
+        },
+        "15": {
+          "name": "root",
+          "wire_type": "option<ref:ParityNode>",
+          "nullable": true,
+          "default": null,
+          "catalog_type_name": "CultgenParity.Contract.ParityNode",
+          "domain": null
+        },
+        "16": {
+          "name": "tags",
+          "wire_type": "list<string>",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Collections.Generic.List<System.String>",
+          "domain": null
+        },
+        "17": {
+          "name": "outcomes",
+          "wire_type": "immutable_array<ref:Outcome>",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Collections.Immutable.ImmutableArray<CultgenParity.Contract.Outcome>",
+          "domain": null
+        },
+        "18": {
+          "name": "shortcuts",
+          "wire_type": "immutable_array<string>",
+          "nullable": false,
+          "default": "EmptyList",
+          "catalog_type_name": "System.Collections.Immutable.ImmutableArray<System.String>",
+          "domain": null
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.validated_doc": {
+      "kind": "Document",
+      "schema": "parity.validated_doc.v1",
+      "schema_version": "parity.validated_doc.v1",
+      "cs_type_name": "ValidatedDoc",
+      "validate": true,
+      "slots": {
+        "0": {
+          "name": "title",
+          "wire_type": "string",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.String",
+          "domain": null
+        },
+        "1": {
+          "name": "payload",
+          "wire_type": "bytes",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.ReadOnlyMemory<System.Byte>",
+          "domain": null
+        },
+        "2": {
+          "name": "extra",
+          "wire_type": "option<bytes>",
+          "nullable": true,
+          "default": null,
+          "catalog_type_name": "System.Nullable<System.ReadOnlyMemory<System.Byte>>",
+          "domain": null
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    }
+  }
+}

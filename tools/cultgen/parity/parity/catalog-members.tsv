@@ -1,0 +1,26 @@
+type_id	schema	version	slot	member_name	type_name	is_reference	is_many	target_schema_name	is_name	index_alias
+parity.command_result	parity.command_result.v1	parity.command_result.v1	0	InvocationId	System.String	false	false		false	
+parity.command_result	parity.command_result.v1	parity.command_result.v1	1	Seq	System.Int32	false	false		false	
+parity.command_result	parity.command_result.v1	parity.command_result.v1	2	Outcome	CultgenParity.Contract.Outcome	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	0	Id	System.String	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	1	Seq	System.Int32	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	2	Pct	System.Int32	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	3	Cap	System.Int32	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	4	Count	System.Int64	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	5	Weight	System.Double	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	6	Font	System.String	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	7	KeyChar	System.String	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	8	Channel	System.Byte	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	9	Raw	System.ReadOnlyMemory<System.Byte>	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	10	OptRaw	System.Nullable<System.ReadOnlyMemory<System.Byte>>	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	11	Select	CultgenParity.Contract.SelectNode	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	12	Arg	CultgenParity.Contract.ArgValue	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	13	FloatVal	CultgenParity.Contract.FloatVal	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	14	LabelVal	CultgenParity.Contract.LabelVal	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	15	Root	CultgenParity.Contract.ParityNode	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	16	Tags	System.Collections.Generic.List<System.String>	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	17	Outcomes	System.Collections.Immutable.ImmutableArray<CultgenParity.Contract.Outcome>	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	18	Shortcuts	System.Collections.Immutable.ImmutableArray<System.String>	false	false		false	
+parity.validated_doc	parity.validated_doc.v1	parity.validated_doc.v1	0	Title	System.String	false	false		false	
+parity.validated_doc	parity.validated_doc.v1	parity.validated_doc.v1	1	Payload	System.ReadOnlyMemory<System.Byte>	false	false		false	
+parity.validated_doc	parity.validated_doc.v1	parity.validated_doc.v1	2	Extra	System.Nullable<System.ReadOnlyMemory<System.Byte>>	false	false		false	

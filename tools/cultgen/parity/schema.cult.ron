@@ -1,0 +1,253 @@
+Schema(
+  package: "parity.contract",
+  cs_namespace: "CultgenParity.Contract",
+  domain_exception: "CultgenParity.Contract.ParityDomainException",
+  rust_error_type: "ParityDomainError",
+  list_mode: Immutable,
+  union_tag: "kind",
+  doc: Some("Self-contained 3-runtime parity schema exercising all slots IR features"),
+  domains: [
+    (name: "Seq", base: I32, rules: [Min(1.0)], doc: Some("Positive sequence number")),
+    (name: "BoundedPct", base: I32, rules: [Range(min: 0.0, max: 100.0)], doc: Some("Percentage 0..=100")),
+    (name: "CapMax", base: I32, rules: [Max(1000.0)], doc: Some("Upper-bounded int32")),
+    (name: "NonNegCount", base: I64, rules: [NonNegative], doc: Some("Non-negative int64")),
+    (name: "FiniteWeight", base: F64, rules: [Finite], doc: Some("Finite float64")),
+    (name: "Segment", base: String, rules: [Present, NonEmpty, Forbid(".")], doc: Some("Non-empty path segment without dots")),
+    (name: "FontTag", base: String, rules: [AsciiLen(min: 1, max: 16)], doc: Some("Short ASCII tag")),
+    (name: "CharKey", base: CharScalar, rules: [SingleScalar], doc: Some("Single Unicode scalar")),
+    (name: "ChannelByte", base: Channel, rules: [], doc: Some("0..=255 channel byte")),
+  ],
+  records: [
+    (
+      name: "Bind",
+      slots: [
+        (key: 0, name: "path", ty: String, doc: Some("Binding path")),
+      ],
+      doc: Some("Reused binding payload across unions and standalone"),
+    ),
+    (
+      name: "SelectNode",
+      slots: [
+        (key: 0, name: "bind", ty: Ref("Bind")),
+      ],
+      doc: Some("Standalone record holding Bind"),
+    ),
+    (
+      name: "CommandInvocation",
+      slots: [
+        (key: 0, name: "invocation_id", ty: String),
+        (key: 1, name: "seq", ty: Named("Seq")),
+      ],
+      doc: Some("Invocation input for CommandResult factories"),
+    ),
+    (
+      name: "ValidatedPayload",
+      validate: true,
+      slots: [
+        (key: 0, name: "label", ty: String),
+        (key: 1, name: "raw", ty: Bytes),
+        (key: 2, name: "note", ty: Option(Bytes)),
+      ],
+      doc: Some("CultSlots record combining non-optional bytes and validate = true"),
+    ),
+    (
+      name: "OutcomeBatch",
+      slots: [
+        (key: 0, name: "outcomes", ty: List(Named("Outcome"))),
+      ],
+      doc: Some("Batch holding non-null List<Outcome>"),
+    ),
+    (
+      name: "DefaultProbe",
+      slots: [
+        (key: 0, name: "tag", ty: String),
+        (key: 1, name: "hint", ty: Option(I32), default: Some(Null)),
+      ],
+      doc: Some("Record with trailing nullable slot default"),
+    ),
+  ],
+  unions: [
+    (
+      name: "Outcome",
+      arms: [
+        (
+          key: 0,
+          variant_name: "Pending",
+          payload: Some(InlineStruct(slots: [(key: 0, name: "message", ty: String)])),
+          cs_type_name: Some("PendingOutcome"),
+          doc: Some("Pending arm with single-use cs_type_name override"),
+        ),
+        (
+          key: 1,
+          variant_name: "Completed",
+          payload: Some(InlineStruct(slots: [
+            (key: 0, name: "source_version", ty: Option(Named("NonNegCount"))),
+            (key: 1, name: "clear_drafts", ty: Bool),
+          ])),
+          doc: Some("Completed arm"),
+        ),
+        (
+          key: -1,
+          variant_name: "Cancelled",
+          doc: Some("Cancelled unit arm with negative key"),
+        ),
+      ],
+      doc: Some("Command outcome union"),
+    ),
+    (
+      name: "ArgValue",
+      arms: [
+        (key: 0, variant_name: "Bind", payload: Some(Ref("Bind"))),
+        (
+          key: 1,
+          variant_name: "Lit",
+          payload: Some(InlineStruct(slots: [(key: 0, name: "text", ty: String)])),
+          cs_type_name: Some("ArgLit"),
+        ),
+      ],
+      doc: Some("Argument value union"),
+    ),
+    (
+      name: "ParityNode",
+      arms: [
+        (
+          key: 0,
+          variant_name: "Leaf",
+          payload: Some(InlineStruct(slots: [(key: 0, name: "text", ty: String)])),
+        ),
+        (
+          key: 1,
+          variant_name: "Branch",
+          payload: Some(InlineStruct(slots: [
+            (key: 0, name: "child", ty: Option(Ref("ParityNode"))),
+            (key: 1, name: "children", ty: ImmutableArray(Ref("ParityNode"))),
+          ])),
+        ),
+      ],
+      doc: Some("Recursive union exercising boxed_in_rust and lazy_in_ts"),
+    ),
+  ],
+  templates: [
+    (
+      name: "Val",
+      params: ["T"],
+      arms: [
+        (
+          key: 0,
+          variant_name: "Const",
+          payload: Some(InlineStruct(slots: [(key: 0, name: "value", ty: Var("T"))])),
+          doc: Some("Constant value arm"),
+        ),
+        (
+          key: 1,
+          variant_name: "Bind",
+          payload: Some(Ref("Bind")),
+          doc: Some("Reused Bind arm"),
+        ),
+        (
+          key: -1,
+          variant_name: "Unset",
+          doc: Some("Unset unit arm"),
+        ),
+      ],
+      doc: Some("Templated value union"),
+    ),
+  ],
+  instantiations: [
+    (name: "FloatVal", template: "Val", args: [Named("FiniteWeight")]),
+    (name: "LabelVal", template: "Val", args: [Named("Segment")]),
+  ],
+  documents: [
+    (
+      name: "ParityDocument",
+      type_id: "parity.document",
+      schema: "parity.document.v1",
+      version: "parity.document.v1",
+      slots: [
+        (key: 0, name: "id", ty: Named("Segment")),
+        (key: 1, name: "seq", ty: Named("Seq")),
+        (key: 2, name: "pct", ty: Named("BoundedPct")),
+        (key: 3, name: "cap", ty: Named("CapMax")),
+        (key: 4, name: "count", ty: Named("NonNegCount")),
+        (key: 5, name: "weight", ty: Named("FiniteWeight")),
+        (key: 6, name: "font", ty: Named("FontTag")),
+        (key: 7, name: "key_char", ty: Named("CharKey")),
+        (key: 8, name: "channel", ty: Named("ChannelByte")),
+        (key: 9, name: "raw", ty: Bytes, type_name: Some("System.ReadOnlyMemory<System.Byte>")),
+        (key: 10, name: "opt_raw", ty: Option(Bytes), type_name: Some("System.Nullable<System.ReadOnlyMemory<System.Byte>>")),
+        (key: 11, name: "select", ty: Ref("SelectNode")),
+        (key: 12, name: "arg", ty: Named("ArgValue")),
+        (key: 13, name: "float_val", ty: Named("FloatVal")),
+        (key: 14, name: "label_val", ty: Named("LabelVal")),
+        (key: 15, name: "root", ty: Option(Named("ParityNode"))),
+        (key: 16, name: "tags", ty: List(String)),
+        (key: 17, name: "outcomes", ty: ImmutableArray(Named("Outcome"))),
+        (key: 18, name: "shortcuts", ty: ImmutableArray(String), default: Some(EmptyList)),
+      ],
+      doc: Some("Full parity document covering all domains, collections, bytes, unions, templates, and cycles"),
+    ),
+    (
+      name: "CommandResult",
+      type_id: "parity.command_result",
+      schema: "parity.command_result.v1",
+      version: "parity.command_result.v1",
+      constructor: FactoryOnly((
+        key_helper: Some("result_key"),
+        factories: [
+          (
+            name: "pending",
+            cs_name: "Pending",
+            params: [
+              (name: "invocation", ty: Ref("CommandInvocation"), copy_to: [(slot: 0, field: "invocation_id")]),
+              (name: "seq", ty: Named("Seq")),
+              (name: "message", ty: String),
+            ],
+            arm: (slot: 2, union: "Outcome", variant: "Pending", args: ["message"]),
+            doc: Some("Build a Pending CommandResult"),
+          ),
+          (
+            name: "completed",
+            cs_name: "Completed",
+            params: [
+              (name: "invocation", ty: Ref("CommandInvocation"), copy_to: [(slot: 0, field: "invocation_id")]),
+              (name: "seq", ty: Named("Seq")),
+              (name: "source_version", ty: Option(Named("NonNegCount"))),
+              (name: "clear_drafts", ty: Bool),
+            ],
+            arm: (slot: 2, union: "Outcome", variant: "Completed", args: ["source_version", "clear_drafts"]),
+            doc: Some("Build a Completed CommandResult"),
+          ),
+          (
+            name: "cancelled",
+            cs_name: "Cancelled",
+            params: [
+              (name: "invocation", ty: Ref("CommandInvocation"), copy_to: [(slot: 0, field: "invocation_id")]),
+              (name: "seq", ty: Named("Seq")),
+            ],
+            arm: (slot: 2, union: "Outcome", variant: "Cancelled", args: []),
+            doc: Some("Build a Cancelled CommandResult"),
+          ),
+        ],
+      )),
+      slots: [
+        (key: 0, name: "invocation_id", ty: String),
+        (key: 1, name: "seq", ty: Named("Seq")),
+        (key: 2, name: "outcome", ty: Named("Outcome")),
+      ],
+      doc: Some("FactoryOnly document with single-door construction"),
+    ),
+    (
+      name: "ValidatedDoc",
+      type_id: "parity.validated_doc",
+      schema: "parity.validated_doc.v1",
+      version: "parity.validated_doc.v1",
+      validate: true,
+      slots: [
+        (key: 0, name: "title", ty: String),
+        (key: 1, name: "payload", ty: Bytes, type_name: Some("System.ReadOnlyMemory<System.Byte>")),
+        (key: 2, name: "extra", ty: Option(Bytes), type_name: Some("System.Nullable<System.ReadOnlyMemory<System.Byte>>")),
+      ],
+      doc: Some("DatabaseEntry combining validate = true and non-optional bytes"),
+    ),
+  ],
+)

@@ -1,0 +1,11 @@
+[package]
+name = "cultgen-parity"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+cultcache-rs = { path = "../../../../packages/cultcache-rs" }
+rmp-serde = "1.3"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"

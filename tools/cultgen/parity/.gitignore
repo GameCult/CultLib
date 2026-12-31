@@ -1,0 +1,6 @@
+dist/
+dist-test/
+bin/
+obj/
+target/
+node_modules/

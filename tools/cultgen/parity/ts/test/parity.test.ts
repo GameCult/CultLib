@@ -1,0 +1,262 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+
+import { encode as msgpackEncode } from "@msgpack/msgpack";
+import {
+  CultCachePayloadDepthError,
+  decodeDocumentPayload,
+  documentPayloadBytes,
+  documentPayloadFromBytes,
+  encodeDocumentPayload,
+} from "@gamecult/cultcache-ts";
+
+import {
+  CommandResult,
+  argValueCodec,
+  assertBoundedPct,
+  assertCapMax,
+  assertChannelByte,
+  assertCharKey,
+  assertFiniteWeight,
+  assertFontTag,
+  assertNonNegCount,
+  assertSegment,
+  assertSeq,
+  commandResultCodec,
+  commandResultDocument,
+  defaultProbeCodec,
+  floatValCodec,
+  outcomeBatchCodec,
+  outcomeCodec,
+  parityDocumentCodec,
+  parityDocumentDocument,
+  parityNodeCodec,
+  validatedDocCodec,
+  validatedDocDocument,
+  validatedPayloadCodec,
+  type OutcomeBatch,
+  type ParityDocument,
+  type ValidatedDoc,
+} from "../src/generated";
+
+const parityRoot = join(__dirname, "..", "..", "..");
+const readVector = (name: string) => new Uint8Array(readFileSync(join(parityRoot, "vectors", name)));
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
+
+function canonicalParityDoc(): ParityDocument {
+  return {
+    id: "surface_main",
+    seq: 7,
+    pct: 85,
+    cap: 1000,
+    count: 42,
+    weight: 1.5,
+    font: "JetBrainsMono",
+    keyChar: "\u{1D11E}",
+    channel: 200,
+    raw: new Uint8Array([0x01, 0x02, 0xfe, 0xff]),
+    optRaw: new Uint8Array([0xaa, 0xbb]),
+    select: { bind: { path: "root.title" } },
+    arg: { kind: "Bind", path: "arg.path" },
+    floatVal: { kind: "Const", value: 2.25 },
+    labelVal: { kind: "Unset" },
+    root: {
+      kind: "Branch",
+      child: { kind: "Leaf", text: "inner" },
+      children: [
+        { kind: "Leaf", text: "c0" },
+        { kind: "Branch", child: null, children: [] },
+      ],
+    },
+    tags: ["alpha", "beta"],
+    outcomes: [
+      { kind: "Pending", message: "wait" },
+      { kind: "Completed", sourceVersion: 9, clearDrafts: true },
+      { kind: "Cancelled" },
+    ],
+    shortcuts: ["ctrl+s"],
+  };
+}
+
+function canonicalResult(): CommandResult {
+  return CommandResult.completed(
+    { invocationId: "inv-42", seq: 3 },
+    3,
+    9_007_199_254_740_995n,
+    true,
+  );
+}
+
+function canonicalValidatedDoc(): ValidatedDoc {
+  return {
+    title: "valid-doc",
+    payload: new Uint8Array([0x10, 0x20, 0x30]),
+    extra: null,
+  };
+}
+
+function canonicalBatch(): OutcomeBatch {
+  return {
+    outcomes: [
+      { kind: "Pending", message: "p" },
+      { kind: "Cancelled" },
+    ],
+  };
+}
+
+test("canonical fixtures are byte-identical to committed vectors and roundtrip", () => {
+  const doc = canonicalParityDoc();
+  const docBytes = documentPayloadBytes(encodeDocumentPayload(parityDocumentDocument, doc));
+  assert.equal(hex(docBytes), hex(readVector("canonical-parity.msgpack")));
+  const decodedDoc = decodeDocumentPayload(parityDocumentDocument, documentPayloadFromBytes(readVector("canonical-parity.msgpack")));
+  assert.deepEqual(decodedDoc, doc);
+
+  const res = canonicalResult();
+  assert.equal(Object.isFrozen(res), true);
+  assert.equal(CommandResult.isCommandResult(res), true);
+  const resBytes = documentPayloadBytes(encodeDocumentPayload(commandResultDocument, res));
+  assert.equal(hex(resBytes), hex(readVector("canonical-result.msgpack")));
+  const decodedRes = decodeDocumentPayload(commandResultDocument, documentPayloadFromBytes(readVector("canonical-result.msgpack")));
+  assert.equal(CommandResult.isCommandResult(decodedRes), true);
+  assert.equal(decodedRes.invocationId, "inv-42");
+  assert.equal(decodedRes.seq, 3);
+  assert.deepEqual(decodedRes.outcome, { kind: "Completed", sourceVersion: 9_007_199_254_740_995n, clearDrafts: true });
+
+  const vdoc = canonicalValidatedDoc();
+  const vdocBytes = documentPayloadBytes(encodeDocumentPayload(validatedDocDocument, vdoc));
+  assert.equal(hex(vdocBytes), hex(readVector("canonical-validated.msgpack")));
+  const decodedVdoc = decodeDocumentPayload(validatedDocDocument, documentPayloadFromBytes(readVector("canonical-validated.msgpack")));
+  assert.deepEqual(decodedVdoc, vdoc);
+
+  const batch = canonicalBatch();
+  const batchBytes = msgpackEncode(outcomeBatchCodec.encode(batch));
+  assert.equal(hex(batchBytes), hex(readVector("canonical-batch.msgpack")));
+  assert.deepEqual(outcomeBatchCodec.decode([
+    [
+      [0, ["p"]],
+      [-1, []],
+    ],
+  ]), batch);
+});
+
+test("catalog members match generated parity/catalog-members.tsv 1:1", () => {
+  const tsv = readFileSync(join(parityRoot, "parity", "catalog-members.tsv"), "utf8");
+  const expectedByType = new Map<string, { slot: number; memberName: string; typeName: string }[]>();
+  for (const line of tsv.split("\n").slice(1)) {
+    if (!line.trim()) continue;
+    const cols = line.split("\t");
+    const list = expectedByType.get(cols[0]) ?? [];
+    list.push({ slot: Number(cols[3]), memberName: cols[4], typeName: cols[5] });
+    expectedByType.set(cols[0], list);
+  }
+
+  for (const [doc] of [
+    [parityDocumentDocument],
+    [commandResultDocument],
+    [validatedDocDocument],
+  ] as const) {
+    const actual = doc.members!.map((m) => ({ slot: m.slot, memberName: m.memberName, typeName: m.typeName }));
+    assert.deepEqual(actual, expectedByType.get(doc.type));
+  }
+});
+
+test("CommandResult #brand refuses direct constructor, codec.encode, and schema.parse bypasses", () => {
+  const real = CommandResult.pending({ invocationId: "inv", seq: 1 }, 1, "ok");
+  assert.equal(CommandResult.isCommandResult(real), true);
+  assert.equal(Object.isFrozen(real.outcome), true);
+
+  const forged = { invocationId: "inv", seq: 1, outcome: { kind: "Cancelled" as const } };
+  assert.equal(CommandResult.isCommandResult(forged), false);
+  assert.throws(() => commandResultCodec.encode(forged as unknown as CommandResult), /built by its factories/);
+  assert.throws(() => commandResultDocument.schema.parse(forged), /built by its factories/);
+  assert.throws(() => encodeDocumentPayload(commandResultDocument, forged), /built by its factories/);
+  assert.throws(() => new (CommandResult as unknown as new (g: unknown, f: unknown) => CommandResult)(Symbol("fake"), forged), /built by its factories/);
+});
+
+test("all 9 domain rules and nonNullList/immutableArray/validate guards enforce contracts", () => {
+  assert.throws(() => assertSeq(0));
+  assert.equal(assertSeq(1), 1);
+
+  assert.throws(() => assertBoundedPct(-1));
+  assert.throws(() => assertBoundedPct(101));
+  assert.equal(assertBoundedPct(100), 100);
+
+  assert.throws(() => assertCapMax(1001));
+  assert.equal(assertCapMax(1000), 1000);
+
+  assert.throws(() => assertNonNegCount(-1));
+  assert.equal(assertNonNegCount(9_007_199_254_740_995n), 9_007_199_254_740_995n);
+
+  assert.throws(() => assertFiniteWeight(Number.NaN));
+  assert.throws(() => assertFiniteWeight(Number.POSITIVE_INFINITY));
+  assert.equal(assertFiniteWeight(-1.25), -1.25);
+
+  assert.throws(() => assertSegment(""));
+  assert.throws(() => assertSegment("a.b"));
+  assert.equal(assertSegment("ok"), "ok");
+
+  assert.throws(() => assertFontTag(""));
+  assert.throws(() => assertFontTag("0123456789abcdefX"));
+  assert.throws(() => assertFontTag("é"));
+  assert.equal(assertFontTag("Mono16"), "Mono16");
+
+  assert.throws(() => assertCharKey(""));
+  assert.throws(() => assertCharKey("ab"));
+  assert.throws(() => assertCharKey("\ud800"));
+  assert.equal(assertCharKey("\u{1D11E}"), "\u{1D11E}");
+
+  assert.throws(() => assertChannelByte(-1));
+  assert.throws(() => assertChannelByte(256));
+  assert.equal(assertChannelByte(255), 255);
+
+  // validate = true on write & decode
+  assert.throws(() => validatedPayloadCodec.encode({ label: "forbidden", raw: new Uint8Array([1]), note: null }), /forbidden/);
+  assert.throws(() => validatedPayloadCodec.decode(["forbidden", new Uint8Array([1]), null]), /forbidden/);
+  assert.throws(() => validatedPayloadCodec.decode(["ok", new Uint8Array([]), null]), /empty/);
+  assert.throws(() => validatedDocCodec.encode({ title: "forbidden", payload: new Uint8Array([1]), extra: null }), /forbidden/);
+  assert.throws(() => encodeDocumentPayload(validatedDocDocument, { title: "forbidden", payload: new Uint8Array([1]), extra: null }), /forbidden/);
+
+  // nonNullList rejects null in BOTH list(string) AND list(union)
+  const badTagsDoc = { ...canonicalParityDoc(), tags: ["ok", null as unknown as string] };
+  assert.throws(() => parityDocumentCodec.encode(badTagsDoc), /present/);
+  assert.throws(() => outcomeBatchCodec.decode([[[0, ["p"]], null]]), /present/);
+  assert.throws(() => parityDocumentCodec.decode(
+    [
+      "a", 1, 50, 10, 0, 1.0, "Mono", "a", 1, new Uint8Array([1]), null,
+      [["p"]], [0, ["p"]], [0, [1.0]], [-1, []], null, ["t"], [null], [],
+    ],
+  ), /present/);
+
+  // Trailing nullable default probe
+  assert.deepEqual(defaultProbeCodec.decode(["t"]), { tag: "t", hint: null });
+});
+
+test("negative wire probes: unknown arm, nil bytes, [1, 2] arrays, depth 257", () => {
+  // Unknown arm key
+  assert.throws(() => outcomeCodec.decode([99, ["x"]]), /unknown arm key 99/);
+  assert.throws(() => argValueCodec.decode([99, ["x"]]), /unknown arm key 99/);
+  assert.throws(() => floatValCodec.decode([99, [1.0]]), /unknown arm key 99/);
+  assert.throws(() => parityNodeCodec.decode([99, ["x"]]), /unknown arm key 99/);
+
+  // Nil non-optional bytes
+  assert.throws(() => validatedPayloadCodec.decode(["ok", null, null]), /present/);
+  const nilValidatedDoc = new Uint8Array([0x93, 0xa2, 0x6f, 0x6b, 0xc0, 0xc0]);
+  assert.throws(() => decodeDocumentPayload(validatedDocDocument, documentPayloadFromBytes(nilValidatedDoc)), /present/);
+
+  // MessagePack array [1, 2] in BOTH bytes and bytes?
+  const arrReq = new Uint8Array([0x93, 0xa2, 0x6f, 0x6b, 0x92, 0x01, 0x02, 0xc0]);
+  assert.throws(() => decodeDocumentPayload(validatedDocDocument, documentPayloadFromBytes(arrReq)), /expected bytes, found array/);
+  const arrOpt = new Uint8Array([0x93, 0xa2, 0x6f, 0x6b, 0xc4, 0x01, 0x05, 0x92, 0x01, 0x02]);
+  assert.throws(() => decodeDocumentPayload(validatedDocDocument, documentPayloadFromBytes(arrOpt)), /expected bytes, found array/);
+
+  // Depth 257 payload refused
+  const depth257 = new Uint8Array(258);
+  depth257.fill(0x91, 0, 257);
+  depth257[257] = 0xc0;
+  assert.throws(
+    () => decodeDocumentPayload(parityDocumentDocument, documentPayloadFromBytes(depth257)),
+    CultCachePayloadDepthError,
+  );
+});

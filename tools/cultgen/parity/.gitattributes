@@ -1,0 +1,5 @@
+rs/src/generated/** text eol=lf
+cs/CultgenParity.Contract/Generated/** text eol=lf
+ts/src/generated/** text eol=lf
+parity/** text eol=lf
+vectors/** binary
