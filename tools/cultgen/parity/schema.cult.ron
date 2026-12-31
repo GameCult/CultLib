@@ -14,6 +14,7 @@ Schema(
     (name: "FiniteWeight", base: F64, rules: [Finite], doc: Some("Finite float64")),
     (name: "Segment", base: String, rules: [Present, NonEmpty, Forbid(".")], doc: Some("Non-empty path segment without dots")),
     (name: "FontTag", base: String, rules: [AsciiLen(min: 1, max: 16)], doc: Some("Short ASCII tag")),
+    (name: "PrintableTag", base: String, rules: [PrintableAsciiLen(min: 1, max: 16)], doc: Some("Printable ASCII tag (0x20..=0x7e)")),
     (name: "CharKey", base: CharScalar, rules: [SingleScalar], doc: Some("Single Unicode scalar")),
     (name: "ChannelByte", base: Channel, rules: [], doc: Some("0..=255 channel byte")),
   ],
@@ -72,8 +73,49 @@ Schema(
       ],
       doc: Some("Record holding non-null List<Bytes>"),
     ),
+    (
+      name: "Rgba",
+      slots: [
+        (key: 0, name: "r", ty: Named("ChannelByte")),
+        (key: 1, name: "g", ty: Named("ChannelByte")),
+        (key: 2, name: "b", ty: Named("ChannelByte")),
+        (key: 3, name: "a", ty: Named("ChannelByte")),
+      ],
+      doc: Some("All-Copy Eq+Hash RGBA color value record"),
+    ),
+    (
+      name: "AxisTag",
+      slots: [
+        (key: 0, name: "tag", ty: Named("PrintableTag")),
+      ],
+      doc: Some("Font axis tag exercising PrintableAsciiLen"),
+    ),
   ],
   unions: [
+    (
+      name: "CursorIcon",
+      arms: [
+        (key: 0, variant_name: "Default"),
+        (key: 1, variant_name: "Pointer"),
+      ],
+      doc: Some("Unit-only union deriving Copy+Eq+Hash in Rust and static singletons in C#"),
+    ),
+    (
+      name: "PaintStop",
+      arms: [
+        (
+          key: 0,
+          variant_name: "Color",
+          payload: Some(InlineStruct(slots: [
+            (key: 0, name: "rgba", ty: Named("Rgba")),
+            (key: 1, name: "axis", ty: Named("AxisTag")),
+            (key: 2, name: "weight", ty: Named("FloatVal")),
+          ])),
+        ),
+        (key: -1, variant_name: "None"),
+      ],
+      doc: Some("Union declared before records and FloatVal to verify unified TS topological sort"),
+    ),
     (
       name: "Outcome",
       arms: [
@@ -163,6 +205,7 @@ Schema(
   instantiations: [
     (name: "FloatVal", template: "Val", args: [Named("FiniteWeight")]),
     (name: "LabelVal", template: "Val", args: [Named("Segment")]),
+    (name: "RgbaVal", template: "Val", args: [Named("Rgba")]),
   ],
   documents: [
     (

@@ -48,6 +48,9 @@ const instance = makeInstance(freezeDeep(checked));
  * FactoryOnly document with validate = true
  */
 export class ValidatedResult {
+  static readonly DOCUMENT_TYPE = "parity.validated_result";
+  static readonly SCHEMA_NAME = "parity.validated_result.v1";
+  static readonly SCHEMA_VERSION = "parity.validated_result.v1";
   #brand = true;
   readonly invocationId: string;
   readonly seq: Seq;
@@ -106,7 +109,7 @@ const instance = makeInstance(freezeDeep(checked));
 export const validatedResultDocument = defineDocumentType({
 type: "parity.validated_result",
 schemaId: "parity.validated_result.v1",
-schemaName: "parity.validated_result",
+schemaName: "parity.validated_result.v1",
 schemaVersion: "parity.validated_result.v1",
 global: false,
 schema: {

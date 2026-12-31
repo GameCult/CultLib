@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 /// Reused binding payload across unions and standalone
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 #[cultcache(type_name = "CultgenParity.Contract.Bind")]
 pub struct Bind {
     /// Binding path
@@ -11,7 +11,7 @@ pub struct Bind {
 }
 
 /// Standalone record holding Bind
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 #[cultcache(type_name = "CultgenParity.Contract.SelectNode")]
 pub struct SelectNode {
     #[cultcache(key = 0)]
@@ -19,7 +19,7 @@ pub struct SelectNode {
 }
 
 /// Invocation input for CommandResult factories
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 #[cultcache(type_name = "CultgenParity.Contract.CommandInvocation")]
 pub struct CommandInvocation {
     #[cultcache(key = 0)]
@@ -29,7 +29,7 @@ pub struct CommandInvocation {
 }
 
 /// CultSlots record combining non-optional bytes and validate = true
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 #[cultcache(type_name = "CultgenParity.Contract.ValidatedPayload", validate = "Self::validate")]
 pub struct ValidatedPayload {
     #[cultcache(key = 0)]
@@ -60,7 +60,7 @@ impl ValidatedPayload {
 }
 
 /// Batch holding non-null List<Outcome>
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 #[cultcache(type_name = "CultgenParity.Contract.OutcomeBatch")]
 pub struct OutcomeBatch {
     #[cultcache(key = 0)]
@@ -68,7 +68,7 @@ pub struct OutcomeBatch {
 }
 
 /// Record with trailing nullable slot default
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 #[cultcache(type_name = "CultgenParity.Contract.DefaultProbe")]
 pub struct DefaultProbe {
     #[cultcache(key = 0)]
@@ -78,22 +78,54 @@ pub struct DefaultProbe {
 }
 
 /// Record holding non-null List<Bytes>
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 #[cultcache(type_name = "CultgenParity.Contract.BytesBatch")]
 pub struct BytesBatch {
     #[cultcache(key = 0)]
     pub chunks: ::std::vec::Vec<::cultcache_rs::BinBytes>,
 }
 
-/// Pending arm with single-use cs_type_name override
+/// All-Copy Eq+Hash RGBA color value record
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
+#[cultcache(type_name = "CultgenParity.Contract.Rgba")]
+pub struct Rgba {
+    #[cultcache(key = 0)]
+    pub r: super::domain::ChannelByte,
+    #[cultcache(key = 1)]
+    pub g: super::domain::ChannelByte,
+    #[cultcache(key = 2)]
+    pub b: super::domain::ChannelByte,
+    #[cultcache(key = 3)]
+    pub a: super::domain::ChannelByte,
+}
+
+/// Font axis tag exercising PrintableAsciiLen
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
+#[cultcache(type_name = "CultgenParity.Contract.AxisTag")]
+pub struct AxisTag {
+    #[cultcache(key = 0)]
+    pub tag: super::domain::PrintableTag,
+}
+
 #[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+pub struct PaintStopColor {
+    #[cultcache(key = 0)]
+    pub rgba: super::types::Rgba,
+    #[cultcache(key = 1)]
+    pub axis: super::types::AxisTag,
+    #[cultcache(key = 2)]
+    pub weight: super::types::FloatVal,
+}
+
+/// Pending arm with single-use cs_type_name override
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 pub struct OutcomePending {
     #[cultcache(key = 0)]
     pub message: ::std::string::String,
 }
 
 /// Completed arm
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 pub struct OutcomeCompleted {
     #[cultcache(key = 0)]
     pub source_version: ::std::option::Option<super::domain::NonNegCount>,
@@ -101,19 +133,19 @@ pub struct OutcomeCompleted {
     pub clear_drafts: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 pub struct ArgValueLit {
     #[cultcache(key = 0)]
     pub text: ::std::string::String,
 }
 
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 pub struct ParityNodeLeaf {
     #[cultcache(key = 0)]
     pub text: ::std::string::String,
 }
 
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 pub struct ParityNodeBranch {
     #[cultcache(key = 0)]
     pub child: ::std::option::Option<::std::boxed::Box<super::types::ParityNode>>,
@@ -122,21 +154,48 @@ pub struct ParityNodeBranch {
 }
 
 /// Constant value arm
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Copy, Debug, PartialEq, ::cultcache_rs::CultSlots)]
 pub struct FloatValConst {
     #[cultcache(key = 0)]
     pub value: super::domain::FiniteWeight,
 }
 
 /// Constant value arm
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
 pub struct LabelValConst {
     #[cultcache(key = 0)]
     pub value: super::domain::Segment,
 }
 
-/// Command outcome union
+/// Constant value arm
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
+pub struct RgbaValConst {
+    #[cultcache(key = 0)]
+    pub value: super::types::Rgba,
+}
+
+/// Unit-only union deriving Copy+Eq+Hash in Rust and static singletons in C#
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultUnion)]
+#[cultcache(type_name = "CultgenParity.Contract.CursorIcon")]
+pub enum CursorIcon {
+    #[cultcache(key = 0)]
+    Default,
+    #[cultcache(key = 1)]
+    Pointer,
+}
+
+/// Union declared before records and FloatVal to verify unified TS topological sort
 #[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultUnion)]
+#[cultcache(type_name = "CultgenParity.Contract.PaintStop")]
+pub enum PaintStop {
+    #[cultcache(key = 0)]
+    Color(PaintStopColor),
+    #[cultcache(key = -1)]
+    None,
+}
+
+/// Command outcome union
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultUnion)]
 #[cultcache(type_name = "CultgenParity.Contract.Outcome")]
 pub enum Outcome {
     /// Pending arm with single-use cs_type_name override
@@ -151,7 +210,7 @@ pub enum Outcome {
 }
 
 /// Argument value union
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultUnion)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultUnion)]
 #[cultcache(type_name = "CultgenParity.Contract.ArgValue")]
 pub enum ArgValue {
     #[cultcache(key = 0)]
@@ -161,7 +220,7 @@ pub enum ArgValue {
 }
 
 /// Recursive union exercising boxed_in_rust and lazy_in_ts
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultUnion)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultUnion)]
 #[cultcache(type_name = "CultgenParity.Contract.ParityNode")]
 pub enum ParityNode {
     #[cultcache(key = 0)]
@@ -186,12 +245,27 @@ pub enum FloatVal {
 }
 
 /// Templated value union
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultUnion)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultUnion)]
 #[cultcache(type_name = "CultgenParity.Contract.LabelVal")]
 pub enum LabelVal {
     /// Constant value arm
     #[cultcache(key = 0)]
     Const(LabelValConst),
+    /// Reused Bind arm
+    #[cultcache(key = 1)]
+    Bind(Bind),
+    /// Unset unit arm
+    #[cultcache(key = -1)]
+    Unset,
+}
+
+/// Templated value union
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultUnion)]
+#[cultcache(type_name = "CultgenParity.Contract.RgbaVal")]
+pub enum RgbaVal {
+    /// Constant value arm
+    #[cultcache(key = 0)]
+    Const(RgbaValConst),
     /// Reused Bind arm
     #[cultcache(key = 1)]
     Bind(Bind),

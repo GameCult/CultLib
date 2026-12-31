@@ -45,10 +45,14 @@ export const parityDocumentCodec: SlotsCodec<ParityDocument> = codecs.slots<Pari
   22: ["optNote", codecs.nullable(codecs.string), null]
 }, "CultgenParity.Contract.ParityDocument");
 
+export const PARITY_DOCUMENT_DOCUMENT_TYPE = "parity.document";
+export const PARITY_DOCUMENT_SCHEMA_NAME = "parity.document.v1";
+export const PARITY_DOCUMENT_SCHEMA_VERSION = "parity.document.v1";
+
 export const parityDocumentDocument = defineDocumentType({
   type: "parity.document",
   schemaId: "parity.document.v1",
-  schemaName: "parity.document",
+  schemaName: "parity.document.v1",
   schemaVersion: "parity.document.v1",
   global: false,
   schema: {
@@ -81,10 +85,14 @@ export const validatedDocCodec: SlotsCodec<ValidatedDoc> = {
   },
 };
 
+export const VALIDATED_DOC_DOCUMENT_TYPE = "parity.validated_doc";
+export const VALIDATED_DOC_SCHEMA_NAME = "parity.validated_doc.v1";
+export const VALIDATED_DOC_SCHEMA_VERSION = "parity.validated_doc.v1";
+
 export const validatedDocDocument = defineDocumentType({
   type: "parity.validated_doc",
   schemaId: "parity.validated_doc.v1",
-  schemaName: "parity.validated_doc",
+  schemaName: "parity.validated_doc.v1",
   schemaVersion: "parity.validated_doc.v1",
   global: false,
   schema: {

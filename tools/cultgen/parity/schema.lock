@@ -96,6 +96,37 @@
       "reserved_slots": [],
       "reserved_arms": []
     },
+    "parity.contract::AxisTag": {
+      "kind": "Record",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "AxisTag",
+      "validate": false,
+      "slots": {
+        "0": {
+          "name": "tag",
+          "wire_type": "string",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.String",
+          "domain": {
+            "name": "PrintableTag",
+            "base": "String",
+            "rules": [
+              {
+                "PrintableAsciiLen": {
+                  "min": 1,
+                  "max": 16
+                }
+              }
+            ]
+          }
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
     "parity.contract::Bind": {
       "kind": "Record",
       "schema": null,
@@ -169,6 +200,28 @@
         }
       },
       "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::CursorIcon": {
+      "kind": "Union",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "CursorIcon",
+      "validate": false,
+      "slots": {},
+      "arms": {
+        "0": {
+          "variant_name": "Default",
+          "cs_type_name": null,
+          "payload": "Unit"
+        },
+        "1": {
+          "variant_name": "Pointer",
+          "cs_type_name": null,
+          "payload": "Unit"
+        }
+      },
       "reserved_slots": [],
       "reserved_arms": []
     },
@@ -415,6 +468,58 @@
       "reserved_slots": [],
       "reserved_arms": []
     },
+    "parity.contract::PaintStop": {
+      "kind": "Union",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "PaintStop",
+      "validate": false,
+      "slots": {},
+      "arms": {
+        "-1": {
+          "variant_name": "None",
+          "cs_type_name": null,
+          "payload": "Unit"
+        },
+        "0": {
+          "variant_name": "Color",
+          "cs_type_name": "PaintStopColor",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "rgba",
+                  "wire_type": "ref:Rgba",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "CultgenParity.Contract.Rgba",
+                  "domain": null
+                },
+                "1": {
+                  "name": "axis",
+                  "wire_type": "ref:AxisTag",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "CultgenParity.Contract.AxisTag",
+                  "domain": null
+                },
+                "2": {
+                  "name": "weight",
+                  "wire_type": "ref:FloatVal",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "CultgenParity.Contract.FloatVal",
+                  "domain": null
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        }
+      },
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
     "parity.contract::ParityNode": {
       "kind": "Union",
       "schema": null,
@@ -462,6 +567,121 @@
                   "nullable": false,
                   "default": null,
                   "catalog_type_name": "System.Collections.Immutable.ImmutableArray<CultgenParity.Contract.ParityNode>",
+                  "domain": null
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        }
+      },
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::Rgba": {
+      "kind": "Record",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "Rgba",
+      "validate": false,
+      "slots": {
+        "0": {
+          "name": "r",
+          "wire_type": "u8",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Byte",
+          "domain": {
+            "name": "ChannelByte",
+            "base": "Channel",
+            "rules": []
+          }
+        },
+        "1": {
+          "name": "g",
+          "wire_type": "u8",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Byte",
+          "domain": {
+            "name": "ChannelByte",
+            "base": "Channel",
+            "rules": []
+          }
+        },
+        "2": {
+          "name": "b",
+          "wire_type": "u8",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Byte",
+          "domain": {
+            "name": "ChannelByte",
+            "base": "Channel",
+            "rules": []
+          }
+        },
+        "3": {
+          "name": "a",
+          "wire_type": "u8",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Byte",
+          "domain": {
+            "name": "ChannelByte",
+            "base": "Channel",
+            "rules": []
+          }
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.contract::RgbaVal": {
+      "kind": "Union",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "RgbaVal",
+      "validate": false,
+      "slots": {},
+      "arms": {
+        "-1": {
+          "variant_name": "Unset",
+          "cs_type_name": null,
+          "payload": "Unit"
+        },
+        "0": {
+          "variant_name": "Const",
+          "cs_type_name": "RgbaValConst",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "value",
+                  "wire_type": "ref:Rgba",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "CultgenParity.Contract.Rgba",
+                  "domain": null
+                }
+              },
+              "reserved_slots": []
+            }
+          }
+        },
+        "1": {
+          "variant_name": "Bind",
+          "cs_type_name": "RgbaValBind",
+          "payload": {
+            "Record": {
+              "slots": {
+                "0": {
+                  "name": "path",
+                  "wire_type": "string",
+                  "nullable": false,
+                  "default": null,
+                  "catalog_type_name": "System.String",
                   "domain": null
                 }
               },

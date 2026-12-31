@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Linq;
 
 namespace CultgenParity.Contract
 {
@@ -43,6 +44,113 @@ namespace CultgenParity.Contract
             }
             return value;
         }
+        public static bool BytesEquals(ReadOnlyMemory<byte> left, ReadOnlyMemory<byte> right) => left.Span.SequenceEqual(right.Span);
+        public static bool NullableBytesEquals(ReadOnlyMemory<byte>? left, ReadOnlyMemory<byte>? right) =>
+            (!left.HasValue && !right.HasValue)
+            || (left.HasValue && right.HasValue && left.Value.Span.SequenceEqual(right.Value.Span));
+        public static int BytesHashCode(ReadOnlyMemory<byte> value)
+        {
+            var span = value.Span;
+            var hash = new HashCode();
+            hash.Add(span.Length);
+            for (var i = 0; i < span.Length; i++)
+            {
+                hash.Add(span[i]);
+            }
+            return hash.ToHashCode();
+        }
+        public static int NullableBytesHashCode(ReadOnlyMemory<byte>? value) =>
+            value is { } bytes ? BytesHashCode(bytes) : 0;
+        public sealed class BytesEqualityComparer : IEqualityComparer<ReadOnlyMemory<byte>>
+        {
+            public static readonly BytesEqualityComparer Instance = new BytesEqualityComparer();
+            public bool Equals(ReadOnlyMemory<byte> x, ReadOnlyMemory<byte> y) => BytesEquals(x, y);
+            public int GetHashCode(ReadOnlyMemory<byte> obj) => BytesHashCode(obj);
+        }
+        public sealed class NullableBytesEqualityComparer : IEqualityComparer<ReadOnlyMemory<byte>?>
+        {
+            public static readonly NullableBytesEqualityComparer Instance = new NullableBytesEqualityComparer();
+            public bool Equals(ReadOnlyMemory<byte>? x, ReadOnlyMemory<byte>? y) => NullableBytesEquals(x, y);
+            public int GetHashCode(ReadOnlyMemory<byte>? obj) => NullableBytesHashCode(obj);
+        }
+        public sealed class NullableOrdinalStringEqualityComparer : IEqualityComparer<string?>
+        {
+            public static readonly NullableOrdinalStringEqualityComparer Instance = new NullableOrdinalStringEqualityComparer();
+            public bool Equals(string? x, string? y) => string.Equals(x, y, StringComparison.Ordinal);
+            public int GetHashCode(string? obj) => obj is null ? 0 : StringComparer.Ordinal.GetHashCode(obj);
+        }
+        public static bool ListEquals<T>(IReadOnlyList<T>? left, IReadOnlyList<T>? right, IEqualityComparer<T> comparer)
+        {
+            if (ReferenceEquals(left, right)) return true;
+            if (left is null || right is null || left.Count != right.Count) return false;
+            return left.SequenceEqual(right, comparer);
+        }
+        public static int ListHashCode<T>(IReadOnlyList<T>? list, IEqualityComparer<T> comparer)
+        {
+            if (list is null) return 0;
+            var hash = new HashCode();
+            hash.Add(list.Count);
+            for (var i = 0; i < list.Count; i++)
+            {
+                var item = list[i];
+                hash.Add(item is null ? 0 : comparer.GetHashCode(item));
+            }
+            return hash.ToHashCode();
+        }
+        public static bool ImmutableArrayEquals<T>(ImmutableArray<T> left, ImmutableArray<T> right, IEqualityComparer<T> comparer)
+        {
+            if (left.IsDefault || right.IsDefault) return left.IsDefault == right.IsDefault;
+            if (left.Length != right.Length) return false;
+            return left.SequenceEqual(right, comparer);
+        }
+        public static bool NullableImmutableArrayEquals<T>(ImmutableArray<T>? left, ImmutableArray<T>? right, IEqualityComparer<T> comparer)
+        {
+            if (!left.HasValue && !right.HasValue) return true;
+            if (!left.HasValue || !right.HasValue) return false;
+            return ImmutableArrayEquals(left.Value, right.Value, comparer);
+        }
+        public static int ImmutableArrayHashCode<T>(ImmutableArray<T> array, IEqualityComparer<T> comparer)
+        {
+            if (array.IsDefault) return 0;
+            var hash = new HashCode();
+            hash.Add(array.Length);
+            for (var i = 0; i < array.Length; i++)
+            {
+                var item = array[i];
+                hash.Add(item is null ? 0 : comparer.GetHashCode(item));
+            }
+            return hash.ToHashCode();
+        }
+        public static int NullableImmutableArrayHashCode<T>(ImmutableArray<T>? array, IEqualityComparer<T> comparer) =>
+            array is { } value ? ImmutableArrayHashCode(value, comparer) : 0;
+        public sealed class ListEqualityComparer<T> : IEqualityComparer<List<T>>
+        {
+            private readonly IEqualityComparer<T> _elem;
+            public ListEqualityComparer(IEqualityComparer<T> elem) => _elem = elem;
+            public bool Equals(List<T>? x, List<T>? y) => ListEquals(x, y, _elem);
+            public int GetHashCode(List<T> obj) => ListHashCode(obj, _elem);
+        }
+        public sealed class NullableListEqualityComparer<T> : IEqualityComparer<List<T>?>
+        {
+            private readonly IEqualityComparer<T> _elem;
+            public NullableListEqualityComparer(IEqualityComparer<T> elem) => _elem = elem;
+            public bool Equals(List<T>? x, List<T>? y) => ListEquals(x, y, _elem);
+            public int GetHashCode(List<T>? obj) => ListHashCode(obj, _elem);
+        }
+        public sealed class ImmutableArrayEqualityComparer<T> : IEqualityComparer<ImmutableArray<T>>
+        {
+            private readonly IEqualityComparer<T> _elem;
+            public ImmutableArrayEqualityComparer(IEqualityComparer<T> elem) => _elem = elem;
+            public bool Equals(ImmutableArray<T> x, ImmutableArray<T> y) => ImmutableArrayEquals(x, y, _elem);
+            public int GetHashCode(ImmutableArray<T> obj) => ImmutableArrayHashCode(obj, _elem);
+        }
+        public sealed class NullableImmutableArrayEqualityComparer<T> : IEqualityComparer<ImmutableArray<T>?>
+        {
+            private readonly IEqualityComparer<T> _elem;
+            public NullableImmutableArrayEqualityComparer(IEqualityComparer<T> elem) => _elem = elem;
+            public bool Equals(ImmutableArray<T>? x, ImmutableArray<T>? y) => NullableImmutableArrayEquals(x, y, _elem);
+            public int GetHashCode(ImmutableArray<T>? obj) => NullableImmutableArrayHashCode(obj, _elem);
+        }
         public static int ValidateSeq(int value)
         {
             if (value < 1) throw new global::CultgenParity.Contract.ParityDomainException("Seq", "min");
@@ -82,6 +190,16 @@ namespace CultgenParity.Contract
             for (var i = 0; i < value.Length; i++)
             {
                 if (value[i] > 0x7f) throw new global::CultgenParity.Contract.ParityDomainException("FontTag", "ascii_len");
+            }
+            return value;
+        }
+        public static string ValidatePrintableTag(string value)
+        {
+            if (value is null) throw new global::CultgenParity.Contract.ParityDomainException("PrintableTag", "present");
+            if (value.Length < 1 || value.Length > 16) throw new global::CultgenParity.Contract.ParityDomainException("PrintableTag", "printable_ascii_len");
+            for (var i = 0; i < value.Length; i++)
+            {
+                if (value[i] < 0x20 || value[i] > 0x7e) throw new global::CultgenParity.Contract.ParityDomainException("PrintableTag", "printable_ascii_len");
             }
             return value;
         }

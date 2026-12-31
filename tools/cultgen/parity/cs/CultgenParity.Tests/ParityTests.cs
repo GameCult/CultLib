@@ -451,5 +451,79 @@ namespace CultgenParity.Tests
             Assert.Throws<MessagePackSerializationException>(() =>
                 CultDocumentMessagePackSerialization.DeserializeUntyped(typeof(ParityDocument), depth257.ToArray(), Registry));
         }
+
+        [Test]
+        public void G3_DocumentConsts_G5_SingletonsAndStructuralEquality_G9_PrintableAscii()
+        {
+            // G3: DocumentType / SchemaName / SchemaVersion consts match [CultDocument(SchemaName, SchemaVersion)]
+            Assert.That(ParityDocument.DocumentType, Is.EqualTo("parity.document"));
+            Assert.That(ParityDocument.SchemaName, Is.EqualTo("parity.document.v1"));
+            Assert.That(ParityDocument.SchemaVersion, Is.EqualTo("parity.document.v1"));
+            Assert.That(CommandResult.DocumentType, Is.EqualTo("parity.command_result"));
+            Assert.That(CommandResult.SchemaName, Is.EqualTo("parity.command_result.v1"));
+            Assert.That(CommandResult.SchemaVersion, Is.EqualTo("parity.command_result.v1"));
+            Assert.That(ValidatedDoc.DocumentType, Is.EqualTo("parity.validated_doc"));
+            Assert.That(ValidatedDoc.SchemaName, Is.EqualTo("parity.validated_doc.v1"));
+            Assert.That(ValidatedDoc.SchemaVersion, Is.EqualTo("parity.validated_doc.v1"));
+            Assert.That(ValidatedResult.DocumentType, Is.EqualTo("parity.validated_result"));
+            Assert.That(ValidatedResult.SchemaName, Is.EqualTo("parity.validated_result.v1"));
+            Assert.That(ValidatedResult.SchemaVersion, Is.EqualTo("parity.validated_result.v1"));
+            var parityAttr = typeof(ParityDocument).GetCustomAttribute<CultDocumentAttribute>()!;
+            Assert.That(parityAttr.SchemaName, Is.EqualTo(ParityDocument.SchemaName));
+            Assert.That(parityAttr.SchemaVersion, Is.EqualTo(ParityDocument.SchemaVersion));
+
+            // G5: Unit-arm static singletons on union base classes and == with fresh arm instances
+            Assert.That(CursorIcon.Default == new CursorIconDefault(), Is.True);
+            Assert.That(CursorIcon.Pointer == new CursorIconPointer(), Is.True);
+            Assert.That(CursorIcon.Default != CursorIcon.Pointer, Is.True);
+            Assert.That(CursorIcon.Pointer.GetHashCode(), Is.EqualTo(new CursorIconPointer().GetHashCode()));
+            Assert.That(Outcome.Cancelled == new OutcomeCancelled(), Is.True);
+            Assert.That(LabelVal.Unset == new LabelValUnset(), Is.True);
+            Assert.That(PaintStop.None == new PaintStopNone(), Is.True);
+            Assert.That(RgbaVal.Unset == new RgbaValUnset(), Is.True);
+
+            // G5: Structural equality on records, collections, ReadOnlyMemory<byte>, and documents
+            var c1 = new Rgba(10, 20, 30, 255);
+            var c2 = new Rgba(10, 20, 30, 255);
+            var c3 = new Rgba(10, 20, 31, 255);
+            Assert.That(c1 == c2, Is.True);
+            Assert.That(c1 != c3, Is.True);
+            Assert.That(c1.Equals(c2), Is.True);
+            Assert.That(c1.GetHashCode(), Is.EqualTo(c2.GetHashCode()));
+
+            var vp1 = new ValidatedPayload("ok", new byte[] { 1, 2, 3 }, new byte[] { 9 });
+            var vp2 = new ValidatedPayload("ok", new byte[] { 1, 2, 3 }, new byte[] { 9 });
+            var vp3 = new ValidatedPayload("ok", new byte[] { 1, 2, 4 }, new byte[] { 9 });
+            Assert.That(vp1 == vp2, Is.True);
+            Assert.That(vp1 != vp3, Is.True);
+            Assert.That(vp1.GetHashCode(), Is.EqualTo(vp2.GetHashCode()));
+
+            var bb1 = new BytesBatch(new List<ReadOnlyMemory<byte>> { new byte[] { 1, 2 }, Array.Empty<byte>() });
+            var bb2 = new BytesBatch(new List<ReadOnlyMemory<byte>> { new byte[] { 1, 2 }, Array.Empty<byte>() });
+            var bb3 = new BytesBatch(new List<ReadOnlyMemory<byte>> { new byte[] { 1, 3 }, Array.Empty<byte>() });
+            Assert.That(bb1 == bb2, Is.True);
+            Assert.That(bb1 != bb3, Is.True);
+            Assert.That(bb1.GetHashCode(), Is.EqualTo(bb2.GetHashCode()));
+
+            var doc1 = CanonicalParityDoc();
+            var doc2 = CanonicalParityDoc();
+            Assert.That(doc1 == doc2, Is.True);
+            Assert.That(doc1.Equals((object)doc2), Is.True);
+            Assert.That(doc1.GetHashCode(), Is.EqualTo(doc2.GetHashCode()));
+
+            var res1 = CanonicalResult();
+            var res2 = CanonicalResult();
+            Assert.That(res1 == res2, Is.True);
+            Assert.That(res1.GetHashCode(), Is.EqualTo(res2.GetHashCode()));
+
+            // G9: PrintableAsciiLen enforces 0x20..=0x7e and length bounds
+            Assert.That(new AxisTag("wght").Tag, Is.EqualTo("wght"));
+            Assert.That(new AxisTag(" ~").Tag, Is.EqualTo(" ~"));
+            Assert.That(Assert.Throws<ParityDomainException>(() => new AxisTag(""))!.Domain, Is.EqualTo("PrintableTag"));
+            Assert.That(Assert.Throws<ParityDomainException>(() => new AxisTag("0123456789abcdefX"))!.Domain, Is.EqualTo("PrintableTag"));
+            Assert.That(Assert.Throws<ParityDomainException>(() => new AxisTag("\x1fbad"))!.Domain, Is.EqualTo("PrintableTag"));
+            Assert.That(Assert.Throws<ParityDomainException>(() => new AxisTag("\x7fbad"))!.Domain, Is.EqualTo("PrintableTag"));
+            Assert.That(Assert.Throws<ParityDomainException>(() => new AxisTag("é"))!.Domain, Is.EqualTo("PrintableTag"));
+        }
     }
 }

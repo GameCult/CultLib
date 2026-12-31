@@ -46,6 +46,9 @@ const instance = makeInstance(freezeDeep(checked));
  * FactoryOnly document with single-door construction
  */
 export class CommandResult {
+  static readonly DOCUMENT_TYPE = "parity.command_result";
+  static readonly SCHEMA_NAME = "parity.command_result.v1";
+  static readonly SCHEMA_VERSION = "parity.command_result.v1";
   #brand = true;
   readonly invocationId: string;
   readonly seq: Seq;
@@ -111,7 +114,7 @@ const instance = makeInstance(freezeDeep(checked));
 export const commandResultDocument = defineDocumentType({
 type: "parity.command_result",
 schemaId: "parity.command_result.v1",
-schemaName: "parity.command_result",
+schemaName: "parity.command_result.v1",
 schemaVersion: "parity.command_result.v1",
 global: false,
 schema: {

@@ -449,3 +449,78 @@ fn negative_wire_probes_and_catalog_parity() {
         assert_eq!(actual, expected_by_type[type_id], "catalog mismatch for {type_id}");
     }
 }
+
+#[test]
+fn g4_copy_eq_hash_and_g9_printable_ascii_and_g1_tdz_types() {
+    fn assert_copy_eq_hash<T: Copy + Eq + std::hash::Hash + std::fmt::Debug>(v: T) -> T {
+        let copy1 = v;
+        let copy2 = v;
+        assert_eq!(copy1, copy2);
+        let mut set = std::collections::HashSet::new();
+        set.insert(copy1);
+        assert!(set.contains(&copy2));
+        copy1
+    }
+    fn assert_eq_hash<T: Eq + std::hash::Hash>(v: &T) {
+        let mut map = std::collections::HashMap::new();
+        map.insert(v, 1u8);
+        assert_eq!(map.get(v), Some(&1u8));
+    }
+
+    // G4: unit-only union and small value structs derive Copy + Eq + Hash
+    let icon = assert_copy_eq_hash(CursorIcon::Pointer);
+    assert_eq!(icon, CursorIcon::Pointer);
+    assert_ne!(icon, CursorIcon::Default);
+
+    let rgba = assert_copy_eq_hash(Rgba {
+        r: ChannelByte::try_new(10).unwrap(),
+        g: ChannelByte::try_new(20).unwrap(),
+        b: ChannelByte::try_new(30).unwrap(),
+        a: ChannelByte::try_new(255).unwrap(),
+    });
+    let _ = assert_copy_eq_hash(RgbaValConst { value: rgba });
+    let _ = assert_copy_eq_hash(OutcomeCompleted {
+        source_version: Some(NonNegCount::try_new(7).unwrap()),
+        clear_drafts: true,
+    });
+
+    // Non-Copy Eq+Hash types (including cyclic ParityNode)
+    assert_eq_hash(&Outcome::Cancelled);
+    assert_eq_hash(&ParityNode::Leaf(ParityNodeLeaf { text: "leaf".into() }));
+    assert_eq_hash(&canonical_validated_doc());
+    assert_eq_hash(&canonical_result());
+
+    // G9: PrintableAsciiLen enforces 0x20..=0x7e and length bounds
+    assert_eq!(PrintableTag::try_new("wght").unwrap().as_str(), "wght");
+    assert_eq!(PrintableTag::try_new(" ~").unwrap().as_str(), " ~");
+    assert!(PrintableTag::try_new("").is_err());
+    assert!(PrintableTag::try_new("0123456789abcdefX").is_err());
+    assert!(PrintableTag::try_new("\x1fbad").is_err());
+    assert!(PrintableTag::try_new("\x7fbad").is_err());
+    assert!(PrintableTag::try_new("é").is_err());
+
+    let axis = AxisTag {
+        tag: PrintableTag::try_new("wght").unwrap(),
+    };
+    let axis_bytes = rmp_serde::to_vec(&axis).unwrap();
+    assert_eq!(rmp_serde::from_slice::<AxisTag>(&axis_bytes).unwrap(), axis);
+    let bad_axis_bytes = rmp_serde::to_vec(&("\x1fbad",)).unwrap();
+    assert!(rmp_serde::from_slice::<AxisTag>(&bad_axis_bytes).is_err());
+    let del_axis_bytes = rmp_serde::to_vec(&("\x7fbad",)).unwrap();
+    assert!(rmp_serde::from_slice::<AxisTag>(&del_axis_bytes).is_err());
+
+    // G1 types roundtrip in Rust
+    let stop = PaintStop::Color(PaintStopColor {
+        rgba,
+        axis,
+        weight: FloatVal::Const(FloatValConst {
+            value: FiniteWeight::try_new(400.0).unwrap(),
+        }),
+    });
+    let stop_bytes = rmp_serde::to_vec(&stop).unwrap();
+    assert_eq!(rmp_serde::from_slice::<PaintStop>(&stop_bytes).unwrap(), stop);
+
+    let rval = RgbaVal::Const(RgbaValConst { value: rgba });
+    let rval_bytes = rmp_serde::to_vec(&rval).unwrap();
+    assert_eq!(rmp_serde::from_slice::<RgbaVal>(&rval_bytes).unwrap(), rval);
+}

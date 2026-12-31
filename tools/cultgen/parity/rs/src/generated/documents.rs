@@ -62,7 +62,7 @@ fn __default_parity_document_tag_label() -> ::std::string::String {
 }
 
 /// FactoryOnly document with single-door construction
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::DatabaseEntry)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::DatabaseEntry)]
 #[cultcache(type = "parity.command_result", schema = "parity.command_result.v1", version = "parity.command_result.v1", type_name = "CultgenParity.Contract.CommandResult")]
 pub struct CommandResult {
     #[cultcache(key = 0)]
@@ -108,7 +108,7 @@ impl CommandResult {
 }
 
 /// DatabaseEntry combining validate = true and non-optional bytes
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::DatabaseEntry)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::DatabaseEntry)]
 #[cultcache(type = "parity.validated_doc", schema = "parity.validated_doc.v1", version = "parity.validated_doc.v1", type_name = "CultgenParity.Contract.ValidatedDoc", validate = "Self::validate")]
 pub struct ValidatedDoc {
     #[cultcache(key = 0)]
@@ -139,7 +139,7 @@ impl ValidatedDoc {
 }
 
 /// FactoryOnly document with validate = true
-#[derive(Clone, Debug, PartialEq, ::cultcache_rs::DatabaseEntry)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::DatabaseEntry)]
 #[cultcache(type = "parity.validated_result", schema = "parity.validated_result.v1", version = "parity.validated_result.v1", type_name = "CultgenParity.Contract.ValidatedResult", validate = "Self::validate")]
 pub struct ValidatedResult {
     #[cultcache(key = 0)]

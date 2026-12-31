@@ -224,6 +224,27 @@ export const fontTagCodec: Codec<FontTag> = {
 };
 
 /**
+ * Printable ASCII tag (0x20..=0x7e)
+ */
+export type PrintableTag = string;
+export function assertPrintableTag(value: string): PrintableTag {
+  if (typeof value !== "string") throw new Error("PrintableTag: expected a string");
+  if (!/^[\x20-\x7e]*$/.test(value) || value.length < 1 || value.length > 16) throw new Error("PrintableTag: must be printable ASCII (0x20..=0x7e) with length 1..=16");
+  return value;
+}
+
+export const printableTagCodec: Codec<PrintableTag> = {
+  typeName: codecs.string.typeName,
+  valueType: codecs.string.valueType,
+  encode(value) {
+    return codecs.string.encode(assertPrintableTag(value));
+  },
+  decode(raw) {
+    return assertPrintableTag(codecs.string.decode(raw));
+  },
+};
+
+/**
  * Single Unicode scalar
  */
 export type CharKey = string;

@@ -6,7 +6,9 @@ import test from "node:test";
 import { decode as msgpackDecode, encode as msgpackEncode } from "@msgpack/msgpack";
 import {
   CultCachePayloadDepthError,
+  codecs,
   decodeDocumentPayload,
+  defineDocumentType,
   documentPayloadBytes,
   documentPayloadFromBytes,
   encodeDocumentPayload,
@@ -14,6 +16,12 @@ import {
 
 import {
   CommandResult,
+  PARITY_DOCUMENT_DOCUMENT_TYPE,
+  PARITY_DOCUMENT_SCHEMA_NAME,
+  PARITY_DOCUMENT_SCHEMA_VERSION,
+  VALIDATED_DOC_DOCUMENT_TYPE,
+  VALIDATED_DOC_SCHEMA_NAME,
+  VALIDATED_DOC_SCHEMA_VERSION,
   ValidatedResult,
   argValueCodec,
   assertBoundedPct,
@@ -23,25 +31,34 @@ import {
   assertFiniteWeight,
   assertFontTag,
   assertNonNegCount,
+  assertPrintableTag,
   assertSegment,
   assertSeq,
+  axisTagCodec,
   bytesBatchCodec,
   commandResultCodec,
   commandResultDocument,
+  cursorIconCodec,
   defaultProbeCodec,
   floatValCodec,
   outcomeBatchCodec,
   outcomeCodec,
+  paintStopCodec,
   parityDocumentCodec,
   parityDocumentDocument,
   parityNodeCodec,
+  present,
+  rgbaCodec,
+  rgbaValCodec,
   validatedDocCodec,
   validatedDocDocument,
   validatedPayloadCodec,
   validatedResultCodec,
   validatedResultDocument,
   type OutcomeBatch,
+  type PaintStop,
   type ParityDocument,
+  type RgbaVal,
   type ValidatedDoc,
 } from "../src/generated";
 
@@ -306,4 +323,65 @@ test("negative wire probes: unknown arm, nil bytes, [1, 2] arrays, depth 257", (
     () => decodeDocumentPayload(parityDocumentDocument, documentPayloadFromBytes(depth257)),
     CultCachePayloadDepthError,
   );
+});
+
+test("G1 no-TDZ union->record/union roundtrips, G3 schema constants, and G9 PrintableAsciiLen", () => {
+  // G1: PaintStop (references Rgba, AxisTag, and later-declared FloatVal) and RgbaVal (Val<Rgba>)
+  // imported and initialized without TDZ ReferenceError, and roundtrip cleanly.
+  const rgba = { r: 10, g: 20, b: 30, a: 255 };
+  assert.deepEqual(rgbaCodec.decode(rgbaCodec.encode(rgba)), rgba);
+
+  const rgbaVal: RgbaVal = { kind: "Const", value: rgba };
+  assert.deepEqual(rgbaValCodec.decode(rgbaValCodec.encode(rgbaVal)), rgbaVal);
+
+  const stop: PaintStop = {
+    kind: "Color",
+    rgba,
+    axis: { tag: "wght" },
+    weight: { kind: "Const", value: 400 },
+  };
+  assert.deepEqual(paintStopCodec.decode(paintStopCodec.encode(stop)), stop);
+  const stopDoc = defineDocumentType({
+    type: "test.paint_stop_wrapper",
+    schemaName: "test.paint_stop_wrapper",
+    schemaVersion: "test.paint_stop_wrapper.v1",
+    schema: { parse: (x: unknown) => x as { readonly stop: PaintStop } },
+    codec: codecs.slots<{ readonly stop: PaintStop }>({ 0: ["stop", present(paintStopCodec)] }, "Test.PaintStopWrapper"),
+  });
+  const stopPayload = encodeDocumentPayload(stopDoc, { stop });
+  assert.deepEqual(decodeDocumentPayload(stopDoc, stopPayload), { stop });
+  assert.deepEqual(cursorIconCodec.decode(cursorIconCodec.encode({ kind: "Pointer" })), { kind: "Pointer" });
+
+  // G3: schemaName / schemaVersion / documentType alignment with Rust & C#
+  assert.equal(PARITY_DOCUMENT_DOCUMENT_TYPE, "parity.document");
+  assert.equal(PARITY_DOCUMENT_SCHEMA_NAME, "parity.document.v1");
+  assert.equal(PARITY_DOCUMENT_SCHEMA_VERSION, "parity.document.v1");
+  assert.equal(parityDocumentDocument.type, "parity.document");
+  assert.equal(parityDocumentDocument.schemaName, "parity.document.v1");
+  assert.equal(parityDocumentDocument.schemaVersion, "parity.document.v1");
+  assert.equal(VALIDATED_DOC_DOCUMENT_TYPE, "parity.validated_doc");
+  assert.equal(VALIDATED_DOC_SCHEMA_NAME, "parity.validated_doc.v1");
+  assert.equal(VALIDATED_DOC_SCHEMA_VERSION, "parity.validated_doc.v1");
+  assert.equal(CommandResult.DOCUMENT_TYPE, "parity.command_result");
+  assert.equal(CommandResult.SCHEMA_NAME, "parity.command_result.v1");
+  assert.equal(CommandResult.SCHEMA_VERSION, "parity.command_result.v1");
+  assert.equal(commandResultDocument.type, "parity.command_result");
+  assert.equal(commandResultDocument.schemaName, "parity.command_result.v1");
+  assert.equal(ValidatedResult.DOCUMENT_TYPE, "parity.validated_result");
+  assert.equal(ValidatedResult.SCHEMA_NAME, "parity.validated_result.v1");
+  assert.equal(ValidatedResult.SCHEMA_VERSION, "parity.validated_result.v1");
+  assert.equal(validatedResultDocument.type, "parity.validated_result");
+  assert.equal(validatedResultDocument.schemaName, "parity.validated_result.v1");
+
+  // G9: PrintableAsciiLen enforces 0x20..=0x7e and length bounds
+  assert.equal(assertPrintableTag("wght"), "wght");
+  assert.equal(assertPrintableTag(" ~"), " ~");
+  assert.throws(() => assertPrintableTag(""));
+  assert.throws(() => assertPrintableTag("0123456789abcdefX"));
+  assert.throws(() => assertPrintableTag("\x1fbad"));
+  assert.throws(() => assertPrintableTag("\x7fbad"));
+  assert.throws(() => assertPrintableTag("é"));
+  assert.deepEqual(axisTagCodec.decode(axisTagCodec.encode({ tag: "wght" })), { tag: "wght" });
+  assert.throws(() => axisTagCodec.decode(["\x1fbad"]));
+  assert.throws(() => axisTagCodec.decode(["\x7fbad"]));
 });

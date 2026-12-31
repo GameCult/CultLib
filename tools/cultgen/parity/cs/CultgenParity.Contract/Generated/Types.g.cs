@@ -11,7 +11,7 @@ namespace CultgenParity.Contract
     /// Reused binding payload across unions and standalone
     /// </summary>
     [MessagePackObject]
-    public sealed partial class Bind
+    public sealed partial class Bind : IEquatable<Bind>
     {
         /// <summary>
         /// Binding path
@@ -24,13 +24,32 @@ namespace CultgenParity.Contract
         {
             Path = __CultgenDomain.Present(path, "Path");
         }
+
+        public bool Equals(Bind? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Path, other.Path, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is Bind other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Path, StringComparer.Ordinal);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(Bind? left, Bind? right) => Equals(left, right);
+        public static bool operator !=(Bind? left, Bind? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Standalone record holding Bind
     /// </summary>
     [MessagePackObject]
-    public sealed partial class SelectNode
+    public sealed partial class SelectNode : IEquatable<SelectNode>
     {
         [Key(0)]
         public Bind Bind { get; }
@@ -40,13 +59,32 @@ namespace CultgenParity.Contract
         {
             Bind = __CultgenDomain.Present(bind, "Bind");
         }
+
+        public bool Equals(SelectNode? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return object.Equals(this.Bind, other.Bind);
+        }
+
+        public override bool Equals(object? obj) => obj is SelectNode other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Bind);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(SelectNode? left, SelectNode? right) => Equals(left, right);
+        public static bool operator !=(SelectNode? left, SelectNode? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Invocation input for CommandResult factories
     /// </summary>
     [MessagePackObject]
-    public sealed partial class CommandInvocation
+    public sealed partial class CommandInvocation : IEquatable<CommandInvocation>
     {
         [Key(0)]
         public string InvocationId { get; }
@@ -59,13 +97,34 @@ namespace CultgenParity.Contract
             InvocationId = __CultgenDomain.Present(invocationId, "InvocationId");
             Seq = __CultgenDomain.ValidateSeq(seq);
         }
+
+        public bool Equals(CommandInvocation? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.InvocationId, other.InvocationId, StringComparison.Ordinal)
+                && this.Seq == other.Seq;
+        }
+
+        public override bool Equals(object? obj) => obj is CommandInvocation other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.InvocationId, StringComparer.Ordinal);
+            __hash.Add(this.Seq);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(CommandInvocation? left, CommandInvocation? right) => Equals(left, right);
+        public static bool operator !=(CommandInvocation? left, CommandInvocation? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// CultSlots record combining non-optional bytes and validate = true
     /// </summary>
     [MessagePackObject(AllowPrivate = true)]
-    public sealed partial class ValidatedPayload : IMessagePackSerializationCallbackReceiver
+    public sealed partial class ValidatedPayload : IEquatable<ValidatedPayload>, IMessagePackSerializationCallbackReceiver
     {
         [IgnoreMember]
         private readonly bool _rawWasDefault;
@@ -109,13 +168,36 @@ namespace CultgenParity.Contract
         }
 
         partial void Validate();
+
+        public bool Equals(ValidatedPayload? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Label, other.Label, StringComparison.Ordinal)
+                && __CultgenDomain.BytesEquals(this.Raw, other.Raw)
+                && __CultgenDomain.NullableBytesEquals(this.Note, other.Note);
+        }
+
+        public override bool Equals(object? obj) => obj is ValidatedPayload other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Label, StringComparer.Ordinal);
+            __hash.Add(__CultgenDomain.BytesHashCode(this.Raw));
+            __hash.Add(__CultgenDomain.NullableBytesHashCode(this.Note));
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(ValidatedPayload? left, ValidatedPayload? right) => Equals(left, right);
+        public static bool operator !=(ValidatedPayload? left, ValidatedPayload? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Batch holding non-null List&lt;Outcome&gt;
     /// </summary>
     [MessagePackObject]
-    public sealed partial class OutcomeBatch
+    public sealed partial class OutcomeBatch : IEquatable<OutcomeBatch>
     {
         [Key(0)]
         public List<Outcome> Outcomes { get; }
@@ -125,13 +207,32 @@ namespace CultgenParity.Contract
         {
             Outcomes = __CultgenDomain.NonNullItems(__CultgenDomain.Present(outcomes, "Outcomes"), "Outcomes");
         }
+
+        public bool Equals(OutcomeBatch? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return __CultgenDomain.ListEquals(this.Outcomes, other.Outcomes, EqualityComparer<Outcome>.Default);
+        }
+
+        public override bool Equals(object? obj) => obj is OutcomeBatch other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(__CultgenDomain.ListHashCode(this.Outcomes, EqualityComparer<Outcome>.Default));
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(OutcomeBatch? left, OutcomeBatch? right) => Equals(left, right);
+        public static bool operator !=(OutcomeBatch? left, OutcomeBatch? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Record with trailing nullable slot default
     /// </summary>
     [MessagePackObject(AllowPrivate = true)]
-    public sealed partial class DefaultProbe
+    public sealed partial class DefaultProbe : IEquatable<DefaultProbe>
     {
         [Key(0)]
         public string Tag { get; }
@@ -158,13 +259,34 @@ namespace CultgenParity.Contract
             Tag = __CultgenDomain.Present(tag, "Tag");
             Hint = hint;
         }
+
+        public bool Equals(DefaultProbe? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Tag, other.Tag, StringComparison.Ordinal)
+                && this.Hint == other.Hint;
+        }
+
+        public override bool Equals(object? obj) => obj is DefaultProbe other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Tag, StringComparer.Ordinal);
+            __hash.Add(this.Hint);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(DefaultProbe? left, DefaultProbe? right) => Equals(left, right);
+        public static bool operator !=(DefaultProbe? left, DefaultProbe? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Record holding non-null List&lt;Bytes&gt;
     /// </summary>
     [MessagePackObject]
-    public sealed partial class BytesBatch
+    public sealed partial class BytesBatch : IEquatable<BytesBatch>
     {
         [Key(0)]
         public List<ReadOnlyMemory<byte>> Chunks { get; }
@@ -174,6 +296,264 @@ namespace CultgenParity.Contract
         {
             Chunks = __CultgenDomain.NonDefaultBytesItems(__CultgenDomain.Present(chunks, "Chunks"), "Chunks");
         }
+
+        public bool Equals(BytesBatch? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return __CultgenDomain.ListEquals(this.Chunks, other.Chunks, __CultgenDomain.BytesEqualityComparer.Instance);
+        }
+
+        public override bool Equals(object? obj) => obj is BytesBatch other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(__CultgenDomain.ListHashCode(this.Chunks, __CultgenDomain.BytesEqualityComparer.Instance));
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(BytesBatch? left, BytesBatch? right) => Equals(left, right);
+        public static bool operator !=(BytesBatch? left, BytesBatch? right) => !Equals(left, right);
+    }
+
+    /// <summary>
+    /// All-Copy Eq+Hash RGBA color value record
+    /// </summary>
+    [MessagePackObject]
+    public sealed partial class Rgba : IEquatable<Rgba>
+    {
+        [Key(0)]
+        public byte R { get; }
+        [Key(1)]
+        public byte G { get; }
+        [Key(2)]
+        public byte B { get; }
+        [Key(3)]
+        public byte A { get; }
+
+        [SerializationConstructor]
+        public Rgba(byte r, byte g, byte b, byte a)
+        {
+            R = __CultgenDomain.ValidateChannelByte(r);
+            G = __CultgenDomain.ValidateChannelByte(g);
+            B = __CultgenDomain.ValidateChannelByte(b);
+            A = __CultgenDomain.ValidateChannelByte(a);
+        }
+
+        public bool Equals(Rgba? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return this.R == other.R
+                && this.G == other.G
+                && this.B == other.B
+                && this.A == other.A;
+        }
+
+        public override bool Equals(object? obj) => obj is Rgba other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.R);
+            __hash.Add(this.G);
+            __hash.Add(this.B);
+            __hash.Add(this.A);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(Rgba? left, Rgba? right) => Equals(left, right);
+        public static bool operator !=(Rgba? left, Rgba? right) => !Equals(left, right);
+    }
+
+    /// <summary>
+    /// Font axis tag exercising PrintableAsciiLen
+    /// </summary>
+    [MessagePackObject]
+    public sealed partial class AxisTag : IEquatable<AxisTag>
+    {
+        [Key(0)]
+        public string Tag { get; }
+
+        [SerializationConstructor]
+        public AxisTag(string tag)
+        {
+            Tag = __CultgenDomain.ValidatePrintableTag(__CultgenDomain.Present(tag, "Tag"));
+        }
+
+        public bool Equals(AxisTag? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Tag, other.Tag, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is AxisTag other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Tag, StringComparer.Ordinal);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(AxisTag? left, AxisTag? right) => Equals(left, right);
+        public static bool operator !=(AxisTag? left, AxisTag? right) => !Equals(left, right);
+    }
+
+    /// <summary>
+    /// Unit-only union deriving Copy+Eq+Hash in Rust and static singletons in C#
+    /// </summary>
+    [Union(0, typeof(CursorIconDefault))]
+    [Union(1, typeof(CursorIconPointer))]
+    public abstract partial class CursorIcon : IEquatable<CursorIcon>
+    {
+        public static readonly CursorIcon Default = new CursorIconDefault();
+        public static readonly CursorIcon Pointer = new CursorIconPointer();
+
+        internal CursorIcon() { }
+
+        public bool Equals(CursorIcon? other) => Equals((object?)other);
+        public override bool Equals(object? obj) => ReferenceEquals(this, obj);
+        public override int GetHashCode() => base.GetHashCode();
+        public static bool operator ==(CursorIcon? left, CursorIcon? right) => Equals(left, right);
+        public static bool operator !=(CursorIcon? left, CursorIcon? right) => !Equals(left, right);
+    }
+
+    [MessagePackObject]
+    public sealed partial class CursorIconDefault : CursorIcon, IEquatable<CursorIconDefault>
+    {
+
+        [SerializationConstructor]
+        public CursorIconDefault()
+        {
+        }
+
+        public bool Equals(CursorIconDefault? other)
+        {
+            return other is not null;
+        }
+
+        public override bool Equals(object? obj) => obj is CursorIconDefault other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            return typeof(CursorIconDefault).GetHashCode();
+        }
+
+        public static bool operator ==(CursorIconDefault? left, CursorIconDefault? right) => Equals(left, right);
+        public static bool operator !=(CursorIconDefault? left, CursorIconDefault? right) => !Equals(left, right);
+    }
+
+    [MessagePackObject]
+    public sealed partial class CursorIconPointer : CursorIcon, IEquatable<CursorIconPointer>
+    {
+
+        [SerializationConstructor]
+        public CursorIconPointer()
+        {
+        }
+
+        public bool Equals(CursorIconPointer? other)
+        {
+            return other is not null;
+        }
+
+        public override bool Equals(object? obj) => obj is CursorIconPointer other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            return typeof(CursorIconPointer).GetHashCode();
+        }
+
+        public static bool operator ==(CursorIconPointer? left, CursorIconPointer? right) => Equals(left, right);
+        public static bool operator !=(CursorIconPointer? left, CursorIconPointer? right) => !Equals(left, right);
+    }
+
+    /// <summary>
+    /// Union declared before records and FloatVal to verify unified TS topological sort
+    /// </summary>
+    [Union(0, typeof(PaintStopColor))]
+    [Union(-1, typeof(PaintStopNone))]
+    public abstract partial class PaintStop : IEquatable<PaintStop>
+    {
+        public static readonly PaintStop None = new PaintStopNone();
+
+        internal PaintStop() { }
+
+        public bool Equals(PaintStop? other) => Equals((object?)other);
+        public override bool Equals(object? obj) => ReferenceEquals(this, obj);
+        public override int GetHashCode() => base.GetHashCode();
+        public static bool operator ==(PaintStop? left, PaintStop? right) => Equals(left, right);
+        public static bool operator !=(PaintStop? left, PaintStop? right) => !Equals(left, right);
+    }
+
+    [MessagePackObject]
+    public sealed partial class PaintStopColor : PaintStop, IEquatable<PaintStopColor>
+    {
+        [Key(0)]
+        public Rgba Rgba { get; }
+        [Key(1)]
+        public AxisTag Axis { get; }
+        [Key(2)]
+        public FloatVal Weight { get; }
+
+        [SerializationConstructor]
+        public PaintStopColor(Rgba rgba, AxisTag axis, FloatVal weight)
+        {
+            Rgba = __CultgenDomain.Present(rgba, "Rgba");
+            Axis = __CultgenDomain.Present(axis, "Axis");
+            Weight = __CultgenDomain.Present(weight, "Weight");
+        }
+
+        public bool Equals(PaintStopColor? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return object.Equals(this.Rgba, other.Rgba)
+                && object.Equals(this.Axis, other.Axis)
+                && object.Equals(this.Weight, other.Weight);
+        }
+
+        public override bool Equals(object? obj) => obj is PaintStopColor other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Rgba);
+            __hash.Add(this.Axis);
+            __hash.Add(this.Weight);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(PaintStopColor? left, PaintStopColor? right) => Equals(left, right);
+        public static bool operator !=(PaintStopColor? left, PaintStopColor? right) => !Equals(left, right);
+    }
+
+    [MessagePackObject]
+    public sealed partial class PaintStopNone : PaintStop, IEquatable<PaintStopNone>
+    {
+
+        [SerializationConstructor]
+        public PaintStopNone()
+        {
+        }
+
+        public bool Equals(PaintStopNone? other)
+        {
+            return other is not null;
+        }
+
+        public override bool Equals(object? obj) => obj is PaintStopNone other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            return typeof(PaintStopNone).GetHashCode();
+        }
+
+        public static bool operator ==(PaintStopNone? left, PaintStopNone? right) => Equals(left, right);
+        public static bool operator !=(PaintStopNone? left, PaintStopNone? right) => !Equals(left, right);
     }
 
     /// <summary>
@@ -182,16 +562,27 @@ namespace CultgenParity.Contract
     [Union(0, typeof(PendingOutcome))]
     [Union(1, typeof(OutcomeCompleted))]
     [Union(-1, typeof(OutcomeCancelled))]
-    public abstract partial class Outcome
+    public abstract partial class Outcome : IEquatable<Outcome>
     {
+        /// <summary>
+        /// Cancelled unit arm with negative key
+        /// </summary>
+        public static readonly Outcome Cancelled = new OutcomeCancelled();
+
         internal Outcome() { }
+
+        public bool Equals(Outcome? other) => Equals((object?)other);
+        public override bool Equals(object? obj) => ReferenceEquals(this, obj);
+        public override int GetHashCode() => base.GetHashCode();
+        public static bool operator ==(Outcome? left, Outcome? right) => Equals(left, right);
+        public static bool operator !=(Outcome? left, Outcome? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Pending arm with single-use cs_type_name override
     /// </summary>
     [MessagePackObject]
-    public sealed partial class PendingOutcome : Outcome
+    public sealed partial class PendingOutcome : Outcome, IEquatable<PendingOutcome>
     {
         [Key(0)]
         public string Message { get; }
@@ -201,13 +592,32 @@ namespace CultgenParity.Contract
         {
             Message = __CultgenDomain.Present(message, "Message");
         }
+
+        public bool Equals(PendingOutcome? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Message, other.Message, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is PendingOutcome other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Message, StringComparer.Ordinal);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(PendingOutcome? left, PendingOutcome? right) => Equals(left, right);
+        public static bool operator !=(PendingOutcome? left, PendingOutcome? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Completed arm
     /// </summary>
     [MessagePackObject]
-    public sealed partial class OutcomeCompleted : Outcome
+    public sealed partial class OutcomeCompleted : Outcome, IEquatable<OutcomeCompleted>
     {
         [Key(0)]
         public long? SourceVersion { get; }
@@ -220,19 +630,55 @@ namespace CultgenParity.Contract
             SourceVersion = sourceVersion is { } __v_sourceVersion ? __CultgenDomain.ValidateNonNegCount(__v_sourceVersion) : (long?)null;
             ClearDrafts = clearDrafts;
         }
+
+        public bool Equals(OutcomeCompleted? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return this.SourceVersion == other.SourceVersion
+                && this.ClearDrafts == other.ClearDrafts;
+        }
+
+        public override bool Equals(object? obj) => obj is OutcomeCompleted other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.SourceVersion);
+            __hash.Add(this.ClearDrafts);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(OutcomeCompleted? left, OutcomeCompleted? right) => Equals(left, right);
+        public static bool operator !=(OutcomeCompleted? left, OutcomeCompleted? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Cancelled unit arm with negative key
     /// </summary>
     [MessagePackObject]
-    public sealed partial class OutcomeCancelled : Outcome
+    public sealed partial class OutcomeCancelled : Outcome, IEquatable<OutcomeCancelled>
     {
 
         [SerializationConstructor]
         public OutcomeCancelled()
         {
         }
+
+        public bool Equals(OutcomeCancelled? other)
+        {
+            return other is not null;
+        }
+
+        public override bool Equals(object? obj) => obj is OutcomeCancelled other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            return typeof(OutcomeCancelled).GetHashCode();
+        }
+
+        public static bool operator ==(OutcomeCancelled? left, OutcomeCancelled? right) => Equals(left, right);
+        public static bool operator !=(OutcomeCancelled? left, OutcomeCancelled? right) => !Equals(left, right);
     }
 
     /// <summary>
@@ -240,13 +686,19 @@ namespace CultgenParity.Contract
     /// </summary>
     [Union(0, typeof(ArgValueBind))]
     [Union(1, typeof(ArgLit))]
-    public abstract partial class ArgValue
+    public abstract partial class ArgValue : IEquatable<ArgValue>
     {
         internal ArgValue() { }
+
+        public bool Equals(ArgValue? other) => Equals((object?)other);
+        public override bool Equals(object? obj) => ReferenceEquals(this, obj);
+        public override int GetHashCode() => base.GetHashCode();
+        public static bool operator ==(ArgValue? left, ArgValue? right) => Equals(left, right);
+        public static bool operator !=(ArgValue? left, ArgValue? right) => !Equals(left, right);
     }
 
     [MessagePackObject]
-    public sealed partial class ArgValueBind : ArgValue
+    public sealed partial class ArgValueBind : ArgValue, IEquatable<ArgValueBind>
     {
         /// <summary>
         /// Binding path
@@ -259,10 +711,29 @@ namespace CultgenParity.Contract
         {
             Path = __CultgenDomain.Present(path, "Path");
         }
+
+        public bool Equals(ArgValueBind? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Path, other.Path, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is ArgValueBind other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Path, StringComparer.Ordinal);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(ArgValueBind? left, ArgValueBind? right) => Equals(left, right);
+        public static bool operator !=(ArgValueBind? left, ArgValueBind? right) => !Equals(left, right);
     }
 
     [MessagePackObject]
-    public sealed partial class ArgLit : ArgValue
+    public sealed partial class ArgLit : ArgValue, IEquatable<ArgLit>
     {
         [Key(0)]
         public string Text { get; }
@@ -272,6 +743,25 @@ namespace CultgenParity.Contract
         {
             Text = __CultgenDomain.Present(text, "Text");
         }
+
+        public bool Equals(ArgLit? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Text, other.Text, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is ArgLit other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Text, StringComparer.Ordinal);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(ArgLit? left, ArgLit? right) => Equals(left, right);
+        public static bool operator !=(ArgLit? left, ArgLit? right) => !Equals(left, right);
     }
 
     /// <summary>
@@ -279,13 +769,19 @@ namespace CultgenParity.Contract
     /// </summary>
     [Union(0, typeof(ParityNodeLeaf))]
     [Union(1, typeof(ParityNodeBranch))]
-    public abstract partial class ParityNode
+    public abstract partial class ParityNode : IEquatable<ParityNode>
     {
         internal ParityNode() { }
+
+        public bool Equals(ParityNode? other) => Equals((object?)other);
+        public override bool Equals(object? obj) => ReferenceEquals(this, obj);
+        public override int GetHashCode() => base.GetHashCode();
+        public static bool operator ==(ParityNode? left, ParityNode? right) => Equals(left, right);
+        public static bool operator !=(ParityNode? left, ParityNode? right) => !Equals(left, right);
     }
 
     [MessagePackObject]
-    public sealed partial class ParityNodeLeaf : ParityNode
+    public sealed partial class ParityNodeLeaf : ParityNode, IEquatable<ParityNodeLeaf>
     {
         [Key(0)]
         public string Text { get; }
@@ -295,10 +791,29 @@ namespace CultgenParity.Contract
         {
             Text = __CultgenDomain.Present(text, "Text");
         }
+
+        public bool Equals(ParityNodeLeaf? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Text, other.Text, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is ParityNodeLeaf other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Text, StringComparer.Ordinal);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(ParityNodeLeaf? left, ParityNodeLeaf? right) => Equals(left, right);
+        public static bool operator !=(ParityNodeLeaf? left, ParityNodeLeaf? right) => !Equals(left, right);
     }
 
     [MessagePackObject]
-    public sealed partial class ParityNodeBranch : ParityNode
+    public sealed partial class ParityNodeBranch : ParityNode, IEquatable<ParityNodeBranch>
     {
         [Key(0)]
         public ParityNode? Child { get; }
@@ -311,6 +826,27 @@ namespace CultgenParity.Contract
             Child = child;
             Children = __CultgenDomain.NonNullItems(__CultgenDomain.PresentImmutableArray(children, "Children"), "Children");
         }
+
+        public bool Equals(ParityNodeBranch? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return object.Equals(this.Child, other.Child)
+                && __CultgenDomain.ImmutableArrayEquals(this.Children, other.Children, EqualityComparer<ParityNode>.Default);
+        }
+
+        public override bool Equals(object? obj) => obj is ParityNodeBranch other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Child);
+            __hash.Add(__CultgenDomain.ImmutableArrayHashCode(this.Children, EqualityComparer<ParityNode>.Default));
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(ParityNodeBranch? left, ParityNodeBranch? right) => Equals(left, right);
+        public static bool operator !=(ParityNodeBranch? left, ParityNodeBranch? right) => !Equals(left, right);
     }
 
     /// <summary>
@@ -319,16 +855,27 @@ namespace CultgenParity.Contract
     [Union(0, typeof(FloatValConst))]
     [Union(1, typeof(FloatValBind))]
     [Union(-1, typeof(FloatValUnset))]
-    public abstract partial class FloatVal
+    public abstract partial class FloatVal : IEquatable<FloatVal>
     {
+        /// <summary>
+        /// Unset unit arm
+        /// </summary>
+        public static readonly FloatVal Unset = new FloatValUnset();
+
         internal FloatVal() { }
+
+        public bool Equals(FloatVal? other) => Equals((object?)other);
+        public override bool Equals(object? obj) => ReferenceEquals(this, obj);
+        public override int GetHashCode() => base.GetHashCode();
+        public static bool operator ==(FloatVal? left, FloatVal? right) => Equals(left, right);
+        public static bool operator !=(FloatVal? left, FloatVal? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Constant value arm
     /// </summary>
     [MessagePackObject]
-    public sealed partial class FloatValConst : FloatVal
+    public sealed partial class FloatValConst : FloatVal, IEquatable<FloatValConst>
     {
         [Key(0)]
         public double Value { get; }
@@ -338,13 +885,32 @@ namespace CultgenParity.Contract
         {
             Value = __CultgenDomain.ValidateFiniteWeight(value);
         }
+
+        public bool Equals(FloatValConst? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return this.Value.Equals(other.Value);
+        }
+
+        public override bool Equals(object? obj) => obj is FloatValConst other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Value);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(FloatValConst? left, FloatValConst? right) => Equals(left, right);
+        public static bool operator !=(FloatValConst? left, FloatValConst? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Reused Bind arm
     /// </summary>
     [MessagePackObject]
-    public sealed partial class FloatValBind : FloatVal
+    public sealed partial class FloatValBind : FloatVal, IEquatable<FloatValBind>
     {
         /// <summary>
         /// Binding path
@@ -357,19 +923,53 @@ namespace CultgenParity.Contract
         {
             Path = __CultgenDomain.Present(path, "Path");
         }
+
+        public bool Equals(FloatValBind? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Path, other.Path, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is FloatValBind other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Path, StringComparer.Ordinal);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(FloatValBind? left, FloatValBind? right) => Equals(left, right);
+        public static bool operator !=(FloatValBind? left, FloatValBind? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Unset unit arm
     /// </summary>
     [MessagePackObject]
-    public sealed partial class FloatValUnset : FloatVal
+    public sealed partial class FloatValUnset : FloatVal, IEquatable<FloatValUnset>
     {
 
         [SerializationConstructor]
         public FloatValUnset()
         {
         }
+
+        public bool Equals(FloatValUnset? other)
+        {
+            return other is not null;
+        }
+
+        public override bool Equals(object? obj) => obj is FloatValUnset other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            return typeof(FloatValUnset).GetHashCode();
+        }
+
+        public static bool operator ==(FloatValUnset? left, FloatValUnset? right) => Equals(left, right);
+        public static bool operator !=(FloatValUnset? left, FloatValUnset? right) => !Equals(left, right);
     }
 
     /// <summary>
@@ -378,16 +978,27 @@ namespace CultgenParity.Contract
     [Union(0, typeof(LabelValConst))]
     [Union(1, typeof(LabelValBind))]
     [Union(-1, typeof(LabelValUnset))]
-    public abstract partial class LabelVal
+    public abstract partial class LabelVal : IEquatable<LabelVal>
     {
+        /// <summary>
+        /// Unset unit arm
+        /// </summary>
+        public static readonly LabelVal Unset = new LabelValUnset();
+
         internal LabelVal() { }
+
+        public bool Equals(LabelVal? other) => Equals((object?)other);
+        public override bool Equals(object? obj) => ReferenceEquals(this, obj);
+        public override int GetHashCode() => base.GetHashCode();
+        public static bool operator ==(LabelVal? left, LabelVal? right) => Equals(left, right);
+        public static bool operator !=(LabelVal? left, LabelVal? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Constant value arm
     /// </summary>
     [MessagePackObject]
-    public sealed partial class LabelValConst : LabelVal
+    public sealed partial class LabelValConst : LabelVal, IEquatable<LabelValConst>
     {
         [Key(0)]
         public string Value { get; }
@@ -397,13 +1008,32 @@ namespace CultgenParity.Contract
         {
             Value = __CultgenDomain.ValidateSegment(__CultgenDomain.Present(value, "Value"));
         }
+
+        public bool Equals(LabelValConst? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Value, other.Value, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is LabelValConst other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Value, StringComparer.Ordinal);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(LabelValConst? left, LabelValConst? right) => Equals(left, right);
+        public static bool operator !=(LabelValConst? left, LabelValConst? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Reused Bind arm
     /// </summary>
     [MessagePackObject]
-    public sealed partial class LabelValBind : LabelVal
+    public sealed partial class LabelValBind : LabelVal, IEquatable<LabelValBind>
     {
         /// <summary>
         /// Binding path
@@ -416,19 +1046,176 @@ namespace CultgenParity.Contract
         {
             Path = __CultgenDomain.Present(path, "Path");
         }
+
+        public bool Equals(LabelValBind? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Path, other.Path, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is LabelValBind other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Path, StringComparer.Ordinal);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(LabelValBind? left, LabelValBind? right) => Equals(left, right);
+        public static bool operator !=(LabelValBind? left, LabelValBind? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// Unset unit arm
     /// </summary>
     [MessagePackObject]
-    public sealed partial class LabelValUnset : LabelVal
+    public sealed partial class LabelValUnset : LabelVal, IEquatable<LabelValUnset>
     {
 
         [SerializationConstructor]
         public LabelValUnset()
         {
         }
+
+        public bool Equals(LabelValUnset? other)
+        {
+            return other is not null;
+        }
+
+        public override bool Equals(object? obj) => obj is LabelValUnset other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            return typeof(LabelValUnset).GetHashCode();
+        }
+
+        public static bool operator ==(LabelValUnset? left, LabelValUnset? right) => Equals(left, right);
+        public static bool operator !=(LabelValUnset? left, LabelValUnset? right) => !Equals(left, right);
+    }
+
+    /// <summary>
+    /// Templated value union
+    /// </summary>
+    [Union(0, typeof(RgbaValConst))]
+    [Union(1, typeof(RgbaValBind))]
+    [Union(-1, typeof(RgbaValUnset))]
+    public abstract partial class RgbaVal : IEquatable<RgbaVal>
+    {
+        /// <summary>
+        /// Unset unit arm
+        /// </summary>
+        public static readonly RgbaVal Unset = new RgbaValUnset();
+
+        internal RgbaVal() { }
+
+        public bool Equals(RgbaVal? other) => Equals((object?)other);
+        public override bool Equals(object? obj) => ReferenceEquals(this, obj);
+        public override int GetHashCode() => base.GetHashCode();
+        public static bool operator ==(RgbaVal? left, RgbaVal? right) => Equals(left, right);
+        public static bool operator !=(RgbaVal? left, RgbaVal? right) => !Equals(left, right);
+    }
+
+    /// <summary>
+    /// Constant value arm
+    /// </summary>
+    [MessagePackObject]
+    public sealed partial class RgbaValConst : RgbaVal, IEquatable<RgbaValConst>
+    {
+        [Key(0)]
+        public Rgba Value { get; }
+
+        [SerializationConstructor]
+        public RgbaValConst(Rgba value)
+        {
+            Value = __CultgenDomain.Present(value, "Value");
+        }
+
+        public bool Equals(RgbaValConst? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return object.Equals(this.Value, other.Value);
+        }
+
+        public override bool Equals(object? obj) => obj is RgbaValConst other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Value);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(RgbaValConst? left, RgbaValConst? right) => Equals(left, right);
+        public static bool operator !=(RgbaValConst? left, RgbaValConst? right) => !Equals(left, right);
+    }
+
+    /// <summary>
+    /// Reused Bind arm
+    /// </summary>
+    [MessagePackObject]
+    public sealed partial class RgbaValBind : RgbaVal, IEquatable<RgbaValBind>
+    {
+        /// <summary>
+        /// Binding path
+        /// </summary>
+        [Key(0)]
+        public string Path { get; }
+
+        [SerializationConstructor]
+        public RgbaValBind(string path)
+        {
+            Path = __CultgenDomain.Present(path, "Path");
+        }
+
+        public bool Equals(RgbaValBind? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Path, other.Path, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is RgbaValBind other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Path, StringComparer.Ordinal);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(RgbaValBind? left, RgbaValBind? right) => Equals(left, right);
+        public static bool operator !=(RgbaValBind? left, RgbaValBind? right) => !Equals(left, right);
+    }
+
+    /// <summary>
+    /// Unset unit arm
+    /// </summary>
+    [MessagePackObject]
+    public sealed partial class RgbaValUnset : RgbaVal, IEquatable<RgbaValUnset>
+    {
+
+        [SerializationConstructor]
+        public RgbaValUnset()
+        {
+        }
+
+        public bool Equals(RgbaValUnset? other)
+        {
+            return other is not null;
+        }
+
+        public override bool Equals(object? obj) => obj is RgbaValUnset other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            return typeof(RgbaValUnset).GetHashCode();
+        }
+
+        public static bool operator ==(RgbaValUnset? left, RgbaValUnset? right) => Equals(left, right);
+        public static bool operator !=(RgbaValUnset? left, RgbaValUnset? right) => !Equals(left, right);
     }
 
 }

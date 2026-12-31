@@ -376,6 +376,66 @@ impl<'de> ::serde::Deserialize<'de> for FontTag {
     }
 }
 
+/// Printable ASCII tag (0x20..=0x7e)
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrintableTag(::std::string::String);
+
+impl PrintableTag {
+    pub fn try_new(value: impl Into<::std::string::String>) -> ::std::result::Result<Self, ParityDomainError> {
+        let value = value.into();
+        if value.len() < 1 || value.len() > 16 || !value.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return Err(ParityDomainError::new("PrintableTag", "printable_ascii_len", "must be printable ASCII (0x20..=0x7e) with length in 1..=16"));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> ::std::string::String {
+        self.0
+    }
+}
+
+impl ::core::convert::AsRef<str> for PrintableTag {
+    fn as_ref(&self) -> &str { &self.0 }
+}
+
+impl ::core::ops::Deref for PrintableTag {
+    type Target = str;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl ::std::fmt::Display for PrintableTag {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl ::cultcache_rs::CultLookupValue for PrintableTag {
+    fn lookup_value(&self) -> ::std::option::Option<::std::string::String> {
+        ::cultcache_rs::CultLookupValue::lookup_value(&self.0)
+    }
+}
+
+impl ::cultcache_rs::CultTypeName for PrintableTag {
+    fn cult_type_name() -> ::std::string::String { ::std::string::String::from("System.String") }
+}
+
+impl ::serde::Serialize for PrintableTag {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(&self.0, serializer)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for PrintableTag {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> ::std::result::Result<Self, D::Error> {
+        let raw = <::std::string::String as ::serde::Deserialize>::deserialize(deserializer)?;
+        Self::try_new(raw).map_err(::serde::de::Error::custom)
+    }
+}
+
 /// Single Unicode scalar
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CharKey(::std::string::String);

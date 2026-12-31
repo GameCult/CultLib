@@ -11,10 +11,14 @@ namespace CultgenParity.Contract
     /// <summary>
     /// Full parity document covering all domains, collections, bytes, unions, templates, and cycles
     /// </summary>
-    [CultDocument("parity.document.v1", "parity.document.v1")]
+    [CultDocument(SchemaName, SchemaVersion)]
     [MessagePackObject(AllowPrivate = true)]
-    public sealed partial class ParityDocument : IMessagePackSerializationCallbackReceiver
+    public sealed partial class ParityDocument : IEquatable<ParityDocument>, IMessagePackSerializationCallbackReceiver
     {
+        public const string DocumentType = "parity.document";
+        public const string SchemaName = "parity.document.v1";
+        public const string SchemaVersion = "parity.document.v1";
+
         [IgnoreMember]
         private readonly bool _rawWasDefault;
 
@@ -155,15 +159,82 @@ namespace CultgenParity.Contract
         {
             if (_rawWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Raw", "present");
         }
+
+        public bool Equals(ParityDocument? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Id, other.Id, StringComparison.Ordinal)
+                && this.Seq == other.Seq
+                && this.Pct == other.Pct
+                && this.Cap == other.Cap
+                && this.Count == other.Count
+                && this.Weight.Equals(other.Weight)
+                && string.Equals(this.Font, other.Font, StringComparison.Ordinal)
+                && string.Equals(this.KeyChar, other.KeyChar, StringComparison.Ordinal)
+                && this.Channel == other.Channel
+                && __CultgenDomain.BytesEquals(this.Raw, other.Raw)
+                && __CultgenDomain.NullableBytesEquals(this.OptRaw, other.OptRaw)
+                && object.Equals(this.Select, other.Select)
+                && object.Equals(this.Arg, other.Arg)
+                && object.Equals(this.FloatVal, other.FloatVal)
+                && object.Equals(this.LabelVal, other.LabelVal)
+                && object.Equals(this.Root, other.Root)
+                && __CultgenDomain.ListEquals(this.Tags, other.Tags, StringComparer.Ordinal)
+                && __CultgenDomain.ImmutableArrayEquals(this.Outcomes, other.Outcomes, EqualityComparer<Outcome>.Default)
+                && __CultgenDomain.ListEquals(this.OptTags, other.OptTags, StringComparer.Ordinal)
+                && __CultgenDomain.ImmutableArrayEquals(this.Shortcuts, other.Shortcuts, StringComparer.Ordinal)
+                && this.Retries == other.Retries
+                && string.Equals(this.TagLabel, other.TagLabel, StringComparison.Ordinal)
+                && string.Equals(this.OptNote, other.OptNote, StringComparison.Ordinal);
+        }
+
+        public override bool Equals(object? obj) => obj is ParityDocument other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Id, StringComparer.Ordinal);
+            __hash.Add(this.Seq);
+            __hash.Add(this.Pct);
+            __hash.Add(this.Cap);
+            __hash.Add(this.Count);
+            __hash.Add(this.Weight);
+            __hash.Add(this.Font, StringComparer.Ordinal);
+            __hash.Add(this.KeyChar, StringComparer.Ordinal);
+            __hash.Add(this.Channel);
+            __hash.Add(__CultgenDomain.BytesHashCode(this.Raw));
+            __hash.Add(__CultgenDomain.NullableBytesHashCode(this.OptRaw));
+            __hash.Add(this.Select);
+            __hash.Add(this.Arg);
+            __hash.Add(this.FloatVal);
+            __hash.Add(this.LabelVal);
+            __hash.Add(this.Root);
+            __hash.Add(__CultgenDomain.ListHashCode(this.Tags, StringComparer.Ordinal));
+            __hash.Add(__CultgenDomain.ImmutableArrayHashCode(this.Outcomes, EqualityComparer<Outcome>.Default));
+            __hash.Add(__CultgenDomain.ListHashCode(this.OptTags, StringComparer.Ordinal));
+            __hash.Add(__CultgenDomain.ImmutableArrayHashCode(this.Shortcuts, StringComparer.Ordinal));
+            __hash.Add(this.Retries);
+            __hash.Add(this.TagLabel, StringComparer.Ordinal);
+            __hash.Add(this.OptNote is null ? 0 : StringComparer.Ordinal.GetHashCode(this.OptNote));
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(ParityDocument? left, ParityDocument? right) => Equals(left, right);
+        public static bool operator !=(ParityDocument? left, ParityDocument? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// FactoryOnly document with single-door construction
     /// </summary>
-    [CultDocument("parity.command_result.v1", "parity.command_result.v1")]
+    [CultDocument(SchemaName, SchemaVersion)]
     [MessagePackObject(AllowPrivate = true)]
-    public sealed partial class CommandResult
+    public sealed partial class CommandResult : IEquatable<CommandResult>
     {
+        public const string DocumentType = "parity.command_result";
+        public const string SchemaName = "parity.command_result.v1";
+        public const string SchemaVersion = "parity.command_result.v1";
+
         [Key(0)]
         public string InvocationId { get; }
         [Key(1)]
@@ -205,15 +276,42 @@ namespace CultgenParity.Contract
         {
             return new CommandResult(__CultgenDomain.Present(invocation, "Invocation").InvocationId, __CultgenDomain.ValidateSeq(seq), new OutcomeCancelled());
         }
+
+        public bool Equals(CommandResult? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.InvocationId, other.InvocationId, StringComparison.Ordinal)
+                && this.Seq == other.Seq
+                && object.Equals(this.Outcome, other.Outcome);
+        }
+
+        public override bool Equals(object? obj) => obj is CommandResult other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.InvocationId, StringComparer.Ordinal);
+            __hash.Add(this.Seq);
+            __hash.Add(this.Outcome);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(CommandResult? left, CommandResult? right) => Equals(left, right);
+        public static bool operator !=(CommandResult? left, CommandResult? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// DatabaseEntry combining validate = true and non-optional bytes
     /// </summary>
-    [CultDocument("parity.validated_doc.v1", "parity.validated_doc.v1")]
+    [CultDocument(SchemaName, SchemaVersion)]
     [MessagePackObject(AllowPrivate = true)]
-    public sealed partial class ValidatedDoc : IMessagePackSerializationCallbackReceiver
+    public sealed partial class ValidatedDoc : IEquatable<ValidatedDoc>, IMessagePackSerializationCallbackReceiver
     {
+        public const string DocumentType = "parity.validated_doc";
+        public const string SchemaName = "parity.validated_doc.v1";
+        public const string SchemaVersion = "parity.validated_doc.v1";
+
         [IgnoreMember]
         private readonly bool _payloadWasDefault;
 
@@ -256,15 +354,42 @@ namespace CultgenParity.Contract
         }
 
         partial void Validate();
+
+        public bool Equals(ValidatedDoc? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.Title, other.Title, StringComparison.Ordinal)
+                && __CultgenDomain.BytesEquals(this.Payload, other.Payload)
+                && __CultgenDomain.NullableBytesEquals(this.Extra, other.Extra);
+        }
+
+        public override bool Equals(object? obj) => obj is ValidatedDoc other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.Title, StringComparer.Ordinal);
+            __hash.Add(__CultgenDomain.BytesHashCode(this.Payload));
+            __hash.Add(__CultgenDomain.NullableBytesHashCode(this.Extra));
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(ValidatedDoc? left, ValidatedDoc? right) => Equals(left, right);
+        public static bool operator !=(ValidatedDoc? left, ValidatedDoc? right) => !Equals(left, right);
     }
 
     /// <summary>
     /// FactoryOnly document with validate = true
     /// </summary>
-    [CultDocument("parity.validated_result.v1", "parity.validated_result.v1")]
+    [CultDocument(SchemaName, SchemaVersion)]
     [MessagePackObject(AllowPrivate = true)]
-    public sealed partial class ValidatedResult : IMessagePackSerializationCallbackReceiver
+    public sealed partial class ValidatedResult : IEquatable<ValidatedResult>, IMessagePackSerializationCallbackReceiver
     {
+        public const string DocumentType = "parity.validated_result";
+        public const string SchemaName = "parity.validated_result.v1";
+        public const string SchemaVersion = "parity.validated_result.v1";
+
         [Key(0)]
         public string InvocationId { get; }
         [Key(1)]
@@ -311,6 +436,29 @@ namespace CultgenParity.Contract
         }
 
         partial void Validate();
+
+        public bool Equals(ValidatedResult? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return string.Equals(this.InvocationId, other.InvocationId, StringComparison.Ordinal)
+                && this.Seq == other.Seq
+                && object.Equals(this.Outcome, other.Outcome);
+        }
+
+        public override bool Equals(object? obj) => obj is ValidatedResult other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(this.InvocationId, StringComparer.Ordinal);
+            __hash.Add(this.Seq);
+            __hash.Add(this.Outcome);
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(ValidatedResult? left, ValidatedResult? right) => Equals(left, right);
+        public static bool operator !=(ValidatedResult? left, ValidatedResult? right) => !Equals(left, right);
     }
 
 }
