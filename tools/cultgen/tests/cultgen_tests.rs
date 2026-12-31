@@ -857,20 +857,24 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
         type_name: None,
         doc: None,
     });
-    // Must bump version when breaking_version = true on a document!
+    // Must bump version and schema when breaking_version = true on a document!
     assert_lock_err(breaking.clone(), "requires bumping `version`");
 
     breaking.documents[1].version = "gamecult.thing.surface.v5".to_string();
+    assert_lock_err(breaking.clone(), "requires bumping `schema`");
+
+    breaking.documents[1].schema = "gamecult.thing.surface.v5".to_string();
     breaking.unions[0].breaking_version = true;
     breaking.unions[0].arms.retain(|a| a.key != -42); // retire negative arm -42
     let v5_lock = check_and_update_lock(&normalize_schema(&breaking).unwrap(), &next_lock)
-        .expect("breaking_version with version bump succeeds");
+        .expect("breaking_version with version+schema bump succeeds");
     assert!(v5_lock.families["gamecult.thing.surface"].reserved_slots.contains(&2));
     assert!(v5_lock.families["thing.contract::Outcome"].reserved_arms.contains(&-42));
 
     // STILL forbids reusing slot 2 or negative arm -42 tombstones even with breaking_version = true!
     let mut reuse_tombstone = breaking.clone();
     reuse_tombstone.documents[1].version = "gamecult.thing.surface.v6".to_string();
+    reuse_tombstone.documents[1].schema = "gamecult.thing.surface.v6".to_string();
     reuse_tombstone.documents[1].slots.push(SlotDef {
         key: 2,
         name: "resurrected".to_string(),
@@ -889,6 +893,258 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
     let errs = check_and_update_lock(&normalize_schema(&reuse_tombstone).unwrap(), &v5_lock).unwrap_err();
     assert!(errs.iter().any(|e| e.message.contains("slot key 2 is reserved")));
     assert!(errs.iter().any(|e| e.message.contains("arm key -42 is reserved")));
+}
+
+#[test]
+fn soul_cut1_findings_regressions() {
+    // 1. Arm payload slot tombstones persist across breaking_version = true and forbid reuse.
+    let mut arm_base = base_schema();
+    arm_base.unions[1].arms[0].payload = Some(ArmPayload::InlineStruct {
+        name: None,
+        slots: vec![
+            SlotDef {
+                key: 0,
+                name: "message".to_string(),
+                ty: TypeRef::String,
+                default: None,
+                type_name: None,
+                doc: None,
+            },
+            SlotDef {
+                key: 1,
+                name: "detail".to_string(),
+                ty: TypeRef::Option(Box::new(TypeRef::String)),
+                default: None,
+                type_name: None,
+                doc: None,
+            },
+        ],
+    });
+    let lock0 = initial_lock(&normalize_schema(&arm_base).unwrap());
+
+    let mut arm_retire = arm_base.clone();
+    arm_retire.unions[1].breaking_version = true;
+    arm_retire.unions[1].arms[0].payload = Some(ArmPayload::InlineStruct {
+        name: None,
+        slots: vec![SlotDef {
+            key: 0,
+            name: "message".to_string(),
+            ty: TypeRef::String,
+            default: None,
+            type_name: None,
+            doc: None,
+        }],
+    });
+    let lock1 = check_and_update_lock(&normalize_schema(&arm_retire).unwrap(), &lock0).unwrap();
+
+    let mut arm_reuse = arm_retire.clone();
+    arm_reuse.unions[1].arms[0].payload = Some(ArmPayload::InlineStruct {
+        name: None,
+        slots: vec![
+            SlotDef {
+                key: 0,
+                name: "message".to_string(),
+                ty: TypeRef::String,
+                default: None,
+                type_name: None,
+                doc: None,
+            },
+            SlotDef {
+                key: 1,
+                name: "reused_detail".to_string(),
+                ty: TypeRef::Option(Box::new(TypeRef::String)),
+                default: None,
+                type_name: None,
+                doc: None,
+            },
+        ],
+    });
+    let errs = check_and_update_lock(&normalize_schema(&arm_reuse).unwrap(), &lock1).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.message.contains("slot key 1 is reserved")),
+        "expected arm payload tombstone refusal, got: {errs:?}"
+    );
+
+    // 2. Complete slot.default validation.
+    let mut bad = base_schema();
+    bad.documents[1].slots[0].default = Some(DefaultValue::Null);
+    assert_fails_with(&bad, "default Null is only allowed on Option<T> slots");
+
+    let mut bad = base_schema();
+    bad.records[2].slots[1].default = Some(DefaultValue::String("oops".to_string()));
+    assert_fails_with(&bad, "does not match domain `Seq`");
+
+    let mut bad = base_schema();
+    bad.records[2].slots[1].default = Some(DefaultValue::Int(0));
+    assert_fails_with(&bad, "violates domain `Seq` Min(1)");
+
+    let mut bad = base_schema();
+    bad.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "nan_slot".to_string(),
+        ty: TypeRef::F64,
+        default: Some(DefaultValue::Float(f64::NAN)),
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad, "float default value must be finite");
+
+    let mut bad = base_schema();
+    bad.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "inf_slot".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::F64)),
+        default: Some(DefaultValue::Float(f64::INFINITY)),
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad, "float default value must be finite");
+
+    let mut bad = base_schema();
+    bad.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "bad_variant".to_string(),
+        ty: TypeRef::Named("Outcome".to_string()),
+        default: Some(DefaultValue::Variant {
+            variant: "Pending".to_string(), // non-unit!
+        }),
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad, "is not a unit arm");
+
+    let mut bad = base_schema();
+    bad.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "missing_variant".to_string(),
+        ty: TypeRef::Named("Outcome".to_string()),
+        default: Some(DefaultValue::Variant {
+            variant: "Nope".to_string(),
+        }),
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad, "does not exist on union `Outcome`");
+
+    let mut ok_defaults = base_schema();
+    ok_defaults.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "opt_seq".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::Named("Seq".to_string()))),
+        default: Some(DefaultValue::Int(1)),
+        type_name: None,
+        doc: None,
+    });
+    ok_defaults.documents[1].slots.push(SlotDef {
+        key: 3,
+        name: "opt_null".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::Named("Seq".to_string()))),
+        default: Some(DefaultValue::Null),
+        type_name: None,
+        doc: None,
+    });
+    ok_defaults.documents[1].slots.push(SlotDef {
+        key: 4,
+        name: "unit_outcome".to_string(),
+        ty: TypeRef::Named("Outcome".to_string()),
+        default: Some(DefaultValue::Variant {
+            variant: "Cancelled".to_string(),
+        }),
+        type_name: None,
+        doc: None,
+    });
+    normalize_schema(&ok_defaults).expect("valid defaults pass");
+
+    // 3, 4, 5. Lock slot name rename, doc.schema change, and standalone record cs_type_name change.
+    let base = base_schema();
+    let base_lock = initial_lock(&normalize_schema(&base).unwrap());
+
+    let mut renamed_slot = base.clone();
+    renamed_slot.documents[1].slots[0].name = "surface_id".to_string();
+    let errs = check_and_update_lock(&normalize_schema(&renamed_slot).unwrap(), &base_lock).unwrap_err();
+    assert!(errs.iter().any(|e| e.message.contains("slot 0 name changed")));
+
+    let mut changed_doc_schema = base.clone();
+    changed_doc_schema.documents[1].schema = "gamecult.thing.surface.v99".to_string();
+    let errs = check_and_update_lock(&normalize_schema(&changed_doc_schema).unwrap(), &base_lock).unwrap_err();
+    assert!(errs.iter().any(|e| e.message.contains("document schema changed")));
+
+    let mut changed_cs_name = base.clone();
+    changed_cs_name.records[0].cs_type_name = Some("BindV2".to_string());
+    let errs = check_and_update_lock(&normalize_schema(&changed_cs_name).unwrap(), &base_lock).unwrap_err();
+    assert!(errs.iter().any(|e| e.message.contains("cs_type_name changed")));
+
+    // 6. Inline arm struct name collisions across ALL top-level namespaces (even with arm_cs_type_names override).
+    let mut inline_collides_doc = base_schema();
+    inline_collides_doc.documents.push(DocumentDef {
+        name: "FloatValConst".to_string(),
+        type_id: "thing.float_val_const".to_string(),
+        schema: "thing.float_val_const.v1".to_string(),
+        version: "thing.float_val_const.v1".to_string(),
+        global: false,
+        slots: vec![],
+        validate: false,
+        validate_fn: None,
+        constructor: ConstructorMode::Standard,
+        reserved_slots: vec![],
+        breaking_version: false,
+        doc: None,
+    });
+    inline_collides_doc.instantiations[0]
+        .arm_cs_type_names
+        .insert("Const".to_string(), "FloatValConstArm".to_string());
+    assert_fails_with(&inline_collides_doc, "collides with `document.FloatValConst`");
+
+    let mut inline_collides_domain = base_schema();
+    inline_collides_domain.domains.push(DomainDef {
+        name: "FloatValConst".to_string(),
+        base: DomainBase::I32,
+        rules: vec![],
+        doc: None,
+    });
+    assert_fails_with(&inline_collides_domain, "collides with `domain.FloatValConst`");
+
+    // 7. Invalid cs_type_name_pattern and identifiers.
+    let mut bad = base_schema();
+    bad.templates[0].cs_type_name_pattern = Some("bad pattern-{Variant}".to_string());
+    assert_fails_with(&bad, "must expand to a valid identifier");
+
+    let mut bad = base_schema();
+    bad.templates[0].cs_type_name_pattern = Some("{Unknown}{Variant}".to_string());
+    assert_fails_with(&bad, "must expand to a valid identifier");
+
+    let mut bad = base_schema();
+    bad.records[0].slots[0].name = "bad-slot".to_string();
+    assert_fails_with(&bad, "slot name `bad-slot` must be a valid identifier");
+
+    let mut bad = base_schema();
+    bad.records[0].cs_type_name = Some("Bad Class".to_string());
+    assert_fails_with(&bad, "record cs_type_name `Bad Class` must be a valid identifier");
+
+    // 8. Case-insensitive union_tag collision ("Kind" catches "kind" and "_kind").
+    let mut bad = base_schema();
+    bad.union_tag = "Kind".to_string();
+    bad.templates[0].arms[0].payload = Some(ArmPayload::InlineStruct {
+        name: None,
+        slots: vec![SlotDef {
+            key: 0,
+            name: "_kind".to_string(),
+            ty: TypeRef::Var("T".to_string()),
+            default: None,
+            type_name: None,
+            doc: None,
+        }],
+    });
+    assert_fails_with(&bad, "collides with union_tag `Kind`");
+
+    // 9. UTF-8 BOM stripped in RON loader.
+    let dir = tempfile_dir("cultgen_bom_test");
+    let bom_ron = dir.join("bom.cult.ron");
+    let ron_body = "\u{feff}Schema(\n  package: \"bom.pkg\",\n  cs_namespace: \"GameCult.Bom\",\n  domain_exception: \"GameCult.Bom.BomException\",\n)\n";
+    std::fs::write(&bom_ron, ron_body.as_bytes()).unwrap();
+    let parsed = load_schema(&bom_ron).expect("UTF-8 BOM parses cleanly");
+    assert_eq!(parsed.package, "bom.pkg");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

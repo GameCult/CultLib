@@ -75,6 +75,26 @@ pub fn monomorphize(schema: &Schema) -> Result<NormalizedIr, Vec<Diagnostic>> {
     let mut records: Vec<NormalizedRecord> = Vec::new();
     let mut unions: Vec<NormalizedUnion> = Vec::new();
     let mut explicit_arm_cs: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
+    let mut claimed_type_names: BTreeMap<String, String> = BTreeMap::new();
+
+    for domain in &schema.domains {
+        claimed_type_names.insert(domain.name.clone(), format!("domain.{}", domain.name));
+    }
+    for rec in &schema.records {
+        claimed_type_names.insert(rec.name.clone(), format!("record.{}", rec.name));
+    }
+    for union in &schema.unions {
+        claimed_type_names.insert(union.name.clone(), format!("union.{}", union.name));
+    }
+    for tpl in &schema.templates {
+        claimed_type_names.insert(tpl.name.clone(), format!("template.{}", tpl.name));
+    }
+    for inst in &schema.instantiations {
+        claimed_type_names.insert(inst.name.clone(), format!("instantiation.{}", inst.name));
+    }
+    for doc in &schema.documents {
+        claimed_type_names.insert(doc.name.clone(), format!("document.{}", doc.name));
+    }
 
     for rec in &schema.records {
         let origin_path = format!("record.{}", rec.name);
@@ -146,14 +166,15 @@ pub fn monomorphize(schema: &Schema) -> Result<NormalizedIr, Vec<Diagnostic>> {
 
                 let norm_slots = normalize_slots(slots, &arm_origin, params);
                 let cs_name = effective_cs.clone().unwrap_or_else(|| rec_name.clone());
-                if records.iter().any(|r| r.name == rec_name) {
+                if let Some(prev_path) = claimed_type_names.get(&rec_name) {
                     diagnostics.push(Diagnostic {
                         path: arm_origin.clone(),
                         message: format!(
-                            "inline arm struct name `{rec_name}` collides with an existing record"
+                            "inline arm struct name `{rec_name}` collides with `{prev_path}`"
                         ),
                     });
                 } else {
+                    claimed_type_names.insert(rec_name.clone(), arm_origin.clone());
                     records.push(NormalizedRecord {
                         name: rec_name.clone(),
                         origin_path: arm_origin.clone(),

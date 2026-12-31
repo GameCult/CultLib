@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    ArmDef, ArmPayload, ConstructorMode, Diagnostic, DomainBase, DomainRule, NormalizedDocument,
-    NormalizedIr, NormalizedRecord, NormalizedUnion, Schema, SlotDef, TypeRef, to_camel_case,
+    ArmDef, ArmPayload, ConstructorMode, DefaultValue, Diagnostic, DomainBase, DomainDef,
+    DomainRule, NormalizedDocument, NormalizedIr, NormalizedRecord, NormalizedSlot,
+    NormalizedUnion, Schema, SlotDef, TypeRef, to_camel_case,
 };
 
 const MAX_SLOT_KEY: i64 = 65535;
@@ -34,6 +35,60 @@ fn is_valid_ident(s: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn check_valid_ident(val: &str, path: &str, label: &str, out: &mut Vec<Diagnostic>) {
+    if val.trim().is_empty() {
+        out.push(Diagnostic {
+            path: path.to_string(),
+            message: format!("{label} must not be empty"),
+        });
+    } else if !is_valid_ident(val) {
+        out.push(Diagnostic {
+            path: path.to_string(),
+            message: format!("{label} `{val}` must be a valid identifier"),
+        });
+    }
+}
+
+fn check_valid_ident_opt(opt: &Option<String>, path: &str, label: &str, out: &mut Vec<Diagnostic>) {
+    if let Some(val) = opt {
+        if val.trim().is_empty() {
+            out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!("{label} must not be blank when specified"),
+            });
+        } else if !is_valid_ident(val) {
+            out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!("{label} `{val}` must be a valid identifier"),
+            });
+        }
+    }
+}
+
+fn check_cs_type_name_pattern(opt: &Option<String>, path: &str, out: &mut Vec<Diagnostic>) {
+    let Some(pat) = opt else {
+        return;
+    };
+    if pat.trim().is_empty() {
+        out.push(Diagnostic {
+            path: path.to_string(),
+            message: "cs_type_name_pattern must not be blank when specified".to_string(),
+        });
+        return;
+    }
+    let expanded = pat
+        .replace("{Instantiation}", "Inst")
+        .replace("{Variant}", "Var");
+    if expanded.contains('{') || expanded.contains('}') || !is_valid_ident(&expanded) {
+        out.push(Diagnostic {
+            path: path.to_string(),
+            message: format!(
+                "cs_type_name_pattern `{pat}` must expand to a valid identifier (only `{{Instantiation}}` and `{{Variant}}` placeholders are allowed)"
+            ),
+        });
+    }
 }
 
 fn validate_type_ref_pre(
@@ -105,7 +160,7 @@ fn validate_slots_pre(
             });
         }
 
-        check_non_empty_str(&slot.name, &slot_path, "slot name", out);
+        check_valid_ident(&slot.name, &slot_path, "slot name", out);
         if !slot.name.is_empty() && !seen_names.insert(slot.name.as_str()) {
             out.push(Diagnostic {
                 path: slot_path.clone(),
@@ -114,6 +169,14 @@ fn validate_slots_pre(
         }
         check_non_blank_opt(&slot.type_name, &slot_path, "slot type_name", out);
         check_non_blank_opt(&slot.doc, &slot_path, "slot doc", out);
+        if let Some(DefaultValue::Float(v)) = &slot.default
+            && !v.is_finite()
+        {
+            out.push(Diagnostic {
+                path: slot_path.clone(),
+                message: "float default value must be finite (NaN/Infinity cannot be serialized)".to_string(),
+            });
+        }
         validate_type_ref_pre(&slot.ty, &slot_path, template_params, out);
     }
 }
@@ -165,18 +228,18 @@ fn validate_arms_pre(
             });
         }
 
-        check_non_empty_str(&arm.variant_name, &arm_path, "arm variant_name", out);
+        check_valid_ident(&arm.variant_name, &arm_path, "arm variant_name", out);
         if !arm.variant_name.is_empty() && !seen_variants.insert(arm.variant_name.as_str()) {
             out.push(Diagnostic {
                 path: arm_path.clone(),
                 message: format!("duplicate variant_name `{}`", arm.variant_name),
             });
         }
-        check_non_blank_opt(&arm.cs_type_name, &arm_path, "arm cs_type_name", out);
+        check_valid_ident_opt(&arm.cs_type_name, &arm_path, "arm cs_type_name", out);
         check_non_blank_opt(&arm.doc, &arm_path, "arm doc", out);
 
         if let Some(ArmPayload::InlineStruct { name, slots }) = &arm.payload {
-            check_non_blank_opt(name, &arm_path, "inline struct name", out);
+            check_valid_ident_opt(name, &arm_path, "inline struct name", out);
             validate_slots_pre(slots, &[], &arm_path, template_params, out);
         }
     }
@@ -197,7 +260,7 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
         "rust_error_type",
         out,
     );
-    check_non_empty_str(&schema.union_tag, "schema.union_tag", "union_tag", out);
+    check_valid_ident(&schema.union_tag, "schema.union_tag", "union_tag", out);
     check_non_blank_opt(&schema.doc, "schema.doc", "schema doc", out);
 
     let mut top_names: BTreeMap<String, String> = BTreeMap::new();
@@ -208,6 +271,12 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
                 message: format!("{kind} name must not be empty"),
             });
             return;
+        }
+        if !is_valid_ident(name) {
+            out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!("{kind} name `{name}` must be a valid identifier"),
+            });
         }
         if let Some(prev_path) = top_names.get(name) {
             out.push(Diagnostic {
@@ -358,7 +427,7 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
         let path = format!("record.{}", if rec.name.is_empty() { format!("[{idx}]") } else { rec.name.clone() });
         register_name(&rec.name, &path, "record", out);
         check_non_blank_opt(&rec.doc, &path, "record doc", out);
-        check_non_blank_opt(&rec.cs_type_name, &path, "record cs_type_name", out);
+        check_valid_ident_opt(&rec.cs_type_name, &path, "record cs_type_name", out);
         check_non_blank_opt(&rec.validate_fn, &path, "record validate_fn", out);
         validate_slots_pre(&rec.slots, &rec.reserved_slots, &path, None, out);
     }
@@ -375,12 +444,7 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
         let path = format!("template.{}", if tpl.name.is_empty() { format!("[{idx}]") } else { tpl.name.clone() });
         register_name(&tpl.name, &path, "template", out);
         check_non_blank_opt(&tpl.doc, &path, "template doc", out);
-        check_non_blank_opt(
-            &tpl.cs_type_name_pattern,
-            &path,
-            "template cs_type_name_pattern",
-            out,
-        );
+        check_cs_type_name_pattern(&tpl.cs_type_name_pattern, &path, out);
         if tpl.params.is_empty() {
             out.push(Diagnostic {
                 path: path.clone(),
@@ -389,7 +453,7 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
         }
         let mut param_set = BTreeSet::new();
         for p in &tpl.params {
-            check_non_empty_str(p, &path, "template parameter", out);
+            check_valid_ident(p, &path, "template parameter", out);
             if !param_set.insert(p.as_str()) {
                 out.push(Diagnostic {
                     path: path.clone(),
@@ -412,12 +476,7 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
         );
         register_name(&inst.name, &path, "instantiation", out);
         check_non_blank_opt(&inst.doc, &path, "instantiation doc", out);
-        check_non_blank_opt(
-            &inst.cs_type_name_pattern,
-            &path,
-            "instantiation cs_type_name_pattern",
-            out,
-        );
+        check_cs_type_name_pattern(&inst.cs_type_name_pattern, &path, out);
 
         for (aidx, arg) in inst.args.iter().enumerate() {
             validate_type_ref_pre(arg, &format!("{path}.arg[{aidx}]"), None, out);
@@ -450,6 +509,13 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
                     out.push(Diagnostic {
                         path: path.clone(),
                         message: format!("arm_cs_type_names for `{variant}` must not be blank"),
+                    });
+                } else if !is_valid_ident(cs_name) {
+                    out.push(Diagnostic {
+                        path: path.clone(),
+                        message: format!(
+                            "arm_cs_type_names for `{variant}` (`{cs_name}`) must be a valid identifier"
+                        ),
                     });
                 }
             }
@@ -491,8 +557,8 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
             let mut seen_cs_names = BTreeSet::new();
             for (fidx, factory) in factory_only.factories.iter().enumerate() {
                 let fpath = format!("{ctor_path}.factory[{fidx}]");
-                check_non_empty_str(&factory.name, &fpath, "factory name", out);
-                check_non_empty_str(&factory.cs_name, &fpath, "factory cs_name", out);
+                check_valid_ident(&factory.name, &fpath, "factory name", out);
+                check_valid_ident(&factory.cs_name, &fpath, "factory cs_name", out);
                 check_non_blank_opt(&factory.doc, &fpath, "factory doc", out);
                 if !factory.name.is_empty() && !seen_names.insert(factory.name.as_str()) {
                     out.push(Diagnostic {
@@ -509,7 +575,7 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
                 let mut seen_params = BTreeSet::new();
                 for (pidx, param) in factory.params.iter().enumerate() {
                     let ppath = format!("{fpath}.param[{pidx}]");
-                    check_non_empty_str(&param.name, &ppath, "factory param name", out);
+                    check_valid_ident(&param.name, &ppath, "factory param name", out);
                     if !param.name.is_empty() && !seen_params.insert(param.name.as_str()) {
                         out.push(Diagnostic {
                             path: ppath.clone(),
@@ -528,7 +594,8 @@ pub fn validate_post_monomorph(
     _schema: &Schema,
     out: &mut Vec<Diagnostic>,
 ) {
-    let domains: BTreeSet<&str> = ir.domains.iter().map(|d| d.name.as_str()).collect();
+    let domains: BTreeMap<&str, &DomainDef> =
+        ir.domains.iter().map(|d| (d.name.as_str(), d)).collect();
     let records: BTreeMap<&str, &NormalizedRecord> =
         ir.records.iter().map(|r| (r.name.as_str(), r)).collect();
     let unions: BTreeMap<&str, &NormalizedUnion> =
@@ -540,7 +607,7 @@ pub fn validate_post_monomorph(
         fn walk(
             ty: &TypeRef,
             path: &str,
-            domains: &BTreeSet<&str>,
+            domains: &BTreeMap<&str, &DomainDef>,
             records: &BTreeMap<&str, &NormalizedRecord>,
             unions: &BTreeMap<&str, &NormalizedUnion>,
             documents: &BTreeMap<&str, &NormalizedDocument>,
@@ -553,7 +620,7 @@ pub fn validate_post_monomorph(
                     walk(inner, path, domains, records, unions, documents, out);
                 }
                 TypeRef::Named(name) => {
-                    if !domains.contains(name.as_str())
+                    if !domains.contains_key(name.as_str())
                         && !records.contains_key(name.as_str())
                         && !unions.contains_key(name.as_str())
                         && !documents.contains_key(name.as_str())
@@ -590,13 +657,20 @@ pub fn validate_post_monomorph(
     };
 
     for rec in &ir.records {
+        check_valid_ident(&rec.name, &rec.origin_path, "record name", out);
+        check_valid_ident(&rec.cs_type_name, &rec.origin_path, "record cs_type_name", out);
         for slot in &rec.slots {
             check_type_ref(&slot.ty, &slot.origin_path, out);
+            validate_slot_default(slot, &domains, &unions, out);
         }
     }
 
+    let normalized_tag = ir.union_tag.trim_start_matches('_').to_ascii_lowercase();
     for union in &ir.unions {
         for arm in &union.arms {
+            if let Some(cs_name) = &arm.cs_type_name {
+                check_valid_ident(cs_name, &arm.origin_path, "arm cs_type_name", out);
+            }
             if let Some(payload_name) = &arm.payload_record
                 && !records.contains_key(payload_name.as_str())
             {
@@ -611,7 +685,9 @@ pub fn validate_post_monomorph(
             // Union tag collision check (e.g. "kind") on ANY payload-bearing arm struct,
             // including template-instantiated inline arms and reused structs.
             for slot in &arm.flattened_slots {
-                if slot.name == ir.union_tag || to_camel_case(&slot.name) == ir.union_tag {
+                let norm_slot = slot.name.trim_start_matches('_').to_ascii_lowercase();
+                let camel_slot = to_camel_case(&slot.name).to_ascii_lowercase();
+                if norm_slot == normalized_tag || camel_slot == normalized_tag {
                     out.push(Diagnostic {
                         path: slot.origin_path.clone(),
                         message: format!(
@@ -627,6 +703,7 @@ pub fn validate_post_monomorph(
     for doc in &ir.documents {
         for slot in &doc.slots {
             check_type_ref(&slot.ty, &slot.origin_path, out);
+            validate_slot_default(slot, &domains, &unions, out);
         }
         if let ConstructorMode::FactoryOnly(factory_only) = &doc.constructor {
             validate_factory_only(
@@ -910,5 +987,227 @@ fn validate_factory_only(
                 });
             }
         }
+    }
+}
+
+fn validate_numeric_domain_default(
+    val: f64,
+    rules: &[DomainRule],
+    domain_name: &str,
+    path: &str,
+    out: &mut Vec<Diagnostic>,
+) {
+    for rule in rules {
+        match rule {
+            DomainRule::Min(min) if val < *min => out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!("default value {val} violates domain `{domain_name}` Min({min})"),
+            }),
+            DomainRule::Max(max) if val > *max => out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!("default value {val} violates domain `{domain_name}` Max({max})"),
+            }),
+            DomainRule::Range { min, max } if val < *min || val > *max => out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!(
+                    "default value {val} violates domain `{domain_name}` Range({min}..={max})"
+                ),
+            }),
+            DomainRule::NonNegative if val < 0.0 => out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!("default value {val} violates domain `{domain_name}` NonNegative"),
+            }),
+            DomainRule::Finite if !val.is_finite() => out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!("default value {val} violates domain `{domain_name}` Finite"),
+            }),
+            _ => {}
+        }
+    }
+}
+
+fn validate_string_domain_default(
+    val: &str,
+    domain: &DomainDef,
+    path: &str,
+    out: &mut Vec<Diagnostic>,
+) {
+    if domain.base == DomainBase::CharScalar && val.chars().count() != 1 {
+        out.push(Diagnostic {
+            path: path.to_string(),
+            message: format!(
+                "default value {val:?} violates CharScalar domain `{}` (must be 1 scalar)",
+                domain.name
+            ),
+        });
+    }
+    for rule in &domain.rules {
+        match rule {
+            DomainRule::NonEmpty if val.is_empty() => out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!("default value \"\" violates domain `{}` NonEmpty", domain.name),
+            }),
+            DomainRule::SingleScalar if val.chars().count() != 1 => out.push(Diagnostic {
+                path: path.to_string(),
+                message: format!(
+                    "default value {val:?} violates domain `{}` SingleScalar",
+                    domain.name
+                ),
+            }),
+            DomainRule::AsciiLen { min, max } => {
+                if !val.is_ascii() || val.len() < *min || val.len() > *max {
+                    out.push(Diagnostic {
+                        path: path.to_string(),
+                        message: format!(
+                            "default value {val:?} violates domain `{}` AsciiLen({min}..={max})",
+                            domain.name
+                        ),
+                    });
+                }
+            }
+            DomainRule::Forbid(forbidden) if val.contains(forbidden.as_str()) => {
+                out.push(Diagnostic {
+                    path: path.to_string(),
+                    message: format!(
+                        "default value {val:?} violates domain `{}` Forbid({forbidden:?})",
+                        domain.name
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn validate_slot_default(
+    slot: &NormalizedSlot,
+    domains: &BTreeMap<&str, &DomainDef>,
+    unions: &BTreeMap<&str, &NormalizedUnion>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(default) = &slot.default else {
+        return;
+    };
+    let path = format!("{}.default", slot.origin_path);
+
+    let target_ty = match (&slot.ty, default) {
+        (TypeRef::Option(_), DefaultValue::Null) => return,
+        (_, DefaultValue::Null) => {
+            out.push(Diagnostic {
+                path,
+                message: format!(
+                    "default Null is only allowed on Option<T> slots (slot `{}` has type {:?})",
+                    slot.name, slot.ty
+                ),
+            });
+            return;
+        }
+        (TypeRef::Option(inner), _) => inner.as_ref(),
+        (ty, _) => ty,
+    };
+
+    match (target_ty, default) {
+        (TypeRef::Bool, DefaultValue::Bool(_)) => {}
+        (TypeRef::I32, DefaultValue::Int(n)) => {
+            if i32::try_from(*n).is_err() {
+                out.push(Diagnostic {
+                    path,
+                    message: format!("default Int({n}) is outside I32 range"),
+                });
+            }
+        }
+        (TypeRef::I64 | TypeRef::I64Bits, DefaultValue::Int(_)) => {}
+        (TypeRef::F64, DefaultValue::Float(v)) => {
+            if !v.is_finite() {
+                out.push(Diagnostic {
+                    path,
+                    message: "float default value must be finite".to_string(),
+                });
+            }
+        }
+        (TypeRef::String, DefaultValue::String(_)) => {}
+        (TypeRef::Bytes, DefaultValue::EmptyBytes) => {}
+        (TypeRef::List(_) | TypeRef::ImmutableArray(_), DefaultValue::EmptyList) => {}
+        (TypeRef::Named(name), _) if domains.contains_key(name.as_str()) => {
+            let domain = domains[name.as_str()];
+            match (domain.base, default) {
+                (DomainBase::String | DomainBase::CharScalar, DefaultValue::String(s)) => {
+                    validate_string_domain_default(s, domain, &path, out);
+                }
+                (DomainBase::I32, DefaultValue::Int(n)) => {
+                    if i32::try_from(*n).is_err() {
+                        out.push(Diagnostic {
+                            path: path.clone(),
+                            message: format!("default Int({n}) is outside I32 range for domain `{name}`"),
+                        });
+                    } else {
+                        validate_numeric_domain_default(*n as f64, &domain.rules, name, &path, out);
+                    }
+                }
+                (DomainBase::I64, DefaultValue::Int(n)) => {
+                    validate_numeric_domain_default(*n as f64, &domain.rules, name, &path, out);
+                }
+                (DomainBase::U8 | DomainBase::Channel, DefaultValue::Int(n)) => {
+                    if u8::try_from(*n).is_err() {
+                        out.push(Diagnostic {
+                            path: path.clone(),
+                            message: format!("default Int({n}) is outside U8/Channel range 0..=255 for domain `{name}`"),
+                        });
+                    } else {
+                        validate_numeric_domain_default(*n as f64, &domain.rules, name, &path, out);
+                    }
+                }
+                (DomainBase::F64, DefaultValue::Float(v)) => {
+                    if !v.is_finite() {
+                        out.push(Diagnostic {
+                            path: path.clone(),
+                            message: format!("default Float({v}) must be finite for domain `{name}`"),
+                        });
+                    } else {
+                        validate_numeric_domain_default(*v, &domain.rules, name, &path, out);
+                    }
+                }
+                _ => out.push(Diagnostic {
+                    path,
+                    message: format!(
+                        "default {:?} does not match domain `{}` (base {:?})",
+                        default, domain.name, domain.base
+                    ),
+                }),
+            }
+        }
+        (TypeRef::Named(name) | TypeRef::Ref(name), DefaultValue::Variant { variant }) => {
+            if let Some(union) = unions.get(name.as_str()) {
+                match union.arms.iter().find(|a| a.variant_name == *variant) {
+                    Some(arm) if arm.payload_record.is_none() => {}
+                    Some(_) => out.push(Diagnostic {
+                        path,
+                        message: format!(
+                            "default Variant `{variant}` on union `{name}` is not a unit arm"
+                        ),
+                    }),
+                    None => out.push(Diagnostic {
+                        path,
+                        message: format!(
+                            "default Variant `{variant}` does not exist on union `{name}`"
+                        ),
+                    }),
+                }
+            } else {
+                out.push(Diagnostic {
+                    path,
+                    message: format!(
+                        "default Variant `{variant}` is only valid for union types (got `{name}`)"
+                    ),
+                });
+            }
+        }
+        _ => out.push(Diagnostic {
+            path,
+            message: format!(
+                "default {:?} is incompatible with slot type {:?}",
+                default, target_ty
+            ),
+        }),
     }
 }

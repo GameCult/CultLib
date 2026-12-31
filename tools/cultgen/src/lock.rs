@@ -44,6 +44,8 @@ pub enum LockedArmPayload {
     Unit,
     Record {
         slots: BTreeMap<u16, LockedSlot>,
+        #[serde(default)]
+        reserved_slots: BTreeSet<u16>,
     },
 }
 
@@ -57,7 +59,11 @@ pub struct LockedArm {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LockedFamily {
     pub kind: FamilyKind,
+    #[serde(default)]
+    pub schema: Option<String>,
     pub schema_version: Option<String>,
+    #[serde(default)]
+    pub cs_type_name: Option<String>,
     pub validate: bool,
     pub slots: BTreeMap<u16, LockedSlot>,
     pub arms: BTreeMap<i32, LockedArm>,
@@ -206,6 +212,11 @@ fn snapshot_slot(
 fn build_candidates(ir: &NormalizedIr) -> BTreeMap<String, FamilyCandidate> {
     let domains: BTreeMap<&str, &DomainDef> =
         ir.domains.iter().map(|d| (d.name.as_str(), d)).collect();
+    let rec_reserved: BTreeMap<&str, BTreeSet<u16>> = ir
+        .records
+        .iter()
+        .map(|r| (r.name.as_str(), r.reserved_slots.iter().copied().collect()))
+        .collect();
     let mut out = BTreeMap::new();
 
     for rec in &ir.records {
@@ -223,7 +234,9 @@ fn build_candidates(ir: &NormalizedIr) -> BTreeMap<String, FamilyCandidate> {
             FamilyCandidate {
                 family: LockedFamily {
                     kind: FamilyKind::Record,
+                    schema: None,
                     schema_version: None,
+                    cs_type_name: Some(rec.cs_type_name.clone()),
                     validate: rec.validate,
                     slots,
                     arms: BTreeMap::new(),
@@ -239,13 +252,20 @@ fn build_candidates(ir: &NormalizedIr) -> BTreeMap<String, FamilyCandidate> {
         let key = format!("{}::{}", ir.package, union.name);
         let mut arms = BTreeMap::new();
         for arm in &union.arms {
-            let payload = if arm.payload_record.is_some() {
+            let payload = if let Some(payload_name) = &arm.payload_record {
                 let slots = arm
                     .flattened_slots
                     .iter()
                     .map(|s| (s.key, snapshot_slot(s, ir, &domains)))
                     .collect();
-                LockedArmPayload::Record { slots }
+                let reserved_slots = rec_reserved
+                    .get(payload_name.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                LockedArmPayload::Record {
+                    slots,
+                    reserved_slots,
+                }
             } else {
                 LockedArmPayload::Unit
             };
@@ -263,7 +283,9 @@ fn build_candidates(ir: &NormalizedIr) -> BTreeMap<String, FamilyCandidate> {
             FamilyCandidate {
                 family: LockedFamily {
                     kind: FamilyKind::Union,
+                    schema: None,
                     schema_version: None,
+                    cs_type_name: Some(union.name.clone()),
                     validate: false,
                     slots: BTreeMap::new(),
                     arms,
@@ -286,7 +308,9 @@ fn build_candidates(ir: &NormalizedIr) -> BTreeMap<String, FamilyCandidate> {
             FamilyCandidate {
                 family: LockedFamily {
                     kind: FamilyKind::Document,
+                    schema: Some(doc.schema.clone()),
                     schema_version: Some(doc.version.clone()),
+                    cs_type_name: Some(doc.name.clone()),
                     validate: doc.validate,
                     slots,
                     arms: BTreeMap::new(),
@@ -541,6 +565,15 @@ fn check_slots_evolution(
             continue;
         };
 
+        if !breaking_version && prev_slot.name != curr_slot.name {
+            out.push(Diagnostic {
+                path: slot_path.clone(),
+                message: format!(
+                    "slot {key} name changed from `{}` to `{}` without breaking_version = true",
+                    prev_slot.name, curr_slot.name
+                ),
+            });
+        }
         if prev_slot.wire_type != curr_slot.wire_type {
             out.push(Diagnostic {
                 path: slot_path.clone(),
@@ -661,11 +694,41 @@ pub fn check_and_update_lock(
             continue;
         }
 
-        if breaking && curr.kind == FamilyKind::Document && prev_family.schema_version == curr.schema_version {
+        if !breaking && prev_family.cs_type_name != curr.cs_type_name {
             diagnostics.push(Diagnostic {
-                path: format!("{family_path}.version"),
-                message: "breaking_version = true on a document requires bumping `version`".to_string(),
+                path: format!("{family_path}.cs_type_name"),
+                message: format!(
+                    "cs_type_name changed from {:?} to {:?} without breaking_version = true",
+                    prev_family.cs_type_name, curr.cs_type_name
+                ),
             });
+        }
+
+        if curr.kind == FamilyKind::Document {
+            if breaking {
+                if prev_family.schema_version == curr.schema_version {
+                    diagnostics.push(Diagnostic {
+                        path: format!("{family_path}.version"),
+                        message: "breaking_version = true on a document requires bumping `version`"
+                            .to_string(),
+                    });
+                }
+                if prev_family.schema == curr.schema {
+                    diagnostics.push(Diagnostic {
+                        path: format!("{family_path}.schema"),
+                        message: "breaking_version = true on a document requires bumping `schema`"
+                            .to_string(),
+                    });
+                }
+            } else if prev_family.schema != curr.schema {
+                diagnostics.push(Diagnostic {
+                    path: format!("{family_path}.schema"),
+                    message: format!(
+                        "document schema changed from {:?} to {:?} without breaking_version = true",
+                        prev_family.schema, curr.schema
+                    ),
+                });
+            }
         }
 
         // Tombstones are permanent across versions.
@@ -721,9 +784,13 @@ pub fn check_and_update_lock(
             }
         }
 
+        let mut updated = curr;
+        updated.reserved_slots = all_reserved_slots;
+        updated.reserved_arms = all_reserved_arms;
+
         for (&arm_key, prev_arm) in &prev_family.arms {
             let arm_path = format!("{family_path}.arm[{arm_key}]");
-            let Some(curr_arm) = curr.arms.get(&arm_key) else {
+            let Some(curr_arm) = updated.arms.get_mut(&arm_key) else {
                 if !breaking {
                     diagnostics.push(Diagnostic {
                         path: arm_path,
@@ -754,20 +821,36 @@ pub fn check_and_update_lock(
                     ),
                 });
             }
-            match (&prev_arm.payload, &curr_arm.payload) {
+            match (&prev_arm.payload, &mut curr_arm.payload) {
                 (LockedArmPayload::Unit, LockedArmPayload::Unit) => {}
                 (
-                    LockedArmPayload::Record { slots: p_slots },
-                    LockedArmPayload::Record { slots: c_slots },
+                    LockedArmPayload::Record {
+                        slots: p_slots,
+                        reserved_slots: p_reserved,
+                    },
+                    LockedArmPayload::Record {
+                        slots: c_slots,
+                        reserved_slots: c_reserved,
+                    },
                 ) => {
+                    let mut arm_reserved_slots: BTreeSet<u16> =
+                        p_reserved.union(c_reserved).copied().collect();
+                    if breaking {
+                        for &prev_key in p_slots.keys() {
+                            if !c_slots.contains_key(&prev_key) {
+                                arm_reserved_slots.insert(prev_key);
+                            }
+                        }
+                    }
                     check_slots_evolution(
                         p_slots,
                         c_slots,
-                        &BTreeSet::new(),
+                        &arm_reserved_slots,
                         breaking,
                         &arm_path,
                         &mut diagnostics,
                     );
+                    *c_reserved = arm_reserved_slots;
                 }
                 _ => {
                     diagnostics.push(Diagnostic {
@@ -781,9 +864,6 @@ pub fn check_and_update_lock(
             }
         }
 
-        let mut updated = curr;
-        updated.reserved_slots = all_reserved_slots;
-        updated.reserved_arms = all_reserved_arms;
         next_families.insert(family_key, updated);
     }
 
