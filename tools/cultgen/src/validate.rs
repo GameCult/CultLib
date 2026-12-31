@@ -694,6 +694,7 @@ pub fn validate_post_monomorph(
             check_type_ref(&slot.ty, &slot.origin_path, out);
             validate_slot_default(slot, &domains, &unions, out);
         }
+        validate_wire_default_positions(&rec.name, &rec.slots, false, out);
     }
 
     let normalized_tag = to_camel_case(&ir.union_tag).to_ascii_lowercase();
@@ -734,10 +735,12 @@ pub fn validate_post_monomorph(
     }
 
     for doc in &ir.documents {
+        let is_factory_only = matches!(doc.constructor, ConstructorMode::FactoryOnly(_));
         for slot in &doc.slots {
             check_type_ref(&slot.ty, &slot.origin_path, out);
             validate_slot_default(slot, &domains, &unions, out);
         }
+        validate_wire_default_positions(&doc.name, &doc.slots, is_factory_only, out);
         if let ConstructorMode::FactoryOnly(factory_only) = &doc.constructor {
             validate_factory_only(
                 doc,
@@ -1114,6 +1117,44 @@ fn validate_string_domain_default(
     }
 }
 
+fn validate_wire_default_positions(
+    owner_name: &str,
+    slots: &[NormalizedSlot],
+    is_factory_only: bool,
+    out: &mut Vec<Diagnostic>,
+) {
+    if is_factory_only {
+        for slot in slots {
+            if slot.default.is_some() {
+                out.push(Diagnostic {
+                    path: format!("{}.default", slot.origin_path),
+                    message: format!(
+                        "wire slot.default is not supported on FactoryOnly document `{owner_name}` slot `{}`",
+                        slot.name
+                    ),
+                });
+            }
+        }
+        return;
+    }
+
+    let mut first_wire_default: Option<&NormalizedSlot> = None;
+    for slot in slots {
+        if slot.default.is_some() {
+            first_wire_default.get_or_insert(slot);
+        } else if let Some(prev) = first_wire_default {
+            out.push(Diagnostic {
+                path: format!("{}.default", prev.origin_path),
+                message: format!(
+                    "wire slot.default on `{owner_name}` slot `{}` must be trailing (higher-key slot {} `{}` has no wire default)",
+                    prev.name, slot.key, slot.name
+                ),
+            });
+            break;
+        }
+    }
+}
+
 fn validate_slot_default(
     slot: &NormalizedSlot,
     domains: &BTreeMap<&str, &DomainDef>,
@@ -1161,6 +1202,16 @@ fn validate_one_default(
 
     let target_ty = match (&slot.ty, default) {
         (TypeRef::Option(_), DefaultValue::Null) => return,
+        (TypeRef::Option(_), _) if !is_convenience => {
+            out.push(Diagnostic {
+                path,
+                message: format!(
+                    "wire slot.default on Option<T> slot `{}` only supports Null (non-null wire defaults on Option<T> are disallowed; use convenience_default for C# constructor overloads)",
+                    slot.name
+                ),
+            });
+            return;
+        }
         (_, DefaultValue::Null) => {
             out.push(Diagnostic {
                 path,

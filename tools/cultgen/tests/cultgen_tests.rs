@@ -778,7 +778,7 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
         key: 99,
         name: "reused".to_string(),
         ty: TypeRef::Option(Box::new(TypeRef::String)),
-        default: None,
+        default: Some(DefaultValue::Null),
         convenience_default: None,
         type_name: None,
         doc: None,
@@ -815,8 +815,8 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
 
     // Forbidden: trailing slot without Option or default.
     let mut bad = allowed.clone();
-    bad.documents[1].slots.push(SlotDef {
-        key: 4,
+    bad.records[0].slots.push(SlotDef {
+        key: 1,
         name: "required_trailing".to_string(),
         ty: TypeRef::String,
         default: None,
@@ -878,7 +878,7 @@ fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
         key: 4,
         name: "note_v5".to_string(),
         ty: TypeRef::I32,
-        default: None,
+        default: Some(DefaultValue::Int(0)),
         convenience_default: None,
         type_name: None,
         doc: None,
@@ -1100,8 +1100,8 @@ fn soul_cut1_findings_regressions() {
     });
     assert_fails_with(&bad_wire_bytes, "convenience_default for C# constructor overloads");
 
-    let mut ok_defaults = base_schema();
-    ok_defaults.documents[1].slots.push(SlotDef {
+    let mut bad_opt_non_null = base_schema();
+    bad_opt_non_null.documents[1].slots.push(SlotDef {
         key: 2,
         name: "opt_seq".to_string(),
         ty: TypeRef::Option(Box::new(TypeRef::Named("Seq".to_string()))),
@@ -1110,23 +1110,60 @@ fn soul_cut1_findings_regressions() {
         type_name: None,
         doc: None,
     });
-    ok_defaults.documents[1].slots.push(SlotDef {
-        key: 3,
-        name: "opt_null".to_string(),
-        ty: TypeRef::Option(Box::new(TypeRef::Named("Seq".to_string()))),
-        default: Some(DefaultValue::Null),
+    assert_fails_with(&bad_opt_non_null, "only supports Null");
+
+    let mut bad_non_trailing = base_schema();
+    bad_non_trailing.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "retries".to_string(),
+        ty: TypeRef::I32,
+        default: Some(DefaultValue::Int(1)),
         convenience_default: None,
         type_name: None,
         doc: None,
     });
+    bad_non_trailing.documents[1].slots.push(SlotDef {
+        key: 3,
+        name: "after_default".to_string(),
+        ty: TypeRef::String,
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad_non_trailing, "must be trailing");
+
+    let mut bad_factory_only_default = base_schema();
+    bad_factory_only_default.documents[0].slots[1].default = Some(DefaultValue::Int(1));
+    assert_fails_with(&bad_factory_only_default, "not supported on FactoryOnly document");
+
+    let mut ok_defaults = base_schema();
     ok_defaults.documents[1].slots.push(SlotDef {
-        key: 4,
+        key: 2,
+        name: "opt_seq".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::Named("Seq".to_string()))),
+        default: None,
+        convenience_default: Some(DefaultValue::Int(1)),
+        type_name: None,
+        doc: None,
+    });
+    ok_defaults.documents[1].slots.push(SlotDef {
+        key: 3,
         name: "unit_outcome".to_string(),
         ty: TypeRef::Named("Outcome".to_string()),
         default: None,
         convenience_default: Some(DefaultValue::Variant {
             variant: "Cancelled".to_string(),
         }),
+        type_name: None,
+        doc: None,
+    });
+    ok_defaults.documents[1].slots.push(SlotDef {
+        key: 4,
+        name: "opt_null".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::Named("Seq".to_string()))),
+        default: Some(DefaultValue::Null),
+        convenience_default: None,
         type_name: None,
         doc: None,
     });
