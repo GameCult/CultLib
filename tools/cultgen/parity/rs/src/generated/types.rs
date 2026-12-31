@@ -107,6 +107,18 @@ pub struct AxisTag {
     pub tag: super::domain::PrintableTag,
 }
 
+/// Record exercising Option<ImmutableArray<T>> default-array guards
+#[derive(Clone, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultSlots)]
+#[cultcache(type_name = "CultgenParity.Contract.OptImmBatch")]
+pub struct OptImmBatch {
+    #[cultcache(key = 0)]
+    pub opt_tags: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+    #[cultcache(key = 1)]
+    pub opt_chunks: ::std::option::Option<::std::vec::Vec<::cultcache_rs::BinBytes>>,
+    #[cultcache(key = 2)]
+    pub opt_seqs: ::std::option::Option<::std::vec::Vec<super::domain::Seq>>,
+}
+
 #[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
 pub struct PaintStopColor {
     #[cultcache(key = 0)]

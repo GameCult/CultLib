@@ -379,6 +379,50 @@
       "reserved_slots": [],
       "reserved_arms": []
     },
+    "parity.contract::OptImmBatch": {
+      "kind": "Record",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "OptImmBatch",
+      "validate": false,
+      "slots": {
+        "0": {
+          "name": "opt_tags",
+          "wire_type": "option<immutable_array<string>>",
+          "nullable": true,
+          "default": null,
+          "catalog_type_name": "System.Collections.Immutable.ImmutableArray<System.String>",
+          "domain": null
+        },
+        "1": {
+          "name": "opt_chunks",
+          "wire_type": "option<immutable_array<bytes>>",
+          "nullable": true,
+          "default": null,
+          "catalog_type_name": "System.Collections.Immutable.ImmutableArray<System.Byte[]>",
+          "domain": null
+        },
+        "2": {
+          "name": "opt_seqs",
+          "wire_type": "option<immutable_array<i32>>",
+          "nullable": true,
+          "default": null,
+          "catalog_type_name": "System.Collections.Immutable.ImmutableArray<System.Int32>",
+          "domain": {
+            "name": "Seq",
+            "base": "I32",
+            "rules": [
+              {
+                "Min": 1.0
+              }
+            ]
+          }
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
     "parity.contract::Outcome": {
       "kind": "Union",
       "schema": null,

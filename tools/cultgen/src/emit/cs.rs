@@ -198,11 +198,15 @@ fn emit_domain_cs(ir: &NormalizedIr) -> String {
         buf,
         "        public static ImmutableArray<T> PresentImmutableArray<T>(ImmutableArray<T> value, string domain) => value.IsDefault ? throw new {ex}(domain, \"present\") : value;"
     );
-    let _ = writeln!(
+        let _ = writeln!(
         buf,
         "        public static ImmutableArray<T> NonNullItems<T>(ImmutableArray<T> value, string domain) where T : class"
     );
     buf.push_str("        {\n");
+    let _ = writeln!(
+        buf,
+        "            if (value.IsDefault) throw new {ex}(domain, \"present\");"
+    );
     buf.push_str("            for (var i = 0; i < value.Length; i++)\n");
     buf.push_str("            {\n");
     let _ = writeln!(
@@ -231,6 +235,10 @@ fn emit_domain_cs(ir: &NormalizedIr) -> String {
         "        public static ImmutableArray<ReadOnlyMemory<byte>> NonDefaultBytesItems(ImmutableArray<ReadOnlyMemory<byte>> value, string domain)"
     );
     buf.push_str("        {\n");
+    let _ = writeln!(
+        buf,
+        "            if (value.IsDefault) throw new {ex}(domain, \"present\");"
+    );
     buf.push_str("            for (var i = 0; i < value.Length; i++)\n");
     buf.push_str("            {\n");
     let _ = writeln!(
@@ -609,8 +617,9 @@ fn emit_slot_validation_expr(
                 format!("{var} is {{ }} __l_{var} ? {check} : null")
             }
             TypeRef::ImmutableArray(elem) => {
+                let present = format!("__CultgenDomain.PresentImmutableArray(__l_{var}, \"{pascal_slot}\")");
                 let check = emit_list_items_check(
-                    &format!("__l_{var}"),
+                    &present,
                     pascal_slot,
                     elem,
                     domains,
@@ -841,7 +850,7 @@ fn emit_cs_class(
 
     push_xml_doc(buf, "    ", spec.doc);
     if let Some(doc) = spec.doc_meta {
-        buf.push_str("    [CultDocument(SchemaName, SchemaVersion)]\n");
+        buf.push_str("    [CultDocument(DocumentType, SchemaVersion)]\n");
         if doc.global {
             buf.push_str("    [CultGlobal]\n");
         }
@@ -877,7 +886,7 @@ fn emit_cs_class(
         let _ = writeln!(
             buf,
             "        public const string SchemaName = \"{}\";",
-            escape_cs_str(&doc.schema)
+            escape_cs_str(&doc.type_id)
         );
         let _ = writeln!(
             buf,

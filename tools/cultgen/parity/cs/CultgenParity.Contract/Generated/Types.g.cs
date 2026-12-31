@@ -403,6 +403,58 @@ namespace CultgenParity.Contract
     }
 
     /// <summary>
+    /// Record exercising Option&lt;ImmutableArray&lt;T&gt;&gt; default-array guards
+    /// </summary>
+    [MessagePackObject]
+    public sealed partial class OptImmBatch : IEquatable<OptImmBatch>
+    {
+        [Key(0)]
+        public ImmutableArray<string>? OptTags { get; }
+        [Key(1)]
+        public ImmutableArray<ReadOnlyMemory<byte>>? OptChunks { get; }
+        [Key(2)]
+        public ImmutableArray<int>? OptSeqs { get; }
+
+        [SerializationConstructor]
+        public OptImmBatch(ImmutableArray<string>? optTags, ImmutableArray<ReadOnlyMemory<byte>>? optChunks, ImmutableArray<int>? optSeqs)
+        {
+            OptTags = optTags is { } __l_optTags ? __CultgenDomain.NonNullItems(__CultgenDomain.PresentImmutableArray(__l_optTags, "OptTags"), "OptTags") : (ImmutableArray<string>?)null;
+            OptChunks = optChunks is { } __l_optChunks ? __CultgenDomain.NonDefaultBytesItems(__CultgenDomain.PresentImmutableArray(__l_optChunks, "OptChunks"), "OptChunks") : (ImmutableArray<ReadOnlyMemory<byte>>?)null;
+            OptSeqs = optSeqs is { } __l_optSeqs ? __CultgenDomain.PresentImmutableArray(__l_optSeqs, "OptSeqs") : (ImmutableArray<int>?)null;
+            if (OptSeqs is { } __arr_OptSeqs)
+            {
+                for (var i = 0; i < __arr_OptSeqs.Length; i++)
+                {
+                    __CultgenDomain.ValidateSeq(__arr_OptSeqs[i]);
+                }
+            }
+        }
+
+        public bool Equals(OptImmBatch? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            return __CultgenDomain.NullableImmutableArrayEquals(this.OptTags, other.OptTags, StringComparer.Ordinal)
+                && __CultgenDomain.NullableImmutableArrayEquals(this.OptChunks, other.OptChunks, __CultgenDomain.BytesEqualityComparer.Instance)
+                && __CultgenDomain.NullableImmutableArrayEquals(this.OptSeqs, other.OptSeqs, EqualityComparer<int>.Default);
+        }
+
+        public override bool Equals(object? obj) => obj is OptImmBatch other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var __hash = new HashCode();
+            __hash.Add(__CultgenDomain.NullableImmutableArrayHashCode(this.OptTags, StringComparer.Ordinal));
+            __hash.Add(__CultgenDomain.NullableImmutableArrayHashCode(this.OptChunks, __CultgenDomain.BytesEqualityComparer.Instance));
+            __hash.Add(__CultgenDomain.NullableImmutableArrayHashCode(this.OptSeqs, EqualityComparer<int>.Default));
+            return __hash.ToHashCode();
+        }
+
+        public static bool operator ==(OptImmBatch? left, OptImmBatch? right) => Equals(left, right);
+        public static bool operator !=(OptImmBatch? left, OptImmBatch? right) => !Equals(left, right);
+    }
+
+    /// <summary>
     /// Unit-only union deriving Copy+Eq+Hash in Rust and static singletons in C#
     /// </summary>
     [Union(0, typeof(CursorIconDefault))]

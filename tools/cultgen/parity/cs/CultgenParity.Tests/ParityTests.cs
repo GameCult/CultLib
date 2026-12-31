@@ -208,7 +208,7 @@ namespace CultgenParity.Tests
             foreach (var docType in new[] { typeof(ParityDocument), typeof(CommandResult), typeof(ValidatedDoc), typeof(ValidatedResult) })
             {
                 var attr = docType.GetCustomAttribute<CultDocumentAttribute>()!;
-                var typeId = attr.SchemaName.Replace(".v1", string.Empty);
+                var typeId = attr.SchemaName;
                 var descriptor = Registry.GetRequired(docType);
                 var actual = descriptor.ToCatalogEntry().Members
                     .Select(m => (m.Slot, m.MemberName, m.TypeName))
@@ -455,21 +455,21 @@ namespace CultgenParity.Tests
         [Test]
         public void G3_DocumentConsts_G5_SingletonsAndStructuralEquality_G9_PrintableAscii()
         {
-            // G3: DocumentType / SchemaName / SchemaVersion consts match [CultDocument(SchemaName, SchemaVersion)]
+            // G3: DocumentType / SchemaName / SchemaVersion consts match [CultDocument(DocumentType, SchemaVersion)]
             Assert.That(ParityDocument.DocumentType, Is.EqualTo("parity.document"));
-            Assert.That(ParityDocument.SchemaName, Is.EqualTo("parity.document.v1"));
+            Assert.That(ParityDocument.SchemaName, Is.EqualTo("parity.document"));
             Assert.That(ParityDocument.SchemaVersion, Is.EqualTo("parity.document.v1"));
             Assert.That(CommandResult.DocumentType, Is.EqualTo("parity.command_result"));
-            Assert.That(CommandResult.SchemaName, Is.EqualTo("parity.command_result.v1"));
+            Assert.That(CommandResult.SchemaName, Is.EqualTo("parity.command_result"));
             Assert.That(CommandResult.SchemaVersion, Is.EqualTo("parity.command_result.v1"));
             Assert.That(ValidatedDoc.DocumentType, Is.EqualTo("parity.validated_doc"));
-            Assert.That(ValidatedDoc.SchemaName, Is.EqualTo("parity.validated_doc.v1"));
+            Assert.That(ValidatedDoc.SchemaName, Is.EqualTo("parity.validated_doc"));
             Assert.That(ValidatedDoc.SchemaVersion, Is.EqualTo("parity.validated_doc.v1"));
             Assert.That(ValidatedResult.DocumentType, Is.EqualTo("parity.validated_result"));
-            Assert.That(ValidatedResult.SchemaName, Is.EqualTo("parity.validated_result.v1"));
+            Assert.That(ValidatedResult.SchemaName, Is.EqualTo("parity.validated_result"));
             Assert.That(ValidatedResult.SchemaVersion, Is.EqualTo("parity.validated_result.v1"));
             var parityAttr = typeof(ParityDocument).GetCustomAttribute<CultDocumentAttribute>()!;
-            Assert.That(parityAttr.SchemaName, Is.EqualTo(ParityDocument.SchemaName));
+            Assert.That(parityAttr.SchemaName, Is.EqualTo(ParityDocument.DocumentType));
             Assert.That(parityAttr.SchemaVersion, Is.EqualTo(ParityDocument.SchemaVersion));
 
             // G5: Unit-arm static singletons on union base classes and == with fresh arm instances
@@ -524,6 +524,89 @@ namespace CultgenParity.Tests
             Assert.That(Assert.Throws<ParityDomainException>(() => new AxisTag("\x1fbad"))!.Domain, Is.EqualTo("PrintableTag"));
             Assert.That(Assert.Throws<ParityDomainException>(() => new AxisTag("\x7fbad"))!.Domain, Is.EqualTo("PrintableTag"));
             Assert.That(Assert.Throws<ParityDomainException>(() => new AxisTag("é"))!.Domain, Is.EqualTo("PrintableTag"));
+
+            // G5 regression: default(ImmutableArray<T>) inside Option<ImmutableArray<T>> throws ParityDomainException("present"), never NullReferenceException
+            Assert.That(
+                Assert.Throws<ParityDomainException>(() => new OptImmBatch(default(ImmutableArray<string>), null, null))!.Domain,
+                Is.EqualTo("OptTags"));
+            Assert.That(
+                Assert.Throws<ParityDomainException>(() => new OptImmBatch(null, default(ImmutableArray<ReadOnlyMemory<byte>>), null))!.Domain,
+                Is.EqualTo("OptChunks"));
+            Assert.That(
+                Assert.Throws<ParityDomainException>(() => new OptImmBatch(null, null, default(ImmutableArray<int>)))!.Domain,
+                Is.EqualTo("OptSeqs"));
+            var validBatch = new OptImmBatch(
+                ImmutableArray.Create("ok"),
+                ImmutableArray.Create<ReadOnlyMemory<byte>>(new byte[] { 1 }),
+                ImmutableArray.Create(1));
+            var validBatch2 = new OptImmBatch(
+                ImmutableArray.Create("ok"),
+                ImmutableArray.Create<ReadOnlyMemory<byte>>(new byte[] { 1 }),
+                ImmutableArray.Create(1));
+            Assert.That(validBatch == validBatch2, Is.True);
+            Assert.That(validBatch.GetHashCode(), Is.EqualTo(validBatch2.GetHashCode()));
+        }
+
+        [Test]
+        public async System.Threading.Tasks.Task G3_LiveRustAndCSharpSingleFileStoreInterop_ZeroForeignRecords()
+        {
+            var rsDir = Path.Combine(ParityRoot(), "rs");
+            var tempDir = Path.Combine(Path.GetTempPath(), "cultgen-store-interop-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                static void RunCargo(string rsDir, string args)
+                {
+                    var psi = new System.Diagnostics.ProcessStartInfo("cargo", args)
+                    {
+                        WorkingDirectory = rsDir,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                    };
+                    using var proc = System.Diagnostics.Process.Start(psi)!;
+                    var stdout = proc.StandardOutput.ReadToEnd();
+                    var stderr = proc.StandardError.ReadToEnd();
+                    proc.WaitForExit();
+                    Assert.That(proc.ExitCode, Is.EqualTo(0), $"cargo {args} failed:\n{stdout}\n{stderr}");
+                }
+
+                // Direction 1: Rust writes single-file .cultcache store -> C# opens and reads with 0 ForeignRecords
+                var rsToCsPath = Path.Combine(tempDir, "rs-to-cs.cultcache");
+                RunCargo(rsDir, $"run --quiet --example store_interop -- write \"{rsToCsPath}\"");
+
+                var readerStore = new SingleFileMessagePackBackingStore(rsToCsPath);
+                var csReader = new CultCache(Registry, CultCacheMessagePack.CreateCodec(Registry));
+                csReader.AddBackingStore(readerStore);
+                await csReader.PullAllBackingStoresAsync();
+                Assert.That(readerStore.ForeignRecords, Is.Empty, "Rust-written store must produce 0 ForeignRecords in C#");
+                var readDoc = csReader.Get<ParityDocument>(new CultRecordKey("p1"));
+                Assert.That(readDoc, Is.Not.Null);
+                Assert.That(readDoc == CanonicalParityDoc(), Is.True);
+                var res = CanonicalResult();
+                var readRes = csReader.Get<CommandResult>(new CultRecordKey(res.RecordKey));
+                Assert.That(readRes, Is.Not.Null);
+                Assert.That(readRes == res, Is.True);
+
+                // Direction 2: C# writes single-file .cultcache store -> Rust opens and reads with 0 foreign_records
+                var csToRsPath = Path.Combine(tempDir, "cs-to-rs.cultcache");
+                var writerStore = new SingleFileMessagePackBackingStore(csToRsPath);
+                var csWriter = new CultCache(Registry, CultCacheMessagePack.CreateCodec(Registry));
+                csWriter.AddBackingStore(writerStore);
+                await csWriter.PullAllBackingStoresAsync();
+                await csWriter.UpsertAsync(typeof(ParityDocument), CanonicalParityDoc(), new CultRecordKey("p1"));
+                await csWriter.UpsertAsync(typeof(CommandResult), res, new CultRecordKey(res.RecordKey));
+                await csWriter.FlushAsync();
+
+                RunCargo(rsDir, $"run --quiet --example store_interop -- read \"{csToRsPath}\"");
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
         }
     }
 }

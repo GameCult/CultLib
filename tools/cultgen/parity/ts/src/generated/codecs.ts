@@ -3,6 +3,7 @@ import { codecs, type Codec, type SlotsCodec } from "@gamecult/cultcache-ts";
 import {
   channelByteCodec,
   finiteWeightCodec,
+  immutableArray,
   nonNegCountCodec,
   nonNullImmutableArray,
   nonNullList,
@@ -11,7 +12,7 @@ import {
   segmentCodec,
   seqCodec,
 } from "./domain";
-import type { Bind, SelectNode, CommandInvocation, ValidatedPayload, OutcomeBatch, DefaultProbe, BytesBatch, Rgba, AxisTag, PaintStopColor, OutcomePending, OutcomeCompleted, ArgValueLit, ParityNodeLeaf, ParityNodeBranch, FloatValConst, LabelValConst, RgbaValConst, CursorIcon, PaintStop, Outcome, ArgValue, ParityNode, FloatVal, LabelVal, RgbaVal } from "./types";
+import type { Bind, SelectNode, CommandInvocation, ValidatedPayload, OutcomeBatch, DefaultProbe, BytesBatch, Rgba, AxisTag, OptImmBatch, PaintStopColor, OutcomePending, OutcomeCompleted, ArgValueLit, ParityNodeLeaf, ParityNodeBranch, FloatValConst, LabelValConst, RgbaValConst, CursorIcon, PaintStop, Outcome, ArgValue, ParityNode, FloatVal, LabelVal, RgbaVal } from "./types";
 import { validateValidatedPayload } from "../validators";
 
 export const cursorIconCodec: Codec<CursorIcon | null> = codecs.union<CursorIcon>("CursorIcon", {
@@ -144,6 +145,12 @@ export const defaultProbeCodec: SlotsCodec<DefaultProbe> = codecs.slots<DefaultP
 export const bytesBatchCodec: SlotsCodec<BytesBatch> = codecs.slots<BytesBatch>({
   0: ["chunks", nonNullList(codecs.bytes)]
 }, "CultgenParity.Contract.BytesBatch");
+
+export const optImmBatchCodec: SlotsCodec<OptImmBatch> = codecs.slots<OptImmBatch>({
+  0: ["optTags", codecs.nullable(immutableArray(present(codecs.string)))],
+  1: ["optChunks", codecs.nullable(immutableArray(present(codecs.bytes)))],
+  2: ["optSeqs", codecs.nullable(immutableArray(present(seqCodec)))]
+}, "CultgenParity.Contract.OptImmBatch");
 
 export const paintStopColorCodec: SlotsCodec<PaintStopColor> = codecs.slots<PaintStopColor>({
   0: ["rgba", present(rgbaCodec)],

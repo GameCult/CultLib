@@ -11,12 +11,12 @@ namespace CultgenParity.Contract
     /// <summary>
     /// Full parity document covering all domains, collections, bytes, unions, templates, and cycles
     /// </summary>
-    [CultDocument(SchemaName, SchemaVersion)]
+    [CultDocument(DocumentType, SchemaVersion)]
     [MessagePackObject(AllowPrivate = true)]
     public sealed partial class ParityDocument : IEquatable<ParityDocument>, IMessagePackSerializationCallbackReceiver
     {
         public const string DocumentType = "parity.document";
-        public const string SchemaName = "parity.document.v1";
+        public const string SchemaName = "parity.document";
         public const string SchemaVersion = "parity.document.v1";
 
         [IgnoreMember]
@@ -227,12 +227,12 @@ namespace CultgenParity.Contract
     /// <summary>
     /// FactoryOnly document with single-door construction
     /// </summary>
-    [CultDocument(SchemaName, SchemaVersion)]
+    [CultDocument(DocumentType, SchemaVersion)]
     [MessagePackObject(AllowPrivate = true)]
     public sealed partial class CommandResult : IEquatable<CommandResult>
     {
         public const string DocumentType = "parity.command_result";
-        public const string SchemaName = "parity.command_result.v1";
+        public const string SchemaName = "parity.command_result";
         public const string SchemaVersion = "parity.command_result.v1";
 
         [Key(0)]
@@ -304,12 +304,12 @@ namespace CultgenParity.Contract
     /// <summary>
     /// DatabaseEntry combining validate = true and non-optional bytes
     /// </summary>
-    [CultDocument(SchemaName, SchemaVersion)]
+    [CultDocument(DocumentType, SchemaVersion)]
     [MessagePackObject(AllowPrivate = true)]
     public sealed partial class ValidatedDoc : IEquatable<ValidatedDoc>, IMessagePackSerializationCallbackReceiver
     {
         public const string DocumentType = "parity.validated_doc";
-        public const string SchemaName = "parity.validated_doc.v1";
+        public const string SchemaName = "parity.validated_doc";
         public const string SchemaVersion = "parity.validated_doc.v1";
 
         [IgnoreMember]
@@ -382,12 +382,12 @@ namespace CultgenParity.Contract
     /// <summary>
     /// FactoryOnly document with validate = true
     /// </summary>
-    [CultDocument(SchemaName, SchemaVersion)]
+    [CultDocument(DocumentType, SchemaVersion)]
     [MessagePackObject(AllowPrivate = true)]
     public sealed partial class ValidatedResult : IEquatable<ValidatedResult>, IMessagePackSerializationCallbackReceiver
     {
         public const string DocumentType = "parity.validated_result";
-        public const string SchemaName = "parity.validated_result.v1";
+        public const string SchemaName = "parity.validated_result";
         public const string SchemaVersion = "parity.validated_result.v1";
 
         [Key(0)]

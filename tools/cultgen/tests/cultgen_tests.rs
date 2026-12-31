@@ -1750,17 +1750,17 @@ fn cut0_gaps_g1_g3_g4_g5_g9_behavior_and_evolution() {
     assert!(float_val_pos < fill_paint_pos);
     assert!(rgba_pos < rgba_val_pos);
 
-    // G3: C# DocumentType/SchemaName/SchemaVersion & [CultDocument(SchemaName, SchemaVersion)] + TS alignment.
+    // G3: C# DocumentType/SchemaName/SchemaVersion & [CultDocument(DocumentType, SchemaVersion)] + TS alignment.
     let docs_cs = &cs_files["Documents.g.cs"];
-    assert!(docs_cs.contains("[CultDocument(SchemaName, SchemaVersion)]"));
+    assert!(docs_cs.contains("[CultDocument(DocumentType, SchemaVersion)]"));
     assert!(docs_cs.contains("public const string DocumentType = \"gamecult.thing.surface\";"));
-    assert!(docs_cs.contains("public const string SchemaName = \"gamecult.thing.surface.v3\";"));
+    assert!(docs_cs.contains("public const string SchemaName = \"gamecult.thing.surface\";"));
     assert!(docs_cs.contains("public const string SchemaVersion = \"gamecult.thing.surface.v3\";"));
     let docs_ts = &ts_files["documents.ts"];
-    assert!(docs_ts.contains("schemaName: \"gamecult.thing.surface.v3\""));
+    assert!(docs_ts.contains("schemaName: \"gamecult.thing.surface\""));
     assert!(docs_ts.contains("schemaVersion: \"gamecult.thing.surface.v3\""));
     assert!(docs_ts.contains("SURFACE_DOCUMENT_DOCUMENT_TYPE = \"gamecult.thing.surface\""));
-    assert!(docs_ts.contains("SURFACE_DOCUMENT_SCHEMA_NAME = \"gamecult.thing.surface.v3\""));
+    assert!(docs_ts.contains("SURFACE_DOCUMENT_SCHEMA_NAME = \"gamecult.thing.surface\""));
 
     // G4: Rust derives Copy+Eq+Hash on HitMode and Rgba, Copy without Eq+Hash on PointF64.
     let types_rs = &rs_files["types.rs"];
@@ -1768,11 +1768,12 @@ fn cut0_gaps_g1_g3_g4_g5_g9_behavior_and_evolution() {
     assert!(types_rs.contains("#[derive(Clone, Copy, Debug, PartialEq, ::cultcache_rs::CultSlots)]\n#[cultcache(type_name = \"GameCult.Thing.Contract.PointF64\")]\npub struct PointF64"));
     assert!(types_rs.contains("#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ::cultcache_rs::CultUnion)]\n#[cultcache(type_name = \"GameCult.Thing.Contract.HitMode\")]\npub enum HitMode"));
 
-    // G5: C# unit-arm static singletons and IEquatable<T>.
+    // G5: C# unit-arm static singletons, IEquatable<T>, and default(ImmutableArray) guards.
     let types_cs = &cs_files["Types.g.cs"];
     assert!(types_cs.contains("public static readonly HitMode DropTarget = new HitModeDropTarget();"));
     assert!(types_cs.contains("public sealed partial class Rgba : IEquatable<Rgba>"));
     assert!(types_cs.contains("public abstract partial class HitMode : IEquatable<HitMode>"));
+    assert!(cs_files["Domain.g.cs"].contains("if (value.IsDefault) throw new global::GameCult.Thing.Contract.ThingDomainException(domain, \"present\");"));
 
     // G9: PrintableAsciiLen validation, defaults, lock tightening, and emitter checks.
     assert!(rs_files["domain.rs"].contains("(0x20..=0x7e).contains(&b)"));
@@ -1834,18 +1835,18 @@ fn cut0_gaps_g1_g3_g4_g5_g9_behavior_and_evolution() {
     let ok_ir = normalize_schema(&lock_schema).expect("valid PrintableAsciiLen schema passes");
     let ok_lock = initial_lock(&ok_ir);
 
-    // Increasing min or decreasing max fails without breaking_version = true.
+    // Increasing min or decreasing max fails without breaking_version = true with PrintableAsciiLen wording.
     let mut tighten_min = lock_schema.clone();
     let axis_dom = tighten_min.domains.iter_mut().find(|d| d.name == "FontAxis").unwrap();
     axis_dom.rules = vec![DomainRule::PrintableAsciiLen { min: 5, max: 6 }];
     let errs = check_and_update_lock(&normalize_schema(&tighten_min).unwrap(), &ok_lock).unwrap_err();
-    assert!(errs.iter().any(|e| e.message.contains("min AsciiLen tightened")));
+    assert!(errs.iter().any(|e| e.message.contains("min PrintableAsciiLen tightened")));
 
     let mut tighten_max = lock_schema.clone();
     let axis_dom = tighten_max.domains.iter_mut().find(|d| d.name == "FontAxis").unwrap();
     axis_dom.rules = vec![DomainRule::PrintableAsciiLen { min: 1, max: 3 }];
     let errs = check_and_update_lock(&normalize_schema(&tighten_max).unwrap(), &ok_lock).unwrap_err();
-    assert!(errs.iter().any(|e| e.message.contains("max AsciiLen tightened")));
+    assert!(errs.iter().any(|e| e.message.contains("max PrintableAsciiLen tightened")));
 
     // Tightening AsciiLen -> PrintableAsciiLen also requires breaking_version = true.
     let mut ascii_base = lock_schema.clone();
@@ -1889,6 +1890,51 @@ fn cut0_gaps_g1_g3_g4_g5_g9_behavior_and_evolution() {
             .map(|f| (f.rel_path, f.content))
             .collect();
     assert!(scc_ts["codecs.ts"].contains("codecs.lazy(() => bindCodec)"));
+
+    // G3/G5 reserved C# member name guards.
+    let mut bad_doc_slot = base_schema();
+    bad_doc_slot.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "schema_name".to_string(),
+        ty: TypeRef::String,
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad_doc_slot, "collides with reserved C# document member `SchemaName`");
+
+    let mut bad_record_key = base_schema();
+    bad_record_key.documents[0].slots.push(SlotDef {
+        key: 3,
+        name: "record_key".to_string(),
+        ty: TypeRef::String,
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad_record_key, "collides with reserved C# document member `RecordKey`");
+
+    let mut bad_unit_self = base_schema();
+    bad_unit_self.unions[0].arms.push(ArmDef {
+        key: -2,
+        variant_name: "Outcome".to_string(),
+        payload: None,
+        cs_type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad_unit_self, "collides with union's own name");
+
+    let mut bad_unit_equals = base_schema();
+    bad_unit_equals.unions[0].arms.push(ArmDef {
+        key: -2,
+        variant_name: "Equals".to_string(),
+        payload: None,
+        cs_type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&bad_unit_equals, "collides with reserved C# member `Equals`");
 }
 
 fn tempfile_dir(prefix: &str) -> std::path::PathBuf {

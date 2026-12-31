@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ir::{
     ArmDef, ArmPayload, ConstructorMode, DefaultValue, Diagnostic, DomainBase, DomainDef,
     DomainRule, NormalizedDocument, NormalizedIr, NormalizedRecord, NormalizedSlot,
-    NormalizedUnion, Schema, SlotDef, TypeRef, to_camel_case,
+    NormalizedUnion, Schema, SlotDef, TypeRef, to_camel_case, to_pascal_case,
 };
 
 const MAX_SLOT_KEY: i64 = 65535;
@@ -714,6 +714,25 @@ pub fn validate_post_monomorph(
     let normalized_tag = to_camel_case(&ir.union_tag).to_ascii_lowercase();
     for union in &ir.unions {
         for arm in &union.arms {
+            if arm.payload_record.is_none() {
+                if arm.variant_name == union.name {
+                    out.push(Diagnostic {
+                        path: arm.origin_path.clone(),
+                        message: format!(
+                            "unit arm `{}` on union `{}` collides with union's own name (reserved C# member)",
+                            arm.variant_name, union.name
+                        ),
+                    });
+                } else if matches!(arm.variant_name.as_str(), "Equals" | "GetHashCode") {
+                    out.push(Diagnostic {
+                        path: arm.origin_path.clone(),
+                        message: format!(
+                            "unit arm `{}` on union `{}` collides with reserved C# member `{}`",
+                            arm.variant_name, union.name, arm.variant_name
+                        ),
+                    });
+                }
+            }
             if let Some(cs_name) = &arm.cs_type_name {
                 check_valid_ident(cs_name, &arm.origin_path, "arm cs_type_name", out);
             }
@@ -751,6 +770,20 @@ pub fn validate_post_monomorph(
     for doc in &ir.documents {
         let is_factory_only = matches!(doc.constructor, ConstructorMode::FactoryOnly(_));
         for slot in &doc.slots {
+            let cs_prop = to_pascal_case(&slot.name);
+            if matches!(
+                cs_prop.as_str(),
+                "DocumentType" | "SchemaName" | "SchemaVersion"
+            ) || (is_factory_only && cs_prop == "RecordKey")
+            {
+                out.push(Diagnostic {
+                    path: slot.origin_path.clone(),
+                    message: format!(
+                        "document `{}` slot `{}` (`{cs_prop}`) collides with reserved C# document member `{cs_prop}`",
+                        doc.name, slot.name
+                    ),
+                });
+            }
             check_type_ref(&slot.ty, &slot.origin_path, out);
             validate_slot_default(slot, &domains, &unions, out);
         }

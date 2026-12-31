@@ -1138,7 +1138,7 @@ fn emit_factory_doc_ts(
     push_jsdoc(&mut body, "", &doc.doc);
     let _ = writeln!(body, "export class {doc_name} {{");
     let _ = writeln!(body, "  static readonly DOCUMENT_TYPE = {:?};", doc.type_id);
-    let _ = writeln!(body, "  static readonly SCHEMA_NAME = {:?};", doc.schema);
+    let _ = writeln!(body, "  static readonly SCHEMA_NAME = {:?};", doc.type_id);
     let _ = writeln!(body, "  static readonly SCHEMA_VERSION = {:?};", doc.version);
     body.push_str("  #brand = true;\n");
     for slot in &doc.slots {
@@ -1282,7 +1282,7 @@ fn emit_factory_doc_ts(
            }},\n\
            codec: {camel_doc}Codec,\n\
          }});\n",
-        doc.type_id, doc.schema, doc.schema, doc.version, doc.global
+        doc.type_id, doc.schema, doc.type_id, doc.version, doc.global
     );
 
     let filtered_domain: Vec<String> = domain_imports
@@ -1406,7 +1406,7 @@ fn emit_documents_ts(
 
         let upper = to_snake_case(doc_name).to_ascii_uppercase();
         let _ = writeln!(body, "export const {upper}_DOCUMENT_TYPE = {:?};", doc.type_id);
-        let _ = writeln!(body, "export const {upper}_SCHEMA_NAME = {:?};", doc.schema);
+        let _ = writeln!(body, "export const {upper}_SCHEMA_NAME = {:?};", doc.type_id);
         let _ = writeln!(body, "export const {upper}_SCHEMA_VERSION = {:?};\n", doc.version);
 
         let _ = writeln!(
@@ -1426,7 +1426,7 @@ fn emit_documents_ts(
              \x20 }},\n\
              \x20 codec: {camel}Codec,\n\
              }});\n",
-            doc.type_id, doc.schema, doc.schema, doc.version, doc.global
+            doc.type_id, doc.schema, doc.type_id, doc.version, doc.global
         );
     }
 

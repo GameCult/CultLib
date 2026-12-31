@@ -18,6 +18,7 @@ LabelVal
 LabelValBind
 LabelValConst
 LabelValUnset
+OptImmBatch
 Outcome
 OutcomeBatch
 OutcomeCancelled

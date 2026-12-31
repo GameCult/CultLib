@@ -74,6 +74,15 @@ export interface AxisTag {
   readonly tag: PrintableTag;
 }
 
+/**
+ * Record exercising Option<ImmutableArray<T>> default-array guards
+ */
+export interface OptImmBatch {
+  readonly optTags: readonly string[] | null;
+  readonly optChunks: readonly Uint8Array[] | null;
+  readonly optSeqs: readonly Seq[] | null;
+}
+
 export interface PaintStopColor {
   readonly rgba: Rgba;
   readonly axis: AxisTag;

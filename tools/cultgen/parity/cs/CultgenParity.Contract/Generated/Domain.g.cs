@@ -22,6 +22,7 @@ namespace CultgenParity.Contract
         public static ImmutableArray<T> PresentImmutableArray<T>(ImmutableArray<T> value, string domain) => value.IsDefault ? throw new global::CultgenParity.Contract.ParityDomainException(domain, "present") : value;
         public static ImmutableArray<T> NonNullItems<T>(ImmutableArray<T> value, string domain) where T : class
         {
+            if (value.IsDefault) throw new global::CultgenParity.Contract.ParityDomainException(domain, "present");
             for (var i = 0; i < value.Length; i++)
             {
                 if (value[i] is null) throw new global::CultgenParity.Contract.ParityDomainException(domain, "items");
@@ -38,6 +39,7 @@ namespace CultgenParity.Contract
         }
         public static ImmutableArray<ReadOnlyMemory<byte>> NonDefaultBytesItems(ImmutableArray<ReadOnlyMemory<byte>> value, string domain)
         {
+            if (value.IsDefault) throw new global::CultgenParity.Contract.ParityDomainException(domain, "present");
             for (var i = 0; i < value.Length; i++)
             {
                 if (value[i].Equals(default(ReadOnlyMemory<byte>))) throw new global::CultgenParity.Contract.ParityDomainException(domain, "items");

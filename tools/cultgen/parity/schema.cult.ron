@@ -90,6 +90,15 @@ Schema(
       ],
       doc: Some("Font axis tag exercising PrintableAsciiLen"),
     ),
+    (
+      name: "OptImmBatch",
+      slots: [
+        (key: 0, name: "opt_tags", ty: Option(ImmutableArray(String))),
+        (key: 1, name: "opt_chunks", ty: Option(ImmutableArray(Bytes))),
+        (key: 2, name: "opt_seqs", ty: Option(ImmutableArray(Named("Seq")))),
+      ],
+      doc: Some("Record exercising Option<ImmutableArray<T>> default-array guards"),
+    ),
   ],
   unions: [
     (

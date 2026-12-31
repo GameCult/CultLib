@@ -512,25 +512,30 @@ fn check_domain_not_tightened(
                 }),
                 _ => {}
             }
+            let len_rule_name = if pb.printable_ascii || cb.printable_ascii {
+                "PrintableAsciiLen"
+            } else {
+                "AsciiLen"
+            };
             match (pb.min_len, cb.min_len) {
                 (None, Some(cm)) => out.push(Diagnostic {
                     path: path.to_string(),
-                    message: format!("domain added min AsciiLen {cm} without breaking_version = true"),
+                    message: format!("domain added min {len_rule_name} {cm} without breaking_version = true"),
                 }),
                 (Some(pm), Some(cm)) if cm > pm => out.push(Diagnostic {
                     path: path.to_string(),
-                    message: format!("domain min AsciiLen tightened from {pm} to {cm} without breaking_version = true"),
+                    message: format!("domain min {len_rule_name} tightened from {pm} to {cm} without breaking_version = true"),
                 }),
                 _ => {}
             }
             match (pb.max_len, cb.max_len) {
                 (None, Some(cm)) => out.push(Diagnostic {
                     path: path.to_string(),
-                    message: format!("domain added max AsciiLen {cm} without breaking_version = true"),
+                    message: format!("domain added max {len_rule_name} {cm} without breaking_version = true"),
                 }),
                 (Some(pm), Some(cm)) if cm < pm => out.push(Diagnostic {
                     path: path.to_string(),
-                    message: format!("domain max AsciiLen tightened from {pm} to {cm} without breaking_version = true"),
+                    message: format!("domain max {len_rule_name} tightened from {pm} to {cm} without breaking_version = true"),
                 }),
                 _ => {}
             }

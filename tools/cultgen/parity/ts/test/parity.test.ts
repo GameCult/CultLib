@@ -354,24 +354,24 @@ test("G1 no-TDZ union->record/union roundtrips, G3 schema constants, and G9 Prin
 
   // G3: schemaName / schemaVersion / documentType alignment with Rust & C#
   assert.equal(PARITY_DOCUMENT_DOCUMENT_TYPE, "parity.document");
-  assert.equal(PARITY_DOCUMENT_SCHEMA_NAME, "parity.document.v1");
+  assert.equal(PARITY_DOCUMENT_SCHEMA_NAME, "parity.document");
   assert.equal(PARITY_DOCUMENT_SCHEMA_VERSION, "parity.document.v1");
   assert.equal(parityDocumentDocument.type, "parity.document");
-  assert.equal(parityDocumentDocument.schemaName, "parity.document.v1");
+  assert.equal(parityDocumentDocument.schemaName, "parity.document");
   assert.equal(parityDocumentDocument.schemaVersion, "parity.document.v1");
   assert.equal(VALIDATED_DOC_DOCUMENT_TYPE, "parity.validated_doc");
-  assert.equal(VALIDATED_DOC_SCHEMA_NAME, "parity.validated_doc.v1");
+  assert.equal(VALIDATED_DOC_SCHEMA_NAME, "parity.validated_doc");
   assert.equal(VALIDATED_DOC_SCHEMA_VERSION, "parity.validated_doc.v1");
   assert.equal(CommandResult.DOCUMENT_TYPE, "parity.command_result");
-  assert.equal(CommandResult.SCHEMA_NAME, "parity.command_result.v1");
+  assert.equal(CommandResult.SCHEMA_NAME, "parity.command_result");
   assert.equal(CommandResult.SCHEMA_VERSION, "parity.command_result.v1");
   assert.equal(commandResultDocument.type, "parity.command_result");
-  assert.equal(commandResultDocument.schemaName, "parity.command_result.v1");
+  assert.equal(commandResultDocument.schemaName, "parity.command_result");
   assert.equal(ValidatedResult.DOCUMENT_TYPE, "parity.validated_result");
-  assert.equal(ValidatedResult.SCHEMA_NAME, "parity.validated_result.v1");
+  assert.equal(ValidatedResult.SCHEMA_NAME, "parity.validated_result");
   assert.equal(ValidatedResult.SCHEMA_VERSION, "parity.validated_result.v1");
   assert.equal(validatedResultDocument.type, "parity.validated_result");
-  assert.equal(validatedResultDocument.schemaName, "parity.validated_result.v1");
+  assert.equal(validatedResultDocument.schemaName, "parity.validated_result");
 
   // G9: PrintableAsciiLen enforces 0x20..=0x7e and length bounds
   assert.equal(assertPrintableTag("wght"), "wght");
