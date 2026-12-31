@@ -155,6 +155,16 @@
 //! #[cultcache(type = "bad", version = "v1", version = "v2")]
 //! struct Bad { #[cultcache(key = 0)] id: String }
 //! ```
+//!
+//! `CultUnion` does not support `validate`:
+//!
+//! ```compile_fail
+//! use cultcache_rs::CultUnion;
+//! #[derive(CultUnion)]
+//! #[cultcache(validate = "Self::validate")]
+//! enum Bad { #[cultcache(key = 0)] A }
+//! impl Bad { fn validate(self) -> Result<Self, &'static str> { Ok(self) } }
+//! ```
 
 use anyhow::Context;
 use anyhow::Result;

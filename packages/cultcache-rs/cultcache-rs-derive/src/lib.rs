@@ -25,6 +25,7 @@ fn database_entry_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStr
     let mut schema_version: Option<LitStr> = None;
     let mut global = false;
     let mut type_name: Option<LitStr> = None;
+    let mut validate: Option<syn::Path> = None;
 
     for attribute in input
         .attrs
@@ -54,6 +55,9 @@ fn database_entry_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStr
             } else if meta.path.is_ident("type_name") {
                 type_name = Some(parse_type_name(&meta, &type_name)?);
                 Ok(())
+            } else if meta.path.is_ident("validate") {
+                validate = Some(parse_validate(&meta, &validate)?);
+                Ok(())
             } else if meta.path.is_ident("global") {
                 if global {
                     return Err(meta.error("repeated `global`: #[cultcache(global)] is given once"));
@@ -76,7 +80,7 @@ fn database_entry_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStr
     let schema_name = schema_name.unwrap_or_else(|| LitStr::new(&ident.to_string(), ident.span()));
 
     let slots = named_slots(input.data, &ident, "DatabaseEntry")?;
-    let codec = slot_codec(&ident, &slots);
+    let codec = slot_codec(&ident, &slots, validate.as_ref());
     let type_name_impl = type_name_impl(&ident, type_name.as_ref());
     let member_rows = slots.iter().map(member_row);
     let name_member = slots.iter().find(|slot| slot.name).map(|slot| &slot.ident);
@@ -139,10 +143,28 @@ fn cult_slots_codec(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
     if !input.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(ident, "CultSlots derive does not support generics"));
     }
-    let type_name = type_level_type_name(&input.attrs)?;
+    let mut type_name: Option<LitStr> = None;
+    let mut validate: Option<syn::Path> = None;
+    for attribute in input
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cultcache"))
+    {
+        attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("type_name") {
+                type_name = Some(parse_type_name(&meta, &type_name)?);
+                Ok(())
+            } else if meta.path.is_ident("validate") {
+                validate = Some(parse_validate(&meta, &validate)?);
+                Ok(())
+            } else {
+                Err(meta.error("unsupported cultcache attribute"))
+            }
+        })?;
+    }
     let slots = named_slots(input.data, &ident, "CultSlots")?;
     let type_name_impl = type_name_impl(&ident, type_name.as_ref());
-    let codec = slot_codec(&ident, &slots);
+    let codec = slot_codec(&ident, &slots, validate.as_ref());
     Ok(quote! { #type_name_impl #codec })
 }
 
@@ -291,7 +313,7 @@ fn named_slots(data: Data, ident: &syn::Ident, owner: &str) -> syn::Result<Vec<C
 
 /// The one slot generator: Serialize as a positional array with nil gaps, Deserialize
 /// by slot with the `default` and `bytes` attributes.
-fn slot_codec(ident: &syn::Ident, slots: &[CultCacheSlot]) -> proc_macro2::TokenStream {
+fn slot_codec(ident: &syn::Ident, slots: &[CultCacheSlot], validate: Option<&syn::Path>) -> proc_macro2::TokenStream {
     let max_slot = slots.iter().map(|slot| slot.key).max().unwrap_or(0);
 
     let serialize_elements = (0..=max_slot).map(|slot| {
@@ -377,6 +399,16 @@ fn slot_codec(ident: &syn::Ident, slots: &[CultCacheSlot]) -> proc_macro2::Token
         }
     });
 
+    let finish = match validate {
+        Some(validate_fn) => quote! {
+            let __value = deserializer.deserialize_tuple(#max_slot + 1, __CultCacheVisitor)?;
+            #validate_fn(__value).map_err(::serde::de::Error::custom)
+        },
+        None => quote! {
+            deserializer.deserialize_tuple(#max_slot + 1, __CultCacheVisitor)
+        },
+    };
+
     quote! {
         const _: () = ::core::assert!(
             ::core::mem::size_of::<#ident>() <= ::cultcache_rs::MAX_RECORD_INLINE_BYTES,
@@ -442,7 +474,7 @@ fn slot_codec(ident: &syn::Ident, slots: &[CultCacheSlot]) -> proc_macro2::Token
                     }
                 }
 
-                deserializer.deserialize_tuple(#max_slot + 1, __CultCacheVisitor)
+                #finish
             }
         }
     }
@@ -457,6 +489,24 @@ fn parse_type_name<T>(meta: &syn::meta::ParseNestedMeta, seen: &Option<T>) -> sy
         return Err(syn::Error::new_spanned(&literal, "#[cultcache(type_name = ...)] is not blank: it names a C# type"));
     }
     Ok(literal)
+}
+
+/// `validate = "path::to::fn"`, once and a non-blank Rust path.
+fn parse_validate(meta: &syn::meta::ParseNestedMeta, seen: &Option<syn::Path>) -> syn::Result<syn::Path> {
+    once(seen, meta, "validate")?;
+    let literal: LitStr = meta.value()?.parse()?;
+    if literal.value().trim().is_empty() {
+        return Err(syn::Error::new_spanned(
+            &literal,
+            "#[cultcache(validate = ...)] is not blank: it names a validation function",
+        ));
+    }
+    literal.parse::<syn::Path>().map_err(|err| {
+        syn::Error::new_spanned(
+            &literal,
+            format!("#[cultcache(validate = ...)] must be a Rust path: {err}"),
+        )
+    })
 }
 
 /// The type-level attributes of a CultSlots struct or CultUnion enum: `type_name` only.
@@ -1234,5 +1284,46 @@ mod tests {
             let message = entry_error(source);
             assert!(message.contains("repeated `version`"), "{source}: {message}");
         }
+    }
+
+    #[test]
+    fn validate_is_accepted_on_entry_and_slots_and_refused_on_union() {
+        let entry_tokens = entry_tokens(
+            r#"#[cultcache(type = "t", validate = "Self::validate")] struct S { #[cultcache(key = 0)] a: String }"#,
+        );
+        assert!(entry_tokens.contains("Self::validate(__value).map_err(::serde::de::Error::custom)"), "{entry_tokens}");
+
+        let input: DeriveInput = syn::parse_str(
+            r#"#[cultcache(validate = "crate::check_slots")] struct S { #[cultcache(key = 0)] a: String }"#,
+        ).unwrap();
+        let slots_tokens = cult_slots_codec(input).unwrap().to_string().replace(' ', "");
+        assert!(slots_tokens.contains("crate::check_slots(__value).map_err(::serde::de::Error::custom)"), "{slots_tokens}");
+
+        let input: DeriveInput = syn::parse_str(
+            r#"#[cultcache(validate = "Self::validate")] enum U { #[cultcache(key = 0)] A }"#,
+        ).unwrap();
+        let union_msg = union_codec(input).unwrap_err().to_string();
+        assert!(union_msg.contains("unsupported cultcache attribute"), "{union_msg}");
+
+        for source in [
+            r#"#[cultcache(type = "t", validate = "")] struct S { #[cultcache(key = 0)] a: String }"#,
+            r#"#[cultcache(type = "t", validate = "   ")] struct S { #[cultcache(key = 0)] a: String }"#,
+        ] {
+            let message = entry_error(source);
+            assert!(message.contains("not blank"), "{source}: {message}");
+        }
+
+        let bad_path = entry_error(r#"#[cultcache(type = "t", validate = "not a path")] struct S { #[cultcache(key = 0)] a: String }"#);
+        assert!(bad_path.contains("must be a Rust path"), "{bad_path}");
+
+        let repeated_entry = entry_error(
+            r#"#[cultcache(type = "t", validate = "a", validate = "b")] struct S { #[cultcache(key = 0)] a: String }"#,
+        );
+        assert!(repeated_entry.contains("repeated `validate`"), "{repeated_entry}");
+
+        let repeated_slots = slots_result(
+            r#"#[cultcache(validate = "a")] #[cultcache(validate = "b")] struct S { #[cultcache(key = 0)] a: String }"#,
+        ).unwrap_err().to_string();
+        assert!(repeated_slots.contains("repeated `validate`"), "{repeated_slots}");
     }
 }
