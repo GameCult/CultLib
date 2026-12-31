@@ -1,0 +1,993 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+use cultgen::ir::{
+    ArmDef, ArmPayload, ConstructorMode, DefaultValue, DocumentDef, DomainBase, DomainDef,
+    DomainRule, FactoryArmDef, FactoryCopyDef, FactoryDef, FactoryOnlyDef, FactoryParamDef,
+    ListMode, RecordDef, Schema, SlotDef, TemplateDef, TemplateInstantiation, TypeRef, UnionDef,
+};
+use cultgen::loader::load_schema;
+use cultgen::lock::{check_and_update_lock, initial_lock};
+use cultgen::normalize_schema;
+
+fn base_schema() -> Schema {
+    Schema {
+        package: "thing.contract".to_string(),
+        cs_namespace: "GameCult.Thing.Contract".to_string(),
+        domain_exception: "GameCult.Thing.Contract.ThingDomainException".to_string(),
+        rust_error_type: "ThingDomainError".to_string(),
+        list_mode: ListMode::Immutable,
+        union_tag: "kind".to_string(),
+        doc: Some("Thing contract schema".to_string()),
+        domains: vec![
+            DomainDef {
+                name: "Seq".to_string(),
+                base: DomainBase::I32,
+                rules: vec![DomainRule::Min(1.0)],
+                doc: Some("Positive command sequence".to_string()),
+            },
+            DomainDef {
+                name: "FiniteF64".to_string(),
+                base: DomainBase::F64,
+                rules: vec![DomainRule::Finite],
+                doc: Some("Finite float".to_string()),
+            },
+            DomainDef {
+                name: "NonEmptyText".to_string(),
+                base: DomainBase::String,
+                rules: vec![DomainRule::NonEmpty],
+                doc: None,
+            },
+        ],
+        records: vec![
+            RecordDef {
+                name: "Bind".to_string(),
+                slots: vec![SlotDef {
+                    key: 0,
+                    name: "path".to_string(),
+                    ty: TypeRef::String,
+                    default: None,
+                    type_name: None,
+                    doc: Some("Binding path".to_string()),
+                }],
+                validate: false,
+                validate_fn: None,
+                cs_type_name: None,
+                reserved_slots: vec![],
+                breaking_version: false,
+                doc: Some("Shared binding record".to_string()),
+            },
+            RecordDef {
+                name: "SelectNode".to_string(),
+                slots: vec![SlotDef {
+                    key: 0,
+                    name: "bind".to_string(),
+                    ty: TypeRef::Ref("Bind".to_string()),
+                    default: None,
+                    type_name: None,
+                    doc: None,
+                }],
+                validate: false,
+                validate_fn: None,
+                cs_type_name: None,
+                reserved_slots: vec![],
+                breaking_version: false,
+                doc: None,
+            },
+            RecordDef {
+                name: "CommandInvocation".to_string(),
+                slots: vec![
+                    SlotDef {
+                        key: 0,
+                        name: "invocation_id".to_string(),
+                        ty: TypeRef::String,
+                        default: None,
+                        type_name: None,
+                        doc: None,
+                    },
+                    SlotDef {
+                        key: 1,
+                        name: "seq".to_string(),
+                        ty: TypeRef::Named("Seq".to_string()),
+                        default: None,
+                        type_name: None,
+                        doc: None,
+                    },
+                ],
+                validate: false,
+                validate_fn: None,
+                cs_type_name: None,
+                reserved_slots: vec![],
+                breaking_version: false,
+                doc: None,
+            },
+            RecordDef {
+                name: "SingleArm".to_string(),
+                slots: vec![SlotDef {
+                    key: 0,
+                    name: "label".to_string(),
+                    ty: TypeRef::String,
+                    default: None,
+                    type_name: None,
+                    doc: None,
+                }],
+                validate: false,
+                validate_fn: None,
+                cs_type_name: None,
+                reserved_slots: vec![],
+                breaking_version: false,
+                doc: None,
+            },
+        ],
+        unions: vec![
+            UnionDef {
+                name: "Outcome".to_string(),
+                arms: vec![
+                    ArmDef {
+                        key: 0,
+                        variant_name: "Pending".to_string(),
+                        payload: Some(ArmPayload::InlineStruct {
+                            name: None,
+                            slots: vec![SlotDef {
+                                key: 0,
+                                name: "message".to_string(),
+                                ty: TypeRef::String,
+                                default: None,
+                                type_name: None,
+                                doc: None,
+                            }],
+                        }),
+                        cs_type_name: Some("PendingOutcome".to_string()),
+                        doc: Some("Pending arm".to_string()),
+                    },
+                    ArmDef {
+                        key: -1,
+                        variant_name: "Cancelled".to_string(),
+                        payload: None,
+                        cs_type_name: None,
+                        doc: Some("Cancelled unit arm".to_string()),
+                    },
+                ],
+                reserved_arms: vec![-99],
+                breaking_version: false,
+                doc: Some("Command outcome".to_string()),
+            },
+            UnionDef {
+                name: "SingleUnion".to_string(),
+                arms: vec![ArmDef {
+                    key: 0,
+                    variant_name: "Only".to_string(),
+                    payload: Some(ArmPayload::Ref("SingleArm".to_string())),
+                    cs_type_name: None,
+                    doc: None,
+                }],
+                reserved_arms: vec![],
+                breaking_version: false,
+                doc: None,
+            },
+        ],
+        templates: vec![TemplateDef {
+            name: "Val".to_string(),
+            params: vec!["T".to_string()],
+            arms: vec![
+                ArmDef {
+                    key: 0,
+                    variant_name: "Const".to_string(),
+                    payload: Some(ArmPayload::InlineStruct {
+                        name: None,
+                        slots: vec![SlotDef {
+                            key: 0,
+                            name: "value".to_string(),
+                            ty: TypeRef::Var("T".to_string()),
+                            default: None,
+                            type_name: None,
+                            doc: None,
+                        }],
+                    }),
+                    cs_type_name: None,
+                    doc: Some("Constant value".to_string()),
+                },
+                ArmDef {
+                    key: 1,
+                    variant_name: "Bind".to_string(),
+                    payload: Some(ArmPayload::Ref("Bind".to_string())),
+                    cs_type_name: None,
+                    doc: Some("Bound value".to_string()),
+                },
+            ],
+            cs_type_name_pattern: None,
+            doc: Some("Template value union".to_string()),
+        }],
+        instantiations: vec![
+            TemplateInstantiation {
+                name: "FloatVal".to_string(),
+                template: "Val".to_string(),
+                args: vec![TypeRef::Named("FiniteF64".to_string())],
+                cs_type_name_pattern: None,
+                arm_cs_type_names: BTreeMap::new(),
+                reserved_arms: vec![],
+                breaking_version: false,
+                doc: None,
+            },
+            TemplateInstantiation {
+                name: "TextVal".to_string(),
+                template: "Val".to_string(),
+                args: vec![TypeRef::String],
+                cs_type_name_pattern: None,
+                arm_cs_type_names: BTreeMap::new(),
+                reserved_arms: vec![],
+                breaking_version: false,
+                doc: None,
+            },
+        ],
+        documents: vec![
+            DocumentDef {
+                name: "CommandResult".to_string(),
+                type_id: "gamecult.thing.command_result".to_string(),
+                schema: "gamecult.thing.command_result.v1".to_string(),
+                version: "gamecult.thing.command_result.v1".to_string(),
+                global: false,
+                slots: vec![
+                    SlotDef {
+                        key: 0,
+                        name: "invocation_id".to_string(),
+                        ty: TypeRef::String,
+                        default: None,
+                        type_name: None,
+                        doc: None,
+                    },
+                    SlotDef {
+                        key: 1,
+                        name: "seq".to_string(),
+                        ty: TypeRef::Named("Seq".to_string()),
+                        default: None,
+                        type_name: None,
+                        doc: None,
+                    },
+                    SlotDef {
+                        key: 2,
+                        name: "outcome".to_string(),
+                        ty: TypeRef::Named("Outcome".to_string()),
+                        default: None,
+                        type_name: None,
+                        doc: None,
+                    },
+                ],
+                validate: false,
+                validate_fn: None,
+                constructor: ConstructorMode::FactoryOnly(FactoryOnlyDef {
+                    key_helper: Some("result_key".to_string()),
+                    factories: vec![
+                        FactoryDef {
+                            name: "pending".to_string(),
+                            cs_name: "Pending".to_string(),
+                            params: vec![
+                                FactoryParamDef {
+                                    name: "invocation".to_string(),
+                                    ty: TypeRef::Ref("CommandInvocation".to_string()),
+                                    copy_to: vec![FactoryCopyDef {
+                                        slot: 0,
+                                        field: "invocation_id".to_string(),
+                                    }],
+                                },
+                                FactoryParamDef {
+                                    name: "seq".to_string(),
+                                    ty: TypeRef::Named("Seq".to_string()),
+                                    copy_to: vec![],
+                                },
+                                FactoryParamDef {
+                                    name: "message".to_string(),
+                                    ty: TypeRef::String,
+                                    copy_to: vec![],
+                                },
+                            ],
+                            arm: FactoryArmDef {
+                                slot: 2,
+                                union: "Outcome".to_string(),
+                                variant: "Pending".to_string(),
+                                args: vec!["message".to_string()],
+                            },
+                            doc: Some("Pending factory".to_string()),
+                        },
+                        FactoryDef {
+                            name: "cancelled".to_string(),
+                            cs_name: "Cancelled".to_string(),
+                            params: vec![
+                                FactoryParamDef {
+                                    name: "invocation".to_string(),
+                                    ty: TypeRef::Ref("CommandInvocation".to_string()),
+                                    copy_to: vec![FactoryCopyDef {
+                                        slot: 0,
+                                        field: "invocation_id".to_string(),
+                                    }],
+                                },
+                                FactoryParamDef {
+                                    name: "seq".to_string(),
+                                    ty: TypeRef::Named("Seq".to_string()),
+                                    copy_to: vec![],
+                                },
+                            ],
+                            arm: FactoryArmDef {
+                                slot: 2,
+                                union: "Outcome".to_string(),
+                                variant: "Cancelled".to_string(),
+                                args: vec![],
+                            },
+                            doc: None,
+                        },
+                    ],
+                }),
+                reserved_slots: vec![],
+                breaking_version: false,
+                doc: Some("Command result document".to_string()),
+            },
+            DocumentDef {
+                name: "SurfaceDocument".to_string(),
+                type_id: "gamecult.thing.surface".to_string(),
+                schema: "gamecult.thing.surface.v3".to_string(),
+                version: "gamecult.thing.surface.v3".to_string(),
+                global: false,
+                slots: vec![
+                    SlotDef {
+                        key: 0,
+                        name: "id".to_string(),
+                        ty: TypeRef::String,
+                        default: None,
+                        type_name: Some("System.String".to_string()),
+                        doc: None,
+                    },
+                    SlotDef {
+                        key: 1,
+                        name: "value".to_string(),
+                        ty: TypeRef::Named("FloatVal".to_string()),
+                        default: None,
+                        type_name: None,
+                        doc: None,
+                    },
+                ],
+                validate: false,
+                validate_fn: None,
+                constructor: ConstructorMode::Standard,
+                reserved_slots: vec![99],
+                breaking_version: false,
+                doc: None,
+            },
+        ],
+    }
+}
+
+fn assert_fails_with(schema: &Schema, needle: &str) {
+    let diags = normalize_schema(schema).expect_err("expected validation failure");
+    let joined = diags
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains(needle),
+        "expected diagnostic containing `{needle}`, got:\n{joined}"
+    );
+}
+
+#[test]
+fn base_schema_normalizes_templates_standalone_and_reused_bindings() {
+    let ir = normalize_schema(&base_schema()).expect("base schema is valid");
+    assert_eq!(ir.rust_error_type, "ThingDomainError");
+    assert_eq!(ir.union_tag, "kind");
+
+    // Inline template structs FloatValConst and TextValConst exist.
+    let float_const = ir
+        .records
+        .iter()
+        .find(|r| r.name == "FloatValConst")
+        .expect("FloatValConst created");
+    assert_eq!(float_const.slots[0].ty, TypeRef::Named("FiniteF64".to_string()));
+    assert!(!float_const.used_standalone);
+
+    let text_const = ir
+        .records
+        .iter()
+        .find(|r| r.name == "TextValConst")
+        .expect("TextValConst created");
+    assert_eq!(text_const.slots[0].ty, TypeRef::String);
+
+    // Bind is used standalone (SelectNode) AND across 2 unions (FloatVal, TextVal).
+    let bind = ir.records.iter().find(|r| r.name == "Bind").unwrap();
+    assert!(bind.used_standalone);
+    assert_eq!(bind.used_in_arms.len(), 2);
+    assert_eq!(bind.used_in_arms[0].cs_type_name, "FloatValBind");
+    assert_eq!(bind.used_in_arms[1].cs_type_name, "TextValBind");
+
+    // SingleArm is used in 1 union and not standalone -> keeps SingleArm C# class name.
+    let single = ir.records.iter().find(|r| r.name == "SingleArm").unwrap();
+    assert!(!single.used_standalone);
+    assert_eq!(single.used_in_arms.len(), 1);
+    assert_eq!(single.used_in_arms[0].cs_type_name, "SingleArm");
+
+    // Single-use cs_type_name override on inline arm Outcome::Pending.
+    let outcome = ir.unions.iter().find(|u| u.name == "Outcome").unwrap();
+    assert_eq!(outcome.arms[0].cs_type_name.as_deref(), Some("PendingOutcome"));
+    assert_eq!(outcome.arms[1].key, -1);
+    assert_eq!(outcome.arms[1].cs_type_name, None);
+}
+
+#[test]
+fn tarjan_scc_tags_boxed_in_rust_and_lazy_in_ts_accurately() {
+    let mut s = base_schema();
+    s.records.push(RecordDef {
+        name: "WrapArm".to_string(),
+        slots: vec![SlotDef {
+            key: 0,
+            name: "inner".to_string(),
+            ty: TypeRef::Option(Box::new(TypeRef::Ref("Node".to_string()))),
+            default: None,
+            type_name: None,
+            doc: None,
+        }],
+        validate: false,
+        validate_fn: None,
+        cs_type_name: None,
+        reserved_slots: vec![],
+        breaking_version: false,
+        doc: None,
+    });
+    s.records.push(RecordDef {
+        name: "BoxArm".to_string(),
+        slots: vec![SlotDef {
+            key: 0,
+            name: "children".to_string(),
+            ty: TypeRef::List(Box::new(TypeRef::Ref("Node".to_string()))),
+            default: None,
+            type_name: None,
+            doc: None,
+        }],
+        validate: false,
+        validate_fn: None,
+        cs_type_name: None,
+        reserved_slots: vec![],
+        breaking_version: false,
+        doc: None,
+    });
+    s.records.push(RecordDef {
+        name: "SelfNode".to_string(),
+        slots: vec![SlotDef {
+            key: 0,
+            name: "next".to_string(),
+            ty: TypeRef::Option(Box::new(TypeRef::Ref("SelfNode".to_string()))),
+            default: None,
+            type_name: None,
+            doc: None,
+        }],
+        validate: false,
+        validate_fn: None,
+        cs_type_name: None,
+        reserved_slots: vec![],
+        breaking_version: false,
+        doc: None,
+    });
+    s.unions.push(UnionDef {
+        name: "Node".to_string(),
+        arms: vec![
+            ArmDef {
+                key: 0,
+                variant_name: "Box".to_string(),
+                payload: Some(ArmPayload::Ref("BoxArm".to_string())),
+                cs_type_name: None,
+                doc: None,
+            },
+            ArmDef {
+                key: 1,
+                variant_name: "Wrap".to_string(),
+                payload: Some(ArmPayload::Ref("WrapArm".to_string())),
+                cs_type_name: None,
+                doc: None,
+            },
+        ],
+        reserved_arms: vec![],
+        breaking_version: false,
+        doc: None,
+    });
+
+    let ir = normalize_schema(&s).expect("cyclic graph is valid");
+    assert_eq!(
+        ir.sccs,
+        vec![
+            vec!["BoxArm".to_string(), "Node".to_string(), "WrapArm".to_string()],
+            vec!["SelfNode".to_string()],
+        ]
+    );
+
+    let wrap = ir.records.iter().find(|r| r.name == "WrapArm").unwrap();
+    assert!(wrap.slots[0].boxed_in_rust);
+    assert!(wrap.slots[0].lazy_in_ts);
+
+    let box_arm = ir.records.iter().find(|r| r.name == "BoxArm").unwrap();
+    assert!(!box_arm.slots[0].boxed_in_rust);
+    assert!(box_arm.slots[0].lazy_in_ts);
+
+    let self_node = ir.records.iter().find(|r| r.name == "SelfNode").unwrap();
+    assert!(self_node.slots[0].boxed_in_rust);
+    assert!(self_node.slots[0].lazy_in_ts);
+
+    let bind = ir.records.iter().find(|r| r.name == "Bind").unwrap();
+    assert!(!bind.slots[0].boxed_in_rust);
+    assert!(!bind.slots[0].lazy_in_ts);
+}
+
+#[test]
+fn validator_catches_all_key_name_ref_u64_kind_and_cs_collisions() {
+    // Bare u64 refusal in document, record, template, and factory param.
+    let mut s = base_schema();
+    s.documents[1].slots[0].ty = TypeRef::U64;
+    assert_fails_with(&s, "document.SurfaceDocument.slot[0]: bare `u64` is forbidden");
+
+    let mut s = base_schema();
+    s.templates[0].arms[0].payload = Some(ArmPayload::InlineStruct {
+        name: None,
+        slots: vec![SlotDef {
+            key: 0,
+            name: "raw".to_string(),
+            ty: TypeRef::U64,
+            default: None,
+            type_name: None,
+            doc: None,
+        }],
+    });
+    assert_fails_with(&s, "template.Val.arm[0].slot[0]: bare `u64` is forbidden");
+
+    // Duplicate slot key & out of range slot key.
+    let mut s = base_schema();
+    s.documents[1].slots.push(SlotDef {
+        key: 0,
+        name: "dup".to_string(),
+        ty: TypeRef::Bool,
+        default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&s, "document.SurfaceDocument.slot[2]: duplicate slot key 0");
+
+    let mut s = base_schema();
+    s.records[0].slots[0].key = 65536;
+    assert_fails_with(&s, "record.Bind.slot[0]: slot key 65536 is outside 0..=65535");
+
+    // Duplicate negative arm key & out of range arm key.
+    let mut s = base_schema();
+    s.unions[0].arms.push(ArmDef {
+        key: -1,
+        variant_name: "DupNeg".to_string(),
+        payload: None,
+        cs_type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&s, "union.Outcome.arm[2]: duplicate arm key -1");
+
+    let mut s = base_schema();
+    s.unions[0].arms[1].key = i64::from(i32::MAX) + 1;
+    assert_fails_with(&s, "outside Int32");
+
+    // Duplicate variant name & duplicate top-level type name.
+    let mut s = base_schema();
+    s.unions[0].arms[1].variant_name = "Pending".to_string();
+    assert_fails_with(&s, "duplicate variant_name `Pending`");
+
+    let mut s = base_schema();
+    s.records.push(RecordDef {
+        name: "Outcome".to_string(),
+        slots: vec![],
+        validate: false,
+        validate_fn: None,
+        cs_type_name: None,
+        reserved_slots: vec![],
+        breaking_version: false,
+        doc: None,
+    });
+    assert_fails_with(&s, "duplicate top-level name `Outcome`");
+
+    // Unresolved reference & unknown template / parameter.
+    let mut s = base_schema();
+    s.documents[1].slots[0].ty = TypeRef::Named("MissingType".to_string());
+    assert_fails_with(&s, "unresolved type or domain `MissingType`");
+
+    let mut s = base_schema();
+    s.records[0].slots[0].ty = TypeRef::Var("T".to_string());
+    assert_fails_with(&s, "only allowed inside a template");
+
+    let mut s = base_schema();
+    s.instantiations[0].template = "NoSuchTpl".to_string();
+    assert_fails_with(&s, "unknown template `NoSuchTpl`");
+
+    // `kind` collision inside a template arm!
+    let mut s = base_schema();
+    s.templates[0].arms[0].payload = Some(ArmPayload::InlineStruct {
+        name: None,
+        slots: vec![SlotDef {
+            key: 0,
+            name: "kind".to_string(),
+            ty: TypeRef::Var("T".to_string()),
+            default: None,
+            type_name: None,
+            doc: None,
+        }],
+    });
+    assert_fails_with(
+        &s,
+        "template.Val<FiniteF64>.arm[0].slot[0]: arm `Const` slot `kind` collides with union_tag `kind`",
+    );
+
+    // C# exported type collision across cs_namespace.
+    let mut s = base_schema();
+    s.unions[1].arms[0].cs_type_name = Some("SelectNode".to_string());
+    assert_fails_with(&s, "C# exported type `SelectNode` in namespace `GameCult.Thing.Contract` collides");
+
+    // Non-empty rust_error_type / domain_exception / doc checks.
+    let mut s = base_schema();
+    s.rust_error_type = "   ".to_string();
+    assert_fails_with(&s, "schema.rust_error_type: rust_error_type must not be empty");
+
+    let mut s = base_schema();
+    s.domain_exception = "".to_string();
+    assert_fails_with(&s, "schema.domain_exception: domain_exception must not be empty");
+
+    let mut s = base_schema();
+    s.documents[0].doc = Some("   ".to_string());
+    assert_fails_with(&s, "document doc must not be blank");
+}
+
+#[test]
+fn validator_catches_factory_only_misconfigurations() {
+    // Missing copy_to source field.
+    let mut s = base_schema();
+    if let ConstructorMode::FactoryOnly(ref mut fo) = s.documents[0].constructor {
+        fo.factories[0].params[0].copy_to[0].field = "missing_field".to_string();
+    }
+    assert_fails_with(&s, "copy_to source field `missing_field` does not exist on `CommandInvocation`");
+
+    // copy_to type mismatch.
+    let mut s = base_schema();
+    if let ConstructorMode::FactoryOnly(ref mut fo) = s.documents[0].constructor {
+        fo.factories[0].params[0].copy_to[0].field = "seq".to_string();
+    }
+    assert_fails_with(&s, "does not match target slot 0");
+
+    // Arm args count mismatch.
+    let mut s = base_schema();
+    if let ConstructorMode::FactoryOnly(ref mut fo) = s.documents[0].constructor {
+        fo.factories[0].arm.args.clear();
+    }
+    assert_fails_with(&s, "variant `Outcome::Pending` expects 1 arg(s), got 0");
+
+    // Uncovered document slot.
+    let mut s = base_schema();
+    if let ConstructorMode::FactoryOnly(ref mut fo) = s.documents[0].constructor {
+        fo.factories[1].params.pop();
+    }
+    assert_fails_with(&s, "factory `cancelled` does not cover document slot 1 (`seq`)");
+
+    // Unused param.
+    let mut s = base_schema();
+    if let ConstructorMode::FactoryOnly(ref mut fo) = s.documents[0].constructor {
+        fo.factories[1].params.push(FactoryParamDef {
+            name: "extra".to_string(),
+            ty: TypeRef::Bool,
+            copy_to: vec![],
+        });
+    }
+    assert_fails_with(&s, "unused factory param `extra`");
+
+    // Bad key_helper ident.
+    let mut s = base_schema();
+    if let ConstructorMode::FactoryOnly(ref mut fo) = s.documents[0].constructor {
+        fo.key_helper = Some("bad-helper!".to_string());
+    }
+    assert_fails_with(&s, "must be a valid identifier");
+}
+
+#[test]
+fn lockfile_evolution_rules_allowed_forbidden_and_breaking_version() {
+    let base = base_schema();
+    let base_ir = normalize_schema(&base).unwrap();
+    let lock = initial_lock(&base_ir);
+
+    // Keys: document by type_id, standalone records/unions by package::Name.
+    assert!(lock.families.contains_key("gamecult.thing.surface"));
+    assert!(lock.families.contains_key("gamecult.thing.command_result"));
+    assert!(lock.families.contains_key("thing.contract::Bind"));
+    assert!(lock.families.contains_key("thing.contract::Outcome"));
+    assert!(lock.families["thing.contract::Outcome"].reserved_arms.contains(&-99));
+
+    // Allowed: trailing optional slot, trailing defaulted slot, new negative arm, doc update, version bump, domain loosening.
+    let mut allowed = base.clone();
+    allowed.documents[1].doc = Some("Updated doc".to_string());
+    allowed.documents[1].version = "gamecult.thing.surface.v4".to_string();
+    allowed.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "note".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::String)),
+        default: None,
+        type_name: None,
+        doc: None,
+    });
+    allowed.documents[1].slots.push(SlotDef {
+        key: 3,
+        name: "tags".to_string(),
+        ty: TypeRef::ImmutableArray(Box::new(TypeRef::String)),
+        default: Some(DefaultValue::EmptyList),
+        type_name: None,
+        doc: None,
+    });
+    allowed.unions[0].arms.push(ArmDef {
+        key: -42,
+        variant_name: "TimedOut".to_string(),
+        payload: None,
+        cs_type_name: None,
+        doc: None,
+    });
+    allowed.domains[0].rules = vec![DomainRule::Min(0.0)]; // loosened from Min(1.0)
+    let allowed_ir = normalize_schema(&allowed).unwrap();
+    let next_lock = check_and_update_lock(&allowed_ir, &lock).expect("compatible evolution");
+    assert_eq!(
+        next_lock.families["gamecult.thing.surface"].schema_version.as_deref(),
+        Some("gamecult.thing.surface.v4")
+    );
+
+    let assert_lock_err = |mutated: Schema, needle: &str| {
+        let ir = normalize_schema(&mutated).unwrap();
+        let errs = check_and_update_lock(&ir, &next_lock).expect_err("expected lock failure");
+        let joined = errs.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains(needle), "expected `{needle}` in:\n{joined}");
+    };
+
+    // Forbidden: deleting active slot without breaking_version.
+    let mut bad = allowed.clone();
+    bad.documents[1].slots.pop();
+    assert_lock_err(bad, "cannot be deleted or renumbered without breaking_version = true");
+
+    // Forbidden: deleting active negative arm key (-42).
+    let mut bad = allowed.clone();
+    bad.unions[0].arms.pop();
+    assert_lock_err(bad, "committed union arm -42 (`TimedOut`) cannot be deleted");
+
+    // Forbidden: reusing reserved slot key (99) or reserved negative arm key (-99).
+    let mut bad = allowed.clone();
+    bad.documents[1].reserved_slots.clear();
+    bad.documents[1].slots.push(SlotDef {
+        key: 99,
+        name: "reused".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::String)),
+        default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_lock_err(bad, "slot key 99 is reserved and can never be reused");
+
+    let mut bad = allowed.clone();
+    bad.unions[0].reserved_arms.clear();
+    bad.unions[0].arms.push(ArmDef {
+        key: -99,
+        variant_name: "Ghost".to_string(),
+        payload: None,
+        cs_type_name: None,
+        doc: None,
+    });
+    assert_lock_err(bad, "arm key -99 is reserved and can never be reused");
+
+    // Forbidden: non-trailing slot insertion (gap key <= prev_max).
+    let mut gap_base = base.clone();
+    gap_base.records[0].slots[0].key = 2;
+    let gap_lock = initial_lock(&normalize_schema(&gap_base).unwrap());
+    let mut gap_insert = gap_base.clone();
+    gap_insert.records[0].slots.push(SlotDef {
+        key: 1,
+        name: "before_two".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::String)),
+        default: None,
+        type_name: None,
+        doc: None,
+    });
+    let errs = check_and_update_lock(&normalize_schema(&gap_insert).unwrap(), &gap_lock).unwrap_err();
+    assert!(errs[0].message.contains("not trailing"));
+
+    // Forbidden: trailing slot without Option or default.
+    let mut bad = allowed.clone();
+    bad.documents[1].slots.push(SlotDef {
+        key: 4,
+        name: "required_trailing".to_string(),
+        ty: TypeRef::String,
+        default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_lock_err(bad, "must be optional or declare a default");
+
+    // Forbidden: changing wire type, collection kind, nullability, default value, catalog type_name, variant_name, cs_type_name.
+    let mut bad = allowed.clone();
+    bad.documents[1].slots[0].ty = TypeRef::Bytes;
+    assert_lock_err(bad, "wire type changed");
+
+    let mut bad = allowed.clone();
+    bad.documents[1].slots[3].ty = TypeRef::List(Box::new(TypeRef::String));
+    assert_lock_err(bad, "wire type changed");
+
+    let mut bad = allowed.clone();
+    bad.documents[1].slots[2].ty = TypeRef::String;
+    assert_lock_err(bad, "nullability changed");
+
+    let mut bad = allowed.clone();
+    bad.documents[1].slots[3].default = None;
+    assert_lock_err(bad, "default value changed");
+
+    let mut bad = allowed.clone();
+    bad.documents[1].slots[0].type_name = Some("Custom.Id".to_string());
+    assert_lock_err(bad, "catalog type_name changed");
+
+    let mut bad = allowed.clone();
+    bad.unions[1].arms[0].variant_name = "RenamedOnly".to_string();
+    assert_lock_err(bad, "variant_name renamed");
+
+    let mut bad = allowed.clone();
+    bad.unions[0].arms[0].cs_type_name = Some("OtherOutcome".to_string());
+    assert_lock_err(bad, "cs_type_name changed");
+
+    // Forbidden: removing a committed family.
+    let mut bad = allowed.clone();
+    bad.unions.pop();
+    assert_lock_err(bad, "committed schema family `thing.contract::SingleUnion` was removed");
+
+    // Forbidden: tightening domain bounds or enabling validate = true without breaking_version.
+    let mut bad = allowed.clone();
+    bad.domains[0].rules = vec![DomainRule::Min(2.0)]; // tightened 0 -> 2
+    assert_lock_err(bad, "domain minimum bound tightened");
+
+    let mut bad = allowed.clone();
+    bad.documents[1].validate = true;
+    assert_lock_err(bad, "enabling `validate = true` requires `breaking_version = true`");
+
+    // breaking_version = true permits moving a changed field to a new key, bumping version, and enabling validate = true.
+    let mut breaking = allowed.clone();
+    breaking.documents[1].breaking_version = true;
+    breaking.documents[1].validate = true;
+    breaking.documents[1].slots.remove(2); // retire slot 2 (`note`)
+    breaking.documents[1].slots.push(SlotDef {
+        key: 4,
+        name: "note_v5".to_string(),
+        ty: TypeRef::I32,
+        default: None,
+        type_name: None,
+        doc: None,
+    });
+    // Must bump version when breaking_version = true on a document!
+    assert_lock_err(breaking.clone(), "requires bumping `version`");
+
+    breaking.documents[1].version = "gamecult.thing.surface.v5".to_string();
+    breaking.unions[0].breaking_version = true;
+    breaking.unions[0].arms.retain(|a| a.key != -42); // retire negative arm -42
+    let v5_lock = check_and_update_lock(&normalize_schema(&breaking).unwrap(), &next_lock)
+        .expect("breaking_version with version bump succeeds");
+    assert!(v5_lock.families["gamecult.thing.surface"].reserved_slots.contains(&2));
+    assert!(v5_lock.families["thing.contract::Outcome"].reserved_arms.contains(&-42));
+
+    // STILL forbids reusing slot 2 or negative arm -42 tombstones even with breaking_version = true!
+    let mut reuse_tombstone = breaking.clone();
+    reuse_tombstone.documents[1].version = "gamecult.thing.surface.v6".to_string();
+    reuse_tombstone.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "resurrected".to_string(),
+        ty: TypeRef::String,
+        default: None,
+        type_name: None,
+        doc: None,
+    });
+    reuse_tombstone.unions[0].arms.push(ArmDef {
+        key: -42,
+        variant_name: "ResurrectedArm".to_string(),
+        payload: None,
+        cs_type_name: None,
+        doc: None,
+    });
+    let errs = check_and_update_lock(&normalize_schema(&reuse_tombstone).unwrap(), &v5_lock).unwrap_err();
+    assert!(errs.iter().any(|e| e.message.contains("slot key 2 is reserved")));
+    assert!(errs.iter().any(|e| e.message.contains("arm key -42 is reserved")));
+}
+
+#[test]
+fn ron_loader_reports_file_line_col_and_cli_runs_ir_lock_check() {
+    let dir = tempfile_dir("cultgen_cli_test");
+    let bad_ron = dir.join("bad.cult.ron");
+    std::fs::write(&bad_ron, "Schema(\n  package: \"x\",\n  cs_namespace: 123,\n)").unwrap();
+    let err = load_schema(&bad_ron).unwrap_err();
+    let loc = err.location();
+    assert!(loc.contains("bad.cult.ron:3:"), "expected line:col in `{loc}`");
+
+    let valid_ron = dir.join("valid.cult.ron");
+    std::fs::write(
+        &valid_ron,
+        r#"Schema(
+  package: "demo.pkg",
+  cs_namespace: "GameCult.Demo",
+  domain_exception: "GameCult.Demo.DemoDomainException",
+  rust_error_type: "DemoDomainError",
+  list_mode: Immutable,
+  doc: Some("Demo contract"),
+  domains: [
+    (name: "Seq", base: I32, rules: [Min(1.0)], doc: Some("Seq >= 1")),
+  ],
+  records: [
+    (name: "Bind", slots: [(key: 0, name: "path", ty: String)], doc: Some("Bind")),
+  ],
+  unions: [],
+  templates: [
+    (name: "Val", params: ["T"], arms: [
+      (key: 0, variant_name: "Const", payload: Some(InlineStruct(slots: [(key: 0, name: "value", ty: Var("T"))]))),
+      (key: 1, variant_name: "Bind", payload: Some(Ref("Bind"))),
+      (key: -1, variant_name: "Unset"),
+    ]),
+  ],
+  instantiations: [
+    (name: "FloatVal", template: "Val", args: [F64]),
+  ],
+  documents: [
+    (
+      name: "Item",
+      type_id: "demo.item",
+      schema: "demo.item.v1",
+      version: "demo.item.v1",
+      slots: [
+        (key: 0, name: "seq", ty: Named("Seq")),
+        (key: 1, name: "val", ty: Named("FloatVal")),
+      ],
+    ),
+  ],
+)
+"#,
+    )
+    .unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_cultgen");
+    let ir_out = Command::new(exe)
+        .args(["ir", valid_ron.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ir_out.status.success(), "stderr: {}", String::from_utf8_lossy(&ir_out.stderr));
+    let ir_json = String::from_utf8(ir_out.stdout).unwrap();
+    assert!(ir_json.contains("FloatValConst"));
+    assert!(ir_json.contains("\"rust_error_type\": \"DemoDomainError\""));
+
+    let lock_path = dir.join("demo.lock");
+    let lock_out = Command::new(exe)
+        .args(["lock", valid_ron.to_str().unwrap(), "--lock", lock_path.to_str().unwrap(), "--update"])
+        .output()
+        .unwrap();
+    assert!(lock_out.status.success(), "stderr: {}", String::from_utf8_lossy(&lock_out.stderr));
+    assert!(lock_path.exists());
+
+    let check_out = Command::new(exe)
+        .args(["check", valid_ron.to_str().unwrap(), "--lock", lock_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(check_out.status.success(), "stderr: {}", String::from_utf8_lossy(&check_out.stderr));
+
+    // Drift on RON file fails `cultgen check`.
+    let drifted = std::fs::read_to_string(&valid_ron).unwrap().replace("key: 1, name: \"val\"", "key: 2, name: \"val\"");
+    std::fs::write(&valid_ron, drifted).unwrap();
+    let check_fail = Command::new(exe)
+        .args(["check", valid_ron.to_str().unwrap(), "--lock", lock_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!check_fail.status.success());
+    let stderr = String::from_utf8_lossy(&check_fail.stderr);
+    assert!(stderr.contains("cannot be deleted or renumbered"), "stderr: {stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{prefix}_{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
