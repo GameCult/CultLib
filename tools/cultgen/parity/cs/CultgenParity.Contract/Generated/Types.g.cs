@@ -86,8 +86,9 @@ namespace CultgenParity.Contract
             Note = note is { } __b_note ? __b_note.ToArray() : (ReadOnlyMemory<byte>?)null;
         }
 
-        public ValidatedPayload(string label, byte[] raw, ReadOnlyMemory<byte>? note) : this(label, new ReadOnlyMemory<byte>(__CultgenDomain.Present(raw, "Raw")), note)
+        public ValidatedPayload(string label, byte[] raw, ReadOnlyMemory<byte>? note) : this(label, raw is null ? default(ReadOnlyMemory<byte>) : new ReadOnlyMemory<byte>(raw), note)
         {
+            if (_rawWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Raw", "present");
             Validate();
         }
 
@@ -129,19 +130,49 @@ namespace CultgenParity.Contract
     /// <summary>
     /// Record with trailing nullable slot default
     /// </summary>
-    [MessagePackObject]
+    [MessagePackObject(AllowPrivate = true)]
     public sealed partial class DefaultProbe
     {
         [Key(0)]
         public string Tag { get; }
+        [IgnoreMember]
+        private int? _hint = null;
         [Key(1)]
-        public int? Hint { get; }
+        public int? Hint
+        {
+            get => _hint;
+            private set
+            {
+                _hint = value;
+            }
+        }
 
         [SerializationConstructor]
+        private DefaultProbe(string tag)
+        {
+            Tag = __CultgenDomain.Present(tag, "Tag");
+        }
+
         public DefaultProbe(string tag, int? hint = null)
         {
             Tag = __CultgenDomain.Present(tag, "Tag");
             Hint = hint;
+        }
+    }
+
+    /// <summary>
+    /// Record holding non-null List&lt;Bytes&gt;
+    /// </summary>
+    [MessagePackObject]
+    public sealed partial class BytesBatch
+    {
+        [Key(0)]
+        public List<ReadOnlyMemory<byte>> Chunks { get; }
+
+        [SerializationConstructor]
+        public BytesBatch(List<ReadOnlyMemory<byte>> chunks)
+        {
+            Chunks = __CultgenDomain.NonDefaultBytesItems(__CultgenDomain.Present(chunks, "Chunks"), "Chunks");
         }
     }
 

@@ -2,6 +2,7 @@ ArgLit
 ArgValue
 ArgValueBind
 Bind
+BytesBatch
 CommandInvocation
 CommandResult
 DefaultProbe
@@ -26,3 +27,4 @@ PendingOutcome
 SelectNode
 ValidatedDoc
 ValidatedPayload
+ValidatedResult

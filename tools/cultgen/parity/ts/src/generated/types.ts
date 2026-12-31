@@ -51,6 +51,13 @@ export interface DefaultProbe {
 }
 
 /**
+ * Record holding non-null List<Bytes>
+ */
+export interface BytesBatch {
+  readonly chunks: Uint8Array[];
+}
+
+/**
  * Pending arm with single-use cs_type_name override
  */
 export interface OutcomePending {
@@ -152,7 +159,11 @@ export interface ParityDocument {
   readonly root: ParityNode | null;
   readonly tags: string[];
   readonly outcomes: readonly Outcome[];
+  readonly optTags: string[] | null;
   readonly shortcuts: readonly string[];
+  readonly retries: number;
+  readonly tagLabel: string;
+  readonly optNote: string | null;
 }
 
 /**

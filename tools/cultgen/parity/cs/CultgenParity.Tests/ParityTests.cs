@@ -20,6 +20,7 @@ namespace CultgenParity.Tests
             typeof(ParityDocument),
             typeof(CommandResult),
             typeof(ValidatedDoc),
+            typeof(ValidatedResult),
         });
 
         private static readonly MessagePackSerializerOptions ContractOptions =
@@ -72,7 +73,11 @@ namespace CultgenParity.Tests
                 new PendingOutcome("wait"),
                 new OutcomeCompleted(9, true),
                 new OutcomeCancelled()),
-            shortcuts: ImmutableArray.Create("ctrl+s"));
+            optTags: new List<string> { "t0", "t1" },
+            shortcuts: ImmutableArray.Create("ctrl+s"),
+            retries: 77,
+            tagLabel: "custom",
+            optNote: "note");
 
         private static CommandResult CanonicalResult() => CommandResult.Completed(
             new CommandInvocation("inv-42", 3),
@@ -121,7 +126,11 @@ namespace CultgenParity.Tests
             Assert.That(decodedDoc.KeyChar, Is.EqualTo("\U0001D11E"));
             Assert.That(decodedDoc.Raw.ToArray(), Is.EqualTo(new byte[] { 0x01, 0x02, 0xfe, 0xff }));
             Assert.That(decodedDoc.OptRaw!.Value.ToArray(), Is.EqualTo(new byte[] { 0xaa, 0xbb }));
+            Assert.That(decodedDoc.OptTags, Is.EqualTo(new[] { "t0", "t1" }));
             Assert.That(decodedDoc.Shortcuts.ToArray(), Is.EqualTo(new[] { "ctrl+s" }));
+            Assert.That(decodedDoc.Retries, Is.EqualTo(77));
+            Assert.That(decodedDoc.TagLabel, Is.EqualTo("custom"));
+            Assert.That(decodedDoc.OptNote, Is.EqualTo("note"));
 
             var res = CanonicalResult();
             Assert.That(res.RecordKey, Is.EqualTo("inv-42:3"));
@@ -157,6 +166,20 @@ namespace CultgenParity.Tests
             var decodedBatch = MessagePackSerializer.Deserialize<OutcomeBatch>(ReadVector("canonical-batch.msgpack"), ContractOptions);
             Assert.That(decodedBatch.Outcomes.Count, Is.EqualTo(2));
             Assert.That(decodedBatch.Outcomes[1], Is.InstanceOf<OutcomeCancelled>());
+
+            ValidatedResult.ValidateCallCount = 0;
+            var vres = ValidatedResult.Ok(new CommandInvocation("vr-1", 5), 5, "ready");
+            Assert.That(ValidatedResult.ValidateCallCount, Is.EqualTo(1));
+            Assert.That(vres.RecordKey, Is.EqualTo("vr-1:5"));
+            var vresBytes = CultDocumentMessagePackSerialization.SerializeUntyped(vres, typeof(ValidatedResult), Registry);
+            Assert.That(Convert.ToHexString(vresBytes), Is.EqualTo(Convert.ToHexString(ReadVector("canonical-validated-result.msgpack"))));
+            ValidatedResult.ValidateCallCount = 0;
+            var decodedVres = (ValidatedResult)CultDocumentMessagePackSerialization.DeserializeUntyped(
+                typeof(ValidatedResult),
+                ReadVector("canonical-validated-result.msgpack"),
+                Registry);
+            Assert.That(ValidatedResult.ValidateCallCount, Is.EqualTo(1), "FactoryOnly Validate() must run once on deserialize");
+            Assert.That(decodedVres.InvocationId, Is.EqualTo("vr-1"));
         }
 
         [Test]
@@ -182,7 +205,7 @@ namespace CultgenParity.Tests
                     g => g.Key,
                     g => g.Select(c => (Slot: int.Parse(c[3]), MemberName: c[4], TypeName: c[5])).ToArray());
 
-            foreach (var docType in new[] { typeof(ParityDocument), typeof(CommandResult), typeof(ValidatedDoc) })
+            foreach (var docType in new[] { typeof(ParityDocument), typeof(CommandResult), typeof(ValidatedDoc), typeof(ValidatedResult) })
             {
                 var attr = docType.GetCustomAttribute<CultDocumentAttribute>()!;
                 var typeId = attr.SchemaName.Replace(".v1", string.Empty);
@@ -252,9 +275,42 @@ namespace CultgenParity.Tests
             Assert.That(UnwrapDomainException(ex3)!.Domain, Is.EqualTo("ValidatedPayload"));
             Assert.That(ValidatedPayload.ValidateCallCount, Is.EqualTo(1));
 
-            // Case 5: write-side validation
+            // Case 5: write-side validation (ctor, Create, ValidatedResult FactoryOnly + validate)
             Assert.Throws<ParityDomainException>(() => new ValidatedPayload("forbidden", new byte[] { 1 }, null));
             Assert.Throws<ParityDomainException>(() => new ValidatedDoc("ok", Array.Empty<byte>(), null));
+            ValidatedPayload.ValidateCallCount = 0;
+            var vpCreated = ValidatedPayload.Create("created", new byte[] { 7, 8 }, null);
+            Assert.That(ValidatedPayload.ValidateCallCount, Is.EqualTo(1));
+            Assert.That(vpCreated.Raw.ToArray(), Is.EqualTo(new byte[] { 7, 8 }));
+            ValidatedPayload.ValidateCallCount = 0;
+            Assert.That(
+                Assert.Throws<ParityDomainException>(() => ValidatedPayload.Create("ok", default(ReadOnlyMemory<byte>), null))!.Domain,
+                Is.EqualTo("Raw"));
+            Assert.That(ValidatedPayload.ValidateCallCount, Is.EqualTo(0));
+
+            ValidatedDoc.ValidateCallCount = 0;
+            var vdCreated = ValidatedDoc.Create("created-doc", new byte[] { 9 }, null);
+            Assert.That(ValidatedDoc.ValidateCallCount, Is.EqualTo(1));
+            Assert.That(vdCreated.Payload.ToArray(), Is.EqualTo(new byte[] { 9 }));
+            // Ascending slot order: slot 0 ("Title") must throw before slot 1 ("Payload")
+            Assert.That(
+                Assert.Throws<ParityDomainException>(() => new ValidatedDoc(null!, (byte[])null!, null))!.Domain,
+                Is.EqualTo("Title"));
+            Assert.That(
+                Assert.Throws<ParityDomainException>(() => ValidatedDoc.Create(null!, default(ReadOnlyMemory<byte>), null))!.Domain,
+                Is.EqualTo("Title"));
+
+            ValidatedResult.ValidateCallCount = 0;
+            Assert.That(
+                Assert.Throws<ParityDomainException>(() => ValidatedResult.Ok(new CommandInvocation("forbidden", 1), 1, "m"))!.Domain,
+                Is.EqualTo("ValidatedResult"));
+            Assert.That(ValidatedResult.ValidateCallCount, Is.EqualTo(1));
+            var badWireVres = new byte[] { 0x93, 0xa9, (byte)'f', (byte)'o', (byte)'r', (byte)'b', (byte)'i', (byte)'d', (byte)'d', (byte)'e', (byte)'n', 0x01, 0x92, 0xff, 0x90 };
+            ValidatedResult.ValidateCallCount = 0;
+            var vresWireEx = Assert.Throws<MessagePackSerializationException>(() =>
+                CultDocumentMessagePackSerialization.DeserializeUntyped(typeof(ValidatedResult), badWireVres, Registry))!;
+            Assert.That(UnwrapDomainException(vresWireEx)!.Domain, Is.EqualTo("ValidatedResult"));
+            Assert.That(ValidatedResult.ValidateCallCount, Is.EqualTo(1));
         }
 
         [Test]
@@ -267,26 +323,67 @@ namespace CultgenParity.Tests
             Assert.That(Assert.Throws<ParityDomainException>(() => new FloatValConst(double.NaN))!.Domain, Is.EqualTo("FiniteWeight"));
             Assert.That(Assert.Throws<ParityDomainException>(() => new LabelValConst("a.b"))!.Domain, Is.EqualTo("Segment"));
 
-            // CharKey manual UTF-16 surrogate checks on netstandard2.1
+            // CharKey manual UTF-16 surrogate checks + convenience overload omitting shortcuts + wire defaults
             var validDoc = CanonicalParityDoc();
             var shortDoc = new ParityDocument(
                 validDoc.Id, validDoc.Seq, validDoc.Pct, validDoc.Cap, validDoc.Count, validDoc.Weight,
                 validDoc.Font, "\U0001D11E", validDoc.Channel, validDoc.Raw, validDoc.OptRaw, validDoc.Select,
-                validDoc.Arg, validDoc.FloatVal, validDoc.LabelVal, validDoc.Root, validDoc.Tags, validDoc.Outcomes);
+                validDoc.Arg, validDoc.FloatVal, validDoc.LabelVal, validDoc.Root, validDoc.Tags, validDoc.Outcomes,
+                validDoc.OptTags);
             Assert.That(shortDoc.Shortcuts.IsEmpty, Is.True);
+            Assert.That(shortDoc.Retries, Is.EqualTo(42));
+            Assert.That(shortDoc.TagLabel, Is.EqualTo("anon"));
+            Assert.That(shortDoc.OptNote, Is.Null);
 
             Assert.That(
                 Assert.Throws<ParityDomainException>(() => new ParityDocument(
                     validDoc.Id, validDoc.Seq, validDoc.Pct, validDoc.Cap, validDoc.Count, validDoc.Weight,
                     validDoc.Font, "\ud800", validDoc.Channel, validDoc.Raw, validDoc.OptRaw, validDoc.Select,
-                    validDoc.Arg, validDoc.FloatVal, validDoc.LabelVal, validDoc.Root, validDoc.Tags, validDoc.Outcomes))!.Domain,
+                    validDoc.Arg, validDoc.FloatVal, validDoc.LabelVal, validDoc.Root, validDoc.Tags, validDoc.Outcomes,
+                    validDoc.OptTags))!.Domain,
                 Is.EqualTo("CharKey"));
             Assert.That(
                 Assert.Throws<ParityDomainException>(() => new ParityDocument(
                     validDoc.Id, validDoc.Seq, validDoc.Pct, validDoc.Cap, validDoc.Count, validDoc.Weight,
                     validDoc.Font, "ab", validDoc.Channel, validDoc.Raw, validDoc.OptRaw, validDoc.Select,
-                    validDoc.Arg, validDoc.FloatVal, validDoc.LabelVal, validDoc.Root, validDoc.Tags, validDoc.Outcomes))!.Domain,
+                    validDoc.Arg, validDoc.FloatVal, validDoc.LabelVal, validDoc.Root, validDoc.Tags, validDoc.Outcomes,
+                    validDoc.OptTags))!.Domain,
                 Is.EqualTo("CharKey"));
+
+            // M2: ParityDocument direct ctor rejects default(ReadOnlyMemory<byte>), allows empty Array.Empty<byte>() and 0xc4 0x00 on wire
+            Assert.That(
+                Assert.Throws<ParityDomainException>(() => new ParityDocument(
+                    validDoc.Id, validDoc.Seq, validDoc.Pct, validDoc.Cap, validDoc.Count, validDoc.Weight,
+                    validDoc.Font, "\U0001D11E", validDoc.Channel, default(ReadOnlyMemory<byte>), validDoc.OptRaw, validDoc.Select,
+                    validDoc.Arg, validDoc.FloatVal, validDoc.LabelVal, validDoc.Root, validDoc.Tags, validDoc.Outcomes,
+                    null))!.Domain,
+                Is.EqualTo("Raw"));
+            var emptyBinDoc = new ParityDocument(
+                validDoc.Id, validDoc.Seq, validDoc.Pct, validDoc.Cap, validDoc.Count, validDoc.Weight,
+                validDoc.Font, "\U0001D11E", validDoc.Channel, new ReadOnlyMemory<byte>(Array.Empty<byte>()), null, validDoc.Select,
+                validDoc.Arg, validDoc.FloatVal, validDoc.LabelVal, validDoc.Root, validDoc.Tags, validDoc.Outcomes,
+                null);
+            Assert.That(emptyBinDoc.Raw.ToArray(), Is.Empty);
+            var emptyBinBytes = CultDocumentMessagePackSerialization.SerializeUntyped(emptyBinDoc, typeof(ParityDocument), Registry);
+            var decodedEmptyBin = (ParityDocument)CultDocumentMessagePackSerialization.DeserializeUntyped(typeof(ParityDocument), emptyBinBytes, Registry);
+            Assert.That(decodedEmptyBin.Raw.ToArray(), Is.Empty);
+            Assert.That(decodedEmptyBin.OptTags, Is.Null);
+
+            // H1: Truncated ParityDocument array (20 elements = slots 0..19) fills wire defaults (retries=42, tag_label="anon", opt_note=null)
+            var fullArr = MessagePackSerializer.Deserialize<object?[]>(ReadVector("canonical-parity.msgpack"), MessagePack.Resolvers.ContractlessStandardResolver.Options);
+            var truncatedBytes = MessagePackSerializer.Serialize(fullArr.Take(20).ToArray(), MessagePack.Resolvers.ContractlessStandardResolver.Options);
+            var decodedTrunc = (ParityDocument)CultDocumentMessagePackSerialization.DeserializeUntyped(typeof(ParityDocument), truncatedBytes, Registry);
+            Assert.That(decodedTrunc.Retries, Is.EqualTo(42));
+            Assert.That(decodedTrunc.TagLabel, Is.EqualTo("anon"));
+            Assert.That(decodedTrunc.OptNote, Is.Null);
+
+            // H1: Explicit nil (0xc0) in defaulted non-optional `tag_label` (slot 21) is STILL refused
+            var nilTagArr = fullArr.ToArray();
+            nilTagArr[21] = null;
+            var nilTagBytes = MessagePackSerializer.Serialize(nilTagArr, MessagePack.Resolvers.ContractlessStandardResolver.Options);
+            var nilTagEx = Assert.Throws<MessagePackSerializationException>(() =>
+                CultDocumentMessagePackSerialization.DeserializeUntyped(typeof(ParityDocument), nilTagBytes, Registry))!;
+            Assert.That(UnwrapDomainException(nilTagEx)!.Domain, Is.EqualTo("TagLabel"));
 
             // Nullable trailing default (= null)
             var probe = new DefaultProbe("tag");
@@ -295,6 +392,19 @@ namespace CultgenParity.Tests
             var decodedProbe = MessagePackSerializer.Deserialize<DefaultProbe>(truncatedProbe, ContractOptions);
             Assert.That(decodedProbe.Tag, Is.EqualTo("tag"));
             Assert.That(decodedProbe.Hint, Is.Null);
+
+            // M1: List<Bytes> roundtrips bin and rejects [1, 2] array & nil items
+            var bbatch = new BytesBatch(new List<ReadOnlyMemory<byte>> { new byte[] { 1, 2 }, Array.Empty<byte>() });
+            var bbatchBytes = MessagePackSerializer.Serialize(bbatch, ContractOptions);
+            var decodedBbatch = MessagePackSerializer.Deserialize<BytesBatch>(bbatchBytes, ContractOptions);
+            Assert.That(decodedBbatch.Chunks.Count, Is.EqualTo(2));
+            Assert.That(decodedBbatch.Chunks[0].ToArray(), Is.EqualTo(new byte[] { 1, 2 }));
+            Assert.That(decodedBbatch.Chunks[1].ToArray(), Is.Empty);
+            Assert.Throws<MessagePackSerializationException>(() =>
+                MessagePackSerializer.Deserialize<BytesBatch>(new byte[] { 0x91, 0x91, 0x92, 0x01, 0x02 }, ContractOptions));
+            var nilChunkEx = Assert.Throws<MessagePackSerializationException>(() =>
+                MessagePackSerializer.Deserialize<BytesBatch>(new byte[] { 0x91, 0x91, 0xc0 }, ContractOptions))!;
+            Assert.That(UnwrapDomainException(nilChunkEx)!.Domain, Is.EqualTo("Chunks"));
 
             // Reject [1, 2] array in bytes & bytes?
             var arrayInReq = new byte[] { 0x93, 0xa2, (byte)'o', (byte)'k', 0x92, 0x01, 0x02, 0xc0 };
@@ -310,11 +420,29 @@ namespace CultgenParity.Tests
             Assert.Throws<MessagePackSerializationException>(() =>
                 MessagePackSerializer.Deserialize<Outcome>(unknownArm, ContractOptions));
 
-            // Null inside List<Outcome>
+            // Null inside List<Outcome>, List<string> (Tags), and ImmutableArray<Outcome> (Outcomes)
             var nullInBatch = new byte[] { 0x91, 0x91, 0xc0 };
             var batchEx = Assert.Throws<MessagePackSerializationException>(() =>
                 MessagePackSerializer.Deserialize<OutcomeBatch>(nullInBatch, ContractOptions))!;
             Assert.That(UnwrapDomainException(batchEx)!.Domain, Is.EqualTo("Outcomes"));
+
+            var nullTagDocArr = fullArr.ToArray();
+            nullTagDocArr[16] = new object?[] { "ok", null };
+            var nullTagDocEx = Assert.Throws<MessagePackSerializationException>(() =>
+                CultDocumentMessagePackSerialization.DeserializeUntyped(
+                    typeof(ParityDocument),
+                    MessagePackSerializer.Serialize(nullTagDocArr, MessagePack.Resolvers.ContractlessStandardResolver.Options),
+                    Registry))!;
+            Assert.That(UnwrapDomainException(nullTagDocEx)!.Domain, Is.EqualTo("Tags"));
+
+            var nullOutcomeDocArr = fullArr.ToArray();
+            nullOutcomeDocArr[17] = new object?[] { null };
+            var nullOutcomeDocEx = Assert.Throws<MessagePackSerializationException>(() =>
+                CultDocumentMessagePackSerialization.DeserializeUntyped(
+                    typeof(ParityDocument),
+                    MessagePackSerializer.Serialize(nullOutcomeDocArr, MessagePack.Resolvers.ContractlessStandardResolver.Options),
+                    Registry))!;
+            Assert.That(UnwrapDomainException(nullOutcomeDocEx)!.Domain, Is.EqualTo("Outcomes"));
 
             // Depth 257 payload refused
             var depth257 = new List<byte>();

@@ -9,7 +9,7 @@ import {
   segmentCodec,
   seqCodec,
 } from "./domain";
-import type { Bind, SelectNode, CommandInvocation, ValidatedPayload, OutcomeBatch, DefaultProbe, OutcomePending, OutcomeCompleted, ArgValueLit, ParityNodeLeaf, ParityNodeBranch, FloatValConst, LabelValConst, Outcome, ArgValue, ParityNode, FloatVal, LabelVal } from "./types";
+import type { Bind, SelectNode, CommandInvocation, ValidatedPayload, OutcomeBatch, DefaultProbe, BytesBatch, OutcomePending, OutcomeCompleted, ArgValueLit, ParityNodeLeaf, ParityNodeBranch, FloatValConst, LabelValConst, Outcome, ArgValue, ParityNode, FloatVal, LabelVal } from "./types";
 import { validateValidatedPayload } from "../validators";
 
 export const outcomeCodec: Codec<Outcome | null> = codecs.union<Outcome>("Outcome", {
@@ -103,6 +103,10 @@ export const defaultProbeCodec: SlotsCodec<DefaultProbe> = codecs.slots<DefaultP
   0: ["tag", present(codecs.string)],
   1: ["hint", codecs.nullable(codecs.int32), null]
 }, "CultgenParity.Contract.DefaultProbe");
+
+export const bytesBatchCodec: SlotsCodec<BytesBatch> = codecs.slots<BytesBatch>({
+  0: ["chunks", nonNullList(codecs.bytes)]
+}, "CultgenParity.Contract.BytesBatch");
 
 export const outcomePendingCodec: SlotsCodec<OutcomePending> = codecs.slots<OutcomePending>({
   0: ["message", present(codecs.string)]

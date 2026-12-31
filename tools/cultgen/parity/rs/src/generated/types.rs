@@ -77,6 +77,14 @@ pub struct DefaultProbe {
     pub hint: ::std::option::Option<i32>,
 }
 
+/// Record holding non-null List<Bytes>
+#[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
+#[cultcache(type_name = "CultgenParity.Contract.BytesBatch")]
+pub struct BytesBatch {
+    #[cultcache(key = 0)]
+    pub chunks: ::std::vec::Vec<::cultcache_rs::BinBytes>,
+}
+
 /// Pending arm with single-use cs_type_name override
 #[derive(Clone, Debug, PartialEq, ::cultcache_rs::CultSlots)]
 pub struct OutcomePending {

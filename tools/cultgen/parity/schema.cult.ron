@@ -65,6 +65,13 @@ Schema(
       ],
       doc: Some("Record with trailing nullable slot default"),
     ),
+    (
+      name: "BytesBatch",
+      slots: [
+        (key: 0, name: "chunks", ty: List(Bytes)),
+      ],
+      doc: Some("Record holding non-null List<Bytes>"),
+    ),
   ],
   unions: [
     (
@@ -182,7 +189,11 @@ Schema(
         (key: 15, name: "root", ty: Option(Named("ParityNode"))),
         (key: 16, name: "tags", ty: List(String)),
         (key: 17, name: "outcomes", ty: ImmutableArray(Named("Outcome"))),
-        (key: 18, name: "shortcuts", ty: ImmutableArray(String), default: Some(EmptyList)),
+        (key: 18, name: "opt_tags", ty: Option(List(String))),
+        (key: 19, name: "shortcuts", ty: ImmutableArray(String), convenience_default: Some(EmptyList)),
+        (key: 20, name: "retries", ty: I32, default: Some(Int(42))),
+        (key: 21, name: "tag_label", ty: String, default: Some(String("anon"))),
+        (key: 22, name: "opt_note", ty: Option(String), default: Some(Null)),
       ],
       doc: Some("Full parity document covering all domains, collections, bytes, unions, templates, and cycles"),
     ),
@@ -248,6 +259,45 @@ Schema(
         (key: 2, name: "extra", ty: Option(Bytes), type_name: Some("System.Nullable<System.ReadOnlyMemory<System.Byte>>")),
       ],
       doc: Some("DatabaseEntry combining validate = true and non-optional bytes"),
+    ),
+    (
+      name: "ValidatedResult",
+      type_id: "parity.validated_result",
+      schema: "parity.validated_result.v1",
+      version: "parity.validated_result.v1",
+      validate: true,
+      constructor: FactoryOnly((
+        key_helper: Some("result_key"),
+        factories: [
+          (
+            name: "ok",
+            cs_name: "Ok",
+            params: [
+              (name: "invocation", ty: Ref("CommandInvocation"), copy_to: [(slot: 0, field: "invocation_id")]),
+              (name: "seq", ty: Named("Seq")),
+              (name: "message", ty: String),
+            ],
+            arm: (slot: 2, union: "Outcome", variant: "Pending", args: ["message"]),
+            doc: Some("Build a validated Ok ValidatedResult"),
+          ),
+          (
+            name: "cancelled",
+            cs_name: "Cancelled",
+            params: [
+              (name: "invocation", ty: Ref("CommandInvocation"), copy_to: [(slot: 0, field: "invocation_id")]),
+              (name: "seq", ty: Named("Seq")),
+            ],
+            arm: (slot: 2, union: "Outcome", variant: "Cancelled", args: []),
+            doc: Some("Build a validated Cancelled ValidatedResult"),
+          ),
+        ],
+      )),
+      slots: [
+        (key: 0, name: "invocation_id", ty: String),
+        (key: 1, name: "seq", ty: Named("Seq")),
+        (key: 2, name: "outcome", ty: Named("Outcome")),
+      ],
+      doc: Some("FactoryOnly document with validate = true"),
     ),
   ],
 )

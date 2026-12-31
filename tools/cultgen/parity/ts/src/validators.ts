@@ -1,4 +1,4 @@
-import type { ValidatedDoc, ValidatedPayload } from "./generated";
+import type { ValidatedDoc, ValidatedPayload, ValidatedResult } from "./generated";
 
 export function validateValidatedPayload(value: ValidatedPayload): void {
   if (value.label === "forbidden") {
@@ -15,5 +15,11 @@ export function validateValidatedDoc(value: ValidatedDoc): void {
   }
   if (value.payload.length === 0) {
     throw new Error("ValidatedDoc: payload bytes must not be empty");
+  }
+}
+
+export function validateValidatedResult(value: ValidatedResult): void {
+  if (value.invocationId === "forbidden") {
+    throw new Error("ValidatedResult: invocationId must not be 'forbidden'");
   }
 }

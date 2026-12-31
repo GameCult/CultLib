@@ -116,6 +116,26 @@
       "reserved_slots": [],
       "reserved_arms": []
     },
+    "parity.contract::BytesBatch": {
+      "kind": "Record",
+      "schema": null,
+      "schema_version": null,
+      "cs_type_name": "BytesBatch",
+      "validate": false,
+      "slots": {
+        "0": {
+          "name": "chunks",
+          "wire_type": "list<bytes>",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Collections.Generic.List<System.Byte[]>",
+          "domain": null
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
     "parity.contract::CommandInvocation": {
       "kind": "Record",
       "schema": null,
@@ -731,11 +751,47 @@
           "domain": null
         },
         "18": {
+          "name": "opt_tags",
+          "wire_type": "option<list<string>>",
+          "nullable": true,
+          "default": null,
+          "catalog_type_name": "System.Collections.Generic.List<System.String>",
+          "domain": null
+        },
+        "19": {
           "name": "shortcuts",
           "wire_type": "immutable_array<string>",
           "nullable": false,
-          "default": "EmptyList",
+          "default": null,
           "catalog_type_name": "System.Collections.Immutable.ImmutableArray<System.String>",
+          "domain": null
+        },
+        "20": {
+          "name": "retries",
+          "wire_type": "i32",
+          "nullable": false,
+          "default": {
+            "Int": 42
+          },
+          "catalog_type_name": "System.Int32",
+          "domain": null
+        },
+        "21": {
+          "name": "tag_label",
+          "wire_type": "string",
+          "nullable": false,
+          "default": {
+            "String": "anon"
+          },
+          "catalog_type_name": "System.String",
+          "domain": null
+        },
+        "22": {
+          "name": "opt_note",
+          "wire_type": "option<string>",
+          "nullable": true,
+          "default": "Null",
+          "catalog_type_name": "System.String",
           "domain": null
         }
       },
@@ -772,6 +828,50 @@
           "nullable": true,
           "default": null,
           "catalog_type_name": "System.Nullable<System.ReadOnlyMemory<System.Byte>>",
+          "domain": null
+        }
+      },
+      "arms": {},
+      "reserved_slots": [],
+      "reserved_arms": []
+    },
+    "parity.validated_result": {
+      "kind": "Document",
+      "schema": "parity.validated_result.v1",
+      "schema_version": "parity.validated_result.v1",
+      "cs_type_name": "ValidatedResult",
+      "validate": true,
+      "slots": {
+        "0": {
+          "name": "invocation_id",
+          "wire_type": "string",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.String",
+          "domain": null
+        },
+        "1": {
+          "name": "seq",
+          "wire_type": "i32",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "System.Int32",
+          "domain": {
+            "name": "Seq",
+            "base": "I32",
+            "rules": [
+              {
+                "Min": 1.0
+              }
+            ]
+          }
+        },
+        "2": {
+          "name": "outcome",
+          "wire_type": "ref:Outcome",
+          "nullable": false,
+          "default": null,
+          "catalog_type_name": "CultgenParity.Contract.Outcome",
           "domain": null
         }
       },

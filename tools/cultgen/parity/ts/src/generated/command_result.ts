@@ -38,7 +38,8 @@ return Object.freeze(value);
 
 function mint(raw: CommandResultFields): CommandResult {
 const checked = commandResultSlots.decode(commandResultSlots.encode(raw));
-  return makeInstance(freezeDeep(checked));
+const instance = makeInstance(freezeDeep(checked));
+  return instance;
 }
 
 /**
@@ -102,7 +103,8 @@ return commandResultSlots.encode(value);
 },
 decode(raw) {
 const checked = commandResultSlots.decode(raw);
-    return makeInstance(freezeDeep(checked));
+const instance = makeInstance(freezeDeep(checked));
+    return instance;
 },
 };
 

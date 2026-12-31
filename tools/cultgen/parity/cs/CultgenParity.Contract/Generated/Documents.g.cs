@@ -12,9 +12,10 @@ namespace CultgenParity.Contract
     /// Full parity document covering all domains, collections, bytes, unions, templates, and cycles
     /// </summary>
     [CultDocument("parity.document.v1", "parity.document.v1")]
-    [MessagePackObject]
+    [MessagePackObject(AllowPrivate = true)]
     public sealed partial class ParityDocument : IMessagePackSerializationCallbackReceiver
     {
+        [IgnoreMember]
         private readonly bool _rawWasDefault;
 
         [Key(0)]
@@ -54,10 +55,45 @@ namespace CultgenParity.Contract
         [Key(17)]
         public ImmutableArray<Outcome> Outcomes { get; }
         [Key(18)]
+        public List<string>? OptTags { get; }
+        [Key(19)]
         public ImmutableArray<string> Shortcuts { get; }
+        [IgnoreMember]
+        private int _retries = 42;
+        [Key(20)]
+        public int Retries
+        {
+            get => _retries;
+            private set
+            {
+                _retries = value;
+            }
+        }
+        [IgnoreMember]
+        private string _tagLabel = "anon";
+        [Key(21)]
+        public string TagLabel
+        {
+            get => _tagLabel;
+            private set
+            {
+                _tagLabel = __CultgenDomain.Present(value, "TagLabel");
+            }
+        }
+        [IgnoreMember]
+        private string? _optNote = null;
+        [Key(22)]
+        public string? OptNote
+        {
+            get => _optNote;
+            private set
+            {
+                _optNote = value;
+            }
+        }
 
         [SerializationConstructor]
-        public ParityDocument(string id, int seq, int pct, int cap, long count, double weight, string font, string keyChar, byte channel, ReadOnlyMemory<byte> raw, ReadOnlyMemory<byte>? optRaw, SelectNode select, ArgValue arg, FloatVal floatVal, LabelVal labelVal, ParityNode? root, List<string> tags, ImmutableArray<Outcome> outcomes, ImmutableArray<string> shortcuts)
+        private ParityDocument(string id, int seq, int pct, int cap, long count, double weight, string font, string keyChar, byte channel, ReadOnlyMemory<byte> raw, ReadOnlyMemory<byte>? optRaw, SelectNode select, ArgValue arg, FloatVal floatVal, LabelVal labelVal, ParityNode? root, List<string> tags, ImmutableArray<Outcome> outcomes, List<string>? optTags, ImmutableArray<string> shortcuts)
         {
             Id = __CultgenDomain.ValidateSegment(__CultgenDomain.Present(id, "Id"));
             Seq = __CultgenDomain.ValidateSeq(seq);
@@ -69,6 +105,7 @@ namespace CultgenParity.Contract
             KeyChar = __CultgenDomain.ValidateCharKey(__CultgenDomain.Present(keyChar, "KeyChar"));
             Channel = __CultgenDomain.ValidateChannelByte(channel);
             _rawWasDefault = raw.Equals(default(ReadOnlyMemory<byte>));
+            if (_rawWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Raw", "present");
             Raw = raw.ToArray();
             OptRaw = optRaw is { } __b_optRaw ? __b_optRaw.ToArray() : (ReadOnlyMemory<byte>?)null;
             Select = __CultgenDomain.Present(select, "Select");
@@ -78,10 +115,39 @@ namespace CultgenParity.Contract
             Root = root;
             Tags = __CultgenDomain.NonNullItems(__CultgenDomain.Present(tags, "Tags"), "Tags");
             Outcomes = __CultgenDomain.NonNullItems(__CultgenDomain.PresentImmutableArray(outcomes, "Outcomes"), "Outcomes");
+            OptTags = optTags is { } __l_optTags ? __CultgenDomain.NonNullItems(__l_optTags, "OptTags") : null;
             Shortcuts = __CultgenDomain.NonNullItems(__CultgenDomain.PresentImmutableArray(shortcuts, "Shortcuts"), "Shortcuts");
         }
 
-        public ParityDocument(string id, int seq, int pct, int cap, long count, double weight, string font, string keyChar, byte channel, ReadOnlyMemory<byte> raw, ReadOnlyMemory<byte>? optRaw, SelectNode select, ArgValue arg, FloatVal floatVal, LabelVal labelVal, ParityNode? root, List<string> tags, ImmutableArray<Outcome> outcomes) : this(id, seq, pct, cap, count, weight, font, keyChar, channel, raw, optRaw, select, arg, floatVal, labelVal, root, tags, outcomes, ImmutableArray<string>.Empty) { }
+        public ParityDocument(string id, int seq, int pct, int cap, long count, double weight, string font, string keyChar, byte channel, ReadOnlyMemory<byte> raw, ReadOnlyMemory<byte>? optRaw, SelectNode select, ArgValue arg, FloatVal floatVal, LabelVal labelVal, ParityNode? root, List<string> tags, ImmutableArray<Outcome> outcomes, List<string>? optTags, ImmutableArray<string> shortcuts, int retries = 42, string tagLabel = "anon", string? optNote = null)
+        {
+            Id = __CultgenDomain.ValidateSegment(__CultgenDomain.Present(id, "Id"));
+            Seq = __CultgenDomain.ValidateSeq(seq);
+            Pct = __CultgenDomain.ValidateBoundedPct(pct);
+            Cap = __CultgenDomain.ValidateCapMax(cap);
+            Count = __CultgenDomain.ValidateNonNegCount(count);
+            Weight = __CultgenDomain.ValidateFiniteWeight(weight);
+            Font = __CultgenDomain.ValidateFontTag(__CultgenDomain.Present(font, "Font"));
+            KeyChar = __CultgenDomain.ValidateCharKey(__CultgenDomain.Present(keyChar, "KeyChar"));
+            Channel = __CultgenDomain.ValidateChannelByte(channel);
+            if (raw.Equals(default(ReadOnlyMemory<byte>))) throw new global::CultgenParity.Contract.ParityDomainException("Raw", "present");
+            Raw = raw.ToArray();
+            OptRaw = optRaw is { } __b_optRaw ? __b_optRaw.ToArray() : (ReadOnlyMemory<byte>?)null;
+            Select = __CultgenDomain.Present(select, "Select");
+            Arg = __CultgenDomain.Present(arg, "Arg");
+            FloatVal = __CultgenDomain.Present(floatVal, "FloatVal");
+            LabelVal = __CultgenDomain.Present(labelVal, "LabelVal");
+            Root = root;
+            Tags = __CultgenDomain.NonNullItems(__CultgenDomain.Present(tags, "Tags"), "Tags");
+            Outcomes = __CultgenDomain.NonNullItems(__CultgenDomain.PresentImmutableArray(outcomes, "Outcomes"), "Outcomes");
+            OptTags = optTags is { } __l_optTags ? __CultgenDomain.NonNullItems(__l_optTags, "OptTags") : null;
+            Shortcuts = __CultgenDomain.NonNullItems(__CultgenDomain.PresentImmutableArray(shortcuts, "Shortcuts"), "Shortcuts");
+            Retries = retries;
+            TagLabel = tagLabel;
+            OptNote = optNote;
+        }
+
+        public ParityDocument(string id, int seq, int pct, int cap, long count, double weight, string font, string keyChar, byte channel, ReadOnlyMemory<byte> raw, ReadOnlyMemory<byte>? optRaw, SelectNode select, ArgValue arg, FloatVal floatVal, LabelVal labelVal, ParityNode? root, List<string> tags, ImmutableArray<Outcome> outcomes, List<string>? optTags) : this(id, seq, pct, cap, count, weight, font, keyChar, channel, raw, optRaw, select, arg, floatVal, labelVal, root, tags, outcomes, optTags, ImmutableArray<string>.Empty, 42, "anon", null) { }
 
         void IMessagePackSerializationCallbackReceiver.OnBeforeSerialize() { }
 
@@ -167,8 +233,9 @@ namespace CultgenParity.Contract
             Extra = extra is { } __b_extra ? __b_extra.ToArray() : (ReadOnlyMemory<byte>?)null;
         }
 
-        public ValidatedDoc(string title, byte[] payload, ReadOnlyMemory<byte>? extra) : this(title, new ReadOnlyMemory<byte>(__CultgenDomain.Present(payload, "Payload")), extra)
+        public ValidatedDoc(string title, byte[] payload, ReadOnlyMemory<byte>? extra) : this(title, payload is null ? default(ReadOnlyMemory<byte>) : new ReadOnlyMemory<byte>(payload), extra)
         {
+            if (_payloadWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Payload", "present");
             Validate();
         }
 
@@ -185,6 +252,61 @@ namespace CultgenParity.Contract
         void IMessagePackSerializationCallbackReceiver.OnAfterDeserialize()
         {
             if (_payloadWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Payload", "present");
+            Validate();
+        }
+
+        partial void Validate();
+    }
+
+    /// <summary>
+    /// FactoryOnly document with validate = true
+    /// </summary>
+    [CultDocument("parity.validated_result.v1", "parity.validated_result.v1")]
+    [MessagePackObject(AllowPrivate = true)]
+    public sealed partial class ValidatedResult : IMessagePackSerializationCallbackReceiver
+    {
+        [Key(0)]
+        public string InvocationId { get; }
+        [Key(1)]
+        public int Seq { get; }
+        [Key(2)]
+        public Outcome Outcome { get; }
+
+        [IgnoreMember]
+        public string RecordKey => ParityKeys.ResultKey(InvocationId, Seq);
+
+        [SerializationConstructor]
+        private ValidatedResult(string invocationId, int seq, Outcome outcome)
+        {
+            InvocationId = __CultgenDomain.Present(invocationId, "InvocationId");
+            Seq = __CultgenDomain.ValidateSeq(seq);
+            Outcome = __CultgenDomain.Present(outcome, "Outcome");
+        }
+        /// <summary>
+        /// Build a validated Ok ValidatedResult
+        /// </summary>
+
+        public static ValidatedResult Ok(CommandInvocation invocation, int seq, string message)
+        {
+            var __result = new ValidatedResult(__CultgenDomain.Present(invocation, "Invocation").InvocationId, __CultgenDomain.ValidateSeq(seq), new PendingOutcome(__CultgenDomain.Present(message, "Message")));
+            __result.Validate();
+            return __result;
+        }
+        /// <summary>
+        /// Build a validated Cancelled ValidatedResult
+        /// </summary>
+
+        public static ValidatedResult Cancelled(CommandInvocation invocation, int seq)
+        {
+            var __result = new ValidatedResult(__CultgenDomain.Present(invocation, "Invocation").InvocationId, __CultgenDomain.ValidateSeq(seq), new OutcomeCancelled());
+            __result.Validate();
+            return __result;
+        }
+
+        void IMessagePackSerializationCallbackReceiver.OnBeforeSerialize() { }
+
+        void IMessagePackSerializationCallbackReceiver.OnAfterDeserialize()
+        {
             Validate();
         }
 

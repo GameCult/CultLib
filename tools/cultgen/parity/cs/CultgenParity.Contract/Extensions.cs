@@ -72,4 +72,24 @@ namespace CultgenParity.Contract
             }
         }
     }
+
+    public sealed partial class ValidatedResult
+    {
+        private static readonly AsyncLocal<int> CallCount = new();
+
+        internal static int ValidateCallCount
+        {
+            get => CallCount.Value;
+            set => CallCount.Value = value;
+        }
+
+        partial void Validate()
+        {
+            CallCount.Value++;
+            if (string.Equals(InvocationId, "forbidden", StringComparison.Ordinal))
+            {
+                throw new ParityDomainException("ValidatedResult", "invocation_id must not be 'forbidden'");
+            }
+        }
+    }
 }

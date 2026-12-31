@@ -20,7 +20,14 @@ parity.document	parity.document.v1	parity.document.v1	14	LabelVal	CultgenParity.
 parity.document	parity.document.v1	parity.document.v1	15	Root	CultgenParity.Contract.ParityNode	false	false		false	
 parity.document	parity.document.v1	parity.document.v1	16	Tags	System.Collections.Generic.List<System.String>	false	false		false	
 parity.document	parity.document.v1	parity.document.v1	17	Outcomes	System.Collections.Immutable.ImmutableArray<CultgenParity.Contract.Outcome>	false	false		false	
-parity.document	parity.document.v1	parity.document.v1	18	Shortcuts	System.Collections.Immutable.ImmutableArray<System.String>	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	18	OptTags	System.Collections.Generic.List<System.String>	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	19	Shortcuts	System.Collections.Immutable.ImmutableArray<System.String>	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	20	Retries	System.Int32	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	21	TagLabel	System.String	false	false		false	
+parity.document	parity.document.v1	parity.document.v1	22	OptNote	System.String	false	false		false	
 parity.validated_doc	parity.validated_doc.v1	parity.validated_doc.v1	0	Title	System.String	false	false		false	
 parity.validated_doc	parity.validated_doc.v1	parity.validated_doc.v1	1	Payload	System.ReadOnlyMemory<System.Byte>	false	false		false	
 parity.validated_doc	parity.validated_doc.v1	parity.validated_doc.v1	2	Extra	System.Nullable<System.ReadOnlyMemory<System.Byte>>	false	false		false	
+parity.validated_result	parity.validated_result.v1	parity.validated_result.v1	0	InvocationId	System.String	false	false		false	
+parity.validated_result	parity.validated_result.v1	parity.validated_result.v1	1	Seq	System.Int32	false	false		false	
+parity.validated_result	parity.validated_result.v1	parity.validated_result.v1	2	Outcome	CultgenParity.Contract.Outcome	false	false		false	

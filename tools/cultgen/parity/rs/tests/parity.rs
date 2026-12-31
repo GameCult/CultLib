@@ -79,7 +79,11 @@ fn canonical_parity_doc() -> ParityDocument {
             }),
             Outcome::Cancelled,
         ],
+        opt_tags: Some(vec!["t0".to_string(), "t1".to_string()]),
         shortcuts: vec!["ctrl+s".to_string()],
+        retries: 77,
+        tag_label: "custom".to_string(),
+        opt_note: Some("note".to_string()),
     }
 }
 
@@ -139,17 +143,37 @@ fn canonical_fixtures_match_committed_vectors_and_roundtrip() {
     check_or_write_vector("canonical-batch.msgpack", &batch_bytes);
     assert_eq!(decode_payload::<OutcomeBatch>(&read_vector("canonical-batch.msgpack")).unwrap(), batch);
 
-    // CultCache store roundtrip for all 3 DatabaseEntry documents
+    // CultCache store roundtrip for all 4 DatabaseEntry documents
+    let vres = ValidatedResult::ok(
+        &CommandInvocation {
+            invocation_id: "vr-1".to_string(),
+            seq: Seq::try_new(5).unwrap(),
+        },
+        Seq::try_new(5).unwrap(),
+        "ready",
+    )
+    .unwrap();
+    assert_eq!(vres.record_key(), "vr-1:5");
+    let vres_bytes = rmp_serde::to_vec(&vres).unwrap();
+    check_or_write_vector("canonical-validated-result.msgpack", &vres_bytes);
+    assert_eq!(
+        decode_payload::<ValidatedResult>(&read_vector("canonical-validated-result.msgpack")).unwrap(),
+        vres
+    );
+
     let mut cache = CultCache::new();
     cache.register_entry_type::<ParityDocument>().unwrap();
     cache.register_entry_type::<CommandResult>().unwrap();
     cache.register_entry_type::<ValidatedDoc>().unwrap();
+    cache.register_entry_type::<ValidatedResult>().unwrap();
     cache.put("p1", &doc).unwrap();
     cache.put(&res.record_key(), &res).unwrap();
     cache.put("v1", &vdoc).unwrap();
+    cache.put(&vres.record_key(), &vres).unwrap();
     assert_eq!(cache.get::<ParityDocument>("p1").unwrap(), Some(doc));
     assert_eq!(cache.get::<CommandResult>(&res.record_key()).unwrap(), Some(res));
     assert_eq!(cache.get::<ValidatedDoc>("v1").unwrap(), Some(vdoc));
+    assert_eq!(cache.get::<ValidatedResult>(&vres.record_key()).unwrap(), Some(vres));
 }
 
 #[test]
@@ -223,6 +247,143 @@ fn validated_types_and_strict_bin_bytes_enforce_all_guards() {
     let array_in_optional = [0x93u8, 0xa2, b'o', b'k', 0xc4, 0x01, 0x09, 0x92, 0x01, 0x02];
     assert!(rmp_serde::from_slice::<ValidatedPayload>(&array_in_optional).is_err());
     assert!(decode_payload::<ValidatedDoc>(&array_in_optional).is_err());
+
+    // M1: List<Bytes> roundtrips bin elements and rejects [1, 2] arrays and nil elements
+    let bbatch = BytesBatch {
+        chunks: vec![BinBytes::from(vec![0x01, 0x02]), BinBytes::from(vec![])],
+    };
+    let bbatch_bytes = rmp_serde::to_vec(&bbatch).unwrap();
+    assert_eq!(rmp_serde::from_slice::<BytesBatch>(&bbatch_bytes).unwrap(), bbatch);
+    let array_in_list_bytes = [0x91u8, 0x91, 0x92, 0x01, 0x02];
+    assert!(rmp_serde::from_slice::<BytesBatch>(&array_in_list_bytes).is_err());
+    let nil_in_list_bytes = [0x91u8, 0x91, 0xc0];
+    assert!(rmp_serde::from_slice::<BytesBatch>(&nil_in_list_bytes).is_err());
+
+    // H2: ValidatedResult (FactoryOnly + validate = true) rejects invalid writes AND invalid decode
+    let bad_inv = CommandInvocation {
+        invocation_id: "forbidden".to_string(),
+        seq: Seq::try_new(1).unwrap(),
+    };
+    assert!(ValidatedResult::ok(&bad_inv, Seq::try_new(1).unwrap(), "m").is_err());
+    let bad_wire = rmp_serde::to_vec(&(
+        "forbidden",
+        Seq::try_new(1).unwrap(),
+        Outcome::Cancelled,
+    ))
+    .unwrap();
+    assert!(decode_payload::<ValidatedResult>(&bad_wire).is_err());
+}
+
+#[test]
+fn truncated_trailing_defaults_and_opt_list_roundtrip() {
+    #[derive(cultcache_rs::CultSlots)]
+    struct ParityTruncated {
+        #[cultcache(key = 0)] id: Segment,
+        #[cultcache(key = 1)] seq: Seq,
+        #[cultcache(key = 2)] pct: BoundedPct,
+        #[cultcache(key = 3)] cap: CapMax,
+        #[cultcache(key = 4)] count: NonNegCount,
+        #[cultcache(key = 5)] weight: FiniteWeight,
+        #[cultcache(key = 6)] font: FontTag,
+        #[cultcache(key = 7)] key_char: CharKey,
+        #[cultcache(key = 8)] channel: ChannelByte,
+        #[cultcache(key = 9, bytes)] raw: Vec<u8>,
+        #[cultcache(key = 10)] opt_raw: Option<BinBytes>,
+        #[cultcache(key = 11)] select: SelectNode,
+        #[cultcache(key = 12)] arg: ArgValue,
+        #[cultcache(key = 13)] float_val: FloatVal,
+        #[cultcache(key = 14)] label_val: LabelVal,
+        #[cultcache(key = 15)] root: Option<ParityNode>,
+        #[cultcache(key = 16)] tags: Vec<String>,
+        #[cultcache(key = 17)] outcomes: Vec<Outcome>,
+        #[cultcache(key = 18)] opt_tags: Option<Vec<String>>,
+        #[cultcache(key = 19)] shortcuts: Vec<String>,
+    }
+
+    let doc = canonical_parity_doc();
+    let truncated = ParityTruncated {
+        id: doc.id.clone(),
+        seq: doc.seq,
+        pct: doc.pct,
+        cap: doc.cap,
+        count: doc.count,
+        weight: doc.weight,
+        font: doc.font.clone(),
+        key_char: doc.key_char.clone(),
+        channel: doc.channel,
+        raw: doc.raw.clone(),
+        opt_raw: doc.opt_raw.clone(),
+        select: doc.select.clone(),
+        arg: doc.arg.clone(),
+        float_val: doc.float_val.clone(),
+        label_val: doc.label_val.clone(),
+        root: doc.root.clone(),
+        tags: doc.tags.clone(),
+        outcomes: doc.outcomes.clone(),
+        opt_tags: None,
+        shortcuts: doc.shortcuts.clone(),
+    };
+    let truncated_bytes = rmp_serde::to_vec(&truncated).unwrap();
+    let decoded = decode_payload::<ParityDocument>(&truncated_bytes).unwrap();
+    assert_eq!(decoded.opt_tags, None);
+    assert_eq!(decoded.retries, 42);
+    assert_eq!(decoded.tag_label, "anon");
+    assert_eq!(decoded.opt_note, None);
+
+    // Explicit nil (0xc0) for defaulted non-optional `tag_label` (slot 21) MUST still be refused!
+    #[derive(cultcache_rs::CultSlots)]
+    struct ParityNilTagLabel {
+        #[cultcache(key = 0)] id: Segment,
+        #[cultcache(key = 1)] seq: Seq,
+        #[cultcache(key = 2)] pct: BoundedPct,
+        #[cultcache(key = 3)] cap: CapMax,
+        #[cultcache(key = 4)] count: NonNegCount,
+        #[cultcache(key = 5)] weight: FiniteWeight,
+        #[cultcache(key = 6)] font: FontTag,
+        #[cultcache(key = 7)] key_char: CharKey,
+        #[cultcache(key = 8)] channel: ChannelByte,
+        #[cultcache(key = 9, bytes)] raw: Vec<u8>,
+        #[cultcache(key = 10)] opt_raw: Option<BinBytes>,
+        #[cultcache(key = 11)] select: SelectNode,
+        #[cultcache(key = 12)] arg: ArgValue,
+        #[cultcache(key = 13)] float_val: FloatVal,
+        #[cultcache(key = 14)] label_val: LabelVal,
+        #[cultcache(key = 15)] root: Option<ParityNode>,
+        #[cultcache(key = 16)] tags: Vec<String>,
+        #[cultcache(key = 17)] outcomes: Vec<Outcome>,
+        #[cultcache(key = 18)] opt_tags: Option<Vec<String>>,
+        #[cultcache(key = 19)] shortcuts: Vec<String>,
+        #[cultcache(key = 20)] retries: i32,
+        #[cultcache(key = 21)] tag_label: Option<String>,
+        #[cultcache(key = 22)] opt_note: Option<String>,
+    }
+    let nil_tag = ParityNilTagLabel {
+        id: doc.id,
+        seq: doc.seq,
+        pct: doc.pct,
+        cap: doc.cap,
+        count: doc.count,
+        weight: doc.weight,
+        font: doc.font,
+        key_char: doc.key_char,
+        channel: doc.channel,
+        raw: doc.raw,
+        opt_raw: doc.opt_raw,
+        select: doc.select,
+        arg: doc.arg,
+        float_val: doc.float_val,
+        label_val: doc.label_val,
+        root: doc.root,
+        tags: doc.tags,
+        outcomes: doc.outcomes,
+        opt_tags: doc.opt_tags,
+        shortcuts: doc.shortcuts,
+        retries: 42,
+        tag_label: None,
+        opt_note: None,
+    };
+    let nil_tag_bytes = rmp_serde::to_vec(&nil_tag).unwrap();
+    assert!(decode_payload::<ParityDocument>(&nil_tag_bytes).is_err());
 }
 
 #[test]
@@ -279,6 +440,7 @@ fn negative_wire_probes_and_catalog_parity() {
         (ParityDocument::TYPE, ParityDocument::schema_members()),
         (CommandResult::TYPE, CommandResult::schema_members()),
         (ValidatedDoc::TYPE, ValidatedDoc::schema_members()),
+        (ValidatedResult::TYPE, ValidatedResult::schema_members()),
     ] {
         let actual: Vec<(u32, String, String)> = members
             .into_iter()

@@ -41,8 +41,24 @@ pub struct ParityDocument {
     pub tags: ::std::vec::Vec<::std::string::String>,
     #[cultcache(key = 17, type_name = "System.Collections.Immutable.ImmutableArray<CultgenParity.Contract.Outcome>")]
     pub outcomes: ::std::vec::Vec<super::types::Outcome>,
-    #[cultcache(key = 18, default, type_name = "System.Collections.Immutable.ImmutableArray<System.String>")]
+    #[cultcache(key = 18)]
+    pub opt_tags: ::std::option::Option<::std::vec::Vec<::std::string::String>>,
+    #[cultcache(key = 19, type_name = "System.Collections.Immutable.ImmutableArray<System.String>")]
     pub shortcuts: ::std::vec::Vec<::std::string::String>,
+    #[cultcache(key = 20, default = "__default_parity_document_retries")]
+    pub retries: i32,
+    #[cultcache(key = 21, default = "__default_parity_document_tag_label")]
+    pub tag_label: ::std::string::String,
+    #[cultcache(key = 22, default)]
+    pub opt_note: ::std::option::Option<::std::string::String>,
+}
+
+fn __default_parity_document_retries() -> i32 {
+    42
+}
+
+fn __default_parity_document_tag_label() -> ::std::string::String {
+    ::std::string::String::from("anon")
 }
 
 /// FactoryOnly document with single-door construction
@@ -118,6 +134,47 @@ impl ValidatedDoc {
 
     pub fn extra(&self) -> ::std::option::Option<&[u8]> {
         self.extra.as_deref()
+    }
+
+}
+
+/// FactoryOnly document with validate = true
+#[derive(Clone, Debug, PartialEq, ::cultcache_rs::DatabaseEntry)]
+#[cultcache(type = "parity.validated_result", schema = "parity.validated_result.v1", version = "parity.validated_result.v1", type_name = "CultgenParity.Contract.ValidatedResult", validate = "Self::validate")]
+pub struct ValidatedResult {
+    #[cultcache(key = 0)]
+    invocation_id: ::std::string::String,
+    #[cultcache(key = 1)]
+    seq: super::domain::Seq,
+    #[cultcache(key = 2)]
+    outcome: super::types::Outcome,
+}
+
+impl ValidatedResult {
+    pub fn invocation_id(&self) -> &str {
+        &self.invocation_id
+    }
+
+    pub fn seq(&self) -> super::domain::Seq {
+        self.seq
+    }
+
+    pub fn outcome(&self) -> &super::types::Outcome {
+        &self.outcome
+    }
+
+    /// Build a validated Ok ValidatedResult
+    pub fn ok(invocation: &super::types::CommandInvocation, seq: super::domain::Seq, message: impl Into<::std::string::String>) -> ::std::result::Result<Self, super::domain::ParityDomainError> {
+        Self::validate(Self { invocation_id: invocation.invocation_id.clone(), seq: seq, outcome: super::types::Outcome::Pending(super::types::OutcomePending { message: message.into() }) })
+    }
+
+    /// Build a validated Cancelled ValidatedResult
+    pub fn cancelled(invocation: &super::types::CommandInvocation, seq: super::domain::Seq) -> ::std::result::Result<Self, super::domain::ParityDomainError> {
+        Self::validate(Self { invocation_id: invocation.invocation_id.clone(), seq: seq, outcome: super::types::Outcome::Cancelled })
+    }
+
+    pub fn record_key(&self) -> ::std::string::String {
+        crate::keys::result_key(&self.invocation_id, self.seq)
     }
 
 }

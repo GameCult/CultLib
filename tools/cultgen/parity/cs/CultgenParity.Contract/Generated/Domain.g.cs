@@ -27,6 +27,22 @@ namespace CultgenParity.Contract
             }
             return value;
         }
+        public static List<ReadOnlyMemory<byte>> NonDefaultBytesItems(List<ReadOnlyMemory<byte>> value, string domain)
+        {
+            for (var i = 0; i < value.Count; i++)
+            {
+                if (value[i].Equals(default(ReadOnlyMemory<byte>))) throw new global::CultgenParity.Contract.ParityDomainException(domain, "items");
+            }
+            return value;
+        }
+        public static ImmutableArray<ReadOnlyMemory<byte>> NonDefaultBytesItems(ImmutableArray<ReadOnlyMemory<byte>> value, string domain)
+        {
+            for (var i = 0; i < value.Length; i++)
+            {
+                if (value[i].Equals(default(ReadOnlyMemory<byte>))) throw new global::CultgenParity.Contract.ParityDomainException(domain, "items");
+            }
+            return value;
+        }
         public static int ValidateSeq(int value)
         {
             if (value < 1) throw new global::CultgenParity.Contract.ParityDomainException("Seq", "min");

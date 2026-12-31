@@ -38,7 +38,11 @@ export const parityDocumentCodec: SlotsCodec<ParityDocument> = codecs.slots<Pari
   15: ["root", codecs.nullable(parityNodeCodec)],
   16: ["tags", nonNullList(codecs.string)],
   17: ["outcomes", nonNullImmutableArray(outcomeCodec)],
-  18: ["shortcuts", nonNullImmutableArray(codecs.string), () => []]
+  18: ["optTags", codecs.nullable(codecs.list(present(codecs.string)))],
+  19: ["shortcuts", nonNullImmutableArray(codecs.string)],
+  20: ["retries", present(codecs.int32), 42],
+  21: ["tagLabel", present(codecs.string), "anon"],
+  22: ["optNote", codecs.nullable(codecs.string), null]
 }, "CultgenParity.Contract.ParityDocument");
 
 export const parityDocumentDocument = defineDocumentType({
@@ -94,3 +98,4 @@ export const validatedDocDocument = defineDocumentType({
 });
 
 export * from "./command_result";
+export * from "./validated_result";

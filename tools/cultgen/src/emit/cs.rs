@@ -684,10 +684,37 @@ fn emit_cs_class(
         .doc_meta
         .is_some_and(|d| matches!(d.constructor, ConstructorMode::FactoryOnly(_)));
 
-    // Split private [SerializationConstructor] + public byte[] ctor ONLY when validate == true AND has_bytes,
-    // or FactoryOnly (which always has AllowPrivate = true + private [SerializationConstructor]).
-    let allow_private = is_factory_only || (spec.validate && has_bytes);
-    let needs_receiver = has_bytes || (spec.validate && is_factory_only);
+    // Determine contiguous trailing wire-defaulted slots.
+    // MessagePack.SourceGenerator initializes ctor locals to default(T) and ignores C# parameter defaults,
+    // so wire-defaulted trailing slots use private-settable properties initialized to their wire defaults
+    // while [SerializationConstructor] takes only the non-defaulted prefix (0..trailing_wire_default_start).
+    let mut trailing_wire_default_start = spec.slots.len();
+    for i in (0..spec.slots.len()).rev() {
+        if spec.slots[i].default.is_some() {
+            trailing_wire_default_start = i;
+        } else {
+            break;
+        }
+    }
+    let has_wire_defaults = !is_factory_only && trailing_wire_default_start < spec.slots.len();
+
+    // Determine contiguous trailing slots with wire default or convenience_default for convenience overload.
+    let mut trailing_conv_start = spec.slots.len();
+    for i in (0..spec.slots.len()).rev() {
+        let s = &spec.slots[i];
+        if s.default.is_some() || s.convenience_default.is_some() {
+            trailing_conv_start = i;
+        } else {
+            break;
+        }
+    }
+    let has_convenience_overload = (!has_wire_defaults || trailing_conv_start < trailing_wire_default_start)
+        && (trailing_conv_start..spec.slots.len()).any(|i| spec.slots[i].convenience_default.is_some());
+
+    // Split private [SerializationConstructor] + public byte[] ctor when validate == true AND has_bytes,
+    // or FactoryOnly (AllowPrivate = true), or has_wire_defaults (private setters under AllowPrivate = true).
+    let allow_private = is_factory_only || (spec.validate && has_bytes) || has_wire_defaults;
+    let needs_receiver = has_bytes || (spec.validate && (is_factory_only || has_wire_defaults));
 
     push_xml_doc(buf, "    ", spec.doc);
     if let Some(doc) = spec.doc_meta {
@@ -727,12 +754,31 @@ fn emit_cs_class(
         buf.push('\n');
     }
 
-    for slot in spec.slots {
+    for (idx, slot) in spec.slots.iter().enumerate() {
         push_xml_doc(buf, "        ", &slot.doc);
         let prop = to_pascal_case(&slot.name);
+        let camel = to_camel_case(&slot.name);
         let cty = cs_type(&slot.ty, domains);
-        let _ = writeln!(buf, "        [Key({})]", slot.key);
-        let _ = writeln!(buf, "        public {cty} {prop} {{ get; }}");
+        if has_wire_defaults && idx >= trailing_wire_default_start {
+            let def = slot.default.as_ref().expect("wire default present");
+            let def_expr = cs_default_expr(def, &slot.ty, ir, domains);
+            buf.push_str("        [IgnoreMember]\n");
+            let _ = writeln!(buf, "        private {cty} _{camel} = {def_expr};");
+            let _ = writeln!(buf, "        [Key({})]", slot.key);
+            let _ = writeln!(buf, "        public {cty} {prop}");
+            buf.push_str("        {\n");
+            let _ = writeln!(buf, "            get => _{camel};");
+            buf.push_str("            private set\n");
+            buf.push_str("            {\n");
+            let expr = emit_slot_validation_expr("value", &prop, &slot.ty, domains);
+            let _ = writeln!(buf, "                _{camel} = {expr};");
+            emit_list_domain_loop(buf, "                ", &format!("_{camel}"), &slot.ty, domains);
+            buf.push_str("            }\n");
+            buf.push_str("        }\n");
+        } else {
+            let _ = writeln!(buf, "        [Key({})]", slot.key);
+            let _ = writeln!(buf, "        public {cty} {prop} {{ get; }}");
+        }
     }
 
     if let Some(doc) = spec.doc_meta
@@ -774,44 +820,15 @@ fn emit_cs_class(
         );
     }
 
-    // Determine contiguous trailing wire-defaulted slots for [SerializationConstructor] defaults.
-    let mut trailing_wire_default_start = spec.slots.len();
-    for i in (0..spec.slots.len()).rev() {
-        if spec.slots[i].default.is_some() {
-            trailing_wire_default_start = i;
-        } else {
-            break;
-        }
-    }
-
-    // Determine contiguous trailing slots with wire default or convenience_default for convenience overload.
-    let mut trailing_conv_start = spec.slots.len();
-    for i in (0..spec.slots.len()).rev() {
-        let s = &spec.slots[i];
-        if s.default.is_some() || s.convenience_default.is_some() {
-            trailing_conv_start = i;
-        } else {
-            break;
-        }
-    }
-    let has_convenience_overload = (trailing_conv_start..spec.slots.len())
-        .any(|i| spec.slots[i].convenience_default.is_some());
-
     if !spec.slots.is_empty() || is_factory_only || !needs_receiver {
-        let deser_params: Vec<String> = spec
-            .slots
+        let deser_slot_limit = if has_wire_defaults {
+            trailing_wire_default_start
+        } else {
+            spec.slots.len()
+        };
+        let deser_params: Vec<String> = spec.slots[..deser_slot_limit]
             .iter()
-            .enumerate()
-            .map(|(idx, s)| {
-                let pname = cs_ident_param(&s.name);
-                let cty = cs_type(&s.ty, domains);
-                if idx >= trailing_wire_default_start && !is_factory_only {
-                    let def = s.default.as_ref().expect("wire default present");
-                    format!("{cty} {pname} = {}", cs_default_expr(def, &s.ty, ir, domains))
-                } else {
-                    format!("{cty} {pname}")
-                }
-            })
+            .map(|s| format!("{} {}", cs_type(&s.ty, domains), cs_ident_param(&s.name)))
             .collect();
 
         let deser_vis = if allow_private { "private" } else { "public" };
@@ -824,7 +841,7 @@ fn emit_cs_class(
             deser_params.join(", ")
         );
         buf.push_str("        {\n");
-        for slot in spec.slots {
+        for slot in &spec.slots[..deser_slot_limit] {
             let pname = cs_ident_param(&slot.name);
             let prop = to_pascal_case(&slot.name);
             let camel = to_camel_case(&slot.name);
@@ -846,13 +863,62 @@ fn emit_cs_class(
                 emit_list_domain_loop(buf, "            ", &prop, &slot.ty, domains);
             }
         }
-        // When validate == true WITHOUT non-optional bytes (and not FactoryOnly), [SerializationConstructor] IS public and calls Validate() once.
-        if spec.validate && !has_bytes && !is_factory_only {
+        // Only call Validate() in [SerializationConstructor] when it takes all slots (no wire defaults),
+        // has no non-optional bytes, and is not FactoryOnly.
+        if spec.validate && !has_bytes && !is_factory_only && !has_wire_defaults {
             buf.push_str("            Validate();\n");
         }
         buf.push_str("        }\n");
 
-        // When validate == true WITH non-optional bytes, emit public byte[] ctor(s) chaining to private [SerializationConstructor] and calling Validate().
+        // Public full constructor when has_wire_defaults (takes all slots with C# defaults on trailing wire-defaulted slots).
+        if has_wire_defaults && !(spec.validate && has_bytes) {
+            let full_params: Vec<String> = spec
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| {
+                    let pname = cs_ident_param(&s.name);
+                    let cty = cs_type(&s.ty, domains);
+                    if idx >= trailing_wire_default_start {
+                        let def = s.default.as_ref().expect("wire default present");
+                        format!("{cty} {pname} = {}", cs_default_expr(def, &s.ty, ir, domains))
+                    } else {
+                        format!("{cty} {pname}")
+                    }
+                })
+                .collect();
+            buf.push('\n');
+            let _ = writeln!(
+                buf,
+                "        public {}({})",
+                spec.name,
+                full_params.join(", ")
+            );
+            buf.push_str("        {\n");
+            for (idx, slot) in spec.slots.iter().enumerate() {
+                let pname = cs_ident_param(&slot.name);
+                let prop = to_pascal_case(&slot.name);
+                if idx >= trailing_wire_default_start {
+                    let _ = writeln!(buf, "            {prop} = {pname};");
+                } else if matches!(slot.ty, TypeRef::Bytes) {
+                    let _ = writeln!(
+                        buf,
+                        "            if ({pname}.Equals(default(ReadOnlyMemory<byte>))) throw new {ex}(\"{prop}\", \"present\");"
+                    );
+                    let _ = writeln!(buf, "            {prop} = {pname}.ToArray();");
+                } else {
+                    let expr = emit_slot_validation_expr(&pname, &prop, &slot.ty, domains);
+                    let _ = writeln!(buf, "            {prop} = {expr};");
+                    emit_list_domain_loop(buf, "            ", &prop, &slot.ty, domains);
+                }
+            }
+            if spec.validate {
+                buf.push_str("            Validate();\n");
+            }
+            buf.push_str("        }\n");
+        }
+
+        // When validate == true WITH non-optional bytes, emit public byte[] ctor(s) + Create(...).
         if spec.validate && has_bytes && !is_factory_only {
             let pub_params: Vec<String> = spec
                 .slots
@@ -869,8 +935,7 @@ fn emit_cs_class(
                     }
                 })
                 .collect();
-            let chain_args: Vec<String> = spec
-                .slots
+            let chain_args: Vec<String> = spec.slots[..deser_slot_limit]
                 .iter()
                 .map(|s| {
                     let pname = cs_ident_param(&s.name);
@@ -898,6 +963,13 @@ fn emit_cs_class(
                     "            if (_{camel}WasDefault) throw new {ex}(\"{prop}\", \"present\");"
                 );
             }
+            if has_wire_defaults {
+                for slot in &spec.slots[trailing_wire_default_start..] {
+                    let pname = cs_ident_param(&slot.name);
+                    let prop = to_pascal_case(&slot.name);
+                    let _ = writeln!(buf, "            {prop} = {pname};");
+                }
+            }
             buf.push_str("            Validate();\n");
             buf.push_str("        }\n");
 
@@ -917,8 +989,7 @@ fn emit_cs_class(
                     }
                 })
                 .collect();
-            let create_args: Vec<String> = spec
-                .slots
+            let create_args: Vec<String> = spec.slots[..deser_slot_limit]
                 .iter()
                 .map(|s| cs_ident_param(&s.name))
                 .collect();
@@ -943,6 +1014,13 @@ fn emit_cs_class(
                     buf,
                     "            if (instance._{camel}WasDefault) throw new {ex}(\"{prop}\", \"present\");"
                 );
+            }
+            if has_wire_defaults {
+                for slot in &spec.slots[trailing_wire_default_start..] {
+                    let pname = cs_ident_param(&slot.name);
+                    let prop = to_pascal_case(&slot.name);
+                    let _ = writeln!(buf, "            instance.{prop} = {pname};");
+                }
             }
             buf.push_str("            instance.Validate();\n");
             buf.push_str("            return instance;\n");
@@ -1096,7 +1174,7 @@ fn emit_cs_class(
             );
         }
         // Only call Validate() in OnAfterDeserialize() when [SerializationConstructor] did NOT call it.
-        if spec.validate && (has_bytes || is_factory_only) {
+        if spec.validate && (has_bytes || is_factory_only || has_wire_defaults) {
             buf.push_str("            Validate();\n");
         }
         buf.push_str("        }\n");

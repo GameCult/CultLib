@@ -995,12 +995,13 @@ fn emit_factory_doc_ts(
     let _ = writeln!(
         body,
         "function mint(raw: {doc_name}Fields): {doc_name} {{\n\
-           const checked = {camel_doc}Slots.decode({camel_doc}Slots.encode(raw));"
+           const checked = {camel_doc}Slots.decode({camel_doc}Slots.encode(raw));\n\
+           const instance = makeInstance(freezeDeep(checked));"
     );
     if doc.validate {
-        let _ = writeln!(body, "  validate{doc_name}(checked);");
+        let _ = writeln!(body, "  validate{doc_name}(instance);");
     }
-    body.push_str("  return makeInstance(freezeDeep(checked));\n}\n\n");
+    body.push_str("  return instance;\n}\n\n");
 
     push_jsdoc(&mut body, "", &doc.doc);
     let _ = writeln!(body, "export class {doc_name} {{");
@@ -1117,14 +1118,15 @@ fn emit_factory_doc_ts(
              return {camel_doc}Slots.encode(value);\n\
            }},\n\
            decode(raw) {{\n\
-             const checked = {camel_doc}Slots.decode(raw);"
+             const checked = {camel_doc}Slots.decode(raw);\n\
+             const instance = makeInstance(freezeDeep(checked));"
     );
     if doc.validate {
-        let _ = writeln!(body, "    validate{doc_name}(checked);");
+        let _ = writeln!(body, "    validate{doc_name}(instance);");
     }
     let _ = writeln!(
         body,
-        "    return makeInstance(freezeDeep(checked));\n\
+        "    return instance;\n\
            }},\n\
          }};\n"
     );

@@ -17,6 +17,23 @@
 //! let _ = res.invocation_id;
 //! ```
 //!
+//! ```compile_fail,E0616
+//! use cultgen_parity::generated::{CommandInvocation, CommandResult, Seq};
+//! let inv = CommandInvocation { invocation_id: "inv".into(), seq: Seq::try_new(1).unwrap() };
+//! let mut res = CommandResult::cancelled(&inv, Seq::try_new(1).unwrap());
+//! res.invocation_id = "other".into();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use cultgen_parity::generated::CommandResult;
+//! let _ = CommandResult::default();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use cultgen_parity::generated::{CommandResult, Outcome, Seq};
+//! let _ = CommandResult::from(("inv".to_string(), Seq::try_new(1).unwrap(), Outcome::Cancelled));
+//! ```
+//!
 //! `ValidatedPayload` and `ValidatedDoc` (`validate = true`) have `pub(crate)` fields, so external
 //! callers cannot bypass `new(...)` via struct literal (`E0451`) or mutate fields (`E0616`):
 //! ```compile_fail,E0451
@@ -84,6 +101,19 @@ impl generated::ValidatedDoc {
                 "ValidatedDoc",
                 "payload",
                 "payload bytes must not be empty",
+            ));
+        }
+        Ok(self)
+    }
+}
+
+impl generated::ValidatedResult {
+    pub(crate) fn validate(self) -> Result<Self, generated::ParityDomainError> {
+        if self.invocation_id() == "forbidden" {
+            return Err(generated::ParityDomainError::new(
+                "ValidatedResult",
+                "invocation_id",
+                "invocation_id must not be 'forbidden'",
             ));
         }
         Ok(self)

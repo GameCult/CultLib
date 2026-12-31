@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-import { encode as msgpackEncode } from "@msgpack/msgpack";
+import { decode as msgpackDecode, encode as msgpackEncode } from "@msgpack/msgpack";
 import {
   CultCachePayloadDepthError,
   decodeDocumentPayload,
@@ -14,6 +14,7 @@ import {
 
 import {
   CommandResult,
+  ValidatedResult,
   argValueCodec,
   assertBoundedPct,
   assertCapMax,
@@ -24,6 +25,7 @@ import {
   assertNonNegCount,
   assertSegment,
   assertSeq,
+  bytesBatchCodec,
   commandResultCodec,
   commandResultDocument,
   defaultProbeCodec,
@@ -36,6 +38,8 @@ import {
   validatedDocCodec,
   validatedDocDocument,
   validatedPayloadCodec,
+  validatedResultCodec,
+  validatedResultDocument,
   type OutcomeBatch,
   type ParityDocument,
   type ValidatedDoc,
@@ -76,7 +80,11 @@ function canonicalParityDoc(): ParityDocument {
       { kind: "Completed", sourceVersion: 9, clearDrafts: true },
       { kind: "Cancelled" },
     ],
+    optTags: ["t0", "t1"],
     shortcuts: ["ctrl+s"],
+    retries: 77,
+    tagLabel: "custom",
+    optNote: "note",
   };
 }
 
@@ -133,12 +141,16 @@ test("canonical fixtures are byte-identical to committed vectors and roundtrip",
   const batch = canonicalBatch();
   const batchBytes = msgpackEncode(outcomeBatchCodec.encode(batch));
   assert.equal(hex(batchBytes), hex(readVector("canonical-batch.msgpack")));
-  assert.deepEqual(outcomeBatchCodec.decode([
-    [
-      [0, ["p"]],
-      [-1, []],
-    ],
-  ]), batch);
+  assert.deepEqual(outcomeBatchCodec.decode(msgpackDecode(readVector("canonical-batch.msgpack"))), batch);
+
+  const vres = ValidatedResult.ok({ invocationId: "vr-1", seq: 5 }, 5, "ready");
+  assert.equal(ValidatedResult.isValidatedResult(vres), true);
+  assert.equal(vres.invocationId, "vr-1");
+  const vresBytes = documentPayloadBytes(encodeDocumentPayload(validatedResultDocument, vres));
+  assert.equal(hex(vresBytes), hex(readVector("canonical-validated-result.msgpack")));
+  const decodedVres = decodeDocumentPayload(validatedResultDocument, documentPayloadFromBytes(readVector("canonical-validated-result.msgpack")));
+  assert.equal(ValidatedResult.isValidatedResult(decodedVres), true);
+  assert.equal(decodedVres.invocationId, "vr-1");
 });
 
 test("catalog members match generated parity/catalog-members.tsv 1:1", () => {
@@ -156,6 +168,7 @@ test("catalog members match generated parity/catalog-members.tsv 1:1", () => {
     [parityDocumentDocument],
     [commandResultDocument],
     [validatedDocDocument],
+    [validatedResultDocument],
   ] as const) {
     const actual = doc.members!.map((m) => ({ slot: m.slot, memberName: m.memberName, typeName: m.typeName }));
     assert.deepEqual(actual, expectedByType.get(doc.type));
@@ -173,6 +186,12 @@ test("CommandResult #brand refuses direct constructor, codec.encode, and schema.
   assert.throws(() => commandResultDocument.schema.parse(forged), /built by its factories/);
   assert.throws(() => encodeDocumentPayload(commandResultDocument, forged), /built by its factories/);
   assert.throws(() => new (CommandResult as unknown as new (g: unknown, f: unknown) => CommandResult)(Symbol("fake"), forged), /built by its factories/);
+
+  // H2: ValidatedResult (FactoryOnly + validate = true) enforces validation in factory, decode, and #brand guard
+  assert.throws(() => ValidatedResult.ok({ invocationId: "forbidden", seq: 1 }, 1, "m"), /forbidden/);
+  assert.throws(() => validatedResultCodec.decode(["forbidden", 1, [-1, []]]), /forbidden/);
+  assert.throws(() => validatedResultCodec.encode(forged as unknown as ValidatedResult), /built by its factories/);
+  assert.throws(() => validatedResultDocument.schema.parse(forged), /built by its factories/);
 });
 
 test("all 9 domain rules and nonNullList/immutableArray/validate guards enforce contracts", () => {
@@ -218,16 +237,44 @@ test("all 9 domain rules and nonNullList/immutableArray/validate guards enforce 
   assert.throws(() => validatedDocCodec.encode({ title: "forbidden", payload: new Uint8Array([1]), extra: null }), /forbidden/);
   assert.throws(() => encodeDocumentPayload(validatedDocDocument, { title: "forbidden", payload: new Uint8Array([1]), extra: null }), /forbidden/);
 
-  // nonNullList rejects null in BOTH list(string) AND list(union)
+  // nonNullList rejects null in BOTH list(string) AND list(union) on encode AND decode
   const badTagsDoc = { ...canonicalParityDoc(), tags: ["ok", null as unknown as string] };
   assert.throws(() => parityDocumentCodec.encode(badTagsDoc), /present/);
   assert.throws(() => outcomeBatchCodec.decode([[[0, ["p"]], null]]), /present/);
-  assert.throws(() => parityDocumentCodec.decode(
-    [
-      "a", 1, 50, 10, 0, 1.0, "Mono", "a", 1, new Uint8Array([1]), null,
-      [["p"]], [0, ["p"]], [0, [1.0]], [-1, []], null, ["t"], [null], [],
-    ],
-  ), /present/);
+  const fullArr = msgpackDecode(readVector("canonical-parity.msgpack")) as unknown[];
+  const badTagsWire = [...fullArr];
+  badTagsWire[16] = ["ok", null];
+  assert.throws(() => parityDocumentCodec.decode(badTagsWire), /present/);
+  const badOutcomesWire = [...fullArr];
+  badOutcomesWire[17] = [null];
+  assert.throws(() => parityDocumentCodec.decode(badOutcomesWire), /present/);
+  const badOptTagsWire = [...fullArr];
+  badOptTagsWire[18] = ["ok", null];
+  assert.throws(() => parityDocumentCodec.decode(badOptTagsWire), /present/);
+
+  // H1: Truncated 20-element ParityDocument array (omitting slots 20..22) decodes wire defaults cleanly,
+  // while explicit nil in defaulted non-optional `tagLabel` (slot 21) is STILL refused!
+  const truncatedWire = msgpackEncode(fullArr.slice(0, 20));
+  const decodedTrunc = decodeDocumentPayload(parityDocumentDocument, documentPayloadFromBytes(truncatedWire));
+  assert.equal(decodedTrunc.retries, 42);
+  assert.equal(decodedTrunc.tagLabel, "anon");
+  assert.equal(decodedTrunc.optNote, null);
+
+  const nilTagWire = [...fullArr];
+  nilTagWire[21] = null;
+  assert.throws(
+    () => decodeDocumentPayload(parityDocumentDocument, documentPayloadFromBytes(msgpackEncode(nilTagWire))),
+    /present/,
+  );
+
+  // M1: BytesBatch (List<Bytes>) roundtrips bin and rejects [1, 2] and nil items
+  const bbatchWire = msgpackEncode(bytesBatchCodec.encode({ chunks: [new Uint8Array([1, 2]), new Uint8Array([])] }));
+  const decodedBatch = bytesBatchCodec.decode(msgpackDecode(bbatchWire));
+  assert.equal(decodedBatch.chunks.length, 2);
+  assert.deepEqual(decodedBatch.chunks[0], new Uint8Array([1, 2]));
+  assert.deepEqual(decodedBatch.chunks[1], new Uint8Array([]));
+  assert.throws(() => bytesBatchCodec.decode([[[1, 2]]]), /expected bytes, found array/);
+  assert.throws(() => bytesBatchCodec.decode([[null]]), /present/);
 
   // Trailing nullable default probe
   assert.deepEqual(defaultProbeCodec.decode(["t"]), { tag: "t", hint: null });
