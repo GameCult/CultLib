@@ -1,0 +1,1144 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use crate::emit::{GeneratedFile, domain_map, normalize_lf};
+use crate::ir::{
+    ConstructorMode, DefaultValue, DomainBase, DomainDef, DomainRule, NormalizedDocument,
+    NormalizedIr, NormalizedSlot, TypeRef, to_camel_case, to_pascal_case,
+};
+
+pub fn emit_cs(ir: &NormalizedIr) -> Vec<GeneratedFile> {
+    let domains = domain_map(ir);
+
+    let domain_cs = emit_domain_cs(ir);
+    let types_cs = emit_types_cs(ir, &domains);
+    let documents_cs = emit_documents_cs(ir, &domains);
+
+    vec![
+        GeneratedFile {
+            rel_path: "Domain.g.cs".to_string(),
+            content: domain_cs,
+        },
+        GeneratedFile {
+            rel_path: "Types.g.cs".to_string(),
+            content: types_cs,
+        },
+        GeneratedFile {
+            rel_path: "Documents.g.cs".to_string(),
+            content: documents_cs,
+        },
+    ]
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn escape_cs_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn push_xml_doc(buf: &mut String, indent: &str, doc: &Option<String>) {
+    if let Some(text) = doc {
+        let _ = writeln!(buf, "{indent}/// <summary>");
+        for line in text.lines() {
+            let escaped = escape_xml(line.trim_end());
+            if escaped.is_empty() {
+                let _ = writeln!(buf, "{indent}///");
+            } else {
+                let _ = writeln!(buf, "{indent}/// {escaped}");
+            }
+        }
+        let _ = writeln!(buf, "{indent}/// </summary>");
+    }
+}
+
+fn cs_ident_param(snake_name: &str) -> String {
+    let camel = to_camel_case(snake_name);
+    match camel.as_str() {
+        "abstract" | "as" | "base" | "bool" | "break" | "byte" | "case" | "catch" | "char"
+        | "checked" | "class" | "const" | "continue" | "decimal" | "default" | "delegate"
+        | "do" | "double" | "else" | "enum" | "event" | "explicit" | "extern" | "false"
+        | "finally" | "fixed" | "float" | "for" | "foreach" | "goto" | "if" | "implicit"
+        | "in" | "int" | "interface" | "internal" | "is" | "lock" | "long" | "namespace"
+        | "new" | "null" | "object" | "operator" | "out" | "override" | "params" | "private"
+        | "protected" | "public" | "readonly" | "ref" | "return" | "sbyte" | "sealed"
+        | "short" | "sizeof" | "stackalloc" | "static" | "string" | "struct" | "switch"
+        | "this" | "throw" | "true" | "try" | "typeof" | "uint" | "ulong" | "unchecked"
+        | "unsafe" | "ushort" | "using" | "virtual" | "void" | "volatile" | "while" => {
+            format!("@{camel}")
+        }
+        _ => camel,
+    }
+}
+
+fn cs_domain_prim(base: DomainBase) -> &'static str {
+    match base {
+        DomainBase::String | DomainBase::CharScalar => "string",
+        DomainBase::I32 => "int",
+        DomainBase::I64 => "long",
+        DomainBase::F64 => "double",
+        DomainBase::U8 | DomainBase::Channel => "byte",
+    }
+}
+
+fn cs_is_value_type(ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>) -> bool {
+    match ty {
+        TypeRef::Bool
+        | TypeRef::I32
+        | TypeRef::I64
+        | TypeRef::I64Bits
+        | TypeRef::F64
+        | TypeRef::Bytes
+        | TypeRef::ImmutableArray(_) => true,
+        TypeRef::Named(n) => domains.get(n.as_str()).is_some_and(|d| {
+            matches!(
+                d.base,
+                DomainBase::I32
+                    | DomainBase::I64
+                    | DomainBase::F64
+                    | DomainBase::U8
+                    | DomainBase::Channel
+            )
+        }),
+        _ => false,
+    }
+}
+
+fn cs_type(ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>) -> String {
+    match ty {
+        TypeRef::Bool => "bool".to_string(),
+        TypeRef::I32 => "int".to_string(),
+        TypeRef::I64 | TypeRef::I64Bits => "long".to_string(),
+        TypeRef::U64 => "ulong".to_string(),
+        TypeRef::F64 => "double".to_string(),
+        TypeRef::String => "string".to_string(),
+        TypeRef::Bytes => "ReadOnlyMemory<byte>".to_string(),
+        TypeRef::Option(inner) => format!("{}?", cs_type(inner, domains)),
+        TypeRef::List(inner) => format!("List<{}>", cs_type(inner, domains)),
+        TypeRef::ImmutableArray(inner) => format!("ImmutableArray<{}>", cs_type(inner, domains)),
+        TypeRef::Named(name) => {
+            if let Some(d) = domains.get(name.as_str()) {
+                cs_domain_prim(d.base).to_string()
+            } else {
+                name.clone()
+            }
+        }
+        TypeRef::Ref(name) => name.clone(),
+        TypeRef::Var(name) => name.clone(),
+    }
+}
+
+fn cs_public_ctor_type(ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>) -> String {
+    match ty {
+        TypeRef::Bytes => "byte[]".to_string(),
+        _ => cs_type(ty, domains),
+    }
+}
+
+fn format_cs_double(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v}")
+    }
+}
+
+fn emit_domain_cs(ir: &NormalizedIr) -> String {
+    let mut buf = String::new();
+    buf.push_str("// <auto-generated by cultgen/>\n");
+    buf.push_str("#nullable enable\n");
+    buf.push_str("using System;\n");
+    buf.push_str("using System.Collections.Generic;\n");
+    buf.push_str("using System.Collections.Immutable;\n\n");
+    let _ = writeln!(buf, "namespace {}", ir.cs_namespace);
+    buf.push_str("{\n");
+
+    let ex = format!("global::{}", ir.domain_exception);
+
+    buf.push_str("    internal static class __CultgenDomain\n");
+    buf.push_str("    {\n");
+    let _ = writeln!(
+        buf,
+        "        public static T Present<T>(T? value, string domain) where T : class => value ?? throw new {ex}(domain, \"present\");"
+    );
+    let _ = writeln!(
+        buf,
+        "        public static ReadOnlyMemory<byte> PresentBytes(ReadOnlyMemory<byte> value, string domain) => value.Equals(default(ReadOnlyMemory<byte>)) ? throw new {ex}(domain, \"present\") : value;"
+    );
+    let _ = writeln!(
+        buf,
+        "        public static List<T> NonNullItems<T>(List<T> value, string domain) where T : class"
+    );
+    buf.push_str("        {\n");
+    buf.push_str("            for (var i = 0; i < value.Count; i++)\n");
+    buf.push_str("            {\n");
+    let _ = writeln!(
+        buf,
+        "                if (value[i] is null) throw new {ex}(domain, \"items\");"
+    );
+    buf.push_str("            }\n");
+    buf.push_str("            return value;\n");
+    buf.push_str("        }\n");
+    let _ = writeln!(
+        buf,
+        "        public static ImmutableArray<T> PresentImmutableArray<T>(ImmutableArray<T> value, string domain) => value.IsDefault ? throw new {ex}(domain, \"present\") : value;"
+    );
+    let _ = writeln!(
+        buf,
+        "        public static ImmutableArray<T> NonNullItems<T>(ImmutableArray<T> value, string domain) where T : class"
+    );
+    buf.push_str("        {\n");
+    buf.push_str("            for (var i = 0; i < value.Length; i++)\n");
+    buf.push_str("            {\n");
+    let _ = writeln!(
+        buf,
+        "                if (value[i] is null) throw new {ex}(domain, \"items\");"
+    );
+    buf.push_str("            }\n");
+    buf.push_str("            return value;\n");
+    buf.push_str("        }\n");
+
+    for domain in &ir.domains {
+        emit_cs_domain_validator(&mut buf, domain, &ex);
+    }
+
+    buf.push_str("    }\n");
+    buf.push_str("}\n");
+    normalize_lf(buf)
+}
+
+fn emit_cs_domain_validator(buf: &mut String, domain: &DomainDef, ex: &str) {
+    let name = &domain.name;
+    let prim = cs_domain_prim(domain.base);
+    let is_string = matches!(domain.base, DomainBase::String | DomainBase::CharScalar);
+    let is_byte = matches!(domain.base, DomainBase::U8 | DomainBase::Channel);
+
+    let _ = writeln!(
+        buf,
+        "        public static {prim} Validate{name}({prim} value)"
+    );
+    buf.push_str("        {\n");
+
+    if is_string {
+        let _ = writeln!(
+            buf,
+            "            if (value is null) throw new {ex}(\"{name}\", \"present\");"
+        );
+        if domain.base == DomainBase::CharScalar
+            && !domain
+                .rules
+                .iter()
+                .any(|r| matches!(r, DomainRule::SingleScalar))
+        {
+            emit_cs_single_scalar_check(buf, name, ex);
+        }
+        for rule in &domain.rules {
+            match rule {
+                DomainRule::Present => {}
+                DomainRule::NonEmpty => {
+                    let _ = writeln!(
+                        buf,
+                        "            if (value.Length == 0) throw new {ex}(\"{name}\", \"non_empty\");"
+                    );
+                }
+                DomainRule::SingleScalar => {
+                    emit_cs_single_scalar_check(buf, name, ex);
+                }
+                DomainRule::AsciiLen { min, max } => {
+                    let _ = writeln!(
+                        buf,
+                        "            if (value.Length < {min} || value.Length > {max}) throw new {ex}(\"{name}\", \"ascii_len\");"
+                    );
+                    buf.push_str("            for (var i = 0; i < value.Length; i++)\n");
+                    buf.push_str("            {\n");
+                    let _ = writeln!(
+                        buf,
+                        "                if (value[i] > 0x7f) throw new {ex}(\"{name}\", \"ascii_len\");"
+                    );
+                    buf.push_str("            }\n");
+                }
+                DomainRule::Forbid(forbidden) => {
+                    let esc = escape_cs_str(forbidden);
+                    let _ = writeln!(
+                        buf,
+                        "            if (value.IndexOf(\"{esc}\", StringComparison.Ordinal) >= 0) throw new {ex}(\"{name}\", \"forbid\");"
+                    );
+                }
+                _ => {}
+            }
+        }
+    } else {
+        for rule in &domain.rules {
+            match rule {
+                DomainRule::Finite => {
+                    let _ = writeln!(
+                        buf,
+                        "            if (double.IsNaN(value) || double.IsInfinity(value)) throw new {ex}(\"{name}\", \"finite\");"
+                    );
+                }
+                DomainRule::NonNegative => {
+                    if domain.base == DomainBase::F64 {
+                        let _ = writeln!(
+                            buf,
+                            "            if (!(value >= 0.0)) throw new {ex}(\"{name}\", \"non_negative\");"
+                        );
+                    } else if !is_byte {
+                        let _ = writeln!(
+                            buf,
+                            "            if (value < 0) throw new {ex}(\"{name}\", \"non_negative\");"
+                        );
+                    }
+                }
+                DomainRule::Min(m) => {
+                    if domain.base == DomainBase::F64 {
+                        let lit = format_cs_double(*m);
+                        let _ = writeln!(
+                            buf,
+                            "            if (!(value >= {lit})) throw new {ex}(\"{name}\", \"min\");"
+                        );
+                    } else {
+                        let bound = (*m).ceil() as i64;
+                        if !(is_byte && bound <= 0) {
+                            let _ = writeln!(
+                                buf,
+                                "            if (value < {bound}) throw new {ex}(\"{name}\", \"min\");"
+                            );
+                        }
+                    }
+                }
+                DomainRule::Max(m) => {
+                    if domain.base == DomainBase::F64 {
+                        let lit = format_cs_double(*m);
+                        let _ = writeln!(
+                            buf,
+                            "            if (!(value <= {lit})) throw new {ex}(\"{name}\", \"max\");"
+                        );
+                    } else {
+                        let bound = (*m).floor() as i64;
+                        if !(is_byte && bound >= 255) {
+                            let _ = writeln!(
+                                buf,
+                                "            if (value > {bound}) throw new {ex}(\"{name}\", \"max\");"
+                            );
+                        }
+                    }
+                }
+                DomainRule::Range { min, max } => {
+                    if domain.base == DomainBase::F64 {
+                        let lo = format_cs_double(*min);
+                        let hi = format_cs_double(*max);
+                        let _ = writeln!(
+                            buf,
+                            "            if (!(value >= {lo} && value <= {hi})) throw new {ex}(\"{name}\", \"range\");"
+                        );
+                    } else {
+                        let lo = (*min).ceil() as i64;
+                        let hi = (*max).floor() as i64;
+                        let lo_check = if is_byte && lo <= 0 {
+                            None
+                        } else {
+                            Some(format!("value < {lo}"))
+                        };
+                        let hi_check = if is_byte && hi >= 255 {
+                            None
+                        } else {
+                            Some(format!("value > {hi}"))
+                        };
+                        match (lo_check, hi_check) {
+                            (Some(a), Some(b)) => {
+                                let _ = writeln!(
+                                    buf,
+                                    "            if ({a} || {b}) throw new {ex}(\"{name}\", \"range\");"
+                                );
+                            }
+                            (Some(a), None) => {
+                                let _ = writeln!(
+                                    buf,
+                                    "            if ({a}) throw new {ex}(\"{name}\", \"range\");"
+                                );
+                            }
+                            (None, Some(b)) => {
+                                let _ = writeln!(
+                                    buf,
+                                    "            if ({b}) throw new {ex}(\"{name}\", \"range\");"
+                                );
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    buf.push_str("            return value;\n");
+    buf.push_str("        }\n");
+}
+
+fn emit_cs_single_scalar_check(buf: &mut String, name: &str, ex: &str) {
+    buf.push_str("            if (value.Length == 1)\n");
+    buf.push_str("            {\n");
+    let _ = writeln!(
+        buf,
+        "                if (char.IsSurrogate(value[0])) throw new {ex}(\"{name}\", \"single_scalar\");"
+    );
+    buf.push_str("            }\n");
+    buf.push_str("            else if (value.Length == 2)\n");
+    buf.push_str("            {\n");
+    let _ = writeln!(
+        buf,
+        "                if (!char.IsSurrogatePair(value[0], value[1])) throw new {ex}(\"{name}\", \"single_scalar\");"
+    );
+    buf.push_str("            }\n");
+    buf.push_str("            else\n");
+    buf.push_str("            {\n");
+    let _ = writeln!(
+        buf,
+        "                throw new {ex}(\"{name}\", \"single_scalar\");"
+    );
+    buf.push_str("            }\n");
+}
+
+fn emit_slot_validation_expr(
+    var: &str,
+    pascal_slot: &str,
+    ty: &TypeRef,
+    domains: &BTreeMap<&str, &DomainDef>,
+) -> String {
+    match ty {
+        TypeRef::String | TypeRef::Ref(_) => {
+            format!("__CultgenDomain.Present({var}, \"{pascal_slot}\")")
+        }
+        TypeRef::Named(n) => {
+            if let Some(d) = domains.get(n.as_str()) {
+                if matches!(d.base, DomainBase::String | DomainBase::CharScalar) {
+                    format!(
+                        "__CultgenDomain.Validate{n}(__CultgenDomain.Present({var}, \"{pascal_slot}\"))"
+                    )
+                } else {
+                    format!("__CultgenDomain.Validate{n}({var})")
+                }
+            } else {
+                format!("__CultgenDomain.Present({var}, \"{pascal_slot}\")")
+            }
+        }
+        TypeRef::Option(inner) => match inner.as_ref() {
+            TypeRef::Bytes => format!("{var} is {{ }} __b_{var} ? __b_{var}.ToArray() : (ReadOnlyMemory<byte>?)null"),
+            TypeRef::Named(n) if domains.contains_key(n.as_str()) => {
+                let d = domains[n.as_str()];
+                if matches!(d.base, DomainBase::String | DomainBase::CharScalar) {
+                    format!("{var} is null ? null : __CultgenDomain.Validate{n}({var})")
+                } else {
+                    format!("{var} is {{ }} __v_{var} ? __CultgenDomain.Validate{n}(__v_{var}) : ({}?)null", cs_domain_prim(d.base))
+                }
+            }
+            TypeRef::List(elem) => {
+                let check = emit_list_items_check(
+                    &format!("__l_{var}"),
+                    pascal_slot,
+                    elem,
+                    domains,
+                    false,
+                );
+                format!("{var} is null ? null : {check}")
+            }
+            TypeRef::ImmutableArray(elem) => {
+                let check = emit_list_items_check(
+                    &format!("__l_{var}"),
+                    pascal_slot,
+                    elem,
+                    domains,
+                    true,
+                );
+                format!("{var} is {{ }} __l_{var} ? {check} : ({}?)null", cs_type(inner, domains))
+            }
+            _ => var.to_string(),
+        },
+        TypeRef::List(elem) => {
+            let present = format!("__CultgenDomain.Present({var}, \"{pascal_slot}\")");
+            emit_list_items_check(&present, pascal_slot, elem, domains, false)
+        }
+        TypeRef::ImmutableArray(elem) => {
+            let present = format!("__CultgenDomain.PresentImmutableArray({var}, \"{pascal_slot}\")");
+            emit_list_items_check(&present, pascal_slot, elem, domains, true)
+        }
+        _ => var.to_string(),
+    }
+}
+
+fn emit_list_items_check(
+    list_expr: &str,
+    pascal_slot: &str,
+    elem: &TypeRef,
+    domains: &BTreeMap<&str, &DomainDef>,
+    is_immutable: bool,
+) -> String {
+    if let TypeRef::Option(_) = elem {
+        // Nullable items allowed; if domain inner, check non-null items via helper?
+        // For Option<Domain> in list, handle if needed:
+        if let TypeRef::Option(inner) = elem
+            && let TypeRef::Named(n) = inner.as_ref()
+            && domains.contains_key(n.as_str())
+        {
+            // Keep simple inline validation via helper not needed if loop; wait: expression context!
+            return list_expr.to_string();
+        }
+        return list_expr.to_string();
+    }
+    if matches!(elem, TypeRef::Named(n) if domains.contains_key(n.as_str()))
+        || !cs_is_value_type(elem, domains)
+    {
+        if !cs_is_value_type(elem, domains) {
+            return format!("__CultgenDomain.NonNullItems({list_expr}, \"{pascal_slot}\")");
+        }
+    }
+    let _ = is_immutable;
+    list_expr.to_string()
+}
+
+fn emit_list_domain_loop(
+    buf: &mut String,
+    indent: &str,
+    prop_expr: &str,
+    ty: &TypeRef,
+    domains: &BTreeMap<&str, &DomainDef>,
+) {
+    let (elem, is_imm, is_opt) = match ty {
+        TypeRef::List(e) => (e.as_ref(), false, false),
+        TypeRef::ImmutableArray(e) => (e.as_ref(), true, false),
+        TypeRef::Option(inner) => match inner.as_ref() {
+            TypeRef::List(e) => (e.as_ref(), false, true),
+            TypeRef::ImmutableArray(e) => (e.as_ref(), true, true),
+            _ => return,
+        },
+        _ => return,
+    };
+
+    let (inner_elem, elem_opt) = match elem {
+        TypeRef::Option(e) => (e.as_ref(), true),
+        other => (other, false),
+    };
+
+    let TypeRef::Named(dname) = inner_elem else {
+        return;
+    };
+    if !domains.contains_key(dname.as_str()) {
+        return;
+    }
+
+    let len_prop = if is_imm { "Length" } else { "Count" };
+    if is_opt {
+        let _ = writeln!(buf, "{indent}if ({prop_expr} is {{ }} __arr_{prop_expr})");
+        let _ = writeln!(buf, "{indent}{{");
+        let _ = writeln!(buf, "{indent}    for (var i = 0; i < __arr_{prop_expr}.{len_prop}; i++)");
+        let _ = writeln!(buf, "{indent}    {{");
+        if elem_opt {
+            let _ = writeln!(buf, "{indent}        if (__arr_{prop_expr}[i] is {{ }} __item) __CultgenDomain.Validate{dname}(__item);");
+        } else {
+            let _ = writeln!(buf, "{indent}        __CultgenDomain.Validate{dname}(__arr_{prop_expr}[i]);");
+        }
+        let _ = writeln!(buf, "{indent}    }}");
+        let _ = writeln!(buf, "{indent}}}");
+    } else {
+        let _ = writeln!(buf, "{indent}for (var i = 0; i < {prop_expr}.{len_prop}; i++)");
+        let _ = writeln!(buf, "{indent}{{");
+        if elem_opt {
+            let _ = writeln!(buf, "{indent}    if ({prop_expr}[i] is {{ }} __item) __CultgenDomain.Validate{dname}(__item);");
+        } else {
+            let _ = writeln!(buf, "{indent}    __CultgenDomain.Validate{dname}({prop_expr}[i]);");
+        }
+        let _ = writeln!(buf, "{indent}}}");
+    }
+}
+
+fn cs_default_expr(
+    default: &DefaultValue,
+    ty: &TypeRef,
+    ir: &NormalizedIr,
+    domains: &BTreeMap<&str, &DomainDef>,
+) -> String {
+    match default {
+        DefaultValue::Null => "null".to_string(),
+        DefaultValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        DefaultValue::Int(i) => {
+            if matches!(ty, TypeRef::I64 | TypeRef::I64Bits)
+                || matches!(ty, TypeRef::Named(n) if domains.get(n.as_str()).is_some_and(|d| d.base == DomainBase::I64))
+            {
+                format!("{i}L")
+            } else if matches!(ty, TypeRef::Named(n) if domains.get(n.as_str()).is_some_and(|d| matches!(d.base, DomainBase::U8 | DomainBase::Channel))) {
+                format!("(byte){i}")
+            } else {
+                format!("{i}")
+            }
+        }
+        DefaultValue::Float(f) => format_cs_double(*f),
+        DefaultValue::String(s) => format!("\"{}\"", escape_cs_str(s)),
+        DefaultValue::EmptyBytes => "Array.Empty<byte>()".to_string(),
+        DefaultValue::EmptyList => {
+            let inner_ty = match ty {
+                TypeRef::Option(inner) => inner.as_ref(),
+                other => other,
+            };
+            match inner_ty {
+                TypeRef::ImmutableArray(elem) => {
+                    format!("ImmutableArray<{}>.Empty", cs_type(elem, domains))
+                }
+                TypeRef::List(elem) => format!("new List<{}>()", cs_type(elem, domains)),
+                _ => "null!".to_string(),
+            }
+        }
+        DefaultValue::Variant { variant } => {
+            let inner_ty = match ty {
+                TypeRef::Option(inner) => inner.as_ref(),
+                other => other,
+            };
+            let union_name = match inner_ty {
+                TypeRef::Named(n) | TypeRef::Ref(n) => n.as_str(),
+                _ => "",
+            };
+            let cs_arm = ir
+                .unions
+                .iter()
+                .find(|u| u.name == union_name)
+                .and_then(|u| u.arms.iter().find(|a| a.variant_name == *variant))
+                .map(|a| {
+                    a.cs_type_name
+                        .clone()
+                        .unwrap_or_else(|| format!("{union_name}{}", a.variant_name))
+                })
+                .unwrap_or_else(|| format!("{union_name}{variant}"));
+            format!("new {cs_arm}()")
+        }
+    }
+}
+
+struct CsClassSpec<'a> {
+    name: &'a str,
+    base_class: Option<&'a str>,
+    doc: &'a Option<String>,
+    slots: &'a [NormalizedSlot],
+    validate: bool,
+    doc_meta: Option<&'a NormalizedDocument>,
+}
+
+fn emit_cs_class(
+    buf: &mut String,
+    spec: &CsClassSpec<'_>,
+    ir: &NormalizedIr,
+    domains: &BTreeMap<&str, &DomainDef>,
+) {
+    let ex = format!("global::{}", ir.domain_exception);
+    let non_opt_bytes: Vec<&NormalizedSlot> = spec
+        .slots
+        .iter()
+        .filter(|s| matches!(s.ty, TypeRef::Bytes))
+        .collect();
+    let has_bytes = !non_opt_bytes.is_empty();
+    let is_factory_only = spec
+        .doc_meta
+        .is_some_and(|d| matches!(d.constructor, ConstructorMode::FactoryOnly(_)));
+
+    // Split private [SerializationConstructor] + public byte[] ctor ONLY when validate == true AND has_bytes,
+    // or FactoryOnly (which always has AllowPrivate = true + private [SerializationConstructor]).
+    let allow_private = is_factory_only || (spec.validate && has_bytes);
+    let needs_receiver = has_bytes || spec.validate;
+
+    push_xml_doc(buf, "    ", spec.doc);
+    if let Some(doc) = spec.doc_meta {
+        let _ = writeln!(
+            buf,
+            "    [CultDocument(\"{}\", \"{}\")]",
+            escape_cs_str(&doc.schema),
+            escape_cs_str(&doc.version)
+        );
+        if doc.global {
+            buf.push_str("    [CultGlobal]\n");
+        }
+    }
+    if allow_private {
+        buf.push_str("    [MessagePackObject(AllowPrivate = true)]\n");
+    } else {
+        buf.push_str("    [MessagePackObject]\n");
+    }
+
+    let base_clause = match (spec.base_class, needs_receiver) {
+        (Some(b), true) => format!(" : {b}, IMessagePackSerializationCallbackReceiver"),
+        (Some(b), false) => format!(" : {b}"),
+        (None, true) => " : IMessagePackSerializationCallbackReceiver".to_string(),
+        (None, false) => String::new(),
+    };
+    let _ = writeln!(buf, "    public sealed partial class {}{base_clause}", spec.name);
+    buf.push_str("    {\n");
+
+    for slot in &non_opt_bytes {
+        let camel = to_camel_case(&slot.name);
+        if allow_private {
+            buf.push_str("        [IgnoreMember]\n");
+        }
+        let _ = writeln!(buf, "        private readonly bool _{camel}WasDefault;");
+    }
+    if !non_opt_bytes.is_empty() {
+        buf.push('\n');
+    }
+
+    for slot in spec.slots {
+        push_xml_doc(buf, "        ", &slot.doc);
+        let prop = to_pascal_case(&slot.name);
+        let cty = cs_type(&slot.ty, domains);
+        let _ = writeln!(buf, "        [Key({})]", slot.key);
+        let _ = writeln!(buf, "        public {cty} {prop} {{ get; }}");
+    }
+
+    if let Some(doc) = spec.doc_meta
+        && let ConstructorMode::FactoryOnly(factory_only) = &doc.constructor
+        && let Some(helper) = &factory_only.key_helper
+    {
+        let pkg_prefix = ir
+            .package
+            .split('.')
+            .next()
+            .map(to_pascal_case)
+            .unwrap_or_else(|| "Contract".to_string());
+        let helper_pascal = to_pascal_case(helper);
+        let arm_slots: BTreeSet<u16> = factory_only
+            .factories
+            .iter()
+            .map(|f| f.arm.slot as u16)
+            .collect();
+        let key_args: Vec<String> = doc
+            .slots
+            .iter()
+            .filter(|s| !arm_slots.contains(&s.key))
+            .map(|s| to_pascal_case(&s.name))
+            .collect();
+        buf.push('\n');
+        buf.push_str("        [IgnoreMember]\n");
+        let _ = writeln!(
+            buf,
+            "        public string RecordKey => {pkg_prefix}Keys.{helper_pascal}({});",
+            key_args.join(", ")
+        );
+    }
+
+    // Determine contiguous trailing null defaults for [SerializationConstructor] = null.
+    let mut trailing_null_start = spec.slots.len();
+    for i in (0..spec.slots.len()).rev() {
+        let s = &spec.slots[i];
+        if matches!(s.ty, TypeRef::Option(_)) && matches!(s.default, Some(DefaultValue::Null)) {
+            trailing_null_start = i;
+        } else {
+            break;
+        }
+    }
+
+    // Determine contiguous trailing defaulted slots for convenience overload (when at least one is non-Null).
+    let mut trailing_default_start = spec.slots.len();
+    for i in (0..spec.slots.len()).rev() {
+        if spec.slots[i].default.is_some() {
+            trailing_default_start = i;
+        } else {
+            break;
+        }
+    }
+    let has_non_null_trailing_default = (trailing_default_start..spec.slots.len())
+        .any(|i| !matches!(spec.slots[i].default, Some(DefaultValue::Null)));
+
+    if !spec.slots.is_empty() || is_factory_only || !needs_receiver {
+        let deser_params: Vec<String> = spec
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                let pname = cs_ident_param(&s.name);
+                let cty = cs_type(&s.ty, domains);
+                if idx >= trailing_null_start && !is_factory_only {
+                    format!("{cty} {pname} = null")
+                } else {
+                    format!("{cty} {pname}")
+                }
+            })
+            .collect();
+
+        let deser_vis = if allow_private { "private" } else { "public" };
+        buf.push('\n');
+        buf.push_str("        [SerializationConstructor]\n");
+        let _ = writeln!(
+            buf,
+            "        {deser_vis} {}({})",
+            spec.name,
+            deser_params.join(", ")
+        );
+        buf.push_str("        {\n");
+        for slot in spec.slots {
+            let pname = cs_ident_param(&slot.name);
+            let prop = to_pascal_case(&slot.name);
+            let camel = to_camel_case(&slot.name);
+            if matches!(slot.ty, TypeRef::Bytes) {
+                let _ = writeln!(
+                    buf,
+                    "            _{camel}WasDefault = {pname}.Equals(default(ReadOnlyMemory<byte>));"
+                );
+                let _ = writeln!(buf, "            {prop} = {pname}.ToArray();");
+            } else {
+                let expr = emit_slot_validation_expr(&pname, &prop, &slot.ty, domains);
+                let _ = writeln!(buf, "            {prop} = {expr};");
+                emit_list_domain_loop(buf, "            ", &prop, &slot.ty, domains);
+            }
+        }
+        // When validate == true WITHOUT non-optional bytes, [SerializationConstructor] IS public and calls Validate() once.
+        if spec.validate && !has_bytes {
+            buf.push_str("            Validate();\n");
+        }
+        buf.push_str("        }\n");
+
+        // When validate == true WITH non-optional bytes, emit public byte[] ctor(s) chaining to private [SerializationConstructor] and calling Validate().
+        if spec.validate && has_bytes && !is_factory_only {
+            let pub_params: Vec<String> = spec
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(idx, s)| {
+                    let pname = cs_ident_param(&s.name);
+                    let cty = cs_public_ctor_type(&s.ty, domains);
+                    if idx >= trailing_null_start {
+                        format!("{cty} {pname} = null")
+                    } else {
+                        format!("{cty} {pname}")
+                    }
+                })
+                .collect();
+            let chain_args: Vec<String> = spec
+                .slots
+                .iter()
+                .map(|s| {
+                    let pname = cs_ident_param(&s.name);
+                    let prop = to_pascal_case(&s.name);
+                    if matches!(s.ty, TypeRef::Bytes) {
+                        format!("new ReadOnlyMemory<byte>(__CultgenDomain.Present({pname}, \"{prop}\"))")
+                    } else {
+                        pname
+                    }
+                })
+                .collect();
+            buf.push('\n');
+            let _ = writeln!(
+                buf,
+                "        public {}({}) : this({})",
+                spec.name,
+                pub_params.join(", "),
+                chain_args.join(", ")
+            );
+            buf.push_str("        {\n");
+            buf.push_str("            Validate();\n");
+            buf.push_str("        }\n");
+
+            // Also provide Create(...) accepting ReadOnlyMemory<byte> directly.
+            let create_params: Vec<String> = spec
+                .slots
+                .iter()
+                .map(|s| format!("{} {}", cs_type(&s.ty, domains), cs_ident_param(&s.name)))
+                .collect();
+            let create_args: Vec<String> = spec
+                .slots
+                .iter()
+                .map(|s| cs_ident_param(&s.name))
+                .collect();
+            buf.push('\n');
+            let _ = writeln!(
+                buf,
+                "        public static {} Create({})",
+                spec.name,
+                create_params.join(", ")
+            );
+            buf.push_str("        {\n");
+            let _ = writeln!(
+                buf,
+                "            var instance = new {}({});",
+                spec.name,
+                create_args.join(", ")
+            );
+            for slot in &non_opt_bytes {
+                let prop = to_pascal_case(&slot.name);
+                let camel = to_camel_case(&slot.name);
+                let _ = writeln!(
+                    buf,
+                    "            if (instance._{camel}WasDefault) throw new {ex}(\"{prop}\", \"present\");"
+                );
+            }
+            buf.push_str("            instance.Validate();\n");
+            buf.push_str("            return instance;\n");
+            buf.push_str("        }\n");
+        }
+
+        // Convenience overload omitting trailing non-null defaulted slots.
+        if !is_factory_only && has_non_null_trailing_default {
+            let short_params: Vec<String> = spec.slots[..trailing_default_start]
+                .iter()
+                .map(|s| {
+                    let cty = if spec.validate && has_bytes {
+                        cs_public_ctor_type(&s.ty, domains)
+                    } else {
+                        cs_type(&s.ty, domains)
+                    };
+                    format!("{cty} {}", cs_ident_param(&s.name))
+                })
+                .collect();
+            let mut forward_args: Vec<String> = spec.slots[..trailing_default_start]
+                .iter()
+                .map(|s| cs_ident_param(&s.name))
+                .collect();
+            for s in &spec.slots[trailing_default_start..] {
+                let def = s.default.as_ref().expect("default present");
+                forward_args.push(cs_default_expr(def, &s.ty, ir, domains));
+            }
+            buf.push('\n');
+            let _ = writeln!(
+                buf,
+                "        public {}({}) : this({}) {{ }}",
+                spec.name,
+                short_params.join(", "),
+                forward_args.join(", ")
+            );
+        }
+    }
+
+    // Factory methods for FactoryOnly documents
+    if let Some(doc) = spec.doc_meta
+        && let ConstructorMode::FactoryOnly(factory_only) = &doc.constructor
+    {
+        for factory in &factory_only.factories {
+            push_xml_doc(buf, "        ", &factory.doc);
+            let mut params = Vec::new();
+            let mut slot_exprs: BTreeMap<u16, String> = BTreeMap::new();
+            let mut param_map = BTreeMap::new();
+
+            for p in &factory.params {
+                param_map.insert(p.name.as_str(), p);
+                let pname = cs_ident_param(&p.name);
+                let pascal_param = to_pascal_case(&p.name);
+                let cty = cs_type(&p.ty, domains);
+                params.push(format!("{cty} {pname}"));
+
+                if !p.copy_to.is_empty() {
+                    for copy in &p.copy_to {
+                        let prop = to_pascal_case(&copy.field);
+                        slot_exprs.insert(
+                            copy.slot as u16,
+                            format!("__CultgenDomain.Present({pname}, \"{pascal_param}\").{prop}"),
+                        );
+                    }
+                } else if let Some(target_slot) = doc.slots.iter().find(|s| s.name == p.name) {
+                    let expr = emit_factory_param_expr(&pname, &pascal_param, &p.ty, domains);
+                    slot_exprs.insert(target_slot.key, expr);
+                }
+            }
+
+            let union = ir
+                .unions
+                .iter()
+                .find(|u| u.name == factory.arm.union)
+                .expect("validated union");
+            let arm = union
+                .arms
+                .iter()
+                .find(|a| a.variant_name == factory.arm.variant)
+                .expect("validated arm");
+            let arm_cs_name = arm
+                .cs_type_name
+                .clone()
+                .unwrap_or_else(|| format!("{}{}", union.name, arm.variant_name));
+            let arm_args: Vec<String> = factory
+                .arm
+                .args
+                .iter()
+                .map(|arg_name| {
+                    let p = param_map[arg_name.as_str()];
+                    let pname = cs_ident_param(&p.name);
+                    let pascal_param = to_pascal_case(&p.name);
+                    emit_factory_param_expr(&pname, &pascal_param, &p.ty, domains)
+                })
+                .collect();
+            slot_exprs.insert(
+                factory.arm.slot as u16,
+                format!("new {arm_cs_name}({})", arm_args.join(", ")),
+            );
+
+            let ctor_args: Vec<String> = doc
+                .slots
+                .iter()
+                .map(|s| slot_exprs[&s.key].clone())
+                .collect();
+
+            buf.push('\n');
+            let _ = writeln!(
+                buf,
+                "        public static {} {}({})",
+                doc.name,
+                factory.cs_name,
+                params.join(", ")
+            );
+            buf.push_str("        {\n");
+            if doc.validate {
+                let _ = writeln!(
+                    buf,
+                    "            var __result = new {}({});",
+                    doc.name,
+                    ctor_args.join(", ")
+                );
+                buf.push_str("            __result.Validate();\n");
+                buf.push_str("            return __result;\n");
+            } else {
+                let _ = writeln!(
+                    buf,
+                    "            return new {}({});",
+                    doc.name,
+                    ctor_args.join(", ")
+                );
+            }
+            buf.push_str("        }\n");
+        }
+    }
+
+    if needs_receiver {
+        buf.push('\n');
+        buf.push_str("        void IMessagePackSerializationCallbackReceiver.OnBeforeSerialize() { }\n\n");
+        buf.push_str("        void IMessagePackSerializationCallbackReceiver.OnAfterDeserialize()\n");
+        buf.push_str("        {\n");
+        for slot in &non_opt_bytes {
+            let prop = to_pascal_case(&slot.name);
+            let camel = to_camel_case(&slot.name);
+            let _ = writeln!(
+                buf,
+                "            if (_{camel}WasDefault) throw new {ex}(\"{prop}\", \"present\");"
+            );
+        }
+        // Only call Validate() in OnAfterDeserialize() when [SerializationConstructor] did NOT call it.
+        if spec.validate && (has_bytes || is_factory_only) {
+            buf.push_str("            Validate();\n");
+        }
+        buf.push_str("        }\n");
+    }
+
+    if spec.validate {
+        buf.push('\n');
+        buf.push_str("        partial void Validate();\n");
+    }
+
+    buf.push_str("    }\n\n");
+}
+
+fn emit_factory_param_expr(
+    pname: &str,
+    pascal_param: &str,
+    ty: &TypeRef,
+    domains: &BTreeMap<&str, &DomainDef>,
+) -> String {
+    match ty {
+        TypeRef::Bytes => format!("__CultgenDomain.PresentBytes({pname}, \"{pascal_param}\")"),
+        _ => emit_slot_validation_expr(pname, pascal_param, ty, domains),
+    }
+}
+
+fn emit_types_cs(ir: &NormalizedIr, domains: &BTreeMap<&str, &DomainDef>) -> String {
+    let mut buf = String::new();
+    buf.push_str("// <auto-generated by cultgen/>\n");
+    buf.push_str("#nullable enable\n");
+    buf.push_str("using System;\n");
+    buf.push_str("using System.Collections.Generic;\n");
+    buf.push_str("using System.Collections.Immutable;\n");
+    buf.push_str("using MessagePack;\n\n");
+    let _ = writeln!(buf, "namespace {}", ir.cs_namespace);
+    buf.push_str("{\n");
+
+    for rec in &ir.records {
+        if !rec.used_standalone {
+            continue;
+        }
+        let spec = CsClassSpec {
+            name: &rec.cs_type_name,
+            base_class: None,
+            doc: &rec.doc,
+            slots: &rec.slots,
+            validate: rec.validate,
+            doc_meta: None,
+        };
+        emit_cs_class(&mut buf, &spec, ir, domains);
+    }
+
+    for union in &ir.unions {
+        push_xml_doc(&mut buf, "    ", &union.doc);
+        for arm in &union.arms {
+            let cs_name = arm
+                .cs_type_name
+                .clone()
+                .unwrap_or_else(|| format!("{}{}", union.name, arm.variant_name));
+            let _ = writeln!(buf, "    [Union({}, typeof({cs_name}))]", arm.key);
+        }
+        let _ = writeln!(buf, "    public abstract partial class {}", union.name);
+        buf.push_str("    {\n");
+        let _ = writeln!(buf, "        internal {}() {{ }}", union.name);
+        buf.push_str("    }\n\n");
+
+        for arm in &union.arms {
+            let cs_name = arm
+                .cs_type_name
+                .clone()
+                .unwrap_or_else(|| format!("{}{}", union.name, arm.variant_name));
+            let spec = CsClassSpec {
+                name: &cs_name,
+                base_class: Some(&union.name),
+                doc: &arm.doc,
+                slots: &arm.flattened_slots,
+                validate: false,
+                doc_meta: None,
+            };
+            emit_cs_class(&mut buf, &spec, ir, domains);
+        }
+    }
+
+    buf.push_str("}\n");
+    normalize_lf(buf)
+}
+
+fn emit_documents_cs(ir: &NormalizedIr, domains: &BTreeMap<&str, &DomainDef>) -> String {
+    let mut buf = String::new();
+    buf.push_str("// <auto-generated by cultgen/>\n");
+    buf.push_str("#nullable enable\n");
+    buf.push_str("using System;\n");
+    buf.push_str("using System.Collections.Generic;\n");
+    buf.push_str("using System.Collections.Immutable;\n");
+    buf.push_str("using GameCult.Caching;\n");
+    buf.push_str("using MessagePack;\n\n");
+    let _ = writeln!(buf, "namespace {}", ir.cs_namespace);
+    buf.push_str("{\n");
+
+    for doc in &ir.documents {
+        let spec = CsClassSpec {
+            name: &doc.name,
+            base_class: None,
+            doc: &doc.doc,
+            slots: &doc.slots,
+            validate: doc.validate,
+            doc_meta: Some(doc),
+        };
+        emit_cs_class(&mut buf, &spec, ir, domains);
+    }
+
+    buf.push_str("}\n");
+    normalize_lf(buf)
+}

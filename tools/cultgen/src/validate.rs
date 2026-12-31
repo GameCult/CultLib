@@ -750,9 +750,11 @@ pub fn validate_post_monomorph(
     for union in &ir.unions {
         claim_cs_name(&union.name, &union.origin_path, out);
         for arm in &union.arms {
-            if let Some(cs_name) = &arm.cs_type_name {
-                claim_cs_name(cs_name, &arm.origin_path, out);
-            }
+            let cs_name = arm
+                .cs_type_name
+                .clone()
+                .unwrap_or_else(|| format!("{}{}", union.name, arm.variant_name));
+            claim_cs_name(&cs_name, &arm.origin_path, out);
         }
     }
     for doc in &ir.documents {

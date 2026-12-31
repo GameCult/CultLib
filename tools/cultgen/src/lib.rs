@@ -1,3 +1,4 @@
+pub mod emit;
 pub mod ir;
 pub mod loader;
 pub mod lock;

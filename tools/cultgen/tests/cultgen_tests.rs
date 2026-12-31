@@ -1253,6 +1253,137 @@ fn ron_loader_reports_file_line_col_and_cli_runs_ir_lock_check() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn cli_emit_and_check_detect_one_byte_drift_missing_and_extra_files() {
+    let dir = tempfile_dir("cultgen_emit_check_test");
+    let schema_ron = dir.join("schema.cult.ron");
+    std::fs::write(
+        &schema_ron,
+        r#"Schema(
+  package: "demo.pkg",
+  cs_namespace: "GameCult.Demo",
+  domain_exception: "GameCult.Demo.DemoDomainException",
+  rust_error_type: "DemoDomainError",
+  domains: [
+    (name: "Seq", base: I32, rules: [Min(1.0)], doc: Some("Seq >= 1")),
+  ],
+  records: [
+    (name: "Bind", slots: [(key: 0, name: "path", ty: String)]),
+  ],
+  documents: [
+    (
+      name: "Item",
+      type_id: "demo.item",
+      schema: "demo.item.v1",
+      version: "demo.item.v1",
+      slots: [
+        (key: 0, name: "seq", ty: Named("Seq")),
+        (key: 1, name: "bind", ty: Ref("Bind")),
+      ],
+    ),
+  ],
+)
+"#,
+    )
+    .unwrap();
+
+    let lock_path = dir.join("schema.lock");
+    let rs_dir = dir.join("rs");
+    let cs_dir = dir.join("cs");
+    let ts_dir = dir.join("ts");
+    let parity_dir = dir.join("parity");
+    let exe = env!("CARGO_BIN_EXE_cultgen");
+
+    let out = Command::new(exe)
+        .args(["lock", schema_ron.to_str().unwrap(), "--lock", lock_path.to_str().unwrap(), "--update"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let emit_args = [
+        "emit",
+        schema_ron.to_str().unwrap(),
+        "--lock",
+        lock_path.to_str().unwrap(),
+        "--rs",
+        rs_dir.to_str().unwrap(),
+        "--cs",
+        cs_dir.to_str().unwrap(),
+        "--ts",
+        ts_dir.to_str().unwrap(),
+        "--parity",
+        parity_dir.to_str().unwrap(),
+        "--ts-cultcache-import",
+        "@gamecult/cultcache-ts",
+    ];
+    let out = Command::new(exe).args(emit_args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let check_args = [
+        "check",
+        schema_ron.to_str().unwrap(),
+        "--lock",
+        lock_path.to_str().unwrap(),
+        "--rs",
+        rs_dir.to_str().unwrap(),
+        "--cs",
+        cs_dir.to_str().unwrap(),
+        "--ts",
+        ts_dir.to_str().unwrap(),
+        "--parity",
+        parity_dir.to_str().unwrap(),
+        "--ts-cultcache-import",
+        "@gamecult/cultcache-ts",
+    ];
+    let out = Command::new(exe).args(check_args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Flip 1 byte in each target output and verify `cultgen check` fails naming that exact file.
+    for target_file in [
+        rs_dir.join("types.rs"),
+        cs_dir.join("Types.g.cs"),
+        ts_dir.join("codecs.ts"),
+        parity_dir.join("type-names.txt"),
+        parity_dir.join("catalog-members.tsv"),
+    ] {
+        let orig = std::fs::read(&target_file).unwrap();
+        let mut flipped = orig.clone();
+        flipped[0] ^= 0x01;
+        std::fs::write(&target_file, &flipped).unwrap();
+
+        let fail = Command::new(exe).args(check_args).output().unwrap();
+        assert!(!fail.status.success(), "expected drift failure for {}", target_file.display());
+        let stderr = String::from_utf8_lossy(&fail.stderr);
+        assert!(
+            stderr.contains(target_file.to_str().unwrap()) && stderr.contains("1-byte drift"),
+            "stderr for {}: {stderr}",
+            target_file.display()
+        );
+        std::fs::write(&target_file, &orig).unwrap();
+    }
+
+    // Extra file detection
+    let extra = ts_dir.join("stale.ts");
+    std::fs::write(&extra, "// stale\n").unwrap();
+    let fail = Command::new(exe).args(check_args).output().unwrap();
+    assert!(!fail.status.success());
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("stale.ts") && stderr.contains("unexpected extra file"), "stderr: {stderr}");
+    std::fs::remove_file(&extra).unwrap();
+
+    // Missing file detection
+    let missing = parity_dir.join("type-names.txt");
+    let saved = std::fs::read(&missing).unwrap();
+    std::fs::remove_file(&missing).unwrap();
+    let fail = Command::new(exe).args(check_args).output().unwrap();
+    assert!(!fail.status.success());
+    let stderr = String::from_utf8_lossy(&fail.stderr);
+    assert!(stderr.contains("type-names.txt") && stderr.contains("missing generated"), "stderr: {stderr}");
+    std::fs::write(&missing, &saved).unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
