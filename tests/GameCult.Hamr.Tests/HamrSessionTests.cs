@@ -627,6 +627,67 @@ namespace GameCult.Hamr.Tests
             psi.ArgumentList.Should().Contain(outClip);
             psi.RedirectStandardOutput.Should().BeTrue();
             psi.RedirectStandardError.Should().BeTrue();
+
+            string percentDir = Path.Combine(_tempDir, "100%dir", "frames_0001");
+            var percentPsi = FfmpegFrameRecorder.BuildMuxStartInfo(percentDir, 15.0, outClip);
+            percentPsi.WorkingDirectory.Should().Be(Path.GetFullPath(percentDir));
+            percentPsi.ArgumentList.Should().Contain("f_%04d.png");
+            percentPsi.ArgumentList.Should().Contain(Path.GetFullPath(outClip));
+        }
+
+        [Test]
+        public void Round2HighFriction_NaNTicksAndFps_AccumulatorNaNGuards_AndLootFilterBitmaskValidation()
+        {
+            // 1. SnakeCaseEnumConverter<EinheriLootFilter>: rejects undefined bitmask bits while accepting Any (0xFFFFFFFFu) and defined combinations.
+            JsonSerializer.Deserialize<EinheriLootFilter>("\"any\"", HamrJson.SerializerOptions)
+                .Should().Be(EinheriLootFilter.Any);
+            JsonSerializer.Deserialize<EinheriLootFilter>("4294967295", HamrJson.SerializerOptions)
+                .Should().Be(EinheriLootFilter.Any);
+            JsonSerializer.Deserialize<EinheriLootFilter>("\"weapon, module\"", HamrJson.SerializerOptions)
+                .Should().Be(EinheriLootFilter.Weapon | EinheriLootFilter.Module);
+
+            Action badNumericMask = () => JsonSerializer.Deserialize<EinheriLootFilter>("1024", HamrJson.SerializerOptions);
+            badNumericMask.Should().Throw<JsonException>();
+            Action badHighMask = () => JsonSerializer.Deserialize<EinheriLootFilter>("2147483648", HamrJson.SerializerOptions);
+            badHighMask.Should().Throw<JsonException>();
+
+            // 2. HamrWindowAccumulator guards non-finite path/health/heat deltas cleanly.
+            var acc = new HamrWindowAccumulator();
+            var s1 = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitZ, healthRatio: float.MaxValue, heatOrResourceLoad: -float.MaxValue);
+            var s2 = new EinheriSelfState(new Vector3(1e38f, 0f, 0f), Vector3.Zero, Vector3.UnitZ, healthRatio: -float.MaxValue, heatOrResourceLoad: float.MaxValue);
+            acc.RecordTick(new EinheriObservation(new EinheriTickContext(1, 0.1f, float.NaN, 1, 1, 1), s1, ReadOnlySpan<EinheriContact>.Empty), 0.1, -1, null);
+            acc.RecordTick(new EinheriObservation(new EinheriTickContext(2, 0.1f, float.NaN, 1, 1, 1), s2, ReadOnlySpan<EinheriContact>.Empty), 0.1, -1, null);
+            HamrWindowDigestDto digest = acc.BuildDigest();
+            float.IsFinite(digest.PathDistanceM).Should().BeTrue();
+            float.IsFinite(digest.Health.Delta).Should().BeTrue();
+            float.IsFinite(digest.HeatOrResource.Delta).Should().BeTrue();
+            digest.NotableEvents.Should().OnlyContain(ev => !ev.Delta.HasValue || float.IsFinite(ev.Delta.Value));
+
+            // 3. HamrSession guards NaN DefaultCaptureFps and NaN obs.Tick.ElapsedTimeSec.
+            var ontology = new SmartObjectOntologyBuilder().Build();
+            var actor = new FakeEinheriActor(ontology, default, default, default);
+            var host = new FakeHamrHost(actor, ontology);
+            var options = new HamrSessionOptions(_tempDir)
+            {
+                InitialSettleFrames = 0,
+                WindowEndSettleFrames = 0,
+                EnableVideoEncoding = false,
+                DefaultCaptureMode = HamrCaptureMode.None,
+                DefaultCaptureFps = double.NaN
+            };
+            var session = new HamrSession(host, options, EinherjarRegistry.Default, new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+            HamrSession.WriteJsonAtomic(Path.Combine(_tempDir, "cmd_0001.json"), new HamrStepCommand { DurationS = 0.05 });
+            for (int i = 0; i < 10 && session.NextStepIndex < 2; i++)
+            {
+                if (session.Phase == HamrSessionPhase.RunningWindow)
+                {
+                    session.StepSimulationTick(1.0 / 60.0);
+                }
+                session.StepProcessFrame(1.0 / 60.0);
+            }
+            session.NextStepIndex.Should().Be(2);
+            File.Exists(Path.Combine(_tempDir, "state_0001.json")).Should().BeTrue();
         }
 
         [Test]

@@ -23,13 +23,13 @@ namespace GameCult.Einherjar.Policy
         /// <summary>Push 1 if branch index <see cref="PolicyOp.ArgA"/> is currently active, otherwise 0.</summary>
         IsBranchActive = 3,
 
-        /// <summary>Pop two values and push <c>a + b</c> (sanitized finite).</summary>
+        /// <summary>Pop two values and push <c>a + b</c>.</summary>
         Add = 4,
 
-        /// <summary>Pop two values and push <c>a - b</c> (sanitized finite).</summary>
+        /// <summary>Pop two values and push <c>a - b</c>.</summary>
         Sub = 5,
 
-        /// <summary>Pop two values and push <c>a * b</c> (sanitized finite).</summary>
+        /// <summary>Pop two values and push <c>a * b</c>.</summary>
         Mul = 6,
 
         /// <summary>Pop two values and push <c>a / b</c>, returning 0 if divisor is near-zero or non-finite.</summary>
@@ -38,7 +38,7 @@ namespace GameCult.Einherjar.Policy
         /// <summary>Pop two values and push <c>a % b</c>, returning 0 if divisor is near-zero or non-finite.</summary>
         ModSafe = 8,
 
-        /// <summary>Pop one value and push <c>-a</c> (sanitized finite).</summary>
+        /// <summary>Pop one value and push <c>-a</c>.</summary>
         Neg = 9,
 
         /// <summary>Pop one value and push <c>ToBool(a) ? 0 : 1</c>.</summary>

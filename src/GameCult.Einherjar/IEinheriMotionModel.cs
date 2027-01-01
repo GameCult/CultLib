@@ -106,8 +106,8 @@ namespace GameCult.Einherjar
             _maxSpeed = maxSpeed > 0.01f && float.IsFinite(maxSpeed) ? maxSpeed : 20f;
             _maxAccel = maxAccel >= 0f && float.IsFinite(maxAccel) ? maxAccel : 40f;
             _turnRateRadPerSec = turnRateRadPerSec >= 0f && float.IsFinite(turnRateRadPerSec) ? turnRateRadPerSec : MathF.PI;
-            _currentVelocity = currentVelocity;
-            _currentForward = currentForward;
+            _currentVelocity = IsFinite(currentVelocity) ? currentVelocity : Vector3.Zero;
+            _currentForward = IsFinite(currentForward) ? currentForward : Vector3.Zero;
             _maxReachDistance = maxReachDistance > 0f ? maxReachDistance : float.PositiveInfinity;
         }
 
@@ -182,15 +182,17 @@ namespace GameCult.Einherjar
             }
 
             Vector3 dir = delta / dist;
+            Vector3 safeForward = IsFinite(currentForward) ? currentForward : Vector3.Zero;
+            Vector3 safeVelocity = IsFinite(currentVelocity) ? currentVelocity : Vector3.Zero;
 
             float turnTime = 0f;
-            float fwdLenSq = currentForward.LengthSquared();
+            float fwdLenSq = safeForward.LengthSquared();
             if (fwdLenSq > 1e-6f && turnRateRadPerSec > 1e-4f)
             {
-                Vector3 fwdNorm = currentForward / MathF.Sqrt(fwdLenSq);
+                Vector3 fwdNorm = safeForward / MathF.Sqrt(fwdLenSq);
                 float cosAngle = Math.Clamp(Vector3.Dot(fwdNorm, dir), -1f, 1f);
                 float angle = MathF.Acos(cosAngle);
-                turnTime = angle / turnRateRadPerSec;
+                turnTime = float.IsFinite(angle) ? angle / turnRateRadPerSec : 0f;
             }
 
             float moveTime;
@@ -200,7 +202,7 @@ namespace GameCult.Einherjar
             }
             else
             {
-                float vAlong = Math.Clamp(Vector3.Dot(currentVelocity, dir), -maxSpeed, maxSpeed);
+                float vAlong = Math.Clamp(Vector3.Dot(safeVelocity, dir), -maxSpeed, maxSpeed);
                 float extraTime = 0f;
                 float effectiveDist = dist;
                 float vStart = vAlong;
@@ -228,6 +230,10 @@ namespace GameCult.Einherjar
             }
 
             float totalTime = 0.5f * turnTime + moveTime;
+            if (!float.IsFinite(totalTime))
+            {
+                return EinheriReachEstimate.Unreachable;
+            }
             return EinheriReachEstimate.Reachable(totalTime, riskCost: 0f, usesDiscontinuousJump: false);
         }
 

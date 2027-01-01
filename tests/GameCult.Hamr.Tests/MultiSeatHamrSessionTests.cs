@@ -282,7 +282,8 @@ namespace GameCult.Hamr.Tests
             var options = new HamrSessionOptions(_tempDir)
             {
                 DefaultCaptureMode = HamrCaptureMode.None,
-                EnableVideoEncoding = false
+                EnableVideoEncoding = false,
+                PrivilegedSeatIds = { "alpha" }
             };
             var session = new HamrSession(host, options, EinherjarRegistry.Default, new FfmpegFrameRecorder(probeOnInit: false));
             session.BeginSession();
@@ -508,7 +509,7 @@ namespace GameCult.Hamr.Tests
             ReadSeatState(discSession, "alpha", 1).Quit.Should().BeFalse();
             ReadSeatState(discSession, "alpha", 1).SeatStatus.Should().Be(HamrSeatStatus.Active);
 
-            // Step 2: Alpha continues solo while Beta runs Hold.
+            // Step 2: Alpha continues solo while already-Quit Beta receives no further snapshots.
             WriteSeatCmd(discSession, "alpha", 2, new HamrStepCommand
             {
                 DurationS = 0.1,
@@ -516,7 +517,8 @@ namespace GameCult.Hamr.Tests
                 Intent = new HamrIntentDto { Kind = TacticalIntentKind.MoveTo, Position = new[] { 20f, 0f, 0f } }
             });
             PumpStep(discSession, discHost, simDt: 1.0 / 60.0);
-            ReadSeatState(discSession, "beta", 2).ActiveIntentKind.Should().Be(TacticalIntentKind.Hold);
+            File.Exists(Path.Combine(discSession.GetSeatDir("beta"), "state_0002.json")).Should().BeFalse();
+            discSession.GetSeatNextStepIndex("beta").Should().Be(2);
             ReadSeatState(discSession, "alpha", 2).ActiveIntentKind.Should().Be(TacticalIntentKind.MoveTo);
 
             // Step 3: Last active seat quits -> session terminates.
@@ -611,7 +613,8 @@ namespace GameCult.Hamr.Tests
             var options = new HamrSessionOptions(_tempDir)
             {
                 DefaultCaptureMode = HamrCaptureMode.None,
-                EnableVideoEncoding = false
+                EnableVideoEncoding = false,
+                PrivilegedSeatIds = { "alpha" }
             };
             var session = new HamrSession(host, options, EinherjarRegistry.Default, new FfmpegFrameRecorder(probeOnInit: false));
             session.BeginSession();
@@ -887,9 +890,8 @@ namespace GameCult.Hamr.Tests
             WriteSeatCmd(quitSession, "alpha", 2, new HamrStepCommand { DurationS = 0.1, Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold } });
             PumpStep(quitSession, quitHost, simDt: 1.0 / 60.0);
 
-            HamrStepState betaQuit2 = ReadSeatState(quitSession, "beta", 2);
-            betaQuit2.SeatStatus.Should().Be(HamrSeatStatus.Quit);
-            betaQuit2.PolicyTelemetry.Should().BeNull();
+            File.Exists(Path.Combine(quitSession.GetSeatDir("beta"), "state_0002.json")).Should().BeFalse();
+            quitSession.GetSeatNextStepIndex("beta").Should().Be(2);
         }
 
         [Test]
@@ -926,7 +928,8 @@ namespace GameCult.Hamr.Tests
             quitHost.FlushRenderCount.Should().Be(0);
             quitHost.SeatList[0].CaptureFrameCount.Should().Be(0);
             quitHost.SeatList[1].CaptureFrameCount.Should().Be(0);
-            ReadSeatState(quitSession, "beta", 2).LastFramePath.Should().BeNull();
+            File.Exists(Path.Combine(quitSession.GetSeatDir("beta"), "state_0002.json")).Should().BeFalse();
+            quitSession.GetSeatNextStepIndex("beta").Should().Be(2);
 
             // Part B: TimedOutHold seat under DefaultCaptureMode=VideoAndFrame + WindowEndSettleFrames=3.
             string holdDir = Path.Combine(_tempDir, "cap_hold");
@@ -1514,7 +1517,8 @@ namespace GameCult.Hamr.Tests
                 DefaultCaptureMode = HamrCaptureMode.None,
                 EnableVideoEncoding = false,
                 SeatQuitPolicy = HamrSeatQuitPolicy.TerminateSession,
-                WindowEndSettleFrames = 0
+                WindowEndSettleFrames = 0,
+                PrivilegedSeatIds = { "alpha" }
             };
             var session = new HamrSession(host, options, EinherjarRegistry.Default, new FfmpegFrameRecorder(probeOnInit: false));
             session.BeginSession();
@@ -1949,7 +1953,9 @@ namespace GameCult.Hamr.Tests
                 host.StatusChanges.Should().Contain(("beta", HamrSeatStatus.Forfeited));
                 host.StatusChanges.Should().NotContain(s => s.SeatId == "alpha");
                 ReadSeatState(session, "alpha", 1).WindowEndReason.Should().Be(HamrWindowEndReason.HostAlert);
-                ReadSeatState(session, "beta", 2).WindowEndReason.Should().Be(HamrWindowEndReason.PeerWindowEnded);
+                HamrStepState beta2 = ReadSeatState(session, "beta", 2);
+                beta2.SeatStatus.Should().Be(HamrSeatStatus.Forfeited);
+                beta2.WindowEndReason.Should().Be(HamrWindowEndReason.ZeroDuration);
             }
 
             // 3. SeatDisconnect auto-releases solo hold.
@@ -2215,6 +2221,211 @@ namespace GameCult.Hamr.Tests
             File.WriteAllText(Path.Combine(pyDir, "state_10002.json"), "{\"step\":10002}");
             pyTask.GetAwaiter().GetResult().ExitCode.Should().Be(0);
             File.ReadAllText(Path.Combine(pyDir, "cmd_10001.json")).Should().Be("{\"duration_s\":0}");
+        }
+
+        [Test]
+        public void Round2Blockers_PrivilegeExtraCamerasBookmarkDevOps_ForfeitQuitTerminalOnce_MalformedJsonIsolation_AndStepPyGuards()
+        {
+            // Blocker 1: unprivileged seats are blocked from extra_cameras, bookmark, ALL dev_ops (teleport/swap/custom/reset),
+            //            and TakeId / Bookmarks are omitted from unprivileged state snapshots.
+            {
+                string dir = Path.Combine(_tempDir, "r2_blocker1");
+                var director = new FakePrivilegedHamrSeat("director", actorId: 1u, teamId: 1u, allowDirectorOps: true);
+                var player = new FakeHamrSeat("player", actorId: 2u, teamId: 2u);
+                var host = new FakeFullMultiSeatHost(new[] { director, player });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.FrameOnly,
+                        WindowEndSettleFrames = 0,
+                        EnableVideoEncoding = false
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                WriteSeatCmd(session, "director", 1, new HamrStepCommand
+                {
+                    DurationS = 0.05,
+                    Bookmark = "secret_dir_bookmark",
+                    ExtraCameras = new List<HamrCameraRigDto> { new HamrCameraRigDto { Name = "dir_cam" } }
+                });
+                WriteSeatCmd(session, "player", 1, new HamrStepCommand
+                {
+                    DurationS = 0.05,
+                    Bookmark = "hijack_bookmark",
+                    ExtraCameras = new List<HamrCameraRigDto> { new HamrCameraRigDto { Name = "player_cam" } },
+                    DevOps = new List<HamrDevOp>
+                    {
+                        new HamrDevOp { Teleport = new[] { 99f, 0f, 99f } },
+                        new HamrDevOp { SwapArchetype = "boss_hull" },
+                        new HamrDevOp { CustomOp = "god_mode", CustomPayload = "true" }
+                    }
+                });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                host.RecordedBookmarks.Should().Equal("secret_dir_bookmark");
+                player.DevOpsApplied.Should().BeEmpty("unprivileged seat must not invoke ANY dev_ops");
+
+                HamrStepState dir1 = ReadSeatState(session, "director", 1);
+                dir1.TakeId.Should().Be("take_01");
+                dir1.Bookmarks.Should().ContainSingle(b => b.Name == "secret_dir_bookmark");
+                dir1.ExtraCameraClips.Should().ContainSingle(c => c.Camera == "dir_cam");
+
+                HamrStepState player1 = ReadSeatState(session, "player", 1);
+                player1.TakeId.Should().BeNull("unprivileged seat must not receive global TakeId");
+                player1.Bookmarks.Should().BeNull("unprivileged seat must not receive global Bookmarks");
+                player1.ExtraCameraClips.Should().BeNull();
+                player1.Events.Should().Contain(e => e.Contains("Unauthorized:") && e.Contains("extra_cameras"));
+                player1.Events.Should().Contain(e => e.Contains("Unauthorized:") && e.Contains("bookmark"));
+                player1.Events.Should().Contain(e => e.Contains("Unauthorized:") && e.Contains("teleport"));
+                player1.Events.Should().Contain(e => e.Contains("Unauthorized:") && e.Contains("swap_archetype"));
+                player1.Events.Should().Contain(e => e.Contains("Unauthorized:") && e.Contains("custom_op"));
+            }
+
+            // Blocker 2: Forfeited and Quit seats emit terminal snapshot ONCE, then never refresh LatestSummary,
+            //            never write state_NNNN.json, and never increment NextStepIndex on subsequent windows.
+            {
+                string dir = Path.Combine(_tempDir, "r2_blocker2");
+                var alpha = new FakeHamrSeat("alpha", actorId: 1u, teamId: 1u);
+                var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+                var host = new FakeMultiSeatHost(new[] { alpha, beta });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false,
+                        SeatCommandTimeoutSec = 0.5,
+                        SeatTimeoutPolicy = HamrSeatTimeoutPolicy.Forfeit
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                // Step 1: alpha submits, beta times out -> beta forfeits and emits state_0001.json ONCE.
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand { DurationS = 0.1, Mode = HamrMode.Intent });
+                session.StepProcessFrame(0.6);
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                File.Exists(Path.Combine(session.GetSeatDir("beta"), "state_0001.json")).Should().BeTrue();
+                session.GetSeatNextStepIndex("beta").Should().Be(2);
+
+                // Step 2: alpha moves & runs solo; beta must NOT get state_0002.json or increment NextStepIndex!
+                WriteSeatCmd(session, "alpha", 2, new HamrStepCommand { DurationS = 0.1, Mode = HamrMode.Intent });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                File.Exists(Path.Combine(session.GetSeatDir("beta"), "state_0002.json")).Should().BeFalse();
+                session.GetSeatNextStepIndex("beta").Should().Be(2);
+            }
+
+            // Blocker 3: Malformed JSON in multi-seat isolates ONLY the offending seat without triggering TerminateSession!
+            {
+                string dir = Path.Combine(_tempDir, "r2_blocker3");
+                var host = CreateTwoSeatHost();
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false,
+                        SeatQuitPolicy = HamrSeatQuitPolicy.TerminateSession
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                File.WriteAllText(Path.Combine(session.GetSeatDir("beta"), "cmd_0001.json"), "{ invalid json !!!");
+                for (int i = 0; i < 16; i++)
+                {
+                    session.StepProcessFrame(1.0 / 60.0);
+                }
+
+                session.Phase.Should().Be(HamrSessionPhase.IdleWaitingForCommand, "malformed JSON on beta must NOT trigger TerminateSession");
+                host.QuitRequested.Should().BeFalse();
+                host.StatusChanges.Should().ContainSingle(x => x.SeatId == "beta" && x.Status == HamrSeatStatus.Forfeited);
+
+                HamrStepState beta1 = ReadSeatState(session, "beta", 1);
+                beta1.SeatStatus.Should().Be(HamrSeatStatus.Forfeited);
+                beta1.Quit.Should().BeFalse();
+                beta1.Events.Should().Contain(e => e.StartsWith("Failed reading '", StringComparison.Ordinal));
+
+                // Healthy alpha continues and completes step 1 cleanly, then quits cleanly.
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand { DurationS = 0.05, Mode = HamrMode.Intent });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+                ReadSeatState(session, "alpha", 1).SeatStatus.Should().Be(HamrSeatStatus.Active);
+                File.Exists(Path.Combine(session.GetSeatDir("beta"), "state_0002.json")).Should().BeFalse();
+            }
+
+            // Blocker 3 (hamr_step.py): rejects NaN/Inf/negative handle, handles UTF-8 BOM, refuses missing --seat without phantom dirs.
+            {
+                string scriptPath = LocateHamrStepPy();
+                string pyDir = Path.Combine(_tempDir, "r2_steppy");
+                Directory.CreateDirectory(pyDir);
+                // Write ready.json with UTF-8 BOM.
+                File.WriteAllText(Path.Combine(pyDir, "ready.json"), "{\"step\":0,\"is_multi_seat\":true,\"seats\":[{\"seat_id\":\"alpha\"}]}", new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+                Directory.CreateDirectory(Path.Combine(pyDir, "seats", "alpha"));
+                File.WriteAllText(Path.Combine(pyDir, "seats", "alpha", "ready.json"), "{\"step\":0}", new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+                RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --pos 1 nan 3 --duration 0").ExitCode.Should().NotBe(0);
+                RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --duration inf").ExitCode.Should().NotBe(0);
+                RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --target-handle -1 --duration 0").ExitCode.Should().NotBe(0);
+                RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --target-handle 18446744073709551616 --duration 0").ExitCode.Should().NotBe(0);
+                RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --timeout -1 --duration 0").ExitCode.Should().NotBe(0);
+                RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --cmd-json \"{{\\\"duration_s\\\": NaN}}\"").ExitCode.Should().NotBe(0);
+
+                var missingSeat = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat phantom_seat --duration 0");
+                missingSeat.ExitCode.Should().NotBe(0);
+                Directory.Exists(Path.Combine(pyDir, "seats", "phantom_seat")).Should().BeFalse("must not create phantom seat directories");
+
+                var bomList = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --list-seats");
+                bomList.ExitCode.Should().Be(0, bomList.StdErr);
+                bomList.StdOut.Should().Contain("alpha");
+            }
+
+            // Soul R2B HIGH: timeout-forfeited seat emits terminal snapshot immediately BEFORE BeginSynchronizedCommands(),
+            // preserving PendingTimeoutMessage even when surviving peer submits policy_compile_error or scenario.
+            foreach (string peerAction in new[] { "compile_error", "scenario" })
+            {
+                string dir = Path.Combine(_tempDir, "r2b_timeout_forfeit_" + peerAction);
+                var alpha = new FakePrivilegedHamrSeat("alpha", actorId: 1u, teamId: 1u, allowDirectorOps: true);
+                var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+                var host = new FakeFullMultiSeatHost(new[] { alpha, beta });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false,
+                        SeatCommandTimeoutSec = 0.5,
+                        SeatTimeoutPolicy = HamrSeatTimeoutPolicy.Forfeit
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                WriteSeatCmd(session, "alpha", 1, peerAction == "compile_error"
+                    ? new HamrStepCommand { DurationS = 0.1, PolicySource = "invalid syntax @@@" }
+                    : new HamrStepCommand { DurationS = 0.1, ScenarioPath = "arena.json" });
+
+                session.StepProcessFrame(0.6);
+
+                // Even before any window runs (and even on policy_compile_error or scenario), beta's terminal state_0001.json is emitted!
+                File.Exists(Path.Combine(session.GetSeatDir("beta"), "state_0001.json")).Should().BeTrue();
+                HamrStepState beta1 = ReadSeatState(session, "beta", 1);
+                beta1.SeatStatus.Should().Be(HamrSeatStatus.Forfeited);
+                beta1.WindowEndReason.Should().Be(HamrWindowEndReason.ZeroDuration);
+                beta1.Events.Should().Contain(e => e.Contains("command timeout") && e.Contains("forfeited"));
+                session.GetSeatNextStepIndex("beta").Should().Be(2);
+
+                if (peerAction == "scenario")
+                {
+                    PumpStep(session, host, simDt: 1.0 / 60.0);
+                }
+                File.Exists(Path.Combine(session.GetSeatDir("beta"), "state_0002.json")).Should().BeFalse();
+                session.GetSeatNextStepIndex("beta").Should().Be(2);
+            }
         }
 
         private static FakeMultiSeatHost CreateTwoSeatHost()

@@ -671,5 +671,30 @@ namespace GameCult.Einherjar.Tests
                 .Should().BeFalse();
             pyZeroHandleErr.Message.Should().Contain("target");
         }
+
+        [Test]
+        public void PythonicRawOverride_ClampsPrimaryAndSecondaryFireToUnitRange()
+        {
+            const string src = """
+                policy "raw_clamp":
+                    if true:
+                        raw_override(throttle=1.5, primary_fire=3.0, secondary_fire=-2.5)
+                """;
+            PythonicPolicyParser.TryCompile(src, out CompiledPolicy compiled, out PolicyCompileError err)
+                .Should().BeTrue(err.ToString());
+
+            var brain = new EinherjarPolicyBrain(compiled);
+            brain.Reset(1, 1, 1);
+            var obs = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitZ),
+                ReadOnlySpan<EinheriContact>.Empty);
+
+            TacticalIntent intent = brain.Decide(in obs);
+            intent.Kind.Should().Be(TacticalIntentKind.RawOverride);
+            intent.RawInput.MoveAxis.Z.Should().Be(1f);
+            intent.RawInput.PrimaryFire.Should().Be(1f);
+            intent.RawInput.SecondaryFire.Should().Be(0f);
+        }
     }
 }

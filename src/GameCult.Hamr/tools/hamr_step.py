@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -50,17 +51,44 @@ def _wait_json(path: Path, timeout_s: float) -> dict:
     while time.monotonic() < deadline:
         if path.exists():
             try:
-                return json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+                if isinstance(parsed, dict):
+                    return parsed
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                 pass
         time.sleep(0.05)
     raise TimeoutError(f"Timed out after {timeout_s:.1f}s waiting for {path}")
 
 
 def _write_json_atomic(path: Path, payload: dict) -> None:
+    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    max_attempts = 6
+    try:
+        for attempt in range(max_attempts):
+            try:
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt + 1 >= max_attempts:
+                    raise
+                time.sleep(0.01)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _validate_finite(name: str, val: float | None) -> float | None:
+    if val is None:
+        return None
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"--{name} must be finite, got {val!r}")
+    return f
 
 
 def _validate_vec(name: str, vals: list[float] | None) -> list[float] | None:
@@ -68,7 +96,13 @@ def _validate_vec(name: str, vals: list[float] | None) -> list[float] | None:
         return None
     if len(vals) not in (2, 3):
         raise ValueError(f"--{name} requires 2 (X Z) or 3 (X Y Z) coordinates, got {len(vals)}")
-    return [float(v) for v in vals]
+    out: list[float] = []
+    for v in vals:
+        f = float(v)
+        if not math.isfinite(f):
+            raise ValueError(f"--{name} coordinates must be finite, got {v!r}")
+        out.append(f)
+    return out
 
 
 def main() -> int:
@@ -143,6 +177,22 @@ def main() -> int:
 
     pos = _validate_vec("pos", args.pos)
     teleport = _validate_vec("teleport", args.teleport)
+    _validate_finite("duration", args.duration)
+    _validate_finite("auto-hold-until", args.auto_hold_until)
+    _validate_finite("capture-fps", args.capture_fps)
+    _validate_finite("look-yaw-deg", args.look_yaw_deg)
+    _validate_finite("look-pitch-deg", args.look_pitch_deg)
+    _validate_finite("throttle", args.throttle)
+    _validate_finite("steer", args.steer)
+    _validate_finite("strafe", args.strafe)
+    _validate_finite("vertical", args.vertical)
+    _validate_finite("timeout", args.timeout)
+    if args.timeout < 0:
+        print(f"Error: --timeout must be non-negative, got {args.timeout}.", file=sys.stderr)
+        return 2
+    if args.target_handle is not None and (args.target_handle < 0 or args.target_handle > 0xFFFFFFFFFFFFFFFF):
+        print(f"Error: --target-handle must be a uint64 in [0, 18446744073709551615], got {args.target_handle}.", file=sys.stderr)
+        return 2
 
     if args.seat_dir is not None:
         if args.seat is not None:
@@ -152,11 +202,15 @@ def main() -> int:
             print("Error: --list-seats requires --session-dir (root manifest), not --seat-dir.", file=sys.stderr)
             return 2
         target_dir = Path(args.seat_dir).resolve()
-        target_dir.mkdir(parents=True, exist_ok=True)
+        if not target_dir.is_dir():
+            print(f"Error: seat directory '{target_dir}' does not exist.", file=sys.stderr)
+            return 2
     else:
         session_dir = Path(args.session_dir).resolve()
-        session_dir.mkdir(parents=True, exist_ok=True)
         if args.list_seats:
+            if not session_dir.is_dir():
+                print(f"Error: session directory '{session_dir}' does not exist.", file=sys.stderr)
+                return 2
             root_ready = _wait_json(session_dir / "ready.json", args.timeout)
             seats = root_ready.get("seats") if isinstance(root_ready.get("seats"), list) else []
             print(json.dumps(seats, indent=2))
@@ -164,8 +218,23 @@ def main() -> int:
         if args.seat is not None:
             seat_id = _validate_seat_id(args.seat)
             target_dir = session_dir / "seats" / seat_id
-            target_dir.mkdir(parents=True, exist_ok=True)
+            if not target_dir.is_dir():
+                root_ready_path = session_dir / "ready.json"
+                avail_hint = ""
+                if root_ready_path.is_file():
+                    try:
+                        root_ready = json.loads(root_ready_path.read_text(encoding="utf-8-sig"))
+                        if isinstance(root_ready, dict) and isinstance(root_ready.get("seats"), list):
+                            avail = [s.get("seat_id", "?") for s in root_ready["seats"] if isinstance(s, dict)]
+                            avail_hint = f" (available: {', '.join(avail)})"
+                    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                        pass
+                print(f"Error: seat directory '{target_dir}' does not exist{avail_hint}.", file=sys.stderr)
+                return 2
         else:
+            if not session_dir.is_dir():
+                print(f"Error: session directory '{session_dir}' does not exist.", file=sys.stderr)
+                return 2
             target_dir = session_dir
 
     ready = _wait_json(target_dir / "ready.json", args.timeout)
@@ -192,11 +261,13 @@ def main() -> int:
         return 2
 
     if args.cmd_file:
-        cmd = json.loads(Path(args.cmd_file).read_text(encoding="utf-8"))
+        cmd = json.loads(Path(args.cmd_file).read_text(encoding="utf-8-sig"))
     elif args.cmd_json:
         cmd = json.loads(args.cmd_json)
     else:
         cmd = {}
+    if not isinstance(cmd, dict):
+        raise ValueError("Command JSON root must be an object")
 
     has_policy_flags = bool(args.policy_json or args.policy_file or args.policy_py)
     has_raw_flags = any(
@@ -215,11 +286,11 @@ def main() -> int:
         raise ValueError("Cannot combine --policy-file/--policy-json with 'policy_source' in --cmd-json/--cmd-file")
 
     if args.policy_file:
-        cmd["policy"] = json.loads(Path(args.policy_file).read_text(encoding="utf-8"))
+        cmd["policy"] = json.loads(Path(args.policy_file).read_text(encoding="utf-8-sig"))
     elif args.policy_json:
         cmd["policy"] = json.loads(args.policy_json)
     elif args.policy_py:
-        cmd["policy_source"] = Path(args.policy_py).read_text(encoding="utf-8")
+        cmd["policy_source"] = Path(args.policy_py).read_text(encoding="utf-8-sig")
 
     if cmd.get("policy") is not None and cmd.get("policy_source") is not None:
         raise ValueError("Command cannot specify both 'policy' and 'policy_source'")

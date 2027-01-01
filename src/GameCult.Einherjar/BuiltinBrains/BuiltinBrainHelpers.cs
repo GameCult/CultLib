@@ -501,6 +501,64 @@ namespace GameCult.Einherjar.BuiltinBrains
             return obs.Zone.SafeCenter;
         }
 
+        public static Vector3 ComputeRetreatGoal(in EinheriObservation obs, in SensedTargets sensed, float patrolAngleRad)
+        {
+            if (sensed.HasRepair)
+            {
+                return sensed.Repair.Position;
+            }
+            if (obs.Zone.HasActiveZone)
+            {
+                return obs.Zone.SafeCenter;
+            }
+
+            Vector3? threatPos = null;
+            if (sensed.HasEnemy)
+            {
+                threatPos = sensed.Enemy.Position;
+            }
+            else if (sensed.HasOrdnance)
+            {
+                threatPos = sensed.Ordnance.Position;
+            }
+            else if (sensed.HasStructure)
+            {
+                threatPos = sensed.Structure.Position;
+            }
+            else if (sensed.HasBearingTrack)
+            {
+                threatPos = sensed.BearingTrack.Position;
+            }
+
+            if (threatPos.HasValue)
+            {
+                Vector3 away = obs.Self.Position - threatPos.Value;
+                if (!obs.Self.Is3D)
+                {
+                    away.Y = 0f;
+                }
+                Vector3 dir;
+                if (away.LengthSquared() > 1e-4f)
+                {
+                    dir = Vector3.Normalize(away);
+                }
+                else
+                {
+                    Vector3 fwd = obs.Self.Forward;
+                    if (!obs.Self.Is3D)
+                    {
+                        fwd.Y = 0f;
+                    }
+                    dir = fwd.LengthSquared() > 1e-4f ? -Vector3.Normalize(fwd) : Vector3.UnitX;
+                }
+                float maxSpeed = float.IsFinite(obs.Self.MaxSpeed) && obs.Self.MaxSpeed > 0f ? obs.Self.MaxSpeed : 10f;
+                float retreatDist = MathF.Max(30f, maxSpeed * 2f);
+                return obs.Self.Position + dir * retreatDist;
+            }
+
+            return ComputePatrolGoal(in obs, patrolAngleRad);
+        }
+
         public static Vector3 ComputeOrdnanceEvadeGoal(in EinheriObservation obs, in EinheriContact ordnance, float sideSign)
         {
             Vector3 rel = obs.Self.Position - ordnance.Position;

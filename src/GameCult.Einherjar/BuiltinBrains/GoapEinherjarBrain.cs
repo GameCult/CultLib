@@ -65,7 +65,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                 cost: 0.7f),
             new GoapOperator(
                 ActLootNearest,
-                requiredTrue: FactInsideSafeZone | FactOrdnanceSafe | FactThermalReady | FactHasLoot,
+                requiredTrue: FactInsideSafeZone | FactOrdnanceSafe | FactHealthyHull | FactThermalReady | FactHasLoot,
                 requiredFalse: 0u,
                 addFacts: FactMissionComplete,
                 removeFacts: FactHasLoot,
@@ -420,44 +420,23 @@ namespace GameCult.Einherjar.BuiltinBrains
 
                 case ActRetreatRepair:
                 {
-                    Vector3 safePos = sensed.HasRepair
-                        ? sensed.Repair.Position
-                        : (obs.Zone.HasActiveZone ? obs.Zone.SafeCenter : BuiltinBrainHelpers.ComputeZoneEscapeGoal(in obs));
+                    Vector3 safePos = BuiltinBrainHelpers.ComputeRetreatGoal(in obs, in sensed, _patrolAngle);
                     ulong handle = sensed.HasRepair ? sensed.Repair.HandleId : 0;
+                    EinheriFirePolicy firePolicy = !float.IsFinite(obs.Self.HeatOrResourceLoad) || obs.Self.HeatOrResourceLoad >= 0.85f
+                        ? EinheriFirePolicy.HoldFire
+                        : BuiltinBrainHelpers.SelectFirePolicy(in obs.Self, opportunistic: true);
                     return TacticalIntent.RetreatAndRepair(
                         safePos,
                         repairHandle: handle,
                         speedScale: 1f,
-                        firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in obs.Self, opportunistic: true),
+                        firePolicy: firePolicy,
                         reasonCode: ActRetreatRepair);
                 }
 
                 case ActVentHeat:
                 {
-                    Vector3 safePos;
-                    ulong handle = 0;
-                    if (sensed.HasRepair)
-                    {
-                        safePos = sensed.Repair.Position;
-                        handle = sensed.Repair.HandleId;
-                    }
-                    else if (sensed.HasEnemy)
-                    {
-                        Vector3 away = obs.Self.Position - sensed.Enemy.Position;
-                        if (!obs.Self.Is3D) away.Y = 0f;
-                        Vector3 dir = away.LengthSquared() > 1e-4f ? Vector3.Normalize(away) : Vector3.UnitX;
-                        safePos = EinherjarSpatialTactics.ClampGoalToZone(
-                            obs.Self.Position,
-                            obs.Self.Position + dir * MathF.Max(30f, obs.Self.MaxSpeed * 2f),
-                            in obs.Zone,
-                            obs.Self.Is3D);
-                    }
-                    else
-                    {
-                        safePos = obs.Zone.HasActiveZone
-                            ? obs.Zone.SafeCenter
-                            : BuiltinBrainHelpers.ComputePatrolGoal(in obs, _patrolAngle);
-                    }
+                    Vector3 safePos = BuiltinBrainHelpers.ComputeRetreatGoal(in obs, in sensed, _patrolAngle);
+                    ulong handle = sensed.HasRepair ? sensed.Repair.HandleId : 0;
 
                     if ((obs.Self.Capabilities & EinheriCapabilities.Repair) != 0)
                     {
