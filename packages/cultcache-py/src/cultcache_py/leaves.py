@@ -200,18 +200,35 @@ float32 = SlotCodec(_float32_encode, _float32_value, "System.Single", True)
 float64 = SlotCodec(_float64_check, _float64_check, "System.Double", True)
 
 
+_MAX_OBJECT_DEPTH = 256
+
+
 def _refuse_ext(tree: Any) -> None:
     """The reference reads an `object` slot as a plain value or a timestamp; any other extension is refused."""
-    stack = [tree]
+    ancestors: set[int] = set()
+    stack: _list[tuple[Any, int, bool]] = [(tree, 0, False)]
     while stack:
-        node = stack.pop()
+        node, depth, exiting = stack.pop()
+        if exiting:
+            ancestors.discard(id(node))
+            continue
         if isinstance(node, _ExtType):
             _refuse("an object", "ext")
-        if isinstance(node, Mapping):
-            stack.extend(node.keys())
-            stack.extend(node.values())
-        elif isinstance(node, (_list, tuple)):
-            stack.extend(node)
+        if isinstance(node, (Mapping, _list, tuple)):
+            node_id = id(node)
+            if node_id in ancestors:
+                raise ValueError("object slot contains a cyclic reference")
+            if depth >= _MAX_OBJECT_DEPTH:
+                raise ValueError(f"object slot nests deeper than {_MAX_OBJECT_DEPTH}")
+            ancestors.add(node_id)
+            stack.append((node, depth, True))
+            if isinstance(node, Mapping):
+                for key, value in node.items():
+                    stack.append((key, depth + 1, False))
+                    stack.append((value, depth + 1, False))
+            else:
+                for item in node:
+                    stack.append((item, depth + 1, False))
 
 
 def _any_check(value: Any) -> Any:

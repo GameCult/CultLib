@@ -11,7 +11,7 @@ export class WireFloat {
 const SAFE_MIN = BigInt(Number.MIN_SAFE_INTEGER);
 const SAFE_MAX = BigInt(Number.MAX_SAFE_INTEGER);
 const utf8 = new TextEncoder();
-const utf8Decoder = new TextDecoder();
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 export function writeWire(tree: unknown): Uint8Array {
   const parts: number[] = [];

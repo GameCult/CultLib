@@ -379,9 +379,16 @@ class UnionCodecRuleTests(unittest.TestCase):
             arm.name = "Pending"  # type: ignore[misc]
         self.assertEqual(len({UnionArm("Denied"), UnionArm("Denied"), UnionArm("Pending", "wait")}), 2)
 
-    def test_a_short_record_is_read_with_nil_for_the_slots_it_lacks_as_the_reference_reads_it(self) -> None:
-        self.assertEqual(node.decode([1, ["only-id"]]), UnionArm("Text", {"id": "only-id", "content": None}))
-        self.assertEqual(node.decode([0, ["sapphire"]]), UnionArm("Box", {"id": "sapphire", "children": None}))
+    def test_a_short_record_is_read_with_default_when_declared_and_refuses_when_missing(self) -> None:
+        with self.assertRaisesRegex(ValueError, "missing and declares no default"):
+            node.decode([1, ["only-id"]])
+        with self.assertRaisesRegex(ValueError, "missing and declares no default"):
+            node.decode([0, ["sapphire"]])
+        defaulted = define_record_codec(
+            "DefaultedText",
+            [database_entry_field("id", 0, codec=t.string), database_entry_field("content", 1, default=None, codec=t.nullable(t.string))],
+        )
+        self.assertEqual(defaulted.decode(["only-id"]), {"id": "only-id", "content": None})
 
     def test_definition_rules(self) -> None:
         cases = [
@@ -468,9 +475,12 @@ class RecordCodecTests(unittest.TestCase):
         self.assertEqual(str(empty.exception), "DatabaseEntry document types require at least one field")
 
     def test_a_plain_field_helper_makes_an_untyped_slot(self) -> None:
-        plain = define_record_codec("Plain", [database_entry_field("id", 0), database_entry_field("label", 1)])
+        plain = define_record_codec("Plain", [database_entry_field("id", 0), database_entry_field("label", 1, default=None)])
         self.assertEqual(plain.decode(plain.encode({"id": "a", "label": "b"})), {"id": "a", "label": "b"})
         self.assertEqual(plain.decode(["a"]), {"id": "a", "label": None})
+        required = define_record_codec("RequiredPlain", [database_entry_field("id", 0), database_entry_field("label", 1)])
+        with self.assertRaisesRegex(ValueError, "missing and declares no default"):
+            required.decode(["a"])
         field = database_entry_field("id", 0)
         self.assertIs(field.codec, t.any)
 

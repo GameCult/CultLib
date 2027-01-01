@@ -84,11 +84,15 @@ fn restock_twice_reads_twenty_through_a_second_cache() {
 
 /// The docs show the region between `// snippet:<region>begin` and `end` of this file as one fenced block.
 fn docs_show_region(region: &str) {
-    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/first_call.rs")).unwrap();
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/first_call.rs"))
+        .unwrap()
+        .replace("\r\n", "\n");
     let (begin_marker, end_marker) = (format!("// snippet:{region}begin\n"), format!("// snippet:{region}end\n"));
     let begin = source.find(&begin_marker).unwrap() + begin_marker.len();
     let end = source.find(&end_marker).unwrap();
-    let docs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/start/README.md")).unwrap();
+    let docs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/start/README.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
     let block = format!("```rust\n{}```", &source[begin..end]);
     assert!(docs.contains(&block), "docs/start/README.md no longer shows the {region:?} region of tests/first_call.rs verbatim");
 }

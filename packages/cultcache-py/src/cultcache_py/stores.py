@@ -1,7 +1,9 @@
 ﻿from __future__ import annotations
 
 import base64
+import errno
 import hashlib
+import io
 import json
 import os
 import re
@@ -185,6 +187,7 @@ class SingleFileMessagePackBackingStore:
             if data is None:
                 return None
             try:
+                _judge_stamp_before_unpack(data)
                 decoded = _unpack_tree(data)
                 snapshot = _decode_snapshot(decoded)
                 if snapshot is not None:
@@ -560,10 +563,15 @@ def _try_lock(lock_path: Path) -> Callable[[], None] | None:
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as exc:
         os.close(fd)
-        return None
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise
     return lambda: os.close(fd)  # closing drops the flock
+
+
+_WIN_LOCK_CONTENTION_ERRORS = (5, 32, 33)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
 
 
 def _try_lock_windows(lock_path: Path) -> Callable[[], None] | None:
@@ -573,13 +581,24 @@ def _try_lock_windows(lock_path: Path) -> Callable[[], None] | None:
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_BINARY, 0o666)
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_BINARY, 0o666)
+    except OSError as exc:
+        winerror = getattr(exc, "winerror", None)
+        if winerror in _WIN_LOCK_CONTENTION_ERRORS or (
+            winerror is None and isinstance(exc, PermissionError) and exc.errno == errno.EACCES
+        ):
+            return None
+        raise
     handle = msvcrt.get_osfhandle(fd)
     overlapped = ctypes.create_string_buffer(32)
     # LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY over the whole range, as the TypeScript runtime takes it.
     if not kernel.LockFileEx(handle, 0x3, 0, 0xFFFFFFFF, 0xFFFFFFFF, overlapped):
+        err = ctypes.get_last_error()
         os.close(fd)
-        return None
+        if err in _WIN_LOCK_CONTENTION_ERRORS:
+            return None
+        raise ctypes.WinError(err) if hasattr(ctypes, "WinError") else OSError(err, os.strerror(err))
     return lambda: os.close(fd)  # closing drops the lock
 
 
@@ -612,6 +631,24 @@ def _describe_header(header: str) -> str:
     if version.isascii() and version.isdigit():
         return repr(header)
     return f"an unrecognised {_STORE_FORMAT_PREFIX}* header of {len(header.encode('utf-8'))} bytes"
+
+
+def _judge_stamp_before_unpack(data: bytes) -> None:
+    """Judges slot 0 of a store header before unpacking the body, so an unsupported format stamp is refused as such
+    even when the body uses features or encodings this runtime cannot unpack."""
+    try:
+        unpacker = msgpack.Unpacker(io.BytesIO(data), raw=False, strict_map_key=False)
+        count = unpacker.read_array_header()
+        if count <= 0:
+            return
+        stamp = unpacker.unpack()
+    except Exception:
+        return
+    if isinstance(stamp, str) and stamp.startswith(_STORE_FORMAT_PREFIX) and stamp not in _READABLE_STORE_FORMATS:
+        raise ValueError(
+            f"CultCache store format {_describe_header(stamp)} is not one this runtime reads; "
+            f"it reads {STORE_FORMAT_VERSION!r} and {STORE_FORMAT_ELEMENT_IDS!r} only"
+        )
 
 
 def _decode_snapshot(decoded: Any) -> tuple[str, list[CultCacheEnvelope]] | None:
@@ -766,7 +803,7 @@ def _decode_catalog_member(value: Any) -> CultCacheSchemaCatalogMember:
     slot = value[0] if len(value) > 0 else -1
     member_name = value[1] if len(value) > 1 else ""
     type_name = value[2] if len(value) > 2 else ""
-    if not isinstance(slot, int) or slot < 0 or not isinstance(member_name, str) or not member_name:
+    if isinstance(slot, bool) or not isinstance(slot, int) or slot < 0 or not isinstance(member_name, str) or not member_name:
         raise ValueError("CultCache schema catalog member has invalid slot or name")
     if not isinstance(type_name, str) or not type_name:
         raise ValueError("CultCache schema catalog member has invalid type")

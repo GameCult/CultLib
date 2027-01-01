@@ -1872,8 +1872,7 @@ impl SingleFileMessagePackBackingStore {
             .read(true)
             .open(&lock_path)
             .with_context(|| format!("failed to open pre-created {}", lock_path.display()))?;
-        fs2::FileExt::lock_shared(&lock)
-            .with_context(|| format!("failed to lock {}", lock_path.display()))?;
+        lock_with_timeout(&lock, &lock_path, true, LOCK_TIMEOUT)?;
         let guard = ReadOnlySharedLockGuard::new(lock, unlock, on_unlock_failure);
         let result = self.read_all_unlocked().and_then(action);
         drop(guard);
@@ -2247,17 +2246,17 @@ impl SingleFileMessagePackBackingStore {
     }
 
     fn with_shared_lock<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
+        let lock_path = self.lock_path();
         let lock = self.open_lock_file()?;
-        fs2::FileExt::lock_shared(&lock)
-            .with_context(|| format!("failed to lock {}", self.lock_path().display()))?;
+        lock_with_timeout(&lock, &lock_path, true, LOCK_TIMEOUT)?;
         release_lock(lock, action())
     }
 
     fn with_exclusive_lock<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
         refuse_linked(&self.path)?;
+        let lock_path = self.lock_path();
         let lock = self.open_lock_file()?;
-        fs2::FileExt::lock_exclusive(&lock)
-            .with_context(|| format!("failed to lock {}", self.lock_path().display()))?;
+        lock_with_timeout(&lock, &lock_path, false, LOCK_TIMEOUT)?;
         self.run_locked(lock, action)
     }
 
@@ -2374,7 +2373,7 @@ impl SingleFileMessagePackBackingStore {
         };
         match fs2::FileExt::try_lock_exclusive(&lock) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) if is_lock_contended(&error) => return Ok(None),
             Err(error) => {
                 return Err(error)
                     .with_context(|| format!("failed to lock {}", self.lock_path().display()));
@@ -2396,6 +2395,7 @@ impl SingleFileMessagePackBackingStore {
             || open_lock_once(&lock_path),
             is_sharing_violation,
             || std::thread::sleep(std::time::Duration::from_millis(5)),
+            LOCK_TIMEOUT,
         )
         .with_context(|| format!("failed to open {}", lock_path.display()))
     }
@@ -2691,8 +2691,7 @@ impl RedbMessagePackBackingStore {
             .write(true)
             .open(&lock_path)
             .with_context(|| format!("failed to open {}", lock_path.display()))?;
-        fs2::FileExt::lock_exclusive(&lock)
-            .with_context(|| format!("failed to lock {}", lock_path.display()))?;
+        lock_with_timeout(&lock, &lock_path, false, LOCK_TIMEOUT)?;
         release_lock(lock, self.open_database().and_then(|database| action(&database)))
     }
 
@@ -5642,8 +5641,12 @@ impl ReplaceKernel for WindowsKernel {
             FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
         };
 
+        let abs_destination = match std::path::absolute(destination) {
+            Ok(path) => path,
+            Err(_) => return windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER,
+        };
         let staged_wide = wide(staged);
-        let destination_wide = wide(destination);
+        let destination_wide = wide(&abs_destination);
         // FILE_RENAME_INFO ends in a variable-length name: allocate it as u64s for alignment.
         let name_bytes = (destination_wide.len() - 1) * 2;
         let header = std::mem::size_of::<FILE_RENAME_INFO>();
@@ -5714,16 +5717,59 @@ fn is_sharing_violation(_error: &std::io::Error) -> bool {
     false
 }
 
-/// Repeats `open` while it fails busy, sleeping between tries and without a bound, as the lock waits; any other error surfaces.
+#[cfg(feature = "store")]
+const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(feature = "store")]
+fn is_lock_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || (cfg!(windows) && error.raw_os_error() == Some(33))
+}
+
+/// Acquires an `fs2` shared or exclusive file lock with a bounded timeout, returning `TimedOut` on contention expiry
+/// and surfacing non-contention OS errors immediately.
+#[cfg(feature = "store")]
+fn lock_with_timeout(
+    lock: &File,
+    lock_path: &Path,
+    shared: bool,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    retry_while_busy(
+        || {
+            if shared {
+                fs2::FileExt::try_lock_shared(lock)
+            } else {
+                fs2::FileExt::try_lock_exclusive(lock)
+            }
+        },
+        is_lock_contended,
+        || std::thread::sleep(std::time::Duration::from_millis(10)),
+        timeout,
+    )
+    .with_context(|| format!("failed to lock {}", lock_path.display()))
+}
+
+/// Repeats `open` while it fails busy, sleeping between tries up to `timeout`; any other error surfaces immediately.
 #[cfg(feature = "store")]
 fn retry_while_busy<T>(
     mut open: impl FnMut() -> std::io::Result<T>,
     busy: impl Fn(&std::io::Error) -> bool,
     mut sleep: impl FnMut(),
+    timeout: std::time::Duration,
 ) -> std::io::Result<T> {
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         match open() {
-            Err(error) if busy(&error) => sleep(),
+            Err(error) if busy(&error) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out after {timeout:?} waiting for lock: {error}"),
+                    ));
+                }
+                sleep();
+            }
             other => return other,
         }
     }
@@ -9774,6 +9820,7 @@ mod tests {
             },
             is_busy,
             || sleeps += 1,
+            std::time::Duration::from_secs(5),
         );
         assert_eq!(opened.unwrap(), 5);
         assert_eq!(sleeps, 4);
@@ -9789,10 +9836,64 @@ mod tests {
             },
             is_busy,
             || sleeps += 1,
+            std::time::Duration::from_secs(5),
         )
         .expect_err("a non-busy error must surface");
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!((tries, sleeps), (1, 0));
+    }
+
+    #[test]
+    fn the_lock_wait_times_out_when_busy_past_deadline() {
+        let error = retry_while_busy::<()>(
+            || Err(busy_error()),
+            is_busy,
+            || std::thread::sleep(std::time::Duration::from_millis(5)),
+            std::time::Duration::from_millis(25),
+        )
+        .expect_err("must time out instead of spinning forever");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn lock_with_timeout_fails_when_exclusive_lock_is_held() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let lock_path = temp.path().join("held.cc.lock");
+        let holder = OpenOptions::new().create(true).read(true).write(true).open(&lock_path)?;
+        fs2::FileExt::lock_exclusive(&holder)?;
+        let contender = OpenOptions::new().create(true).read(true).write(true).open(&lock_path)?;
+        let err = lock_with_timeout(&contender, &lock_path, false, std::time::Duration::from_millis(40))
+            .expect_err("held lock must time out");
+        let io_err = err.downcast_ref::<std::io::Error>().expect("TimedOut io::Error");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut);
+        fs2::FileExt::unlock(&holder)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_posix_succeeds_for_relative_destination_path() -> Result<()> {
+        // Test relative destination resolution without mutating process cwd by placing a staged file
+        // relative to cwd inside a unique tempdir? Actually test rename_posix with a relative path
+        // only under a static mutex or test relative filename in current_dir.
+        // Better: compute relative path from current_dir to temp file if on same drive, else use std::path::absolute check + local relative file.
+        use std::sync::Mutex;
+        static CWD_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = CWD_LOCK.lock().unwrap();
+        let original_cwd = std::env::current_dir()?;
+        let temp = tempfile::tempdir()?;
+        std::env::set_current_dir(temp.path())?;
+        let result = (|| -> Result<()> {
+            fs::write("staged.tmp", b"new-bytes")?;
+            fs::write("dest.cc", b"old-bytes")?;
+            let code = WindowsKernel.rename_posix(Path::new("staged.tmp"), Path::new("dest.cc"));
+            assert_eq!(code, 0, "rename_posix failed with Win32 error {code}");
+            assert_eq!(fs::read("dest.cc")?, b"new-bytes");
+            assert!(!Path::new("staged.tmp").exists());
+            Ok(())
+        })();
+        let _ = std::env::set_current_dir(&original_cwd);
+        result
     }
 
     #[test]
@@ -9850,6 +9951,7 @@ mod tests {
             },
             is_sharing_violation,
             || sleeps += 1,
+            std::time::Duration::from_secs(5),
         )
         .expect_err("error 32 must surface off Windows");
         assert_eq!(error.raw_os_error(), Some(32));
