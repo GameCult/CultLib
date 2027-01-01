@@ -401,6 +401,174 @@ namespace GameCult.Networking.Tests
             Assert.ThrowsAsync<InvalidOperationException>(async () => await tcp.ReceiveAsync());
         }
 
+        [Test]
+        public void Server_RateLimiter_CapsBannedQueueAndProtectsActiveBansUnderIpFlood()
+        {
+            using var server = new Server(new CultCache(), ServerSecurityOptions.Development());
+            const string bannedIp = "198.51.100.77";
+            for (var i = 0; i < 5; i++)
+            {
+                Assert.That(server.CheckAuthRateLimit(bannedIp), Is.True);
+            }
+            Assert.That(server.CheckAuthRateLimit(bannedIp), Is.False);
+
+            // Flooding 10,000 more calls must not grow the banned IP's sample queue past 5.
+            for (var i = 0; i < 10_000; i++)
+            {
+                Assert.That(server.CheckAuthRateLimit(bannedIp), Is.False);
+            }
+            Assert.That(server.GetAuthRateLimitSampleCount(bannedIp), Is.EqualTo(5));
+
+            // 20,000 distinct spoofed IPs must not flush the active ban or exceed 16,384 tracked IPs.
+            for (var i = 0; i < 20_000; i++)
+            {
+                _ = server.CheckAuthRateLimit($"10.{(i >> 16) & 0xFF}.{(i >> 8) & 0xFF}.{i & 0xFF}");
+            }
+            Assert.That(server.AuthRateLimitBucketCount, Is.LessThanOrEqualTo(16_384));
+            Assert.That(server.CheckAuthRateLimit(bannedIp), Is.False);
+        }
+
+        [Test]
+        public async Task CultNetDatabaseServer_SubscribeV1_SnapshotFailure_DoesNotLeakSubscriptionSlot()
+        {
+            var cache = new CultCache();
+            var database = new CultNetDatabase(cache);
+            var security = ServerSecurityOptions.Development();
+            using var server = new Server(cache, security)
+            {
+                Port = 0,
+                AllowUnauthenticatedDatabaseMessages = true
+            };
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                MaxSubscriptionsPerPeer = 1
+            });
+            server.Start();
+
+            var rawManager = StartRawClient(server.Port, security.ConnectionKey, out var peer, out var received);
+            try
+            {
+                // Failing selection snapshot (bad cursor) must roll back the subscription slot.
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
+                {
+                    MessageId = "bad-sub",
+                    SubscriptionId = "sub-1",
+                    IncludeSnapshot = true,
+                    Selection = new CultNetSelection { Cursor = "not-a-valid-cursor" }
+                }), DeliveryMethod.ReliableOrdered);
+                var cursorErr = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+                Assert.That(cursorErr.Error, Is.Not.Empty);
+
+                // Subsequent valid subscription still fits in MaxSubscriptionsPerPeer=1.
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
+                {
+                    MessageId = "good-sub",
+                    SubscriptionId = "sub-1",
+                    IncludeSnapshot = false,
+                    Selection = new CultNetSelection()
+                }), DeliveryMethod.ReliableOrdered);
+                var ok = await NextSchemaMessageAsync<CultNetSnapshotResponseRawV1Message>(received);
+                Assert.That(ok.MessageId, Is.EqualTo("good-sub"));
+            }
+            finally
+            {
+                rawManager.Stop();
+            }
+        }
+
+        [Test]
+        public void RudpSession_RejectsAntipode_CapsDuplicateConnectAccepts_BoundsFragments_AndWrapsWithdrawSend()
+        {
+            // 1. RFC 1982 antipode rejection (highest = 1, incoming = 0x8000_0001).
+            var antiClient = new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = 501, InitialSequence = 1 });
+            var antiServer = new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = 501, InitialSequence = 10 });
+            var antiAccept = antiServer.AcceptConnect(antiClient.CreateConnect(0), 0);
+            antiClient.Receive(antiAccept, 0);
+
+            foreach (var ordered in new[] { false, true })
+            {
+                var res = antiServer.Receive(new CultNetRudpPacket
+                {
+                    PacketType = CultNetRudpPacketType.Data,
+                    ConnectionId = 501,
+                    Sequence = 0x8000_0001u,
+                    ChannelId = "schema",
+                    Reliable = true,
+                    Ordered = ordered,
+                    Payload = new byte[] { 0x42 }
+                }, 1);
+                Assert.That(res.Delivered, Is.Empty);
+            }
+            Assert.That(antiServer.CreateAck().Ack, Is.Not.EqualTo(0x8000_0001u));
+
+            // 2. Duplicate Connect -> Accept capped at MaxAcceptResends (8 resends, 9th returns Ack).
+            var dupClient = new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = 502, InitialSequence = 10 });
+            var dupServer = new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = 502, InitialSequence = 20 });
+            var dupConnect = dupClient.CreateConnect(0);
+            Assert.That(dupServer.AcceptConnect(dupConnect, 0).PacketType, Is.EqualTo(CultNetRudpPacketType.Accept));
+            for (var i = 0; i < 8; i++)
+            {
+                Assert.That(dupServer.AcceptConnect(dupConnect, i + 1).PacketType, Is.EqualTo(CultNetRudpPacketType.Accept));
+            }
+            Assert.That(dupServer.AcceptConnect(dupConnect, 10).PacketType, Is.EqualTo(CultNetRudpPacketType.Ack));
+
+            // 3. Fragment count and pending byte bounds.
+            Assert.Throws<InvalidOperationException>(() => antiServer.Receive(new CultNetRudpPacket
+            {
+                PacketType = CultNetRudpPacketType.Data,
+                ConnectionId = 501,
+                Sequence = 2,
+                ChannelId = "realtime",
+                Reliable = false,
+                FragmentId = 1,
+                FragmentIndex = 0,
+                FragmentCount = 257,
+                Payload = new byte[] { 1 }
+            }, 2));
+
+            var byteBounded = new CultNetRudpSession(new CultNetRudpSessionOptions
+            {
+                ConnectionId = 503,
+                InitialSequence = 1,
+                MaxPendingFragmentBytes = 10
+            });
+            byteBounded.AcceptConnect(new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = 503, InitialSequence = 1 }).CreateConnect(0), 0);
+            Assert.Throws<InvalidOperationException>(() => byteBounded.Receive(new CultNetRudpPacket
+            {
+                PacketType = CultNetRudpPacketType.Data,
+                ConnectionId = 503,
+                Sequence = 2,
+                ChannelId = "realtime",
+                FragmentId = 1,
+                FragmentIndex = 0,
+                FragmentCount = 2,
+                Payload = new byte[11]
+            }, 1));
+
+            // 4. WithdrawSend wraparound across 0xFFFF_FFFF -> 0 -> 1.
+            var wrapSender = new CultNetRudpSession(new CultNetRudpSessionOptions
+            {
+                ConnectionId = 504,
+                InitialSequence = 0xFFFF_FFFEu
+            });
+            var wrapReceiver = new CultNetRudpSession(new CultNetRudpSessionOptions
+            {
+                ConnectionId = 504,
+                InitialSequence = 1
+            });
+            var wrapConnect = wrapSender.CreateConnect(0);
+            var wrapAccept = wrapReceiver.AcceptConnect(wrapConnect, 0);
+            wrapSender.Receive(wrapAccept, 0); // Ack Connect (0xFFFF_FFFE)
+            Assert.That(wrapSender.OutstandingReliablePacketCount, Is.EqualTo(0));
+            var sent = wrapSender.SendMany("schema", new byte[3], new CultNetRudpSendOptions { Reliable = true, Ordered = true }, maxFragmentBytes: 1);
+            Assert.That(sent.Select(p => p.Sequence).ToArray(), Is.EqualTo(new uint[] { 0xFFFF_FFFFu, 0u, 1u }));
+            wrapSender.WithdrawSend(0xFFFF_FFFFu);
+            Assert.That(wrapSender.OutstandingReliablePacketCount, Is.EqualTo(0));
+            Assert.That(wrapSender.NextSequence, Is.EqualTo(0xFFFF_FFFFu));
+            var reissued = wrapSender.Send("schema", new byte[] { 7 }, new CultNetRudpSendOptions { Reliable = true, Ordered = true });
+            Assert.That(reissued.Sequence, Is.EqualTo(0xFFFF_FFFFu));
+        }
+
         private static NetManager StartRawClient(
             int port,
             string key,

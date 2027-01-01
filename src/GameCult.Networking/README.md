@@ -225,8 +225,8 @@ state.
 The built-in flow is:
 
 1. client connects through a configured CultNet transport profile
-2. credentials are encrypted with AES-GCM using a per-message nonce
-3. server validates credentials and issues a signed session token
+2. credentials are encrypted with AES-GCM using a fresh master nonce plus per-field domain-separated nonces derived via HMAC-SHA256 (`cultnet.field-nonce.v1`, domain labels: `login.auth`, `login.password`, `register.email`, `register.name`, `register.password`)
+3. server validates credentials (constant-work Argon2 dummy verify on missing accounts to prevent user-enumeration timing oracles) and issues a signed session token
 4. client stores the encrypted session token and can send `VerifyMessage` on reconnect
 5. server validates the token and re-establishes the session
 

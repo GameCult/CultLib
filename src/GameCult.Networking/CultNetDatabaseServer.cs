@@ -757,15 +757,23 @@ namespace GameCult.Networking
                 }
                 catch (CultNetSelectionInvalidException ex)
                 {
+                    RemoveSubscription(key);
                     peer.SendCultNet(CultNetErrorMessage.ForSelectionInvalid(ex));
                 }
                 catch (CultNetSelectionCursorException ex)
                 {
+                    RemoveSubscription(key);
                     peer.SendCultNet(CultNetErrorMessage.ForCursor(ex));
                 }
                 catch (CultNetSelectionReferenceOutsideTargetException ex)
                 {
+                    RemoveSubscription(key);
                     peer.SendCultNet(CultNetErrorMessage.ForReferenceOutsideTarget(ex));
+                }
+                catch
+                {
+                    RemoveSubscription(key);
+                    throw;
                 }
             }
             else
@@ -787,16 +795,21 @@ namespace GameCult.Networking
                 : message.SubscriptionId;
             if (!string.IsNullOrWhiteSpace(subscriptionId))
             {
-                IDisposable? removed = null;
-                lock (_subscriptionGate)
-                {
-                    _subscriptions.TryRemove(SubscriptionKey(peer.Peer, subscriptionId), out removed);
-                }
-
-                removed?.Dispose();
+                RemoveSubscription(SubscriptionKey(peer.Peer, subscriptionId));
             }
 
             return Task.CompletedTask;
+        }
+
+        private void RemoveSubscription(string key)
+        {
+            IDisposable? removed = null;
+            lock (_subscriptionGate)
+            {
+                _subscriptions.TryRemove(key, out removed);
+            }
+
+            removed?.Dispose();
         }
 
         private bool TryRegisterSubscription(NetPeer peer, string key, Func<IDisposable> createSubscription)

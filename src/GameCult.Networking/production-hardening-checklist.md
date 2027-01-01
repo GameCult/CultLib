@@ -44,13 +44,13 @@ Before hostile exposure:
 ### Input abuse and malformed payload handling
 
 - malformed MessagePack is rejected by the serializer path
-- there is no explicit message-size policy or backpressure contract yet
+- TCP framed, WebSocket, and RUDP transports enforce bounded frame/payload ceilings (`16 MiB` TCP framed default, `4 MiB` WebSocket default, `MaxPendingFragmentBytes = 4 MiB` / `MaxFragmentsPerSet = 256` RUDP, and `MaxPasswordLength = 1024` before Argon2); legacy LiteNetLib still relies on its underlying peer packet boundary without an independent application envelope cap
 
 Before hostile exposure:
 
-- add payload-size ceilings
-- add stress tests for oversized and malformed inputs
-- decide what gets dropped, logged, or disconnected
+- add configurable payload-size ceilings on legacy LiteNetLib envelopes as well
+- add stress tests for sustained oversized and malformed inputs
+- decide what gets dropped, logged, or disconnected across all transports
 
 ### Replication abuse cases
 

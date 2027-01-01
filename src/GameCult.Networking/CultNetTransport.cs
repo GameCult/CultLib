@@ -818,6 +818,16 @@ namespace GameCult.Networking
         /// Gets or sets the maximum payload bytes held in the out-of-order reliable buffer. Defaults to 1 MiB.
         /// </summary>
         public int MaxOrderedBufferedBytes { get; set; } = 1024 * 1024;
+
+        /// <summary>
+        /// Gets or sets the maximum number of fragments allowed in a single incomplete fragment set. Defaults to 256.
+        /// </summary>
+        public int MaxFragmentsPerSet { get; set; } = 256;
+
+        /// <summary>
+        /// Gets or sets the maximum total payload bytes buffered across incomplete fragment sets. Defaults to 4 MiB.
+        /// </summary>
+        public int MaxPendingFragmentBytes { get; set; } = 4 * 1024 * 1024;
     }
 
     /// <summary>
@@ -929,6 +939,8 @@ namespace GameCult.Networking
         private const int ReceivedSequenceWindow = 4096;
         private const int DefaultMaxPendingReliablePackets = 256;
         private const int MaxPendingFragmentSets = 64;
+        private const int DefaultMaxFragmentsPerSet = 256;
+        private const int DefaultMaxPendingFragmentBytes = 4 * 1024 * 1024;
         private const int MaxTrackedChannels = 64;
         private const int ReceiveAheadWindow = 1024;
         private const int DefaultMaxOrderedBufferedFrames = 256;
@@ -954,6 +966,7 @@ namespace GameCult.Networking
             public Dictionary<ushort, byte[]> Payloads { get; } = new Dictionary<ushort, byte[]>();
             public Dictionary<ushort, uint> Sequences { get; } = new Dictionary<ushort, uint>();
             public long LastTouched { get; set; }
+            public int TotalBytes { get; set; }
         }
 
         private uint _nextSequence;
@@ -962,6 +975,9 @@ namespace GameCult.Networking
         private readonly int? _maxPendingReliablePackets;
         private readonly int _maxOrderedBufferedFrames;
         private readonly int _maxOrderedBufferedBytes;
+        private readonly int _maxFragmentsPerSet;
+        private readonly int _maxPendingFragmentBytes;
+        private long _pendingFragmentBytes;
         private long _fragmentTouches;
         private long _fragmentSetsEvicted;
         private volatile bool _connected;
@@ -1014,6 +1030,10 @@ namespace GameCult.Networking
                 throw new ArgumentOutOfRangeException(nameof(options.MaxOrderedBufferedFrames), "RUDP MaxOrderedBufferedFrames must be greater than zero.");
             if (options.MaxOrderedBufferedBytes <= 0)
                 throw new ArgumentOutOfRangeException(nameof(options.MaxOrderedBufferedBytes), "RUDP MaxOrderedBufferedBytes must be greater than zero.");
+            if (options.MaxFragmentsPerSet <= 0)
+                throw new ArgumentOutOfRangeException(nameof(options.MaxFragmentsPerSet), "RUDP MaxFragmentsPerSet must be greater than zero.");
+            if (options.MaxPendingFragmentBytes <= 0)
+                throw new ArgumentOutOfRangeException(nameof(options.MaxPendingFragmentBytes), "RUDP MaxPendingFragmentBytes must be greater than zero.");
 
             ConnectionId = options.ConnectionId;
             _nextSequence = options.InitialSequence ?? DrawSequence();
@@ -1021,11 +1041,14 @@ namespace GameCult.Networking
             _maxPendingReliablePackets = options.MaxPendingReliablePackets ?? DefaultMaxPendingReliablePackets;
             _maxOrderedBufferedFrames = options.MaxOrderedBufferedFrames;
             _maxOrderedBufferedBytes = options.MaxOrderedBufferedBytes;
+            _maxFragmentsPerSet = options.MaxFragmentsPerSet;
+            _maxPendingFragmentBytes = options.MaxPendingFragmentBytes;
         }
 
         private static bool SeqBefore(uint a, uint b) => a != b && unchecked(b - a) < 0x8000_0000u;
         private static bool SeqAfter(uint a, uint b) => SeqBefore(b, a);
         private static bool SeqAtOrBefore(uint a, uint b) => a == b || unchecked(b - a) < 0x8000_0000u;
+        private static bool SeqAtOrAfter(uint a, uint b) => unchecked(a - b) < 0x8000_0000u;
         private static uint SeqDiff(uint a, uint b) => unchecked(a - b);
 
         /// <summary>
@@ -1085,6 +1108,8 @@ namespace GameCult.Networking
         public long FragmentSetsEvicted => _fragmentSetsEvicted;
         /// <summary>Gets the count of currently buffered incomplete fragment sets.</summary>
         public int PendingFragmentSetCount => _fragmentBuffers.Count;
+        /// <summary>Gets the total buffered payload bytes across incomplete fragment sets.</summary>
+        public long PendingFragmentBytes => _pendingFragmentBytes;
         internal long Generation => Interlocked.Read(ref _generation);
         internal bool Ended => _ended;
         /// <summary>
@@ -1100,7 +1125,10 @@ namespace GameCult.Networking
             {
                 lock (_pendingReliableGate)
                 {
-                    return _pendingReliable.Keys.OrderBy(value => value).ToArray();
+                    var lowest = LowestPendingSequence();
+                    if (!lowest.HasValue) return Array.Empty<uint>();
+                    var anchor = lowest.Value;
+                    return _pendingReliable.Keys.OrderBy(value => SeqDiff(value, anchor)).ToArray();
                 }
             }
         }
@@ -1204,17 +1232,23 @@ namespace GameCult.Networking
             return response;
         }
 
-        // The Accept still awaiting acknowledgement, resent.
+        // The Accept still awaiting acknowledgement, resent (capped at MaxAcceptResends total resends).
         private CultNetRudpPacket? PendingAcceptForResend(long nowMs)
         {
             lock (_pendingReliableGate)
             {
-                foreach (var pending in _pendingReliable.Values)
+                foreach (var entry in _pendingReliable.ToArray())
                 {
-                    if (pending.Packet.PacketType != CultNetRudpPacketType.Accept)
+                    if (entry.Value.Packet.PacketType != CultNetRudpPacketType.Accept)
                         continue;
-                    pending.LastSentAtMs = nowMs;
-                    return ClonePacket(pending.Packet);
+                    if (entry.Value.ResendCount >= MaxAcceptResends)
+                    {
+                        _pendingReliable.Remove(entry.Key);
+                        return null;
+                    }
+                    entry.Value.LastSentAtMs = nowMs;
+                    entry.Value.ResendCount++;
+                    return ClonePacket(entry.Value.Packet);
                 }
             }
 
@@ -1390,10 +1424,15 @@ namespace GameCult.Networking
                 return new CultNetRudpReceiveResult { ReadyToSend = readyToSend };
             }
 
+            // Reject sequences outside the forward receive-ahead window, including the exact RFC 1982
+            // 2^31 antipode (SeqDiff == 0x8000_0000).
+            var ahead = _highestReceivedSequence.HasValue
+                ? SeqDiff(packet.Sequence, _highestReceivedSequence.Value)
+                : 0u;
             var farAhead = packet.Reliable
                 && _highestReceivedSequence.HasValue
-                && SeqAfter(packet.Sequence, _highestReceivedSequence.Value)
-                && SeqDiff(packet.Sequence, _highestReceivedSequence.Value) > ReceiveAheadWindow;
+                && ahead > ReceiveAheadWindow
+                && ahead <= 0x8000_0000u;
             if (farAhead)
             {
                 return new CultNetRudpReceiveResult { ReadyToSend = readyToSend };
@@ -1528,6 +1567,7 @@ namespace GameCult.Networking
             _receivedThrough = null;
             _orderedHeld.Clear();
             _fragmentBuffers.Clear();
+            _pendingFragmentBytes = 0;
         }
 
         /// <summary>
@@ -1600,9 +1640,9 @@ namespace GameCult.Networking
         {
             lock (_pendingReliableGate)
             {
-                foreach (var sequence in _pendingReliable.Keys.Where(sequence => sequence >= firstSequence).ToArray())
+                foreach (var sequence in _pendingReliable.Keys.Where(sequence => SeqAtOrAfter(sequence, firstSequence)).ToArray())
                     _pendingReliable.Remove(sequence);
-                var kept = _queuedReliable.Where(packet => packet.Sequence < firstSequence).ToArray();
+                var kept = _queuedReliable.Where(packet => SeqBefore(packet.Sequence, firstSequence)).ToArray();
                 _queuedReliable.Clear();
                 foreach (var packet in kept)
                     _queuedReliable.Enqueue(packet);
@@ -1994,31 +2034,29 @@ namespace GameCult.Networking
             {
                 throw new InvalidOperationException("RUDP fragmented packet must have a non-zero fragment id.");
             }
+            if (packet.FragmentCount > _maxFragmentsPerSet)
+            {
+                throw new InvalidOperationException("RUDP fragment count exceeds maximum fragments per set.");
+            }
             if (packet.FragmentIndex >= packet.FragmentCount)
             {
                 throw new InvalidOperationException("RUDP fragment index must be lower than fragment count.");
             }
 
+            var incomingPayload = packet.Payload?.ToArray() ?? Array.Empty<byte>();
+            if (incomingPayload.Length > _maxPendingFragmentBytes)
+            {
+                throw new InvalidOperationException("RUDP fragment payload exceeds maximum pending fragment bytes.");
+            }
+
             var key = $"{packet.ChannelId}\0{packet.FragmentId}";
             if (!_fragmentBuffers.TryGetValue(key, out var buffer))
             {
-                if (_fragmentBuffers.Count >= MaxPendingFragmentSets)
+                while (_fragmentBuffers.Count >= MaxPendingFragmentSets)
                 {
-                    string? stalestKey = null;
-                    var oldestTouch = long.MaxValue;
-                    foreach (var entry in _fragmentBuffers)
+                    if (!TryEvictStalestFragmentSet(excludeKey: null))
                     {
-                        if (entry.Value.LastTouched < oldestTouch)
-                        {
-                            oldestTouch = entry.Value.LastTouched;
-                            stalestKey = entry.Key;
-                        }
-                    }
-
-                    if (stalestKey != null)
-                    {
-                        _fragmentBuffers.Remove(stalestKey);
-                        _fragmentSetsEvicted++;
+                        break;
                     }
                 }
 
@@ -2035,15 +2073,33 @@ namespace GameCult.Networking
                 throw new InvalidOperationException("RUDP fragment metadata changed within a fragment set.");
             }
 
+            var replacedBytes = buffer.Payloads.TryGetValue(packet.FragmentIndex, out var previousChunk)
+                ? previousChunk.Length
+                : 0;
+            var deltaBytes = incomingPayload.Length - replacedBytes;
+            while (deltaBytes > 0 && _pendingFragmentBytes + deltaBytes > _maxPendingFragmentBytes)
+            {
+                if (!TryEvictStalestFragmentSet(excludeKey: key))
+                {
+                    if (buffer.Payloads.Count == 0 && buffer.TotalBytes == 0)
+                    {
+                        _fragmentBuffers.Remove(key);
+                    }
+                    throw new InvalidOperationException("RUDP pending fragment byte buffer is full.");
+                }
+            }
+
             buffer.LastTouched = ++_fragmentTouches;
-            buffer.Payloads[packet.FragmentIndex] = packet.Payload?.ToArray() ?? Array.Empty<byte>();
+            buffer.Payloads[packet.FragmentIndex] = incomingPayload;
             buffer.Sequences[packet.FragmentIndex] = packet.Sequence;
+            buffer.TotalBytes += deltaBytes;
+            _pendingFragmentBytes += deltaBytes;
             if (buffer.Payloads.Count < packet.FragmentCount)
             {
                 return null;
             }
 
-            var payloadLength = buffer.Payloads.Values.Sum(chunk => chunk.Length);
+            var payloadLength = buffer.TotalBytes;
             var payload = new byte[payloadLength];
             var offset = 0;
             for (ushort index = 0; index < packet.FragmentCount; index++)
@@ -2060,6 +2116,7 @@ namespace GameCult.Networking
                 if (SeqBefore(sequences[index], minSeq)) minSeq = sequences[index];
                 if (SeqAfter(sequences[index], maxSeq)) maxSeq = sequences[index];
             }
+            _pendingFragmentBytes -= buffer.TotalBytes;
             _fragmentBuffers.Remove(key);
             return new ReassembledFrame
             {
@@ -2072,6 +2129,36 @@ namespace GameCult.Networking
                 Ordered = buffer.Ordered,
                 NextSequence = unchecked(maxSeq + 1)
             };
+        }
+
+        private bool TryEvictStalestFragmentSet(string? excludeKey)
+        {
+            string? stalestKey = null;
+            FragmentBuffer? stalestBuffer = null;
+            var oldestTouch = long.MaxValue;
+            foreach (var entry in _fragmentBuffers)
+            {
+                if (excludeKey != null && string.Equals(entry.Key, excludeKey, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (entry.Value.LastTouched < oldestTouch)
+                {
+                    oldestTouch = entry.Value.LastTouched;
+                    stalestKey = entry.Key;
+                    stalestBuffer = entry.Value;
+                }
+            }
+
+            if (stalestKey == null || stalestBuffer == null)
+            {
+                return false;
+            }
+
+            _pendingFragmentBytes -= stalestBuffer.TotalBytes;
+            _fragmentBuffers.Remove(stalestKey);
+            _fragmentSetsEvicted++;
+            return true;
         }
 
         /// <summary>

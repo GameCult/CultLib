@@ -33,16 +33,16 @@ namespace GameCult.Networking
         private const int MaxConnectionAttemptsPerMinute = 30;
         private const int MaxLoginAttemptsPerMinute = 5;
         private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(100);
+        private static readonly TimeSpan UnverifiedPeerTimeout = TimeSpan.FromSeconds(60);
+        private static readonly string DummyArgon2Hash = Argon2.Hash("cultnet-dummy-timing-guard-password");
 
         private readonly ConcurrentDictionary<Type, Delegate> _messageDelegates = new();
         private readonly ConcurrentDictionary<Type, Delegate> _cultNetMessageDelegates = new();
         private readonly ConcurrentDictionary<Type, Delegate> _cultNetServerPeerMessageDelegates = new();
         private readonly ConcurrentDictionary<Delegate, Delegate> _cultNetSchemaPeerAdapters = new();
         private readonly ConcurrentDictionary<long, User> _users = new();
-        private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _connectionAttempts = new();
-        private readonly ConcurrentDictionary<string, object> _connectionAttemptLocks = new();
-        private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _authAttempts = new();
-        private readonly ConcurrentDictionary<string, object> _authAttemptLocks = new();
+        private readonly RateLimiterTable _connectionLimiter = new(MaxConnectionAttemptsPerMinute, MaxTrackedRateLimitIps);
+        private readonly RateLimiterTable _authLimiter = new(MaxLoginAttemptsPerMinute, MaxTrackedRateLimitIps);
         private readonly IDisposable _cleanupSubscription;
         private readonly CultCache _database;
         private readonly ServerSecurityOptions _security;
@@ -885,7 +885,14 @@ namespace GameCult.Networking
                 ? _database.GetByIndex<PlayerData>("Email", auth)
                 : _database.GetByName<PlayerData>(auth);
 
-            if (userData == null || !Argon2.Verify(userData.PasswordHash, password))
+            if (userData == null)
+            {
+                _ = Argon2.Verify(DummyArgon2Hash, password);
+                SendLegacy(peer, new ErrorMessage { Error = "Invalid credentials" });
+                return;
+            }
+
+            if (!Argon2.Verify(userData.PasswordHash, password))
             {
                 SendLegacy(peer, new ErrorMessage { Error = "Invalid credentials" });
                 return;
@@ -904,31 +911,34 @@ namespace GameCult.Networking
         private PlayerData? SessionData(User user) =>
             IsVerified(user) ? _database.GetByIndex<PlayerData>("PlayerId", user.PlayerId.ToString("D")) : null;
 
-        internal bool CheckConnectionRateLimit(string ip)
-        {
-            return CheckRateLimit(ip, MaxConnectionAttemptsPerMinute, _connectionAttempts, _connectionAttemptLocks);
-        }
+        internal int AuthRateLimitBucketCount => _authLimiter.BucketCount;
+        internal int ConnectionRateLimitBucketCount => _connectionLimiter.BucketCount;
+        internal int GetAuthRateLimitSampleCount(string ip) => _authLimiter.GetSampleCount(ip);
 
-        internal bool CheckAuthRateLimit(string ip)
-        {
-            return CheckRateLimit(ip, MaxLoginAttemptsPerMinute, _authAttempts, _authAttemptLocks);
-        }
+        internal bool CheckConnectionRateLimit(string ip) => _connectionLimiter.Check(ip, DateTimeOffset.UtcNow);
 
-        private void CleanupExpiredSessions()
+        internal bool CheckAuthRateLimit(string ip) => _authLimiter.Check(ip, DateTimeOffset.UtcNow);
+
+        internal void CleanupExpiredSessions(DateTimeOffset? nowOverride = null)
         {
+            var now = nowOverride ?? DateTimeOffset.UtcNow;
             foreach (var entry in _users.ToArray())
             {
-                if (entry.Value.SessionExpiresAt != default && entry.Value.SessionExpiresAt <= DateTimeOffset.UtcNow)
+                var user = entry.Value;
+                var sessionExpired = user.SessionExpiresAt != default && user.SessionExpiresAt <= now;
+                var unverifiedTimedOut = user.PlayerId == Guid.Empty && now - user.ConnectedAtUtc > UnverifiedPeerTimeout;
+                if (sessionExpired || unverifiedTimedOut)
                 {
-                    if (_users.TryRemove(entry.Key, out var user))
+                    if (_users.TryRemove(entry.Key, out var removed))
                     {
-                        user.Peer.Disconnect();
+                        removed.Peer.Disconnect();
                     }
                 }
             }
 
-            PruneRateLimitBuckets(_connectionAttempts, _connectionAttemptLocks, DateTimeOffset.UtcNow.AddMinutes(-1));
-            PruneRateLimitBuckets(_authAttempts, _authAttemptLocks, DateTimeOffset.UtcNow.AddMinutes(-1));
+            var windowStart = now.AddMinutes(-1);
+            _connectionLimiter.PruneExpired(windowStart);
+            _authLimiter.PruneExpired(windowStart);
         }
 
         private void AttachUser(User user, Guid playerId)
@@ -1003,95 +1013,125 @@ namespace GameCult.Networking
             GetPeerContext(peer).SendCultNet(message);
         }
 
-        private static bool CheckRateLimit(
-            string ip,
-            int maxAttemptsPerMinute,
-            ConcurrentDictionary<string, Queue<DateTimeOffset>> attemptBuckets,
-            ConcurrentDictionary<string, object> attemptLocks)
+        private sealed class RateLimiterTable
         {
-            var now = DateTimeOffset.UtcNow;
-            var windowStart = now.AddMinutes(-1);
-            if (attemptBuckets.Count >= MaxTrackedRateLimitIps && !attemptBuckets.ContainsKey(ip))
+            private sealed class IpRateBucket
             {
-                PruneRateLimitBuckets(attemptBuckets, attemptLocks, windowStart);
-                if (attemptBuckets.Count >= MaxTrackedRateLimitIps)
+                public readonly Queue<DateTimeOffset> Timestamps = new();
+                public LinkedListNode<string> LruNode = null!;
+                public DateTimeOffset LastSeen;
+            }
+
+            private readonly object _gate = new();
+            private readonly Dictionary<string, IpRateBucket> _buckets = new(StringComparer.Ordinal);
+            private readonly LinkedList<string> _lruOrder = new();
+            private readonly int _maxAttemptsPerMinute;
+            private readonly int _maxTrackedIps;
+
+            public RateLimiterTable(int maxAttemptsPerMinute, int maxTrackedIps)
+            {
+                _maxAttemptsPerMinute = maxAttemptsPerMinute;
+                _maxTrackedIps = maxTrackedIps;
+            }
+
+            public int BucketCount
+            {
+                get { lock (_gate) return _buckets.Count; }
+            }
+
+            public int GetSampleCount(string ip)
+            {
+                lock (_gate)
                 {
-                    EvictOldestRateLimitBuckets(attemptBuckets, attemptLocks, attemptBuckets.Count - MaxTrackedRateLimitIps + 1);
+                    return _buckets.TryGetValue(ip, out var bucket) ? bucket.Timestamps.Count : 0;
                 }
             }
 
-            var queue = attemptBuckets.GetOrAdd(ip, _ => new Queue<DateTimeOffset>());
-            var gate = attemptLocks.GetOrAdd(ip, _ => new object());
-
-            lock (gate)
+            public bool Check(string ip, DateTimeOffset now)
             {
-                while (queue.Count > 0 && queue.Peek() < windowStart)
+                var windowStart = now.AddMinutes(-1);
+                lock (_gate)
                 {
-                    queue.Dequeue();
-                }
-
-                queue.Enqueue(now);
-                return queue.Count <= maxAttemptsPerMinute;
-            }
-        }
-
-        private static void PruneRateLimitBuckets(
-            ConcurrentDictionary<string, Queue<DateTimeOffset>> attemptBuckets,
-            ConcurrentDictionary<string, object> attemptLocks,
-            DateTimeOffset windowStart)
-        {
-            foreach (var key in attemptBuckets.Keys)
-            {
-                if (!attemptBuckets.TryGetValue(key, out var queue))
-                {
-                    continue;
-                }
-
-                var gate = attemptLocks.GetOrAdd(key, _ => new object());
-                lock (gate)
-                {
-                    while (queue.Count > 0 && queue.Peek() < windowStart)
+                    if (_buckets.TryGetValue(ip, out var bucket))
                     {
-                        queue.Dequeue();
+                        while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < windowStart)
+                        {
+                            bucket.Timestamps.Dequeue();
+                        }
+
+                        _lruOrder.Remove(bucket.LruNode);
+                        _lruOrder.AddLast(bucket.LruNode);
+                        bucket.LastSeen = now;
+
+                        if (bucket.Timestamps.Count >= _maxAttemptsPerMinute)
+                        {
+                            return false;
+                        }
+
+                        bucket.Timestamps.Enqueue(now);
+                        return true;
                     }
 
-                    if (queue.Count == 0 && attemptBuckets.TryRemove(key, out _))
+                    if (_buckets.Count >= _maxTrackedIps)
                     {
-                        attemptLocks.TryRemove(key, out _);
+                        PruneExpiredLocked(windowStart);
+                        if (_buckets.Count >= _maxTrackedIps && !TryEvictOldestNonBannedLocked(windowStart))
+                        {
+                            return false;
+                        }
+                    }
+
+                    var newBucket = new IpRateBucket { LastSeen = now };
+                    newBucket.Timestamps.Enqueue(now);
+                    newBucket.LruNode = _lruOrder.AddLast(ip);
+                    _buckets[ip] = newBucket;
+                    return true;
+                }
+            }
+
+            public void PruneExpired(DateTimeOffset windowStart)
+            {
+                lock (_gate)
+                {
+                    PruneExpiredLocked(windowStart);
+                }
+            }
+
+            private void PruneExpiredLocked(DateTimeOffset windowStart)
+            {
+                while (_lruOrder.First != null)
+                {
+                    var key = _lruOrder.First.Value;
+                    var bucket = _buckets[key];
+                    if (bucket.LastSeen >= windowStart)
+                    {
+                        break;
+                    }
+
+                    _lruOrder.RemoveFirst();
+                    _buckets.Remove(key);
+                }
+            }
+
+            private bool TryEvictOldestNonBannedLocked(DateTimeOffset windowStart)
+            {
+                for (var node = _lruOrder.First; node != null; node = node.Next)
+                {
+                    var bucket = _buckets[node.Value];
+                    while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < windowStart)
+                    {
+                        bucket.Timestamps.Dequeue();
+                    }
+
+                    if (bucket.Timestamps.Count < _maxAttemptsPerMinute)
+                    {
+                        _lruOrder.Remove(node);
+                        _buckets.Remove(node.Value);
+                        return true;
                     }
                 }
-            }
-        }
 
-        private static void EvictOldestRateLimitBuckets(
-            ConcurrentDictionary<string, Queue<DateTimeOffset>> attemptBuckets,
-            ConcurrentDictionary<string, object> attemptLocks,
-            int toEvict)
-        {
-            if (toEvict <= 0)
-            {
-                return;
-            }
-
-            var candidates = new List<(string Key, DateTimeOffset Latest)>();
-            foreach (var entry in attemptBuckets)
-            {
-                var gate = attemptLocks.GetOrAdd(entry.Key, _ => new object());
-                lock (gate)
-                {
-                    var latest = entry.Value.Count > 0 ? entry.Value.Last() : DateTimeOffset.MinValue;
-                    candidates.Add((entry.Key, latest));
-                }
-            }
-
-            candidates.Sort((a, b) => a.Latest.CompareTo(b.Latest));
-            for (var i = 0; i < toEvict && i < candidates.Count; i++)
-            {
-                var key = candidates[i].Key;
-                if (attemptBuckets.TryRemove(key, out _))
-                {
-                    attemptLocks.TryRemove(key, out _);
-                }
+                return false;
             }
         }
     }
@@ -1198,5 +1238,10 @@ namespace GameCult.Networking
         /// The session version associated with the latest issued token.
         /// </summary>
         public long SessionVersion;
+
+        /// <summary>
+        /// Timestamp in UTC when this peer connected (used to expire idle unverified peers).
+        /// </summary>
+        public DateTimeOffset ConnectedAtUtc = DateTimeOffset.UtcNow;
     }
 }
