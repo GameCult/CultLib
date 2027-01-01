@@ -41,7 +41,7 @@ namespace GameCult.Geometry
             var sums = new double3[vertexCount];
             for (var quad = 0; quad < mesh.QuadCount; quad++)
             {
-                var baseIndex = quad * 4;
+                var baseIndex = checked(quad * 4);
                 var i0 = mesh.Quads[baseIndex];
                 var i1 = mesh.Quads[baseIndex + 1];
                 var i2 = mesh.Quads[baseIndex + 2];

@@ -49,8 +49,9 @@ namespace GameCult.Geometry
         /// <summary>Returns whether the point lies inside or on the circle edge.</summary>
         public bool Contains(float2 point)
         {
-            var delta = point - Center;
-            return Math.Sqrt((double)delta.x * delta.x + (double)delta.y * delta.y) <= (double)Radius;
+            var dx = (double)point.x - Center.x;
+            var dy = (double)point.y - Center.y;
+            return Math.Sqrt(dx * dx + dy * dy) <= (double)Radius;
         }
 
         /// <summary>Returns whether this circle intersects a rectangle.</summary>
@@ -120,8 +121,10 @@ namespace GameCult.Geometry
         /// <summary>Returns whether the point lies inside or on the sphere surface.</summary>
         public bool Contains(float3 point)
         {
-            var delta = point - Center;
-            return Math.Sqrt((double)delta.x * delta.x + (double)delta.y * delta.y + (double)delta.z * delta.z) <= (double)Radius;
+            var dx = (double)point.x - Center.x;
+            var dy = (double)point.y - Center.y;
+            var dz = (double)point.z - Center.z;
+            return Math.Sqrt(dx * dx + dy * dy + dz * dz) <= (double)Radius;
         }
 
         /// <summary>Returns whether this sphere is equal to another sphere.</summary>
