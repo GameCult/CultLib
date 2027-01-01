@@ -9,6 +9,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\GameCult.Caching\GameCult.Caching.csproj" />
     <ProjectReference Include="..\..\src\GameCult.Caching.MessagePack\GameCult.Caching.MessagePack.csproj" />
+    <ProjectReference Include="..\..\src\GameCult.Logging\GameCult.Logging.csproj" />
   </ItemGroup>
 
   <ItemGroup>

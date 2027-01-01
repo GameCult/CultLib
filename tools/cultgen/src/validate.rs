@@ -28,7 +28,14 @@ fn check_non_empty_str(val: &str, path: &str, label: &str, out: &mut Vec<Diagnos
     }
 }
 
+fn is_rust_unraw_keyword(s: &str) -> bool {
+    matches!(s, "self" | "Self" | "super" | "crate")
+}
+
 fn is_valid_ident(s: &str) -> bool {
+    if is_rust_unraw_keyword(s) {
+        return false;
+    }
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;

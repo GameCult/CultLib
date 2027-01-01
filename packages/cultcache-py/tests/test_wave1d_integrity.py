@@ -25,46 +25,64 @@ from cultcache_py.stores import StoreUnreadableError, store_write_lock
 
 
 class Wave1dIntegrityTests(unittest.TestCase):
-    def test_windows_lock_waits_on_sharing_and_access_errors_and_reraises_fatal_os_errors(self) -> None:
+    def test_windows_lock_waits_on_sharing_and_lock_errors_and_reraises_fatal_os_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store_path = Path(tmp) / "locked.cc"
             lock_path = Path(tmp) / "locked.cc.lock"
 
-            # 1. Windows PermissionError with winerror 5, 32, 33 retries cleanly until released.
-            for winerr in (5, 32, 33):
-                calls = 0
+            # 1. Mocked Windows CreateFileW retries ONLY ERROR_SHARING_VIOLATION (32) and fails immediately on 5.
+            from ctypes import wintypes as _wintypes
+            invalid_handle = _wintypes.HANDLE(-1).value
+            create_calls = 0
 
-                def flaky_open(*args, **kwargs):
-                    nonlocal calls
-                    calls += 1
-                    if calls < 3:
-                        err = PermissionError(errno.EACCES, "busy")
-                        err.winerror = winerr
-                        raise err
-                    return 99
+            def fake_create_file(*args, **kwargs):
+                nonlocal create_calls
+                create_calls += 1
+                if create_calls < 3:
+                    return invalid_handle
+                return 1234
 
-                with mock.patch("cultcache_py.stores.sys.platform", "win32"), \
-                     mock.patch.dict("sys.modules", {"msvcrt": mock.MagicMock(get_osfhandle=lambda fd: 1)}), \
-                     mock.patch("ctypes.WinDLL") as windll, \
-                     mock.patch("os.open", side_effect=flaky_open), \
-                     mock.patch("os.close"):
-                    windll.return_value.LockFileEx.return_value = 1
-                    with store_write_lock(store_path, timeout=2.0):
-                        pass
-                self.assertEqual(calls, 3, f"expected retry for winerror {winerr}")
+            fake_kernel = mock.MagicMock()
+            fake_kernel.CreateFileW.side_effect = fake_create_file
+            fake_kernel.LockFileEx.return_value = 1
 
-            # 2. Fatal Windows error (e.g. winerror 6 ERROR_INVALID_HANDLE) raises immediately, never spinning 30s.
-            fatal = OSError(errno.EBADF, "bad handle")
-            fatal.winerror = 6
+            with mock.patch("cultcache_py.stores.sys.platform", "win32"), \
+                 mock.patch.dict("sys.modules", {"msvcrt": mock.MagicMock(open_osfhandle=lambda h, f: 99)}), \
+                 mock.patch("ctypes.WinDLL", return_value=fake_kernel), \
+                 mock.patch("ctypes.get_last_error", return_value=32), \
+                 mock.patch("os.close"):
+                with store_write_lock(store_path, timeout=2.0):
+                    pass
+            self.assertEqual(create_calls, 3)
+
+            # ERROR_ACCESS_DENIED (5) on CreateFileW must fail immediately without waiting 30s.
+            fake_kernel.CreateFileW.side_effect = None
+            fake_kernel.CreateFileW.return_value = invalid_handle
             started = time.monotonic()
             with mock.patch("cultcache_py.stores.sys.platform", "win32"), \
-                 mock.patch("os.open", side_effect=fatal):
+                 mock.patch.dict("sys.modules", {"msvcrt": mock.MagicMock(open_osfhandle=lambda h, f: 99)}), \
+                 mock.patch("ctypes.WinDLL", return_value=fake_kernel), \
+                 mock.patch("ctypes.get_last_error", return_value=5):
                 with self.assertRaises(OSError):
                     with store_write_lock(store_path, timeout=30.0):
                         pass
-            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertLess(time.monotonic() - started, 0.5)
 
-            # 3. Fatal Unix error (ENOLCK / EIO / EBADF) raises immediately without spinning 30s.
+            # ERROR_ACCESS_DENIED (5) on LockFileEx must fail immediately without waiting 30s.
+            fake_kernel.CreateFileW.return_value = 1234
+            fake_kernel.LockFileEx.return_value = 0
+            started = time.monotonic()
+            with mock.patch("cultcache_py.stores.sys.platform", "win32"), \
+                 mock.patch.dict("sys.modules", {"msvcrt": mock.MagicMock(open_osfhandle=lambda h, f: 99)}), \
+                 mock.patch("ctypes.WinDLL", return_value=fake_kernel), \
+                 mock.patch("ctypes.get_last_error", return_value=5), \
+                 mock.patch("os.close"):
+                with self.assertRaises(OSError):
+                    with store_write_lock(store_path, timeout=30.0):
+                        pass
+            self.assertLess(time.monotonic() - started, 0.5)
+
+            # 2. Fatal Unix error (ENOLCK / EIO / EBADF) raises immediately without spinning 30s.
             with mock.patch("cultcache_py.stores.sys.platform", "linux"), \
                  mock.patch.dict("sys.modules", {"fcntl": mock.MagicMock(LOCK_EX=2, LOCK_NB=4, flock=mock.MagicMock(side_effect=OSError(errno.ENOLCK, "no locks")))}), \
                  mock.patch("os.open", return_value=99), \
@@ -74,13 +92,38 @@ class Wave1dIntegrityTests(unittest.TestCase):
                     with store_write_lock(store_path, timeout=30.0):
                         pass
                 self.assertEqual(ctx.exception.errno, errno.ENOLCK)
-                self.assertLess(time.monotonic() - started, 1.0)
+                self.assertLess(time.monotonic() - started, 0.5)
 
-            # 4. Real Windows exclusive FileShare.None contention test when running on Windows.
+            # 3. Real Windows regression tests: directory lock, read-only lock, and FileShare.None contention.
             if sys.platform == "win32":
                 import ctypes
+                import stat
                 from ctypes import wintypes
 
+                # (a) Directory at dirlock.cc.lock fails immediately (< 0.5s, NOT TimeoutError).
+                dir_store = Path(tmp) / "dirlock.cc"
+                (Path(tmp) / "dirlock.cc.lock").mkdir()
+                started = time.monotonic()
+                with self.assertRaises(PermissionError):
+                    with store_write_lock(dir_store, timeout=5.0):
+                        pass
+                self.assertLess(time.monotonic() - started, 0.5)
+
+                # (b) Read-only file at rolock.cc.lock fails immediately (< 0.5s, NOT TimeoutError).
+                ro_store = Path(tmp) / "rolock.cc"
+                ro_lock = Path(tmp) / "rolock.cc.lock"
+                ro_lock.write_bytes(b"")
+                os.chmod(ro_lock, stat.S_IREAD)
+                try:
+                    started = time.monotonic()
+                    with self.assertRaises(PermissionError):
+                        with store_write_lock(ro_store, timeout=5.0):
+                            pass
+                    self.assertLess(time.monotonic() - started, 0.5)
+                finally:
+                    os.chmod(ro_lock, stat.S_IWRITE | stat.S_IREAD)
+
+                # (c) Real C#-style FileShare.None lock retries and succeeds once released, or times out if held.
                 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
                 kernel32.CreateFileW.argtypes = [
                     wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
@@ -95,6 +138,17 @@ class Wave1dIntegrityTests(unittest.TestCase):
                 handle = kernel32.CreateFileW(str(lock_path), GENERIC_READ_WRITE, 0, None, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, None)
                 self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
 
+                # Held past short timeout raises TimeoutError.
+                try:
+                    with self.assertRaises(TimeoutError):
+                        with store_write_lock(store_path, timeout=0.05):
+                            pass
+                finally:
+                    kernel32.CloseHandle(handle)
+
+                # Released mid-wait succeeds cleanly.
+                handle = kernel32.CreateFileW(str(lock_path), GENERIC_READ_WRITE, 0, None, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, None)
+                self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
                 released = threading.Event()
                 acquired = threading.Event()
 

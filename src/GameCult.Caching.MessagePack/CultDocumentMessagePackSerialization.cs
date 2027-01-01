@@ -702,6 +702,10 @@ public static class CultDocumentMessagePackSerialization
     private static CultSchemaCatalogEntry ReadSchemaCatalogEntry(ref MessagePackReader reader)
     {
         var fieldCount = reader.ReadArrayHeader();
+        if (fieldCount < 0)
+        {
+            throw new InvalidDataException($"Schema catalog entry has negative field count {fieldCount}.");
+        }
         var entry = new CultSchemaCatalogEntry();
 
         if (fieldCount > 0)
@@ -773,6 +777,10 @@ public static class CultDocumentMessagePackSerialization
     private static CultSchemaMemberCatalogEntry ReadSchemaCatalogMember(ref MessagePackReader reader)
     {
         var fieldCount = reader.ReadArrayHeader();
+        if (fieldCount < 0)
+        {
+            throw new InvalidDataException($"Schema catalog member has negative field count {fieldCount}.");
+        }
         var member = new CultSchemaMemberCatalogEntry();
 
         if (fieldCount > 0)

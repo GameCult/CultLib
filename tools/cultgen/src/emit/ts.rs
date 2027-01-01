@@ -321,10 +321,15 @@ fn emit_one_domain_ts(buf: &mut String, domain: &DomainDef) {
             }
         }
         DomainBase::I64 => {
-            let _ = writeln!(
-                buf,
-                "  if (typeof value !== \"bigint\" && (typeof value !== \"number\" || !Number.isInteger(value))) throw new Error(\"{name}: expected an integer\");"
-            );
+            buf.push_str(&format!(
+                "  if (typeof value === \"number\") {{\n\
+                 \x20   if (!Number.isSafeInteger(value)) throw new RangeError(\"{name}: expected a safe integer\");\n\
+                 \x20 }} else if (typeof value === \"bigint\") {{\n\
+                 \x20   if (value < -9223372036854775808n || value > 9223372036854775807n) throw new RangeError(\"{name}: int64 out of range\");\n\
+                 \x20 }} else {{\n\
+                 \x20   throw new TypeError(\"{name}: expected an integer\");\n\
+                 \x20 }}\n"
+            ));
             buf.push_str("  const v = typeof value === \"bigint\" ? value : BigInt(value);\n");
             for rule in &domain.rules {
                 match rule {
@@ -1018,18 +1023,25 @@ fn emit_codecs_ts(
                     "export function assert{}(value: unknown): {} {{\n\
                      \x20 if (value === null || typeof value !== \"object\" || Array.isArray(value)) throw new Error(\"expected a {} union value\");\n\
                      \x20 const __u = value as Record<string, unknown>;\n\
+                     \x20 if (!Object.prototype.hasOwnProperty.call(__u, {tag:?})) throw new Error(\"Union {}: missing arm tag\");\n\
                      \x20 switch (__u[{tag:?}]) {{",
-                    union.name, union.name, union.name
+                    union.name, union.name, union.name, union.name
                 );
                 for arm in &union.arms {
                     let _ = writeln!(body, "    case {:?}: {{", arm.variant_name);
                     for slot in &arm.flattened_slots {
                         let fname = to_camel_case(&slot.name);
+                        let ctx = format!("{}.{}.{}", union.name, arm.variant_name, fname);
+                        let _ = writeln!(
+                            body,
+                            "      if (!Object.prototype.hasOwnProperty.call(__u, {fname:?})) throw new Error({:?});",
+                            format!("{ctx}: missing required property")
+                        );
                         emit_ts_value_check(
                             &mut body,
                             "      ",
                             &format!("__u[{fname:?}]"),
-                            &format!("{}.{}.{}", union.name, arm.variant_name, fname),
+                            &ctx,
                             &slot.ty,
                             domains,
                             0,
@@ -1112,11 +1124,17 @@ fn emit_codecs_ts(
                 );
                 for slot in &rec.slots {
                     let fname = to_camel_case(&slot.name);
+                    let ctx = format!("{}.{fname}", rec.name);
+                    let _ = writeln!(
+                        body,
+                        "  if (!Object.prototype.hasOwnProperty.call(__r, {fname:?})) throw new Error({:?});",
+                        format!("{ctx}: missing required property")
+                    );
                     emit_ts_value_check(
                         &mut body,
                         "  ",
                         &format!("__r[{fname:?}]"),
-                        &format!("{}.{fname}", rec.name),
+                        &ctx,
                         &slot.ty,
                         domains,
                         0,
@@ -1681,11 +1699,17 @@ fn emit_documents_ts(
         let mut parse_checks = String::new();
         for slot in &doc.slots {
             let fname = to_camel_case(&slot.name);
+            let ctx = format!("{doc_name}.{fname}");
+            let _ = writeln!(
+                parse_checks,
+                "        if (!Object.prototype.hasOwnProperty.call(__doc, {fname:?})) throw new Error({:?});",
+                format!("{ctx}: missing required property")
+            );
             emit_ts_value_check(
                 &mut parse_checks,
                 "        ",
-                &format!("__doc.{fname}"),
-                &format!("{doc_name}.{fname}"),
+                &format!("(__doc as unknown as Record<string, unknown>)[{fname:?}]"),
+                &ctx,
                 &slot.ty,
                 domains,
                 0,

@@ -5348,7 +5348,7 @@ namespace GameCult.Caching
                 var attributes = FileInfo.Attributes;
                 if ((int)attributes == -1)
                 {
-                    if (canWaitAbsent && File.Exists(lockPath))
+                    if (canWaitAbsent && IsLockHeld(lockPath))
                     {
                         started ??= Stopwatch.StartNew();
                         if (started.Elapsed < TimeSpan.FromMilliseconds(50))
@@ -5376,7 +5376,7 @@ namespace GameCult.Caching
                 }
                 catch (FileNotFoundException)
                 {
-                    if (canWaitAbsent && File.Exists(lockPath))
+                    if (canWaitAbsent && IsLockHeld(lockPath))
                     {
                         started ??= Stopwatch.StartNew();
                         if (started.Elapsed < TimeSpan.FromMilliseconds(50))
@@ -5387,6 +5387,29 @@ namespace GameCult.Caching
                     }
                     return null;
                 }
+            }
+        }
+
+        private static bool IsLockHeld(string lockPath)
+        {
+            if (!File.Exists(lockPath))
+                return false;
+            try
+            {
+                using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                return false;
+            }
+            catch (FileNotFoundException)
+            {
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return false;
+            }
+            catch (IOException)
+            {
+                return true;
             }
         }
 

@@ -603,7 +603,11 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
         _manifestFile.Refresh();
         var attributes = _manifestFile.Attributes;
         if ((int)attributes == -1)
+        {
+            if (CultStoreLinks.IsLink(_manifestFile.FullName))
+                throw new IOException("The store path is a link whose target cannot be reached.");
             return null;
+        }
         if ((attributes & FileAttributes.Directory) != 0 && Directory.Exists(_manifestFile.FullName))
             throw new IOException("The store path is a directory, not a store file.");
         try

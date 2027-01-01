@@ -5,7 +5,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using GameCult.Caching.MessagePack;
+using GameCult.Logging;
 using MessagePack;
 using NUnit.Framework;
 
@@ -164,6 +166,73 @@ namespace GameCult.Caching.Tests
 
             var store = new DirectoryMessagePackBackingStore(path);
             Assert.That(() => store.PullAll(), Throws.TypeOf<IOException>());
+        }
+
+        [Test]
+        public void PullAllDoesNotSleepWhenLeftoverLockIsUncontended()
+        {
+            var path = Path.Combine(_directory, "leftover-lock.cc");
+            var lockPath = path + ".lock";
+            var registry = CultDocumentRegistry.ForTypes(new[] { typeof(Doc) });
+            File.WriteAllBytes(lockPath, Array.Empty<byte>());
+
+            var store = new SingleFileMessagePackBackingStore(path);
+            store.UseRegistry(registry);
+
+            var sw = Stopwatch.StartNew();
+            for (var i = 0; i < 10; i++)
+                store.PullAll();
+            sw.Stop();
+
+            Assert.That(sw.ElapsedMilliseconds, Is.LessThan(200), "uncontended leftover .lock must not incur 50 ms sleeps per pull");
+        }
+
+        [Test]
+        public void FileLoggerSynchronizesAcrossMultipleInstancesTargetingSamePath()
+        {
+            var logPath = Path.Combine(_directory, "nested", "dir", "shared.log");
+            var loggerA = new FileLogger(logPath, enableDebug: false);
+            var loggerB = new FileLogger(logPath, enableDebug: true);
+
+            loggerA.LogDebug("suppressed");
+            Parallel.For(0, 100, i =>
+            {
+                if ((i & 1) == 0)
+                    loggerA.LogInfo($"msg-{i}");
+                else
+                    loggerB.LogDebug($"msg-{i}");
+            });
+
+            var lines = File.ReadAllLines(logPath);
+            Assert.That(lines.Length, Is.EqualTo(100));
+            Assert.That(lines, Has.None.Contains("suppressed"));
+            Assert.That(lines[0], Does.Match(@"^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+(\+00:00|Z)\] \[(INFO|DEBUG)\] msg-\d+$"));
+        }
+
+        [Test]
+        public void ConsoleLoggerRespectsNoDevEnvironmentVariable()
+        {
+            var previous = Environment.GetEnvironmentVariable("NODEV");
+            var originalOut = Console.Out;
+            try
+            {
+                using var sw1 = new StringWriter();
+                Console.SetOut(sw1);
+                Environment.SetEnvironmentVariable("NODEV", null);
+                new ConsoleLogger().LogDebug("visible-in-dev");
+                Assert.That(sw1.ToString(), Does.Contain("[DEBUG] visible-in-dev"));
+
+                using var sw2 = new StringWriter();
+                Console.SetOut(sw2);
+                Environment.SetEnvironmentVariable("NODEV", "1");
+                new ConsoleLogger().LogDebug("hidden-when-nodev");
+                Assert.That(sw2.ToString(), Is.Empty);
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+                Environment.SetEnvironmentVariable("NODEV", previous);
+            }
         }
 
         private static void CreateDanglingLink(string linkPath, string targetPath)

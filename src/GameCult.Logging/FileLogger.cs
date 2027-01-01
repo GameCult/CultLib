@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace GameCult.Logging
 {
@@ -8,9 +10,16 @@ namespace GameCult.Logging
     /// </summary>
     public class FileLogger : ILogger
     {
+        private static readonly ConcurrentDictionary<string, object> PathGates = new(
+            RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                ? StringComparer.OrdinalIgnoreCase
+                : StringComparer.Ordinal);
+
         private readonly string _logPath;
+        private readonly string? _directory;
         private readonly bool _enableDebug;
-        private readonly object _gate = new();
+        private readonly object _gate;
+        private bool _directoryEnsured;
 
         /// <summary>
         /// Initializes a new file-backed logger.
@@ -21,24 +30,40 @@ namespace GameCult.Logging
         {
             _logPath = logPath;
             _enableDebug = enableDebug;
+            var fullPath = Path.GetFullPath(logPath);
+            _directory = Path.GetDirectoryName(fullPath);
+            _gate = PathGates.GetOrAdd(fullPath, static _ => new object());
             EnsureParentDirectory();
         }
 
         private void EnsureParentDirectory()
         {
-            var directory = Path.GetDirectoryName(Path.GetFullPath(_logPath));
-            if (!string.IsNullOrEmpty(directory))
+            if (!string.IsNullOrEmpty(_directory))
             {
-                Directory.CreateDirectory(directory);
+                Directory.CreateDirectory(_directory);
             }
+            _directoryEnsured = true;
         }
 
         private void Append(string level, string message)
         {
+            var line = $"[{DateTimeOffset.UtcNow:O}] [{level}] {message}\n";
             lock (_gate)
             {
-                EnsureParentDirectory();
-                File.AppendAllText(_logPath, $"[{DateTimeOffset.UtcNow:O}] [{level}] {message}\n");
+                if (!_directoryEnsured)
+                {
+                    EnsureParentDirectory();
+                }
+
+                try
+                {
+                    File.AppendAllText(_logPath, line);
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    EnsureParentDirectory();
+                    File.AppendAllText(_logPath, line);
+                }
             }
         }
 

@@ -571,7 +571,8 @@ def _try_lock(lock_path: Path) -> Callable[[], None] | None:
     return lambda: os.close(fd)  # closing drops the flock
 
 
-_WIN_LOCK_CONTENTION_ERRORS = (5, 32, 33)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+_WIN_ERROR_SHARING_VIOLATION = 32
+_WIN_ERROR_LOCK_VIOLATION = 33
 
 
 def _try_lock_windows(lock_path: Path) -> Callable[[], None] | None:
@@ -580,23 +581,54 @@ def _try_lock_windows(lock_path: Path) -> Callable[[], None] | None:
     from ctypes import wintypes
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
-    try:
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_BINARY, 0o666)
-    except OSError as exc:
-        winerror = getattr(exc, "winerror", None)
-        if winerror in _WIN_LOCK_CONTENTION_ERRORS or (
-            winerror is None and isinstance(exc, PermissionError) and exc.errno == errno.EACCES
-        ):
+
+    generic_read_write = 0x80000000 | 0x40000000
+    share_all = 0x7  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    open_always = 4
+    file_attribute_normal = 0x80
+    invalid_handle_value = wintypes.HANDLE(-1).value
+
+    # Open via Win32 CreateFileW so Windows returns the exact Win32 error code (ERROR_SHARING_VIOLATION=32 vs
+    # ERROR_ACCESS_DENIED=5 for directories/read-only/ACLs) rather than CRT _wopen collapsing all of them to EACCES.
+    handle = kernel.CreateFileW(
+        os.fspath(lock_path),
+        generic_read_write,
+        share_all,
+        None,
+        open_always,
+        file_attribute_normal,
+        None,
+    )
+    if handle == invalid_handle_value:
+        err = ctypes.get_last_error()
+        if err == _WIN_ERROR_SHARING_VIOLATION:
             return None
+        raise ctypes.WinError(err) if hasattr(ctypes, "WinError") else OSError(err, os.strerror(err))
+
+    try:
+        fd = msvcrt.open_osfhandle(handle, 0)
+    except Exception:
+        kernel.CloseHandle(handle)
         raise
-    handle = msvcrt.get_osfhandle(fd)
+
     overlapped = ctypes.create_string_buffer(32)
     # LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY over the whole range, as the TypeScript runtime takes it.
     if not kernel.LockFileEx(handle, 0x3, 0, 0xFFFFFFFF, 0xFFFFFFFF, overlapped):
         err = ctypes.get_last_error()
         os.close(fd)
-        if err in _WIN_LOCK_CONTENTION_ERRORS:
+        if err == _WIN_ERROR_LOCK_VIOLATION:
             return None
         raise ctypes.WinError(err) if hasattr(ctypes, "WinError") else OSError(err, os.strerror(err))
     return lambda: os.close(fd)  # closing drops the lock
