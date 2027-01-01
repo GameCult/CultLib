@@ -79,13 +79,18 @@ CultPhasor cultmath_phacelle(vec3 p, vec3 side, float offset, float normalizatio
     float floorLength = 1.0 - normalization;
 
     CultPhasor result;
-    if (rawLength > floorLength)
+    if (rawLength > floorLength && rawLength > 0.0)
     {
         float outCos = rawCos / rawLength;
         float outSin = rawSin / rawLength;
         vec3 gradLength = (rawCos * gradRawCos + rawSin * gradRawSin) / rawLength;
         result.cosine = vec4((gradRawCos - outCos * gradLength) / rawLength, outCos);
         result.sine = vec4((gradRawSin - outSin * gradLength) / rawLength, outSin);
+    }
+    else if (floorLength <= 0.0)
+    {
+        result.cosine = vec4(0.0, 0.0, 0.0, 0.0);
+        result.sine = vec4(0.0, 0.0, 0.0, 0.0);
     }
     else
     {

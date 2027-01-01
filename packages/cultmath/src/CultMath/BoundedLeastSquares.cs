@@ -128,7 +128,13 @@ public static class BoundedLeastSquares
     private const double StallRelativeTolerance = 1e-15;
 
     /// <summary>Floats of caller-supplied workspace needed for <paramref name="n"/> columns.</summary>
-    public static int WorkspaceLength(int n) => 2 * (2 * n * n + 6 * n) + 3 * n;
+    public static int WorkspaceLength(int n)
+    {
+        if (n < 0)
+            throw new ArgumentOutOfRangeException(nameof(n), "Column count must be non-negative.");
+
+        return checked(2 * (2 * n * n + 6 * n) + 3 * n);
+    }
 
     /// <summary>
     /// Checks the inputs of <c>Solve</c> against its contract and names the first one that breaks it, in the order
@@ -150,7 +156,10 @@ public static class BoundedLeastSquares
         ReadOnlySpan<float> lo, ReadOnlySpan<float> hi,
         double kktRelativeTolerance = DefaultKktRelativeTolerance)
     {
-        if (m < 0 || n < 0 || a.Length < m * n || b.Length < m || lo.Length < n || hi.Length < n)
+        if (m < 0 || n < 0)
+            throw new ArgumentException("BoundedLeastSquares: dimensions must be non-negative.");
+        var aCount = checked(m * n);
+        if (a.Length < aCount || b.Length < m || lo.Length < n || hi.Length < n)
             throw new ArgumentException("BoundedLeastSquares: span shorter than the stated dimensions.");
 
         if (!(kktRelativeTolerance > 0.0) || double.IsPositiveInfinity(kktRelativeTolerance))
@@ -158,7 +167,7 @@ public static class BoundedLeastSquares
         for (var j = 0; j < n; j++)
             if (!(lo[j] <= hi[j]) || float.IsPositiveInfinity(lo[j]) || float.IsNegativeInfinity(hi[j]))
                 return BoundedLeastSquaresInput.InvalidBounds;
-        for (var i = 0; i < m * n; i++)
+        for (var i = 0; i < aCount; i++)
             if (!float.IsFinite(a[i]))
                 return BoundedLeastSquaresInput.NonFiniteMatrix;
         if (n > 0)
@@ -229,14 +238,36 @@ public static class BoundedLeastSquares
         int maxIterations,
         ISolveTrace? trace)
     {
-        if (x.Length < n || workspace.Length < WorkspaceLength(n))
+        if (m < 0 || n < 0)
+            throw new ArgumentException("BoundedLeastSquares: dimensions must be non-negative.");
+        var aCount = checked(m * n);
+        var workspaceLength = WorkspaceLength(n);
+        if (a.Length < aCount || b.Length < m || lo.Length < n || hi.Length < n || x.Length < n || workspace.Length < workspaceLength)
             throw new ArgumentException("BoundedLeastSquares: span shorter than the stated dimensions.");
+        var aSlice = a.Slice(0, aCount);
+        var bSlice = b.Slice(0, m);
+        var loSlice = lo.Slice(0, n);
+        var hiSlice = hi.Slice(0, n);
+        var xSlice = x.Slice(0, n);
+        var wsSlice = workspace.Slice(0, workspaceLength);
+        if (xSlice.Overlaps(wsSlice) ||
+            xSlice.Overlaps(aSlice) ||
+            xSlice.Overlaps(bSlice) ||
+            xSlice.Overlaps(loSlice) ||
+            xSlice.Overlaps(hiSlice) ||
+            wsSlice.Overlaps(aSlice) ||
+            wsSlice.Overlaps(bSlice) ||
+            wsSlice.Overlaps(loSlice) ||
+            wsSlice.Overlaps(hiSlice))
+        {
+            throw new ArgumentException("BoundedLeastSquares: output and workspace spans must not overlap input spans or each other.");
+        }
         iterations = 0;
         if (Validate(m, n, a, b, lo, hi, kktRelativeTolerance) != BoundedLeastSquaresInput.Valid)
             return BoundedLeastSquaresStatus.InvalidInput;
 
         // Double-precision vectors and matrices first, then the integer flags, all carved from the caller's floats.
-        var doubleCount = 2 * n * n + 6 * n;
+        var doubleCount = checked(2 * n * n + 6 * n);
         var dbl = MemoryMarshal.Cast<float, double>(workspace.Slice(0, 2 * doubleCount));
         var ata = Take(ref dbl, n * n);
         var chol = Take(ref dbl, n * n);

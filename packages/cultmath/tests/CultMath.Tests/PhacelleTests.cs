@@ -366,4 +366,41 @@ public sealed class PhacelleTests
             }
         }
     }
+
+    [Fact]
+    public void NormalizationAtOrAboveOneHandlesZeroRawLengthWithoutNaNOrInf()
+    {
+        var (assembly, errors) = HlslSourceCompatibilityTests.CompileShaderMirror(
+            "static float cos(float x) => 0.0f;\nstatic float sin(float x) => 0.0f;\n");
+        Assert.True(assembly is not null, string.Join(Environment.NewLine, errors));
+        var shaderType = assembly!.GetType("CultMathHlsl.HlslShader")!;
+        var shader = Activator.CreateInstance(shaderType);
+        var function = shaderType.GetMethod("cultmath_phacelle", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        foreach (var normalization in new[] { 1.0f, 1.5f })
+        {
+            var result = function.Invoke(shader, new object[]
+            {
+                new float3(0.25f, 0.5f, 0.75f),
+                new float3(1.0f, 0.0f, 0.0f),
+                0.0f,
+                normalization,
+            })!;
+            var cosine = (float4)result.GetType().GetField("cosine")!.GetValue(result)!;
+            var sine = (float4)result.GetType().GetField("sine")!.GetValue(result)!;
+
+            Assert.Equal(float4.zero, cosine);
+            Assert.Equal(float4.zero, sine);
+        }
+
+        // Also verify C# math.phacelle stays finite at normalization >= 1.0f.
+        var p = new float3(0.25f, 0.5f, 0.75f);
+        var side = new float3(1.0f, 0.0f, 0.0f);
+        foreach (var normalization in new[] { 1.0f, 1.5f })
+        {
+            var phasor = math.phacelle(p, side, 0.0f, normalization);
+            Assert.True(float.IsFinite(phasor.cosine.x) && float.IsFinite(phasor.cosine.y) && float.IsFinite(phasor.cosine.z) && float.IsFinite(phasor.cosine.w));
+            Assert.True(float.IsFinite(phasor.sine.x) && float.IsFinite(phasor.sine.y) && float.IsFinite(phasor.sine.z) && float.IsFinite(phasor.sine.w));
+        }
+    }
 }

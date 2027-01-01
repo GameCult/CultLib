@@ -3,7 +3,8 @@
 CultMath is the project name. Its clean .NET package identity is
 `GameCult.Math`, owned and released from the CultLib monorepo.
 
-Clean-room math shaped for people who think in HLSL.
+HLSL-shaped math for people who think in shaders (see `THIRD-PARTY-NOTICES.md`
+for attributed ports).
 
 CultMath provides lowercase vector types, shader-style intrinsics, and native
 hot-path kernels so math-heavy renderer code can move between C#, Rust, and HLSL
@@ -26,8 +27,8 @@ shader semantics.
   acceleration and semi-implicit Euler integration
 - `math` intrinsics: `radians`, `degrees`, `abs`, `floor`, `ceil`, `frac`,
   `min`, `max`, `clamp`, `saturate`, `lerp`, `step`, `smoothstep`, `dot`,
-  `cross`, `length`, `distance`, `normalize`, `reflect`, `csum`, `erf`,
-  `erfinv` (scalar only), exponential
+  `cross`, `length`, `distance`, `normalize`, `reflect`, `csum`, `erf` and
+  `erfinv` (CPU scalar only), exponential
   `decay`/`damp`, intercept/segment helpers (`distance_to_segment` in 2D and 3D, with and without `out closest`, and `segment_closest`), Catmull-Rom, Bezier curves, and
   deterministic value-noise primitives, and `fbm(p)` / `fbm(p, octaves, lacunarity, gain)`, the value-only octave sum
   of `snoise` (`cultmath_fbm` in HLSL and GLSL)

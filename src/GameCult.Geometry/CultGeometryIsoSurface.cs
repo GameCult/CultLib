@@ -36,6 +36,18 @@ namespace GameCult.Geometry
         /// Extracts the <paramref name="isoValue"/> surface with marching tetrahedra.
         /// Values less than or equal to the isovalue are treated as inside.
         /// </summary>
+        /// <exception cref="ArgumentNullException"><paramref name="samples"/> is null.</exception>
+        /// <exception cref="ArgumentException">
+        /// <paramref name="samples"/> is too small or has a non-finite sample, or
+        /// <paramref name="isoValue"/> or a component of <paramref name="origin"/> is non-finite.
+        /// </exception>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="cellSize"/> is non-positive or infinite.</exception>
+        /// <remarks>
+        /// Non-finite results from otherwise-finite inputs (for example an extreme
+        /// <paramref name="cellSize"/> or samples near float's magnitude limit producing an
+        /// infinite vertex position) are a float-domain overflow, not a validated input error;
+        /// this method does not range-check magnitudes for that case.
+        /// </remarks>
         public static CultGeometryTriangleMesh Extract(
             float[,,] samples,
             float isoValue = 0f,
@@ -161,14 +173,22 @@ namespace GameCult.Geometry
 
         private static float3 Interpolate(float3 first, float firstValue, float3 second, float secondValue, float isoValue)
         {
-            var amount = (float)(((double)isoValue - firstValue) / ((double)secondValue - firstValue));
-            return math.lerp(first, second, amount);
+            var amount = ((double)isoValue - firstValue) / ((double)secondValue - firstValue);
+            return new float3(
+                (float)(first.x + ((double)second.x - first.x) * amount),
+                (float)(first.y + ((double)second.y - first.y) * amount),
+                (float)(first.z + ((double)second.z - first.z) * amount));
         }
 
-        private static float3 Centroid(float3[] positions, Span<int> vertices, int count)
+        private static double3 Centroid(float3[] positions, Span<int> vertices, int count)
         {
-            var sum = float3.zero;
-            for (var index = 0; index < count; index++) sum += positions[vertices[index]];
+            var sum = double3.zero;
+            for (var index = 0; index < count; index++)
+            {
+                var p = positions[vertices[index]];
+                sum += new double3(p.x, p.y, p.z);
+            }
+
             return sum / count;
         }
 
@@ -176,21 +196,40 @@ namespace GameCult.Geometry
             float3 a,
             float3 b,
             float3 c,
-            float3 outward,
+            double3 outward,
             List<float> positions,
             List<float> normals,
             List<uint> indices)
         {
-            var normal = math.cross(b - a, c - a);
-            if (math.dot(normal, outward) < 0f)
+            var ab = new double3((double)b.x - a.x, (double)b.y - a.y, (double)b.z - a.z);
+            var ac = new double3((double)c.x - a.x, (double)c.y - a.y, (double)c.z - a.z);
+            var rawNormal = new double3(
+                ab.y * ac.z - ab.z * ac.y,
+                ab.z * ac.x - ab.x * ac.z,
+                ab.x * ac.y - ab.y * ac.x);
+            var dot = rawNormal.x * outward.x + rawNormal.y * outward.y + rawNormal.z * outward.z;
+            if (dot < 0.0)
             {
                 (b, c) = (c, b);
-                normal = -normal;
+                rawNormal = -rawNormal;
             }
 
             // A degenerate triangle (an inside vertex exactly on the isovalue) has no area and gets a zero
-            // normal; normalize follows HLSL and would return NaN for it.
-            normal = math.dot(normal, normal) > 0f ? math.normalize(normal) : float3.zero;
+            // normal; scale by maxAbs in double before normalizing so extreme cell sizes do not underflow or overflow.
+            var maxAbs = Math.Max(Math.Abs(rawNormal.x), Math.Max(Math.Abs(rawNormal.y), Math.Abs(rawNormal.z)));
+            var normal = float3.zero;
+            if (maxAbs > 0.0 && double.IsFinite(maxAbs))
+            {
+                var scaled = rawNormal / maxAbs;
+                var length = Math.Sqrt(scaled.x * scaled.x + scaled.y * scaled.y + scaled.z * scaled.z);
+                if (length > 0.0 && double.IsFinite(length))
+                {
+                    normal = new float3(
+                        (float)(scaled.x / length),
+                        (float)(scaled.y / length),
+                        (float)(scaled.z / length));
+                }
+            }
             var firstIndex = (uint)(positions.Count / 3);
             Append(a, positions);
             Append(b, positions);

@@ -143,6 +143,32 @@ namespace GameCult.Geometry.Tests
             hugeIndex.Should().Throw<ArgumentOutOfRangeException>();
         }
 
+        [TestCase(float.NaN)]
+        [TestCase(float.PositiveInfinity)]
+        [TestCase(float.NegativeInfinity)]
+        public void Non_finite_positions_are_rejected(float bad)
+        {
+            var mesh = Cube();
+            mesh.Positions[4] = bad;
+            Action badReferenced = () => CultGeometryQuadNormals.FaceWeighted(mesh);
+            badReferenced.Should().Throw<ArgumentException>();
+
+            var unreferenced = new CultGeometryQuadMesh
+            {
+                Positions = new[]
+                {
+                    0f, 0f, 0f,
+                    1f, 0f, 0f,
+                    1f, 1f, 0f,
+                    0f, 1f, 0f,
+                    bad, 0f, 0f,
+                },
+                Quads = new[] { 0u, 1u, 2u, 3u },
+            };
+            Action badUnreferenced = () => CultGeometryQuadNormals.FaceWeighted(unreferenced);
+            badUnreferenced.Should().Throw<ArgumentException>();
+        }
+
         [TestCase(1e19f)]
         [TestCase(1e-19f)]
         public void Extreme_scales_avoid_dot_overflow_and_underflow(float scale)

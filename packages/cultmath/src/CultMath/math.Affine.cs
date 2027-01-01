@@ -166,6 +166,11 @@ public static partial class math
     /// </summary>
     public static float3 af_snoise(float3 centre, float3 axis, float radius)
     {
+        if (radius < 0.0f)
+        {
+            radius = 0.0f;
+        }
+
         var g = snoise_grad(centre);
         var gradient = new float3(g.x, g.y, g.z);
         var reach = length(axis) + radius;

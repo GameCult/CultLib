@@ -455,7 +455,7 @@ namespace GameCult.Geometry
                 return string.Empty;
             }
 
-            var length = values.Length * 9 - 1;
+            var length = checked(values.Length * 9 - 1);
             return string.Create(length, values, static (chars, items) =>
             {
                 var pos = 0;
@@ -523,7 +523,9 @@ namespace GameCult.Geometry
 
         private static void WriteStableFloat(Span<char> destination, float value)
         {
-            var bits = unchecked((uint)BitConverter.SingleToInt32Bits(value == 0f ? 0f : value));
+            var bits = float.IsNaN(value)
+                ? 0x7fc00000u
+                : unchecked((uint)BitConverter.SingleToInt32Bits(value == 0f ? 0f : value));
             for (var i = 7; i >= 0; i--)
             {
                 destination[i] = HexDigits[(int)(bits & 0xfu)];

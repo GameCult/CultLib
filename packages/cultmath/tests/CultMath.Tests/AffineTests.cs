@@ -722,4 +722,37 @@ public sealed class AffineTests
         output.WriteLine($"AF-REPORT af_snoise width: {centred} centred cases, {wide} Lipschitz cases");
         Assert.True(centred > 1000 && wide > 1000, $"the cases do not exercise both forms: {centred} centred, {wide} Lipschitz");
     }
+
+    [Fact]
+    public void SnoiseClampsNegativeRadiusAndPreservesNonFinite()
+    {
+        var (assembly, errors) = HlslSourceCompatibilityTests.CompileShaderMirror();
+        Assert.True(assembly is not null, string.Join(Environment.NewLine, errors));
+        var shaderType = assembly!.GetType("CultMathHlsl.HlslShader")!;
+        var shader = Activator.CreateInstance(shaderType);
+        var hlslSnoise = shaderType.GetMethod("cultmath_af_snoise", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        var centre = new float3(0.5f, -0.25f, 0.75f);
+        var axis = new float3(0.1f, -0.2f, 0.05f);
+        var atZero = af_snoise(centre, axis, 0.0f);
+
+        foreach (var negative in new[] { -1.0f, float.NegativeInfinity })
+        {
+            var cs = af_snoise(centre, axis, negative);
+            Assert.Equal(atZero, cs);
+
+            var mirror = (float3)hlslSnoise.Invoke(shader, new object[] { centre, axis, negative })!;
+            Assert.Equal(atZero, mirror);
+        }
+
+        var csInf = af_snoise(centre, axis, float.PositiveInfinity);
+        Assert.Equal(float.PositiveInfinity, csInf.z);
+        var mirrorInf = (float3)hlslSnoise.Invoke(shader, new object[] { centre, axis, float.PositiveInfinity })!;
+        Assert.Equal(float.PositiveInfinity, mirrorInf.z);
+
+        var csNaN = af_snoise(centre, axis, float.NaN);
+        Assert.True(float.IsNaN(csNaN.z));
+        var mirrorNaN = (float3)hlslSnoise.Invoke(shader, new object[] { centre, axis, float.NaN })!;
+        Assert.True(float.IsNaN(mirrorNaN.z));
+    }
 }

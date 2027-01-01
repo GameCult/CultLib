@@ -29,6 +29,14 @@ namespace GameCult.Geometry
                 throw new ArgumentException("Quads length must be a multiple of 4.", nameof(mesh));
             }
 
+            for (var i = 0; i < mesh.Positions.Length; i++)
+            {
+                if (!float.IsFinite(mesh.Positions[i]))
+                {
+                    throw new ArgumentException("Mesh positions must all be finite.", nameof(mesh));
+                }
+            }
+
             var vertexCount = mesh.VertexCount;
             var sums = new double3[vertexCount];
             for (var quad = 0; quad < mesh.QuadCount; quad++)
