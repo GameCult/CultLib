@@ -98,7 +98,7 @@ namespace GameCult.Mesh
             {
                 await transport.SendAsync(frame, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested && error is not ArgumentException)
             {
                 _onTransportFailure(this);
                 throw;

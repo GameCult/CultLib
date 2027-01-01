@@ -123,8 +123,10 @@ the peer's 44-byte Ed25519 SPKI DER); legacy `?cert-sha256=` endpoints are
 refused fail-closed. Absent a `?peer-id=` pin, `CultMeshQuicRealtimeConnectorOptions`
 requires an explicit `TrustPolicy` or `ValidateRemotePeer` callback or fails
 closed. Clients default to an ephemeral `QuicRpkIdentity` when omitted, and
-`CultMeshQuicRealtimeServerOptions.ClientTrust` defaults to `AllowAnyRpk` when
-omitted. Transport failures surface `cultnet_quic` connection/stream diagnostics
+`CultMeshQuicRealtimeServerOptions.ClientTrust` defaults to a fail-closed empty
+allowlist (`QuicTrustPolicy.Default`) when omitted; callers must allowlist client
+peer IDs or opt into `QuicTrustPolicy.AllowAnyRpkInsecureOptIn()` explicitly.
+Transport failures surface `cultnet_quic` connection/stream diagnostics
 without any MsQuic or X.509 dependency.
 
 ## Local parity evidence

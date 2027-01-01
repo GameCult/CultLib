@@ -153,12 +153,20 @@ namespace GameCult.Mesh
                 string.Equals(uri.Host, "::1", StringComparison.Ordinal);
         }
 
+        private static readonly HashSet<string> ProtectedSchemes = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "wss",
+            "https",
+            "quic",
+            "cultnet-quic",
+            "cultnet+quic",
+            "cultmesh-state+quic"
+        };
+
         private static bool IsProtected(string endpoint)
         {
             if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri)) return false;
-            return string.Equals(uri.Scheme, "wss", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(uri.Scheme, "https", StringComparison.OrdinalIgnoreCase) ||
-                uri.Scheme.IndexOf("quic", StringComparison.OrdinalIgnoreCase) >= 0;
+            return ProtectedSchemes.Contains(uri.Scheme);
         }
 
         private static CultMeshSessionException Failure(CultMeshAuthorityRoute route, string message, Exception? inner = null) =>
