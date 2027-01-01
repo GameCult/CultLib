@@ -187,11 +187,16 @@ fn service_identity_rpk_bridge_authenticates_mutual_quic_handshake_and_rejects_w
 
 #[test]
 fn quic_schema_bistream_framing_and_rfc9221_datagram_roundtrip_and_oversized_fail_closed() -> Result<()> {
-    let mut hub = CultNetQuicServerHub::new(CultNetQuicServerHubOptions::new("quic-framing-hub"))?;
+    let client_rpk = Arc::new(RpkIdentity::generate()?);
+    let mut hub_opts = CultNetQuicServerHubOptions::new("quic-framing-hub");
+    hub_opts.client_trust = Some(TrustPolicy::pinned(client_rpk.peer_id()));
+    let mut hub = CultNetQuicServerHub::new(hub_opts)?;
+    let mut client_opts = CultNetQuicClientOptions::default();
+    client_opts.socket_options.identity = Some(client_rpk);
     let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
         "quic-framing-client",
         hub.endpoint_uri(),
-        CultNetQuicClientOptions::default(),
+        client_opts,
     )?;
     let session = wait_for_hub_connected(&mut hub)?;
 
@@ -246,8 +251,13 @@ fn quic_schema_bistream_framing_and_rfc9221_datagram_roundtrip_and_oversized_fai
 
     hub.send(&session, "realtime", b"unreliable-pong".to_vec())?;
     let client_dgram = wait_for_client_frame(&mut client)?;
-    assert_eq!(client_dgram.channel_id, "media");
+    assert_eq!(client_dgram.channel_id, "realtime");
     assert_eq!(client_dgram.payload, b"unreliable-pong");
+
+    hub.send(&session, "latest", b"unreliable-latest".to_vec())?;
+    let client_latest = wait_for_client_frame(&mut client)?;
+    assert_eq!(client_latest.channel_id, "latest");
+    assert_eq!(client_latest.payload, b"unreliable-latest");
 
     let oversized = vec![0xcd; max_dgram + 1];
     assert!(client.send("media", oversized).is_err());
@@ -257,17 +267,25 @@ fn quic_schema_bistream_framing_and_rfc9221_datagram_roundtrip_and_oversized_fai
 
 #[test]
 fn quic_server_hub_multi_session_and_clean_drop_teardown() -> Result<()> {
-    let mut hub = CultNetQuicServerHub::new(CultNetQuicServerHubOptions::new("multi-hub"))?;
+    let c1_id = Arc::new(RpkIdentity::generate()?);
+    let c2_id = Arc::new(RpkIdentity::generate()?);
+    let mut hub_opts = CultNetQuicServerHubOptions::new("multi-hub");
+    hub_opts.client_trust = Some(TrustPolicy::allow_list([c1_id.peer_id(), c2_id.peer_id()]));
+    let mut hub = CultNetQuicServerHub::new(hub_opts)?;
+    let mut c1_opts = CultNetQuicClientOptions::default();
+    c1_opts.socket_options.identity = Some(c1_id);
     let mut c1 = CultNetQuicTransportConnection::connect_endpoint_str(
         "c1",
         hub.endpoint_uri(),
-        CultNetQuicClientOptions::default(),
+        c1_opts,
     )?;
     let s1 = wait_for_hub_connected(&mut hub)?;
+    let mut c2_opts = CultNetQuicClientOptions::default();
+    c2_opts.socket_options.identity = Some(c2_id);
     let mut c2 = CultNetQuicTransportConnection::connect_endpoint_str(
         "c2",
         hub.endpoint_uri(),
-        CultNetQuicClientOptions::default(),
+        c2_opts,
     )?;
     let s2 = wait_for_hub_connected(&mut hub)?;
     assert_ne!(s1.session_generation, s2.session_generation);
@@ -295,15 +313,21 @@ fn quic_server_hub_multi_session_and_clean_drop_teardown() -> Result<()> {
 
 #[test]
 fn quic_operation_server_handles_request_and_response() -> Result<()> {
-    let mut server = CultNetQuicOperationServer::bind("op-server", "127.0.0.1", 0)?;
+    let client_id = Arc::new(RpkIdentity::generate()?);
+    let mut server_opts = CultNetQuicServerHubOptions::new("op-server");
+    server_opts.bind_host = Some("127.0.0.1".to_string());
+    server_opts.client_trust = Some(TrustPolicy::pinned(client_id.peer_id()));
+    let mut server = CultNetQuicOperationServer::bind_with_options(server_opts)?;
     let endpoint = server.endpoint().to_string();
     assert!(endpoint.starts_with("cultnet+quic://127.0.0.1:"));
     assert!(endpoint.contains("?peer-id="));
 
+    let mut client_opts = CultNetQuicClientOptions::default();
+    client_opts.socket_options.identity = Some(client_id);
     let mut client = CultMesh::connect_quic_client_for_endpoint(
         "op-client",
         &endpoint,
-        CultNetQuicClientOptions::default(),
+        client_opts,
     )?;
     let req = create_provider_session_request(
         "op-1",
@@ -406,7 +430,9 @@ fn quic_transport_profile_and_authorized_peer_facade_parity() -> Result<()> {
     let roundtrip = decode_cultnet_message_from_slice(&wire, CultNetWireContract::CultNetSchemaV0)?;
     assert_eq!(roundtrip, hello);
 
-    let server_opts = CultNetQuicSocketOptions::default();
+    let client_rpk = Arc::new(RpkIdentity::generate()?);
+    let mut server_opts = CultNetQuicSocketOptions::default();
+    server_opts.trust_policy = Some(TrustPolicy::pinned(client_rpk.peer_id()));
     let mut server = CultMesh::create_quic_server("auth-hub", server_opts)?;
     let endpoint = server.endpoint_uri().to_string();
 
@@ -429,6 +455,8 @@ fn quic_transport_profile_and_authorized_peer_facade_parity() -> Result<()> {
         expires_at: now + chrono::TimeDelta::minutes(5),
     })?;
 
+    let mut client_opts = CultNetQuicClientOptions::default();
+    client_opts.socket_options.identity = Some(client_rpk);
     let _client = CultMesh::connect_quic_client_for_authorized_peer(
         "auth-client",
         &peers,
@@ -437,7 +465,7 @@ fn quic_transport_profile_and_authorized_peer_facade_parity() -> Result<()> {
         "catalog",
         None,
         now,
-        CultNetQuicClientOptions::default(),
+        client_opts,
     )?;
     let session = wait_for_hub_connected(&mut server)?;
     assert_ne!(session.remote_peer_id, PeerId::from_bytes([0; 32]));
@@ -446,14 +474,19 @@ fn quic_transport_profile_and_authorized_peer_facade_parity() -> Result<()> {
 
 #[test]
 fn quic_flush_reliable_before_disconnect_delivers_30_of_30_32kib_frames() -> Result<()> {
-    let mut hub = CultNetQuicServerHub::new(CultNetQuicServerHubOptions::new("flush-30x-hub"))?;
+    let client_id = Arc::new(RpkIdentity::generate()?);
+    let mut hub_opts = CultNetQuicServerHubOptions::new("flush-30x-hub");
+    hub_opts.client_trust = Some(TrustPolicy::pinned(client_id.peer_id()));
+    let mut hub = CultNetQuicServerHub::new(hub_opts)?;
     let endpoint = hub.endpoint_uri().to_string();
 
     for iter in 0..30_u8 {
+        let mut client_opts = CultNetQuicClientOptions::default();
+        client_opts.socket_options.identity = Some(Arc::clone(&client_id));
         let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
             format!("flush-client-{iter}"),
             &endpoint,
-            CultNetQuicClientOptions::default(),
+            client_opts,
         )?;
         let session = wait_for_hub_connected(&mut hub)?;
 
@@ -481,8 +514,10 @@ fn quic_flush_reliable_before_disconnect_delivers_30_of_30_32kib_frames() -> Res
 
 #[test]
 fn quic_ipv6_loopback_default_client_connects_and_roundtrips() -> Result<()> {
+    let client_id = Arc::new(RpkIdentity::generate()?);
     let mut hub_opts = CultNetQuicServerHubOptions::new("ipv6-loopback-hub");
     hub_opts.bind_host = Some("::1".to_string());
+    hub_opts.client_trust = Some(TrustPolicy::pinned(client_id.peer_id()));
     let mut hub = CultNetQuicServerHub::new(hub_opts)?;
     let endpoint = hub.endpoint_uri().to_string();
     assert!(
@@ -490,10 +525,12 @@ fn quic_ipv6_loopback_default_client_connects_and_roundtrips() -> Result<()> {
         "expected IPv6 loopback URI, got {endpoint}"
     );
 
+    let mut client_opts = CultNetQuicClientOptions::default();
+    client_opts.socket_options.identity = Some(client_id);
     let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
         "ipv6-default-client",
         &endpoint,
-        CultNetQuicClientOptions::default(),
+        client_opts,
     )?;
     assert!(client.local_addr()?.is_ipv6());
     let session = wait_for_hub_connected(&mut hub)?;
@@ -505,5 +542,97 @@ fn quic_ipv6_loopback_default_client_connects_and_roundtrips() -> Result<()> {
     assert_eq!(rx_session.session_generation, session.session_generation);
     assert_eq!(rx_frame.payload, payload);
     client.disconnect(b"done".to_vec())?;
+    Ok(())
+}
+
+#[test]
+fn quic_server_hub_defaults_fail_closed_and_accepts_only_explicit_opt_in_or_allowlist() -> Result<()> {
+    // 1. Default CultNetQuicServerHubOptions::new(...) MUST fail closed (empty allowlist) and reject unknown peers.
+    let closed_hub = CultNetQuicServerHub::new(CultNetQuicServerHubOptions::new("fail-closed-hub"))?;
+    let rogue_opts = CultNetQuicClientOptions::default();
+    if let Ok(mut conn) = CultNetQuicTransportConnection::connect_endpoint_str(
+        "unknown-client",
+        closed_hub.endpoint_uri(),
+        rogue_opts,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while conn.connected() && Instant::now() < deadline {
+            let _ = conn.receive_once_timeout(Duration::from_millis(20))?;
+        }
+        assert!(!conn.connected(), "default CultNetQuicServerHub must reject unknown peer");
+    }
+    assert!(closed_hub.sessions().is_empty());
+    drop(closed_hub);
+
+    // 2. Explicit TrustPolicy::allow_any_rpk_insecure_opt_in() allows arbitrary RPK clients.
+    let mut opt_in_opts = CultNetQuicServerHubOptions::new("opt-in-hub");
+    opt_in_opts.client_trust = Some(TrustPolicy::allow_any_rpk_insecure_opt_in());
+    let mut opt_in_hub = CultNetQuicServerHub::new(opt_in_opts)?;
+    let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
+        "opt-in-client",
+        opt_in_hub.endpoint_uri(),
+        CultNetQuicClientOptions::default(),
+    )?;
+    let session = wait_for_hub_connected(&mut opt_in_hub)?;
+    assert_eq!(session.remote_peer_id, client.local_peer_id());
+    client.disconnect(b"done".to_vec())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn quic_accepts_unidirectional_streams_and_does_not_panic_inside_tokio_runtime() -> Result<()> {
+    let client_id = Arc::new(RpkIdentity::generate()?);
+    let mut hub_opts = CultNetQuicServerHubOptions::new("uni-tokio-hub");
+    hub_opts.client_trust = Some(TrustPolicy::pinned(client_id.peer_id()));
+    let mut hub = CultNetQuicServerHub::new(hub_opts)?;
+
+    // Verify send/flush/receive_timeout/disconnect work cleanly from inside an active Tokio current_thread runtime.
+    let mut client_opts = CultNetQuicClientOptions::default();
+    client_opts.socket_options.identity = Some(Arc::clone(&client_id));
+    let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
+        "uni-tokio-client",
+        hub.endpoint_uri(),
+        client_opts,
+    )?;
+    let session = wait_for_hub_connected(&mut hub)?;
+    client.send("schema", b"from-tokio-runtime".to_vec())?;
+    client.flush_reliable(Duration::from_secs(2))?;
+    let (rx_session, rx_frame) = wait_for_hub_frame(&mut hub)?;
+    assert_eq!(rx_session.session_generation, session.session_generation);
+    assert_eq!(rx_frame.payload, b"from-tokio-runtime");
+    client.disconnect(b"done".to_vec())?;
+
+    // Verify server hub accepts unidirectional QUIC streams (`open_uni` -> `accept_uni`).
+    let endpoint_uri = hub.endpoint_uri().to_string();
+    let uni_sender = std::thread::spawn(move || -> Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async move {
+            let server_ep = CultNetQuicEndpoint::parse(&endpoint_uri)?;
+            let raw_ep = cultnet_quic::QuicEndpoint::bind_client(
+                "127.0.0.1:0".parse().unwrap(),
+                client_id,
+                TrustPolicy::pinned(server_ep.peer_id.unwrap()),
+                cultnet_quic::QuicConfig::default(),
+            )?;
+            let raw_conn = raw_ep
+                .connect(server_ep.socket_addr()?, server_ep.server_name(), server_ep.peer_id)
+                .await?;
+            let mut uni_send = raw_conn.open_uni().await?;
+            cultnet_quic::write_framed(&mut uni_send, b"via-uni-stream").await?;
+            uni_send.finish()?;
+            let _ = tokio::time::timeout(Duration::from_millis(200), uni_send.stopped()).await;
+            raw_conn.close(0, b"done");
+            raw_ep.wait_idle().await;
+            Ok(())
+        })
+    });
+    let uni_session = wait_for_hub_connected(&mut hub)?;
+    let (uni_rx_session, uni_frame) = wait_for_hub_frame(&mut hub)?;
+    assert_eq!(uni_rx_session.session_generation, uni_session.session_generation);
+    assert_eq!(uni_frame.channel_id, "schema");
+    assert_eq!(uni_frame.payload, b"via-uni-stream");
+    uni_sender.join().unwrap()?;
     Ok(())
 }

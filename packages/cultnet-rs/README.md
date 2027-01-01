@@ -35,7 +35,7 @@ cargo test --locked
 
 The initial tests prove:
 
-- CultLib-compatible AES-GCM string encryption and HMAC session tokens
+- CultLib-compatible AES-256-GCM encryption (`[tag(16) || ciphertext]` wire layout) and 3-part HMAC-SHA256 session tokens (`userGuidN|expiresUnix|sessionVersion`, with legacy 2-part validation fallback)
 - 4-byte big-endian MessagePack framing
 - schema-versioned message round trips
 - legacy `gamecult.networking.v0` login mapping

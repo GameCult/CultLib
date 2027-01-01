@@ -274,8 +274,8 @@ fn cultnet_schema_messages_round_trip_through_messagepack_frames() -> Result<()>
     assert_eq!(&frame[..4], &(payload.len() as u32).to_be_bytes());
 
     let mut framer = LengthPrefixedMessageFramer::new();
-    assert!(framer.push(&frame[..2]).is_empty());
-    let frames = framer.push(&frame[2..]);
+    assert!(framer.push(&frame[..2])?.is_empty());
+    let frames = framer.push(&frame[2..])?;
     assert_eq!(frames.len(), 1);
     let decoded =
         decode_cultnet_message_from_slice(&frames[0], CultNetWireContract::CultNetSchemaV0)?;
@@ -1713,7 +1713,7 @@ fn legacy_gamecult_networking_contract_round_trips_login_union() -> Result<()> {
 #[test]
 fn rust_decodes_typescript_generated_cultnet_frames() -> Result<()> {
     let mut framer = LengthPrefixedMessageFramer::new();
-    let hello_frames = framer.push(TS_HELLO_FRAME);
+    let hello_frames = framer.push(TS_HELLO_FRAME)?;
     assert_eq!(hello_frames.len(), 1);
     let hello =
         decode_cultnet_message_from_slice(&hello_frames[0], CultNetWireContract::CultNetSchemaV0)?;
@@ -1734,7 +1734,7 @@ fn rust_decodes_typescript_generated_cultnet_frames() -> Result<()> {
     );
 
     let mut framer = LengthPrefixedMessageFramer::new();
-    let login_frames = framer.push(TS_LEGACY_LOGIN_FRAME);
+    let login_frames = framer.push(TS_LEGACY_LOGIN_FRAME)?;
     assert_eq!(login_frames.len(), 1);
     let login = decode_cultnet_message_from_slice(
         &login_frames[0],
@@ -3004,6 +3004,78 @@ fn tcp_framed_receive_refuses_a_length_beyond_the_advertised_maximum() -> Result
         error.to_string().contains("exceeds advertised maximum"),
         "unexpected error: {error}"
     );
+    Ok(())
+}
+
+#[test]
+fn rudp_modular_sequence_wraparound_delivers_in_order_and_tracks_duplicates() -> Result<()> {
+    let mut sender = CultNetRudpSession::new(CultNetRudpSessionOptions {
+        connection_id: 0x4242,
+        initial_sequence: Some(u32::MAX - 2),
+        ..CultNetRudpSessionOptions::default()
+    });
+    let mut receiver = CultNetRudpSession::new(CultNetRudpSessionOptions {
+        connection_id: 0x4242,
+        initial_sequence: Some(100),
+        ..CultNetRudpSessionOptions::default()
+    });
+
+    // Handshake: connect sequence is u32::MAX - 2, seeding receiver.received_through = u32::MAX - 2.
+    let connect = sender.create_connect(0, b"hi".to_vec())?;
+    assert_eq!(connect.sequence, u32::MAX - 2);
+    let accept = receiver.accept_connect(&connect, 0, Vec::new())?;
+    let _ = sender.receive(&accept, 1)?;
+
+    // Build 5 reliable ordered Data packets wrapping across u32::MAX -> 0 -> 1 -> 2.
+    let seqs = [u32::MAX - 1, u32::MAX, 0, 1, 2];
+    let packets: Vec<CultNetRudpPacket> = seqs
+        .iter()
+        .enumerate()
+        .map(|(idx, &seq)| CultNetRudpPacket {
+            packet_type: CultNetRudpPacketType::Data,
+            connection_id: 0x4242,
+            sequence: seq,
+            ack: 0,
+            ack_mask: 0,
+            channel_id: "schema".to_string(),
+            reliable: true,
+            ordered: true,
+            sequenced: false,
+            fragment_id: 0,
+            fragment_index: 0,
+            fragment_count: 0,
+            payload: format!("wrap-{idx}").into_bytes(),
+        })
+        .collect();
+
+    // Deliver out of order across wrap boundary: 0, 2, 1, u32::MAX, then fill gap u32::MAX - 1.
+    for idx in [2_usize, 4, 3, 1] {
+        let rx = receiver.receive(&packets[idx], 20)?;
+        assert!(
+            rx.delivered.is_empty(),
+            "packet {idx} (seq {}) must wait behind gap at u32::MAX - 1",
+            packets[idx].sequence
+        );
+        assert!(receiver.has_received(packets[idx].sequence));
+    }
+
+    // Future sequence ahead of u32::MAX must NOT be falsely marked received before arrival.
+    assert!(!receiver.has_received(3));
+
+    // Fill the gap at u32::MAX - 1: all 5 must drain in exact wraparound order!
+    let final_rx = receiver.receive(&packets[0], 30)?;
+    let delivered: Vec<String> = final_rx
+        .delivered
+        .into_iter()
+        .map(|f| String::from_utf8(f.payload).unwrap())
+        .collect();
+    assert_eq!(delivered, vec!["wrap-0", "wrap-1", "wrap-2", "wrap-3", "wrap-4"]);
+
+    // Replaying wrapped packet 0 or pre-wrap packet u32::MAX - 1 must be treated as duplicate.
+    assert!(receiver.has_received(u32::MAX - 1));
+    assert!(receiver.has_received(0));
+    assert!(receiver.receive(&packets[2], 31)?.delivered.is_empty());
+
     Ok(())
 }
 
