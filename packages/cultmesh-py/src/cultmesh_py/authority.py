@@ -17,11 +17,6 @@ import struct
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Sequence
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
-
 ROUTE_DOMAIN = "gamecult.cultmesh.route-certificate.v1"
 SESSION_DOMAIN = "gamecult.cultmesh.session-proof.v1"
 
@@ -90,6 +85,15 @@ class P256PublicKey:
 
     def verify(self, payload: bytes, signature_base64: str) -> bool:
         """IEEE P1363 (r || s) ECDSA-SHA256 verification; False on any malformation."""
+        try:
+            from cryptography.exceptions import InvalidSignature
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        except ModuleNotFoundError as error:
+            raise RuntimeError(
+                "The 'cryptography' package is required to verify CultMesh P-256 route signatures."
+            ) from error
         try:
             x, y = _b64_strict(self.x), _b64_strict(self.y)
             signature = _b64_strict(signature_base64)
@@ -265,9 +269,19 @@ def is_loopback_endpoint(endpoint: str) -> bool:
     )
 
 
+_PROTECTED_SCHEMES = frozenset({
+    "wss",
+    "https",
+    "quic",
+    "cultnet-quic",
+    "cultnet+quic",
+    "cultmesh-state+quic",
+})
+
+
 def is_protected_endpoint(endpoint: str) -> bool:
     parts = _split_endpoint(endpoint)
-    return parts is not None and (parts[0] in ("wss", "https") or "quic" in parts[0])
+    return parts is not None and parts[0] in _PROTECTED_SCHEMES
 
 
 class AuthorityTrustPolicy:

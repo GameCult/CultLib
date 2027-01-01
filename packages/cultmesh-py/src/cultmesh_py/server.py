@@ -131,12 +131,14 @@ class CultMeshLocalServer:
     # refused as document_unservable.
     rudp_max_fragment_bytes: int = CULTMESH_RUDP_DEFAULT_MAX_FRAGMENT_BYTES
     rudp_max_pending_reliable_packets: int | None = None
+    max_connections: int = 256
     _socket: socket.socket | None = field(default=None, init=False, repr=False)
     _rudp_socket: socket.socket | None = field(default=None, init=False, repr=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _thread: threading.Thread | None = field(default=None, init=False, repr=False)
     _rudp_thread: threading.Thread | None = field(default=None, init=False, repr=False)
     _rudp_send_failures: int = field(default=0, init=False, repr=False)
+    _connection_slots: threading.Semaphore = field(init=False, repr=False)
 
     @property
     def rudp_send_failures(self) -> int:
@@ -153,6 +155,9 @@ class CultMeshLocalServer:
         # the smallest response the server sends, an empty snapshot. A server that could answer
         # nothing is misconfigured. The RUDP options are checked only when RUDP is served, as
         # Rust checks them only for the RUDP server they configure.
+        if self.max_connections <= 0:
+            raise ValueError("max_connections must be greater than zero")
+        self._connection_slots = threading.Semaphore(self.max_connections)
         if self.max_snapshot_bytes is not None and self.max_snapshot_bytes <= 0:
             raise ValueError("max_snapshot_bytes must be greater than zero")
         if self.max_snapshot_documents is not None and self.max_snapshot_documents <= 0:
@@ -295,47 +300,65 @@ class CultMeshLocalServer:
             except OSError:
                 return
             peer = CultMeshServerPeer(f"{address[0]}:{address[1]}", "tcp")
-            threading.Thread(target=self._handle_connection, args=(client, peer), daemon=True).start()
+            if not self._connection_slots.acquire(blocking=False):
+                _LOGGER.warning(
+                    "CultMesh TCP server rejected connection from %s: max_connections=%d reached.",
+                    peer.endpoint,
+                    self.max_connections,
+                )
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                continue
+            try:
+                threading.Thread(target=self._handle_connection, args=(client, peer), daemon=True).start()
+            except Exception:
+                self._connection_slots.release()
+                raise
 
     def _handle_connection(self, client: socket.socket, peer: CultMeshServerPeer) -> None:
-        with client:
-            stream = client.makefile("rwb")
-            transport = TcpFramedTransportConnection(
-                stream,
-                profile=create_tcp_framed_transport_profile(
-                    self.node.runtime_id,
-                    transport_id="cultmesh-local-tcp",
-                    host=self.host,
-                    port=self.port,
-                ),
-            )
-            subscriptions: dict[str, _DatabaseSubscription] = {}
-            while not self._stop.is_set():
-                try:
-                    frame = transport.receive()
-                    message = msgpack.unpackb(frame.payload, raw=False)
-                except EOFError:
-                    return
-                if not isinstance(message, dict):
-                    continue
-                try:
-                    responses = self._handle_connection_message(message, subscriptions, peer=peer)
-                except Exception as error:  # noqa: BLE001 - one message never ends the connection
-                    # Whatever a peer's message makes the handling raise is that peer's failure:
-                    # it is refused with fixed text and the connection serves on. The log names
-                    # the error type only, because the error's own message can quote the peer.
-                    _LOGGER.warning(
-                        "CultMesh server could not handle a peer's message (%s); it was refused.",
-                        type(error).__name__,
-                    )
-                    message_id = message.get("messageId")
-                    responses = [self._error_response(
-                        _MESSAGE_UNHANDLED,
-                        message_id=message_id if isinstance(message_id, str) else "",
-                        code="message_unhandled",
-                    )]
-                for response in responses:
-                    transport.send("schema", msgpack.packb(response, use_bin_type=True))
+        try:
+            with client:
+                stream = client.makefile("rwb")
+                transport = TcpFramedTransportConnection(
+                    stream,
+                    profile=create_tcp_framed_transport_profile(
+                        self.node.runtime_id,
+                        transport_id="cultmesh-local-tcp",
+                        host=self.host,
+                        port=self.port,
+                    ),
+                )
+                subscriptions: dict[str, _DatabaseSubscription] = {}
+                while not self._stop.is_set():
+                    try:
+                        frame = transport.receive()
+                        message = msgpack.unpackb(frame.payload, raw=False)
+                    except EOFError:
+                        return
+                    if not isinstance(message, dict):
+                        continue
+                    try:
+                        responses = self._handle_connection_message(message, subscriptions, peer=peer)
+                    except Exception as error:  # noqa: BLE001 - one message never ends the connection
+                        # Whatever a peer's message makes the handling raise is that peer's failure:
+                        # it is refused with fixed text and the connection serves on. The log names
+                        # the error type only, because the error's own message can quote the peer.
+                        _LOGGER.warning(
+                            "CultMesh server could not handle a peer's message (%s); it was refused.",
+                            type(error).__name__,
+                        )
+                        message_id = message.get("messageId")
+                        responses = [self._error_response(
+                            _MESSAGE_UNHANDLED,
+                            message_id=message_id if isinstance(message_id, str) else "",
+                            code="message_unhandled",
+                        )]
+                    for response in responses:
+                        transport.send("schema", msgpack.packb(response, use_bin_type=True))
+        finally:
+            self._connection_slots.release()
 
     def _rudp_loop(self) -> None:
         rudp_socket = self._rudp_socket

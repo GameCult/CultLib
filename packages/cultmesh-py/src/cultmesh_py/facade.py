@@ -22,6 +22,17 @@ from cultnet_py import (
     wire_message_schema_catalog,
 )
 
+from .authority import (
+    AUTHENTICATED_REMOTE,
+    LOCAL_DEVELOPMENT,
+    AuthorityRoute,
+    AuthorityTrustPolicy,
+    P256PublicKey,
+    SessionAccepted,
+    SessionOpen,
+    VerifiedRoute,
+    verify_session_proof,
+)
 from .client import CultMeshDocumentSubscription, CultMeshPeerExchangeClient, CultMeshVerseDiscoveryClient
 from .node import (
     CultMeshDocumentPublicationSource,
@@ -33,7 +44,12 @@ from .node import (
     create_node,
 )
 from .server import CULTMESH_RUDP_DEFAULT_MAX_FRAGMENT_BYTES, CultMeshLocalServer
-from .session import CultMeshGameSession, CultMeshGameSessionOptions
+from .session import (
+    AuthorityResolver,
+    CultMeshAuthorityResolver,
+    CultMeshGameSession,
+    CultMeshGameSessionOptions,
+)
 from .simulation import CultMeshSimulationFactCommitter
 from .write_authority import CultMeshRemoteWriteAuthority
 from cultnet_py.cultmesh_contracts import (
@@ -95,6 +111,33 @@ class CultMesh:
     @staticmethod
     def create_peer_catalog() -> CultMeshPeerCatalog:
         return CultMeshPeerCatalog()
+
+    @staticmethod
+    def create_authority_trust_policy(
+        mode: str = AUTHENTICATED_REMOTE,
+        odin_roots: tuple[P256PublicKey, ...] | list[P256PublicKey] = (),
+    ) -> AuthorityTrustPolicy:
+        return AuthorityTrustPolicy(mode, odin_roots)
+
+    @staticmethod
+    def verify_authority_route(
+        verse_id: str,
+        route: AuthorityRoute,
+        trust: AuthorityTrustPolicy,
+        now_unix_milliseconds: int,
+    ) -> VerifiedRoute:
+        return trust.verify(verse_id, route, now_unix_milliseconds)
+
+    @staticmethod
+    def verify_authority_session_proof(
+        request: SessionOpen,
+        response: SessionAccepted,
+        verse_id: str,
+        route: AuthorityRoute,
+        trust: AuthorityTrustPolicy,
+        now_unix_milliseconds: int,
+    ) -> bool:
+        return verify_session_proof(request, response, verse_id, route, trust, now_unix_milliseconds)
 
     @staticmethod
     def create_authority_lease_catalog(
@@ -412,6 +455,7 @@ class CultMesh:
         rudp_resend_delay_ms: int = 25,
         rudp_max_fragment_bytes: int = CULTMESH_RUDP_DEFAULT_MAX_FRAGMENT_BYTES,
         rudp_max_pending_reliable_packets: int | None = None,
+        max_connections: int = 256,
     ) -> CultMeshLocalServer:
         return CultMeshLocalServer(
             node=node,
@@ -429,6 +473,7 @@ class CultMesh:
             rudp_resend_delay_ms=rudp_resend_delay_ms,
             rudp_max_fragment_bytes=rudp_max_fragment_bytes,
             rudp_max_pending_reliable_packets=rudp_max_pending_reliable_packets,
+            max_connections=max_connections,
         ).start()
 
     @staticmethod

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable
 
 from cultcache_py.documents import DocumentDefinition
@@ -23,7 +25,12 @@ from .simulation import (
     CultMeshSimulationFactCommitter,
     simulation_fact_document,
 )
-from cultnet_py.cultmesh_contracts import CultMeshAuthorityLeaseCatalog, CultMeshPeerCatalog, CultMeshVerseCatalog
+from cultnet_py.cultmesh_contracts import (
+    CultMeshAuthorityLeaseCatalog,
+    CultMeshPeerCard,
+    CultMeshPeerCatalog,
+    CultMeshVerseCatalog,
+)
 
 if TYPE_CHECKING:
     from .server import CultMeshLocalServer
@@ -48,11 +55,59 @@ class CultMeshSessionChange:
     value: Any | None = None
 
 
+class CultMeshAuthorityResolver:
+    """Fail-closed authority lease resolver for CultMeshGameSession."""
+
+    def __init__(
+        self,
+        leases: CultMeshAuthorityLeaseCatalog,
+        *,
+        require_verified_signatures: bool = True,
+    ) -> None:
+        self.leases = leases
+        self.require_verified_signatures = require_verified_signatures
+
+    def is_authorized(
+        self,
+        peer: CultMeshPeerCard,
+        role: str,
+        shard_id: str | None = None,
+        at: datetime | None = None,
+    ) -> bool:
+        if self.require_verified_signatures and self.leases.signature_verifier is None:
+            return False
+        if not peer.authority_lease_id:
+            return False
+        if self.require_verified_signatures and not self.leases.is_verified(peer.authority_lease_id):
+            return False
+        return self.leases.is_authorized(peer, role, shard_id=shard_id, at=at)
+
+    def require_authorized(
+        self,
+        peer: CultMeshPeerCard,
+        role: str,
+        shard_id: str | None = None,
+        at: datetime | None = None,
+    ) -> None:
+        if not self.is_authorized(peer, role, shard_id=shard_id, at=at):
+            raise PermissionError(
+                f"Peer {peer.peer_id!r} is not authorized for role {role!r} in verse {peer.verse_id!r}"
+            )
+
+
+AuthorityResolver = CultMeshAuthorityResolver
+
+DEFAULT_MAX_COMMITTED_FACT_IDS = 65_536
+
+
 @dataclass
 class CultMeshGameSessionOptions:
     verse_catalog: CultMeshVerseCatalog | None = None
     peer_catalog: CultMeshPeerCatalog | None = None
     authority_leases: CultMeshAuthorityLeaseCatalog | None = None
+    authority_resolver: AuthorityResolver | None = None
+    require_verified_authority_leases: bool = True
+    max_committed_fact_ids: int = DEFAULT_MAX_COMMITTED_FACT_IDS
     consensus_options: CultNetSimulationConsensusOptions | None = None
     client_authority_scopes: tuple[CultNetClientAuthorityScope, ...] = ()
     serve_verse_discovery: bool = True
@@ -67,19 +122,62 @@ class CultMeshGameSession:
 
     def __post_init__(self) -> None:
         options = self.options or CultMeshGameSessionOptions()
+        if options.max_committed_fact_ids <= 0:
+            raise ValueError("max_committed_fact_ids must be greater than zero")
         self.verse_catalog = options.verse_catalog or CultMeshVerseCatalog()
         self.peer_catalog = options.peer_catalog or CultMeshPeerCatalog()
-        self.authority_leases = options.authority_leases or CultMeshAuthorityLeaseCatalog()
+        if options.authority_leases is not None:
+            self.authority_leases = options.authority_leases
+        else:
+            self.authority_leases = CultMeshAuthorityLeaseCatalog(
+                require_verified_signatures=options.require_verified_authority_leases,
+            )
+        self.authority_resolver = options.authority_resolver or AuthorityResolver(
+            self.authority_leases,
+            require_verified_signatures=options.require_verified_authority_leases,
+        )
         self.observation_hub = CultNetSimulationObservationHub(
             options.consensus_options or CultNetSimulationConsensusOptions()
         )
         self.fact_committer = CultMeshSimulationFactCommitter(self.node)
-        self._committed_fact_ids: set[str] = set()
+        self._max_committed_fact_ids = options.max_committed_fact_ids
+        self._committed_fact_ids: OrderedDict[str, None] = OrderedDict()
         self._client_authority_scopes = tuple(options.client_authority_scopes)
         self._predictions: dict[tuple[str, str], CultMeshPrediction] = {}
         self._serve_verse_discovery = options.serve_verse_discovery
         self._serve_peer_exchange = options.serve_peer_exchange
         self._serve_simulation_observations = options.serve_simulation_observations
+
+    def is_peer_authorized(
+        self,
+        peer: CultMeshPeerCard,
+        role: str,
+        shard_id: str | None = None,
+        at: datetime | None = None,
+    ) -> bool:
+        return self.authority_resolver.is_authorized(peer, role, shard_id=shard_id, at=at)
+
+    def require_peer_authorized(
+        self,
+        peer: CultMeshPeerCard,
+        role: str,
+        shard_id: str | None = None,
+        at: datetime | None = None,
+    ) -> None:
+        self.authority_resolver.require_authorized(peer, role, shard_id=shard_id, at=at)
+
+    def authorized_peers(
+        self,
+        verse_id: str,
+        role: str,
+        shard_id: str | None = None,
+        at: datetime | None = None,
+    ) -> list[CultMeshPeerCard]:
+        return [
+            peer
+            for peer in self.peer_catalog.find(verse_id, role)
+            if self.is_peer_authorized(peer, role, shard_id=shard_id, at=at)
+        ]
 
     def serve(
         self,
@@ -113,8 +211,13 @@ class CultMeshGameSession:
                 f"Runtime {self.node.runtime_id!r} does not have client prediction authority "
                 f"for schema {schema_id!r} key {key!r}"
             )
-        had_previous_value = self.node.cache.get_envelope(document, key) is not None
-        previous_value = self.node.get(document, key)
+        existing = self._predictions.get((schema_id, key))
+        if existing is not None:
+            had_previous_value = existing.had_previous_value
+            previous_value = existing.previous_value
+        else:
+            had_previous_value = self.node.cache.get_envelope(document, key) is not None
+            previous_value = self.node.get(document, key)
         self.node.put(document, key, value)
         prediction = CultMeshPrediction(
             key=key,
@@ -230,12 +333,20 @@ class CultMeshGameSession:
                 continue
             key = CultMeshSimulationFact.create_record_key(candidate)
             if self.node.get(simulation_fact_document, key) is not None:
-                self._committed_fact_ids.add(fact_id)
+                self._remember_committed_fact_id(fact_id)
                 continue
             commit = self.fact_committer.commit(candidate)
-            self._committed_fact_ids.add(fact_id)
+            self._remember_committed_fact_id(fact_id)
             commits.append(commit)
         return commits
+
+    def _remember_committed_fact_id(self, fact_id: str) -> None:
+        if fact_id in self._committed_fact_ids:
+            self._committed_fact_ids.move_to_end(fact_id)
+            return
+        self._committed_fact_ids[fact_id] = None
+        while len(self._committed_fact_ids) > self._max_committed_fact_ids:
+            self._committed_fact_ids.popitem(last=False)
 
     def _reconcile_applied(self, applied: list[CultNetAppliedRecord]) -> list[CultMeshSessionChange]:
         changes: list[CultMeshSessionChange] = []
