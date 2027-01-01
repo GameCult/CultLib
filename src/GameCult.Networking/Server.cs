@@ -32,9 +32,11 @@ namespace GameCult.Networking
         private const float SessionRefreshThresholdSeconds = 300; // 5 minutes
         private const int MaxConnectionAttemptsPerMinute = 30;
         private const int MaxLoginAttemptsPerMinute = 5;
+        private const int PasswordHashMemoryCost = 16384;
         private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(100);
         private static readonly TimeSpan UnverifiedPeerTimeout = TimeSpan.FromSeconds(60);
-        private static readonly string DummyArgon2Hash = Argon2.Hash("cultnet-dummy-timing-guard-password");
+        private static readonly Stopwatch MonotonicClock = Stopwatch.StartNew();
+        private static readonly string DummyArgon2Hash = Argon2.Hash("cultnet-dummy-timing-guard-password", memoryCost: PasswordHashMemoryCost);
 
         private readonly ConcurrentDictionary<Type, Delegate> _messageDelegates = new();
         private readonly ConcurrentDictionary<Type, Delegate> _cultNetMessageDelegates = new();
@@ -814,7 +816,7 @@ namespace GameCult.Networking
             {
                 PlayerId = Guid.NewGuid(),
                 Email = email,
-                PasswordHash = Argon2.Hash(password, memoryCost: 16384),
+                PasswordHash = Argon2.Hash(password, memoryCost: PasswordHashMemoryCost),
                 Username = name
             };
 
@@ -915,11 +917,18 @@ namespace GameCult.Networking
         internal int ConnectionRateLimitBucketCount => _connectionLimiter.BucketCount;
         internal int GetAuthRateLimitSampleCount(string ip) => _authLimiter.GetSampleCount(ip);
 
-        internal bool CheckConnectionRateLimit(string ip) => _connectionLimiter.Check(ip, DateTimeOffset.UtcNow);
+        internal bool CheckConnectionRateLimit(string ip) => _connectionLimiter.Check(ip, MonotonicClock.ElapsedMilliseconds);
 
-        internal bool CheckAuthRateLimit(string ip) => _authLimiter.Check(ip, DateTimeOffset.UtcNow);
+        internal bool CheckConnectionRateLimitAt(string ip, long monotonicNowMs) => _connectionLimiter.Check(ip, monotonicNowMs);
 
-        internal void CleanupExpiredSessions(DateTimeOffset? nowOverride = null)
+        internal bool CheckAuthRateLimit(string ip) => _authLimiter.Check(ip, MonotonicClock.ElapsedMilliseconds);
+
+        internal bool CheckAuthRateLimitAt(string ip, long monotonicNowMs) => _authLimiter.Check(ip, monotonicNowMs);
+
+        internal void CleanupExpiredSessions(DateTimeOffset? nowOverride = null) =>
+            CleanupExpiredSessionsAt(nowOverride, MonotonicClock.ElapsedMilliseconds);
+
+        internal void CleanupExpiredSessionsAt(DateTimeOffset? nowOverride, long monotonicNowMs)
         {
             var now = nowOverride ?? DateTimeOffset.UtcNow;
             foreach (var entry in _users.ToArray())
@@ -936,9 +945,9 @@ namespace GameCult.Networking
                 }
             }
 
-            var windowStart = now.AddMinutes(-1);
-            _connectionLimiter.PruneExpired(windowStart);
-            _authLimiter.PruneExpired(windowStart);
+            var windowStartMs = monotonicNowMs - RateLimiterTable.WindowMs;
+            _connectionLimiter.PruneExpired(windowStartMs);
+            _authLimiter.PruneExpired(windowStartMs);
         }
 
         private void AttachUser(User user, Guid playerId)
@@ -1015,16 +1024,20 @@ namespace GameCult.Networking
 
         private sealed class RateLimiterTable
         {
+            public const long WindowMs = 60_000;
+
             private sealed class IpRateBucket
             {
-                public readonly Queue<DateTimeOffset> Timestamps = new();
+                public readonly Queue<long> Timestamps = new();
                 public LinkedListNode<string> LruNode = null!;
-                public DateTimeOffset LastSeen;
+                public LinkedListNode<string>? NonBannedNode;
+                public long LastSeenMs;
             }
 
             private readonly object _gate = new();
             private readonly Dictionary<string, IpRateBucket> _buckets = new(StringComparer.Ordinal);
             private readonly LinkedList<string> _lruOrder = new();
+            private readonly LinkedList<string> _nonBannedLru = new();
             private readonly int _maxAttemptsPerMinute;
             private readonly int _maxTrackedIps;
 
@@ -1047,91 +1060,120 @@ namespace GameCult.Networking
                 }
             }
 
-            public bool Check(string ip, DateTimeOffset now)
+            public bool Check(string ip, long nowMs)
             {
-                var windowStart = now.AddMinutes(-1);
+                var windowStartMs = nowMs - WindowMs;
                 lock (_gate)
                 {
                     if (_buckets.TryGetValue(ip, out var bucket))
                     {
-                        while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < windowStart)
+                        while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < windowStartMs)
                         {
                             bucket.Timestamps.Dequeue();
                         }
 
                         _lruOrder.Remove(bucket.LruNode);
                         _lruOrder.AddLast(bucket.LruNode);
-                        bucket.LastSeen = now;
+                        bucket.LastSeenMs = nowMs;
 
                         if (bucket.Timestamps.Count >= _maxAttemptsPerMinute)
                         {
+                            if (bucket.NonBannedNode != null)
+                            {
+                                _nonBannedLru.Remove(bucket.NonBannedNode);
+                                bucket.NonBannedNode = null;
+                            }
+
                             return false;
                         }
 
-                        bucket.Timestamps.Enqueue(now);
+                        bucket.Timestamps.Enqueue(nowMs);
+                        if (bucket.Timestamps.Count >= _maxAttemptsPerMinute)
+                        {
+                            if (bucket.NonBannedNode != null)
+                            {
+                                _nonBannedLru.Remove(bucket.NonBannedNode);
+                                bucket.NonBannedNode = null;
+                            }
+                        }
+                        else if (bucket.NonBannedNode != null)
+                        {
+                            _nonBannedLru.Remove(bucket.NonBannedNode);
+                            _nonBannedLru.AddLast(bucket.NonBannedNode);
+                        }
+                        else
+                        {
+                            bucket.NonBannedNode = _nonBannedLru.AddLast(ip);
+                        }
+
                         return true;
                     }
 
                     if (_buckets.Count >= _maxTrackedIps)
                     {
-                        PruneExpiredLocked(windowStart);
-                        if (_buckets.Count >= _maxTrackedIps && !TryEvictOldestNonBannedLocked(windowStart))
+                        PruneExpiredLocked(windowStartMs);
+                        if (_buckets.Count >= _maxTrackedIps && !TryEvictOldestNonBannedLocked())
                         {
                             return false;
                         }
                     }
 
-                    var newBucket = new IpRateBucket { LastSeen = now };
-                    newBucket.Timestamps.Enqueue(now);
+                    var newBucket = new IpRateBucket { LastSeenMs = nowMs };
+                    newBucket.Timestamps.Enqueue(nowMs);
                     newBucket.LruNode = _lruOrder.AddLast(ip);
+                    if (newBucket.Timestamps.Count < _maxAttemptsPerMinute)
+                    {
+                        newBucket.NonBannedNode = _nonBannedLru.AddLast(ip);
+                    }
                     _buckets[ip] = newBucket;
                     return true;
                 }
             }
 
-            public void PruneExpired(DateTimeOffset windowStart)
+            public void PruneExpired(long windowStartMs)
             {
                 lock (_gate)
                 {
-                    PruneExpiredLocked(windowStart);
+                    PruneExpiredLocked(windowStartMs);
                 }
             }
 
-            private void PruneExpiredLocked(DateTimeOffset windowStart)
+            private void PruneExpiredLocked(long windowStartMs)
             {
                 while (_lruOrder.First != null)
                 {
                     var key = _lruOrder.First.Value;
                     var bucket = _buckets[key];
-                    if (bucket.LastSeen >= windowStart)
+                    if (bucket.LastSeenMs >= windowStartMs)
                     {
                         break;
                     }
 
                     _lruOrder.RemoveFirst();
+                    if (bucket.NonBannedNode != null)
+                    {
+                        _nonBannedLru.Remove(bucket.NonBannedNode);
+                        bucket.NonBannedNode = null;
+                    }
                     _buckets.Remove(key);
                 }
             }
 
-            private bool TryEvictOldestNonBannedLocked(DateTimeOffset windowStart)
+            private bool TryEvictOldestNonBannedLocked()
             {
-                for (var node = _lruOrder.First; node != null; node = node.Next)
+                var oldest = _nonBannedLru.First;
+                if (oldest == null)
                 {
-                    var bucket = _buckets[node.Value];
-                    while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < windowStart)
-                    {
-                        bucket.Timestamps.Dequeue();
-                    }
-
-                    if (bucket.Timestamps.Count < _maxAttemptsPerMinute)
-                    {
-                        _lruOrder.Remove(node);
-                        _buckets.Remove(node.Value);
-                        return true;
-                    }
+                    return false;
                 }
 
-                return false;
+                var key = oldest.Value;
+                var bucket = _buckets[key];
+                _nonBannedLru.RemoveFirst();
+                bucket.NonBannedNode = null;
+                _lruOrder.Remove(bucket.LruNode);
+                _buckets.Remove(key);
+                return true;
             }
         }
     }

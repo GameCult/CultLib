@@ -429,6 +429,106 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
+        public void Server_RateLimiter_AllBannedTable_FailsClosedAndPrunesByMonotonicClock()
+        {
+            using var server = new Server(new CultCache(), ServerSecurityOptions.Development());
+            for (var i = 0; i < 16_384; i++)
+            {
+                var ip = $"172.16.{(i >> 8) & 0xFF}.{i & 0xFF}";
+                for (var attempt = 0; attempt < 5; attempt++)
+                {
+                    Assert.That(server.CheckAuthRateLimitAt(ip, 1_000), Is.True);
+                }
+            }
+
+            Assert.That(server.AuthRateLimitBucketCount, Is.EqualTo(16_384));
+            Assert.That(server.CheckAuthRateLimitAt("203.0.113.99", 1_000), Is.False);
+            Assert.That(server.CheckAuthRateLimitAt("172.16.0.0", 1_000), Is.False);
+            Assert.That(server.AuthRateLimitBucketCount, Is.EqualTo(16_384));
+
+            // Even if wall clock appears rolled back, advancing monotonic clock beyond 60s prunes expired buckets.
+            server.CleanupExpiredSessionsAt(DateTimeOffset.UtcNow.AddDays(-7), 61_001);
+            Assert.That(server.AuthRateLimitBucketCount, Is.EqualTo(0));
+            Assert.That(server.CheckAuthRateLimitAt("203.0.113.99", 61_001), Is.True);
+        }
+
+        [Test]
+        public void Server_DummyArgon2Hash_MatchesRegisterMemoryCost()
+        {
+            var dummyField = typeof(Server).GetField("DummyArgon2Hash", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var dummyHash = (string)dummyField.GetValue(null)!;
+            Assert.That(dummyHash, Does.Contain("m=16384,"));
+        }
+
+        [Test]
+        public async Task CultNetDatabaseServer_SubscribeV0_SnapshotFailure_DoesNotLeakSubscriptionSlot()
+        {
+            var registry = CultDocumentRegistry.Shared;
+            var cache = new CultCache(registry, GameCult.Caching.MessagePack.CultCacheMessagePack.CreateCodec(registry));
+            var baseKey = new CultRecordKey("v0-sub-rollback-base");
+            var variantKey = new CultRecordKey("v0-sub-rollback-variant");
+            await cache.UpsertAsync(
+                new CultNetDocumentRegistryVariantTests.VariantWireFixture { Name = "base", Power = 1 },
+                new CultRecordHandle<CultNetDocumentRegistryVariantTests.VariantWireFixture>(baseKey));
+            await cache.UpsertVariantAsync(variantKey, baseKey, new[]
+            {
+                cache.Override<CultNetDocumentRegistryVariantTests.VariantWireFixture>(
+                    nameof(CultNetDocumentRegistryVariantTests.VariantWireFixture.Name),
+                    "variant")
+            });
+
+            var database = new CultNetDatabase(cache);
+            database.Documents.Register(CultNetDocumentBinding.ForDocument<CultNetDocumentRegistryVariantTests.VariantWireFixture>(registry));
+            var security = ServerSecurityOptions.Development();
+            var serverLogger = new TestLogger();
+            using var server = new Server(cache, security)
+            {
+                Port = 0,
+                AllowUnauthenticatedDatabaseMessages = true,
+                Logger = serverLogger
+            };
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                MaxSubscriptionsPerPeer = 1
+            });
+            server.Start();
+
+            var subscriptionsField = typeof(CultNetDatabaseServer).GetField("_subscriptions", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var subscriptions = (ConcurrentDictionary<string, IDisposable>)subscriptionsField.GetValue(databaseServer)!;
+
+            var rawManager = StartRawClient(server.Port, security.ConnectionKey, out var peer, out var received);
+            try
+            {
+                // Failing v0 snapshot (variant record throws NotSupportedException in CreateSnapshotResponse) must roll back the subscription slot.
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                {
+                    MessageId = "bad-v0-sub",
+                    SubscriptionId = "sub-1",
+                    IncludeSnapshot = true,
+                    RecordKeys = new[] { variantKey.Value }
+                }), DeliveryMethod.ReliableOrdered);
+
+                await WaitUntilAsync(() => serverLogger.Messages.Any(m => m.Contains("Message processing failed:", StringComparison.Ordinal)));
+                Assert.That(subscriptions, Is.Empty);
+
+                // Subsequent valid subscription still fits in MaxSubscriptionsPerPeer=1.
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                {
+                    MessageId = "good-v0-sub",
+                    SubscriptionId = "sub-1",
+                    IncludeSnapshot = false
+                }), DeliveryMethod.ReliableOrdered);
+                var ok = await NextSchemaMessageAsync<CultNetSnapshotResponseRawMessage>(received);
+                Assert.That(ok.MessageId, Is.EqualTo("good-v0-sub"));
+                Assert.That(subscriptions.Count, Is.EqualTo(1));
+            }
+            finally
+            {
+                rawManager.Stop();
+            }
+        }
+
+        [Test]
         public async Task CultNetDatabaseServer_SubscribeV1_SnapshotFailure_DoesNotLeakSubscriptionSlot()
         {
             var cache = new CultCache();

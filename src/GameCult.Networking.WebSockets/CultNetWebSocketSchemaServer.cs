@@ -444,16 +444,18 @@ public static class CultNetWebSocketEndpointRouteBuilderExtensions
                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                 return;
             }
+            var handedOff = false;
             try
             {
                 using var socket = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
                 var endPoint = context.Connection.RemoteIpAddress == null
                     ? null
                     : new IPEndPoint(context.Connection.RemoteIpAddress, context.Connection.RemotePort);
+                handedOff = true;
                 await server.ServeReservedAsync(socket, endPoint, options.MaxMessageBytes, routeLimiter, context.RequestAborted)
                     .ConfigureAwait(false);
             }
-            catch
+            catch when (!handedOff)
             {
                 server.ReleaseConnectionSlot();
                 routeLimiter.Release();

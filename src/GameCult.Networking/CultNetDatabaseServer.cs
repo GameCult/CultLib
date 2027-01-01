@@ -673,12 +673,20 @@ namespace GameCult.Networking
 
             if (message.IncludeSnapshot)
             {
-                peer.SendCultNet(CreateSnapshotResponse(new CultNetSnapshotRequestMessage
+                try
                 {
-                    MessageId = message.MessageId,
-                    SchemaIds = message.SchemaIds,
-                    RecordKeys = message.RecordKeys
-                }));
+                    peer.SendCultNet(CreateSnapshotResponse(new CultNetSnapshotRequestMessage
+                    {
+                        MessageId = message.MessageId,
+                        SchemaIds = message.SchemaIds,
+                        RecordKeys = message.RecordKeys
+                    }));
+                }
+                catch
+                {
+                    RemoveSubscription(key);
+                    throw;
+                }
             }
             else
             {

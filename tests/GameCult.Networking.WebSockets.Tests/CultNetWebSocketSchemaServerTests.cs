@@ -298,10 +298,15 @@ public sealed class CultNetWebSocketSchemaServerTests
 
             await WaitUntilAsync(() => server.PeerCount == 0);
 
-            // Even though PeerDisconnected threw, slot 1 was released so a second connection succeeds.
+            // Even though PeerDisconnected threw, slot 1 was released (not double-released to -1),
+            // so connecting 1 client succeeds AND a 2nd concurrent client fails (503 -> WebSocketException).
             using var nextClient = new CultNetWebSocketSchemaClient();
             await nextClient.ConnectAsync(endpoint);
             Assert.That(nextClient.Connected, Is.True);
+            await WaitUntilAsync(() => server.PeerCount == 1);
+
+            using var concurrentClient = new CultNetWebSocketSchemaClient();
+            Assert.ThrowsAsync<WebSocketException>(async () => await concurrentClient.ConnectAsync(endpoint));
         }
         finally
         {
