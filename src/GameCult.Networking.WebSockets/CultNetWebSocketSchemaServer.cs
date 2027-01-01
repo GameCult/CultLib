@@ -133,10 +133,22 @@ public sealed class CultNetWebSocketSchemaServer :
             return;
         }
 
+        await ServeReservedAsync(socket, remoteEndPoint, maxMessageBytes, routeLimiter: null, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    internal async Task ServeReservedAsync(
+        WebSocket socket,
+        EndPoint? remoteEndPoint,
+        int maxMessageBytes,
+        CultNetWebSocketConnectionLimiter? routeLimiter,
+        CancellationToken cancellationToken)
+    {
         var peer = new WebSocketPeer(socket, remoteEndPoint, maxMessageBytes, DefaultOutboundQueueCapacity, DefaultWriteTimeout);
         if (!_peers.TryAdd(peer, 0))
         {
-            Interlocked.Decrement(ref _activeConnections);
+            ReleaseConnectionSlot();
+            routeLimiter?.Release();
             await peer.DisposeAsync().ConfigureAwait(false);
             throw new InvalidOperationException("CultNet WebSocket peer already exists.");
         }
@@ -148,7 +160,19 @@ public sealed class CultNetWebSocketSchemaServer :
                 var payload = await CultNetWebSocketMessageIO.ReceiveAsync(socket, maxMessageBytes, cancellationToken)
                     .ConfigureAwait(false);
                 if (payload == null) break;
-                var message = CultNetSchemaMessageSerialization.Deserialize(payload);
+
+                ICultNetSchemaMessage message;
+                try
+                {
+                    message = CultNetSchemaMessageSerialization.Deserialize(payload);
+                }
+                catch
+                {
+                    await CloseRejectedSocketAsync(socket, WebSocketCloseStatus.InvalidPayloadData, "Invalid CultNet schema message.")
+                        .ConfigureAwait(false);
+                    break;
+                }
+
                 if (!_handlers.TryGetValue(message.GetType(), out var handler) || handler == null) continue;
                 foreach (var listener in handler.GetInvocationList())
                 {
@@ -167,9 +191,20 @@ public sealed class CultNetWebSocketSchemaServer :
         }
         finally
         {
-            if (_peers.TryRemove(peer, out _)) PeerDisconnected?.Invoke(peer);
-            Interlocked.Decrement(ref _activeConnections);
-            await peer.DisposeAsync().ConfigureAwait(false);
+            var removed = _peers.TryRemove(peer, out _);
+            ReleaseConnectionSlot();
+            routeLimiter?.Release();
+            try
+            {
+                await peer.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                if (removed)
+                {
+                    PeerDisconnected?.Invoke(peer);
+                }
+            }
         }
     }
 
@@ -190,8 +225,10 @@ public sealed class CultNetWebSocketSchemaServer :
         }
     }
 
-    internal bool HasAvailableSlot(int endpointMaxConnections) =>
-        Volatile.Read(ref _activeConnections) < Math.Min(_maxConnections, endpointMaxConnections);
+    internal void ReleaseConnectionSlot()
+    {
+        Interlocked.Decrement(ref _activeConnections);
+    }
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
@@ -220,10 +257,10 @@ public sealed class CultNetWebSocketSchemaServer :
             if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-                await socket.CloseAsync(status, reason, cts.Token).ConfigureAwait(false);
+                await socket.CloseOutputAsync(status, reason, cts.Token).ConfigureAwait(false);
             }
         }
-        catch (Exception error) when (error is WebSocketException or OperationCanceledException)
+        catch (Exception error) when (error is WebSocketException or OperationCanceledException or ObjectDisposedException)
         {
             socket.Abort();
         }
@@ -274,7 +311,29 @@ public sealed class CultNetWebSocketSchemaServer :
                 throw new InvalidOperationException(
                     $"CultNet message exceeds the {_maxMessageBytes}-byte WebSocket limit.");
             if (!_outbound.Writer.TryWrite(payload))
+            {
+                AbortForBackpressure();
                 throw new InvalidOperationException("CultNet WebSocket peer outbound queue is full or closed.");
+            }
+        }
+
+        private void AbortForBackpressure()
+        {
+            _outbound.Writer.TryComplete();
+            try
+            {
+                _shutdown.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            try
+            {
+                _socket.Abort();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         private async Task SendLoopAsync()
@@ -353,6 +412,7 @@ public static class CultNetWebSocketEndpointRouteBuilderExtensions
             throw new InvalidOperationException(
                 "CultNet WebSocket endpoints require AuthorizeAsync unless AllowAnonymousDevelopment is explicitly enabled.");
 
+        var routeLimiter = new CultNetWebSocketConnectionLimiter(options.MaxConnections);
         return endpoints.Map(pattern, async context =>
         {
             if (!context.WebSockets.IsWebSocketRequest)
@@ -362,8 +422,7 @@ public static class CultNetWebSocketEndpointRouteBuilderExtensions
             }
             if (!options.AllowAnyOrigin && context.Request.Headers.TryGetValue("Origin", out var originValues))
             {
-                var origin = originValues.ToString().Trim();
-                if (!IsOriginAllowed(origin, options.AllowedOrigins))
+                if (originValues.Count != 1 || !IsOriginAllowed(originValues[0] ?? string.Empty, options.AllowedOrigins))
                 {
                     context.Response.StatusCode = StatusCodes.Status403Forbidden;
                     return;
@@ -374,49 +433,106 @@ public static class CultNetWebSocketEndpointRouteBuilderExtensions
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                 return;
             }
-            if (!server.HasAvailableSlot(options.MaxConnections))
+            if (!routeLimiter.TryReserve())
             {
                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                 return;
             }
-            using var socket = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
-            await server.AcceptAsync(
-                socket,
-                context.Connection.RemoteIpAddress == null
+            if (!server.TryReserveConnectionSlot())
+            {
+                routeLimiter.Release();
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
+            }
+            try
+            {
+                using var socket = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
+                var endPoint = context.Connection.RemoteIpAddress == null
                     ? null
-                    : new IPEndPoint(context.Connection.RemoteIpAddress, context.Connection.RemotePort),
-                options.MaxMessageBytes,
-                context.RequestAborted).ConfigureAwait(false);
+                    : new IPEndPoint(context.Connection.RemoteIpAddress, context.Connection.RemotePort);
+                await server.ServeReservedAsync(socket, endPoint, options.MaxMessageBytes, routeLimiter, context.RequestAborted)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                server.ReleaseConnectionSlot();
+                routeLimiter.Release();
+                throw;
+            }
         });
     }
 
-    private static bool IsOriginAllowed(string origin, IReadOnlySet<string>? allowedOrigins)
+    private static bool IsOriginAllowed(string rawOrigin, IReadOnlySet<string>? allowedOrigins)
     {
+        var origin = rawOrigin.Trim();
         if (string.IsNullOrEmpty(origin) || allowedOrigins == null || allowedOrigins.Count == 0)
         {
             return false;
         }
 
-        if (allowedOrigins.Contains(origin))
-        {
-            return true;
-        }
-
-        if (!Uri.TryCreate(origin, UriKind.Absolute, out var parsedOrigin))
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var parsedOrigin)
+            || (parsedOrigin.Scheme != Uri.UriSchemeHttp && parsedOrigin.Scheme != Uri.UriSchemeHttps)
+            || !string.IsNullOrEmpty(parsedOrigin.UserInfo)
+            || !string.IsNullOrEmpty(parsedOrigin.Query)
+            || !string.IsNullOrEmpty(parsedOrigin.Fragment)
+            || !string.Equals(parsedOrigin.AbsolutePath, "/", StringComparison.Ordinal)
+            || origin.EndsWith('/'))
         {
             return false;
         }
 
-        var normalized = parsedOrigin.GetLeftPart(UriPartial.Authority);
+        var authority = parsedOrigin.GetLeftPart(UriPartial.Authority);
+        if (!string.Equals(origin, authority, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
         foreach (var candidate in allowedOrigins)
         {
-            if (string.Equals(candidate, origin, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(candidate, normalized, StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                continue;
+            }
+            var trimmed = candidate.Trim().TrimEnd('/');
+            if (string.Equals(trimmed, authority, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
         }
 
         return false;
+    }
+}
+
+internal sealed class CultNetWebSocketConnectionLimiter
+{
+    private readonly int _maxConnections;
+    private int _active;
+
+    public CultNetWebSocketConnectionLimiter(int maxConnections)
+    {
+        _maxConnections = maxConnections;
+    }
+
+    public bool TryReserve()
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref _active);
+            if (current >= _maxConnections)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _active, current + 1, current) == current)
+            {
+                return true;
+            }
+        }
+    }
+
+    public void Release()
+    {
+        Interlocked.Decrement(ref _active);
     }
 }

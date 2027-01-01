@@ -131,6 +131,20 @@ public sealed class CultNetWebSocketSchemaServerTests
                     await originWhenEmpty.ConnectAsync(new Uri(wsBase + "/failclosed")));
             }
 
+            // Origin with trailing slash or path must be rejected even when authority is allowlisted.
+            using (var pathClient = new CultNetWebSocketSchemaClient(opts =>
+                opts.SetRequestHeader("Origin", "https://app.gamecult.org/evilpath")))
+            {
+                Assert.ThrowsAsync<WebSocketException>(async () =>
+                    await pathClient.ConnectAsync(new Uri(wsBase + "/strict")));
+            }
+            using (var slashClient = new CultNetWebSocketSchemaClient(opts =>
+                opts.SetRequestHeader("Origin", "https://app.gamecult.org/")))
+            {
+                Assert.ThrowsAsync<WebSocketException>(async () =>
+                    await slashClient.ConnectAsync(new Uri(wsBase + "/strict")));
+            }
+
             // Allowed Origin succeeds.
             using var allowedClient = new CultNetWebSocketSchemaClient(opts =>
                 opts.SetRequestHeader("Origin", "https://app.gamecult.org"));
@@ -240,6 +254,54 @@ public sealed class CultNetWebSocketSchemaServerTests
             await Task.Delay(5);
             client.Dispose();
             await Task.WhenAll(sendTasks).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Test]
+    public async Task ThrowingPeerDisconnected_DoesNotLeakConnectionSlot_AndMalformedFrameClosesCleanly()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        await using var server = new CultNetWebSocketSchemaServer(maxConnections: 1);
+        server.PeerDisconnected += _ => throw new InvalidOperationException("listener boom");
+        var app = builder.Build();
+        app.UseWebSockets();
+        app.MapCultNetWebSocket("/hardened", server, new CultNetWebSocketEndpointOptions
+        {
+            AllowAnonymousDevelopment = true,
+            MaxConnections = 1
+        });
+        await app.StartAsync();
+        try
+        {
+            var address = app.Services.GetRequiredService<IServer>()
+                .Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+            var endpoint = new Uri(address.Replace("http://", "ws://", StringComparison.Ordinal) + "/hardened");
+
+            // Send invalid MessagePack payload over raw ClientWebSocket -> server closes cleanly with InvalidPayloadData.
+            using (var rawSocket = new ClientWebSocket())
+            {
+                await rawSocket.ConnectAsync(endpoint, CancellationToken.None);
+                await WaitUntilAsync(() => server.PeerCount == 1);
+                await rawSocket.SendAsync(new ArraySegment<byte>(new byte[] { 0xc1 }), WebSocketMessageType.Binary, true, CancellationToken.None);
+                var buffer = new byte[64];
+                var closed = await rawSocket.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None)
+                    .WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.That(closed.MessageType, Is.EqualTo(WebSocketMessageType.Close));
+                Assert.That(closed.CloseStatus, Is.EqualTo(WebSocketCloseStatus.InvalidPayloadData));
+            }
+
+            await WaitUntilAsync(() => server.PeerCount == 0);
+
+            // Even though PeerDisconnected threw, slot 1 was released so a second connection succeeds.
+            using var nextClient = new CultNetWebSocketSchemaClient();
+            await nextClient.ConnectAsync(endpoint);
+            Assert.That(nextClient.Connected, Is.True);
         }
         finally
         {

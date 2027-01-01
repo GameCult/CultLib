@@ -27,6 +27,7 @@ public sealed class CultNetWebSocketSchemaClient : ICultNetUriSchemaClient, ICul
     private readonly TimeSpan _writeTimeout;
     private ClientWebSocket? _socket;
     private Task? _sendLoop;
+    private Task? _receiveLoop;
     private int _disposeState;
 
     /// <summary>Creates a binary WebSocket schema client.</summary>
@@ -75,7 +76,7 @@ public sealed class CultNetWebSocketSchemaClient : ICultNetUriSchemaClient, ICul
             await socket.ConnectAsync(endpoint, cancellationToken).ConfigureAwait(false);
             _socket = socket;
             _sendLoop = SendLoopAsync(socket, _shutdown.Token);
-            _ = ReceiveLoopAsync(socket, _shutdown.Token);
+            _receiveLoop = ReceiveLoopAsync(socket, _shutdown.Token);
         }
         catch
         {
@@ -97,7 +98,24 @@ public sealed class CultNetWebSocketSchemaClient : ICultNetUriSchemaClient, ICul
             throw new InvalidOperationException(
                 $"CultNet message exceeds the {_maxMessageBytes}-byte WebSocket limit.");
         if (!_outbound.Writer.TryWrite(payload))
+        {
+            _outbound.Writer.TryComplete();
+            try
+            {
+                _shutdown.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            try
+            {
+                socket.Abort();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
             throw new InvalidOperationException("CultNet WebSocket client outbound queue is full or closed.");
+        }
     }
 
     /// <inheritdoc />
@@ -122,11 +140,13 @@ public sealed class CultNetWebSocketSchemaClient : ICultNetUriSchemaClient, ICul
         var socket = _socket;
         _socket = null;
         var sendLoop = _sendLoop;
-        if (sendLoop != null)
+        var receiveLoop = _receiveLoop;
+        var loops = new[] { sendLoop, receiveLoop }.OfType<Task>().ToArray();
+        if (loops.Length > 0)
         {
             try
             {
-                sendLoop.Wait(TimeSpan.FromMilliseconds(250));
+                Task.WhenAll(loops).Wait(TimeSpan.FromMilliseconds(500));
             }
             catch
             {
@@ -137,11 +157,11 @@ public sealed class CultNetWebSocketSchemaClient : ICultNetUriSchemaClient, ICul
             if (socket?.State is WebSocketState.Open or WebSocketState.CloseReceived)
             {
                 using var closeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-                socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "CultNet client disposed", closeTimeout.Token)
+                socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "CultNet client disposed", closeTimeout.Token)
                     .GetAwaiter().GetResult();
             }
         }
-        catch (Exception error) when (error is WebSocketException or OperationCanceledException)
+        catch (Exception error) when (error is WebSocketException or OperationCanceledException or ObjectDisposedException)
         {
             socket?.Abort();
         }
