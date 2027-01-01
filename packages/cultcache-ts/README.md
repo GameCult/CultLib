@@ -224,8 +224,8 @@ const playerDocument = defineDocumentType({
 and one alias no two records hold one non-blank value, judged on the result of every write and of every load; a
 refusal reads `Records <k1> and <k2> (<schema name>) both hold unique index '<alias>'; an index value names one record.`
 (keys in ordinal order, never the value), and writes nothing. The contract is the verdict, which stores and writes are
-refused; the text is informational. On a load TS judges record by record in file order and names the first collision
-it meets, where C# judges the whole store, so the two runtimes can name different pairs of one store. A blank value (absent, empty, or only whitespace) is
+refused; the text is informational. Both TS (`refuseLeastIndexSharing`, picking the least `(alias, k1, k2, schemaName)`
+by UTF-16 order) and C# judge the whole store independent of record arrival order. A blank value (absent, empty, or only whitespace) is
 never indexed and never conflicts. Two types may share an alias and a value. Index values are compared as the C#
 reference renders them: strings as is (never trimmed), `True`/`False`, integers as digits, a non-integral number as
 its exact decimal expansion; NaN and infinities have no value. `roles` name selection and reference aliases (the

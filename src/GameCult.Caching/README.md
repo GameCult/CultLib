@@ -176,14 +176,11 @@ lost race that outlasts `maxAttempts` comes back as `CultUpdateOutcome.LostRace`
 checks what it overwrites.
 
 If you want the explicit assembly rite, the lower-level `CultCache` +
-`SingleFileMessagePackBackingStore` path is still there. The helper is just the
-blessed front door.
+`SingleFileMessagePackBackingStore` path is still there — call `await cache.PullAllBackingStoresAsync()` before `UpsertAsync` + `FlushAsync` so the store's existing state is loaded before writing. `CultCacheMessagePack.OpenAsync` is the blessed front door and pulls on open.
 
-## Managed Documents And SoA Storage
+## Typed Documents And Backing Operations
 
-Gameplay code keeps authoring normal typed documents. CultCache owns the record
-identity, reactive presentation, and CPU-local structure-of-arrays table behind
-that POCO surface.
+Callers author plain `[MessagePackObject]` POCOs and read/mutate them through `CultCache` (`Get<T>`, `Update<T>`, `UpsertAsync`, `DeleteAsync`, `FlushAsync`) rather than per-record wrappers:
 
 ```csharp
 [MessagePackObject]
@@ -196,36 +193,18 @@ public sealed class PlayerTransform
     [Key(3)] public int Health;
 }
 
-var player = cache.Document<PlayerTransform>(new CultRecordKey("player:alice"));
-
-await player.ReplaceAsync(new PlayerTransform
+var playerKey = new CultRecordKey("player:alice");
+cache.Update<PlayerTransform>(playerKey, current =>
 {
-    Name = "Alice",
-    PositionX = 4,
-    PositionY = 8,
-    Health = 100
+    current ??= new PlayerTransform { Name = "Alice", PositionX = 4, PositionY = 8, Health = 100 };
+    current.Health = 90;
+    return current;
 });
 
-using var subscription = player.Watch().Subscribe(current => Render(current));
-
-player.Value!.Health = 90;
-await player.CommitAsync();
-
-var table = cache.Soa<PlayerTransform>();
-
-Span<float> x = table.Column<float>(nameof(PlayerTransform.PositionX)).Span;
-Span<float> y = table.Column<float>(nameof(PlayerTransform.PositionY)).Span;
-Span<int> health = table.Column<int>(nameof(PlayerTransform.Health)).Span;
-
-for (var row = 0; row < table.Count; row++)
-{
-    x[row] += 0.016f;
-}
+var current = cache.Get<PlayerTransform>(playerKey);
 ```
 
-`Document<T>()` is the standard presentation. `Soa<T>()` exposes the
-cache-owned physical table for hot loops and diagnostics; it is not a second
-domain model callers have to maintain.
+*(Note: reactive `Document<T>()` / `Watch()` / `Soa<T>()` helpers are planned future ergonomics and are not part of the current `CultCache` API.)*
 
 ## Element ids
 
@@ -324,9 +303,10 @@ that felt convenient in the moment.
 Useful surfaces:
 
 - `CultCacheMessagePack.OpenAsync(path)`
+- `cache.PullAllBackingStoresAsync()` (required before `UpsertAsync` + `FlushAsync` when assembling `CultCache` manually)
 - `cache.IsDirty`
 - `store.IsDirty`
-- `cache.Document<T>(key)`
+- `cache.Get<T>(key)`
 - `cache.Update<T>(key, apply)`
 - `cache.UpsertAsync(document)` (blind write)
 - `cache.FlushAllBackingStores()`
