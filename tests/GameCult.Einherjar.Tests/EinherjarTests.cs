@@ -1635,6 +1635,62 @@ namespace GameCult.Einherjar.Tests
 
             intent.Kind.Should().BeOneOf(TacticalIntentKind.RetreatAndRepair, TacticalIntentKind.MoveTo);
             intent.FirePolicy.Should().Be(EinheriFirePolicy.HoldFire);
+
+            // Also when NO enemies exist, healthy-hull overheated bot vents heat instead of patrolling/idling.
+            brain.Reset(2, 1, 1);
+            var noEnemySelf = new EinheriSelfState(
+                Vector3.Zero,
+                Vector3.Zero,
+                Vector3.UnitX,
+                healthRatio: 0.9f,
+                heatOrResourceLoad: 0.95f);
+            var obsNoEnemy = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 2), noEnemySelf, ReadOnlySpan<EinheriContact>.Empty);
+            TacticalIntent noEnemyIntent = brain.Decide(in obsNoEnemy);
+            noEnemyIntent.ReasonCode.Should().Be(11u);
+            noEnemyIntent.FirePolicy.Should().Be(EinheriFirePolicy.HoldFire);
+        }
+
+        [Test]
+        public void UtilityBrain_NanHealth_DoesNotTriggerEmergencyRetreat()
+        {
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, healthRatio: float.NaN, heatOrResourceLoad: 0f);
+            var brain = new UtilityEinherjarBrain();
+            brain.Reset(1, 1, 1);
+            var obs = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), self, ReadOnlySpan<EinheriContact>.Empty);
+            TacticalIntent intent = brain.Decide(in obs);
+            intent.Kind.Should().NotBe(TacticalIntentKind.RetreatAndRepair);
+        }
+
+        [Test]
+        public void AlternatingBlockedAndInProgressFeedback_DoesNotOscillateSideSignWithinCooldown()
+        {
+            var bt = new BehaviorTreeEinherjarBrain();
+            bt.Reset(7, 1, 1);
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, maxWeaponRange: 120f, preferredRange: 50f);
+            var enemy = new[]
+            {
+                new EinheriContact(99UL, EinheriContactKind.HostileCombatant, EinheriContactFlags.Visible | EinheriContactFlags.CanEngage, new Vector3(50f, 0f, 0f), isLiveSensed: true)
+            };
+
+            float? prevZ = null;
+            int signFlips = 0;
+            for (int t = 0; t < 20; t++)
+            {
+                var fb = (t % 2 == 0)
+                    ? EinheriExecutionFeedback.Blocked(TacticalIntentKind.OrbitOrFlank, targetHandle: 99UL, ageSec: 0f)
+                    : new EinheriExecutionFeedback(TacticalIntentKind.OrbitOrFlank, EinheriIntentStatus.InProgress, targetHandle: 99UL);
+                var obs = new EinheriObservation(new EinheriTickContext((uint)t, 1f / 60f, t / 60f, 1, 1, 7), self, enemy, lastFeedback: fb);
+                TacticalIntent intent = bt.Decide(in obs);
+                if (prevZ.HasValue && MathF.Sign(intent.TargetPosition.Z) != MathF.Sign(prevZ.Value) && MathF.Abs(intent.TargetPosition.Z) > 0.1f)
+                {
+                    signFlips++;
+                }
+                if (MathF.Abs(intent.TargetPosition.Z) > 0.1f)
+                {
+                    prevZ = intent.TargetPosition.Z;
+                }
+            }
+            signFlips.Should().BeLessThanOrEqualTo(1, "alternating Blocked/InProgress ticks must not flip SideSign more than once per 1.0s cooldown");
         }
 
         [Test]

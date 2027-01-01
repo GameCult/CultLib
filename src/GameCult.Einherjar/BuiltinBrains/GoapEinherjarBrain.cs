@@ -65,7 +65,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                 cost: 0.7f),
             new GoapOperator(
                 ActLootNearest,
-                requiredTrue: FactInsideSafeZone | FactOrdnanceSafe | FactHasLoot,
+                requiredTrue: FactInsideSafeZone | FactOrdnanceSafe | FactThermalReady | FactHasLoot,
                 requiredFalse: 0u,
                 addFacts: FactMissionComplete,
                 removeFacts: FactHasLoot,
@@ -93,14 +93,14 @@ namespace GameCult.Einherjar.BuiltinBrains
                 cost: 1.4f),
             new GoapOperator(
                 ActInteractObjective,
-                requiredTrue: FactInsideSafeZone | FactOrdnanceSafe | FactHealthyHull | FactHasObjective,
+                requiredTrue: FactInsideSafeZone | FactOrdnanceSafe | FactHealthyHull | FactThermalReady | FactHasObjective,
                 requiredFalse: 0u,
                 addFacts: FactMissionComplete,
                 removeFacts: 0u,
                 cost: 1.5f),
             new GoapOperator(
                 ActPatrolOrHold,
-                requiredTrue: FactInsideSafeZone | FactOrdnanceSafe | FactHealthyHull,
+                requiredTrue: FactInsideSafeZone | FactOrdnanceSafe | FactHealthyHull | FactThermalReady,
                 requiredFalse: 0u,
                 addFacts: FactMissionComplete,
                 removeFacts: 0u,

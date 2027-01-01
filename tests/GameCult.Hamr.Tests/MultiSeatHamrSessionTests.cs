@@ -1553,9 +1553,13 @@ namespace GameCult.Hamr.Tests
             PumpStep(session, host, simDt: 1.0 / 60.0);
             session.IsSeatHolding("alpha").Should().BeTrue();
 
-            // Peer sends non-quitting compile error -> alpha must stay holding!
+            // Peer sends non-quitting compile error -> alpha must stay holding and session.NextStepIndex must NOT advance!
+            int stepIndexBeforeCompileErr = session.NextStepIndex;
             WriteSeatCmd(session, "beta", 2, new HamrStepCommand { PolicySource = "invalid syntax !!!", DurationS = 0.25 });
-            PumpStep(session, host, simDt: 1.0 / 60.0);
+            session.StepProcessFrame(1.0 / 60.0);
+            session.Phase.Should().Be(HamrSessionPhase.IdleWaitingForCommand);
+            session.NextStepIndex.Should().Be(stepIndexBeforeCompileErr);
+            session.GetSeatNextStepIndex("beta").Should().Be(3);
             session.IsSeatHolding("alpha").Should().BeTrue();
             ReadSeatState(session, "beta", 2).WindowEndReason.Should().Be(HamrWindowEndReason.PolicyCompileError);
 

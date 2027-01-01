@@ -571,8 +571,18 @@ namespace GameCult.Hamr.Tests
             Action badNumericStr = () => JsonSerializer.Deserialize<HamrIntentDto>("{\"kind\": \"999\"}", HamrJson.SerializerOptions);
             badNumericStr.Should().Throw<JsonException>();
 
+            Action badDefinedNumericStr = () => JsonSerializer.Deserialize<HamrIntentDto>("{\"kind\": \"1\"}", HamrJson.SerializerOptions);
+            badDefinedNumericStr.Should().Throw<JsonException>();
+
+            Action badPaddedNumericStr = () => JsonSerializer.Deserialize<HamrIntentDto>("{\"kind\": \" 1 \"}", HamrJson.SerializerOptions);
+            badPaddedNumericStr.Should().Throw<JsonException>();
+
             Action badFlags = () => JsonSerializer.Deserialize<EinheriCapabilities>("65536", HamrJson.SerializerOptions);
             badFlags.Should().Throw<JsonException>();
+
+            HamrSession.TryValidateScenarioPath(@"C:..\secret.json", null, out _, out string? driveRelErr).Should().BeFalse();
+            driveRelErr.Should().NotBeNullOrEmpty();
+            HamrSession.TryValidateScenarioPath(@"C:foo\bar.json", null, out _, out _).Should().BeFalse();
         }
 
         [Test]

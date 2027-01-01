@@ -2983,7 +2983,14 @@ namespace GameCult.Hamr
 
             private static bool TryParseFlexible(string raw, out TEnum value)
             {
-                if (Enum.TryParse(raw, ignoreCase: true, out value) && IsValidDefinedValue(value))
+                string trimmed = raw.Trim();
+                if (trimmed.Length == 0 || char.IsDigit(trimmed[0]) || trimmed[0] == '-' || trimmed[0] == '+')
+                {
+                    value = default;
+                    return false;
+                }
+
+                if (Enum.TryParse(trimmed, ignoreCase: true, out value) && IsValidDefinedValue(value))
                 {
                     return true;
                 }

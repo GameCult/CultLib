@@ -1065,8 +1065,15 @@ namespace GameCult.Einherjar.Policy
         }
 
         /// <summary>
+        /// Evaluates <paramref name="expr"/> and coerces any non-finite result to <c>0f</c> at finite numeric output seams.
+        /// </summary>
+        public static float EvaluateFinite(in CompiledExpression expr, in PolicyEvalContext ctx)
+            => SanitizeFinite(Evaluate(in expr, in ctx));
+
+        /// <summary>
         /// Evaluates <paramref name="expr"/> over <paramref name="ctx"/> using a 32-float <c>stackalloc</c> stack.
-        /// Guarantees a finite float result and zero heap allocations.
+        /// Preserves IEEE-754 <c>NaN</c>/non-finite propagation so comparisons and hysteresis gates fail closed;
+        /// use <see cref="EvaluateFinite"/> when a finite scalar output is required.
         /// </summary>
         public static float Evaluate(in CompiledExpression expr, in PolicyEvalContext ctx)
         {
@@ -1086,7 +1093,7 @@ namespace GameCult.Einherjar.Policy
                 {
                     case PolicyOpCode.PushConst:
                         if (sp >= stack.Length) return 0f;
-                        stack[sp++] = SanitizeFinite(op.FloatArg);
+                        stack[sp++] = op.FloatArg;
                         break;
 
                     case PolicyOpCode.LoadSensor:
@@ -1097,7 +1104,7 @@ namespace GameCult.Einherjar.Policy
                     case PolicyOpCode.LoadVar:
                         if (sp >= stack.Length) return 0f;
                         stack[sp++] = op.ArgA < (uint)ctx.Vars.Length
-                            ? SanitizeFinite(ctx.Vars[op.ArgA])
+                            ? ctx.Vars[op.ArgA]
                             : 0f;
                         break;
 
@@ -1247,7 +1254,7 @@ namespace GameCult.Einherjar.Policy
                         float falseVal = stack[--sp];
                         float trueVal = stack[--sp];
                         float cond = stack[sp - 1];
-                        stack[sp - 1] = ToBool(cond) ? SanitizeFinite(trueVal) : SanitizeFinite(falseVal);
+                        stack[sp - 1] = ToBool(cond) ? trueVal : falseVal;
                         break;
                     }
 
@@ -1285,7 +1292,7 @@ namespace GameCult.Einherjar.Policy
                         float x = stack[sp - 1];
                         if (!float.IsFinite(x) || !float.IsFinite(lo) || !float.IsFinite(hi))
                         {
-                            stack[sp - 1] = 0f;
+                            stack[sp - 1] = float.NaN;
                         }
                         else
                         {
@@ -1303,7 +1310,8 @@ namespace GameCult.Einherjar.Policy
                     case PolicyOpCode.FnClamp01:
                     {
                         if (sp < 1) return 0f;
-                        stack[sp - 1] = UtilityCurves.Clamp01(stack[sp - 1]);
+                        float x = stack[sp - 1];
+                        stack[sp - 1] = float.IsFinite(x) ? UtilityCurves.Clamp01(x) : float.NaN;
                         break;
                     }
 
@@ -1311,7 +1319,14 @@ namespace GameCult.Einherjar.Policy
                     {
                         if (sp < 1) return 0f;
                         float x = stack[sp - 1];
-                        stack[sp - 1] = (!float.IsFinite(x) || x <= 0f) ? 0f : SanitizeFinite(MathF.Sqrt(x));
+                        if (!float.IsFinite(x))
+                        {
+                            stack[sp - 1] = float.NaN;
+                        }
+                        else
+                        {
+                            stack[sp - 1] = x <= 0f ? 0f : MathF.Sqrt(x);
+                        }
                         break;
                     }
 
@@ -1322,8 +1337,8 @@ namespace GameCult.Einherjar.Policy
                         float min = stack[--sp];
                         float x = stack[sp - 1];
                         stack[sp - 1] = (!float.IsFinite(x) || !float.IsFinite(min) || !float.IsFinite(max))
-                            ? 0f
-                            : SanitizeFinite(UtilityCurves.Normalize(x, min, max));
+                            ? float.NaN
+                            : UtilityCurves.Normalize(x, min, max);
                         break;
                     }
 
@@ -1334,7 +1349,7 @@ namespace GameCult.Einherjar.Policy
                         float min = stack[--sp];
                         float x = stack[sp - 1];
                         stack[sp - 1] = (!float.IsFinite(x) || !float.IsFinite(min) || !float.IsFinite(max))
-                            ? 0f
+                            ? float.NaN
                             : UtilityCurves.Clamp01(1f - UtilityCurves.Normalize(x, min, max));
                         break;
                     }
@@ -1345,8 +1360,8 @@ namespace GameCult.Einherjar.Policy
                         float exp = stack[--sp];
                         float x = stack[sp - 1];
                         stack[sp - 1] = (!float.IsFinite(x) || !float.IsFinite(exp))
-                            ? 0f
-                            : SanitizeFinite(UtilityCurves.Quadratic(x, exp));
+                            ? float.NaN
+                            : UtilityCurves.Quadratic(x, exp);
                         break;
                     }
 
@@ -1357,8 +1372,8 @@ namespace GameCult.Einherjar.Policy
                         float k = stack[--sp];
                         float x = stack[sp - 1];
                         stack[sp - 1] = (!float.IsFinite(x) || !float.IsFinite(k) || !float.IsFinite(m))
-                            ? 0f
-                            : SanitizeFinite(UtilityCurves.Logistic(x, k, m));
+                            ? float.NaN
+                            : UtilityCurves.Logistic(x, k, m);
                         break;
                     }
 
@@ -1369,7 +1384,7 @@ namespace GameCult.Einherjar.Policy
                         float edge0 = stack[--sp];
                         float x = stack[sp - 1];
                         stack[sp - 1] = (!float.IsFinite(x) || !float.IsFinite(edge0) || !float.IsFinite(edge1))
-                            ? 0f
+                            ? float.NaN
                             : UtilityCurves.Smoothstep(UtilityCurves.Normalize(x, edge0, edge1));
                         break;
                     }
@@ -1407,15 +1422,17 @@ namespace GameCult.Einherjar.Policy
                         if (sp < 2) return 0f;
                         float z = stack[--sp];
                         float x = stack[sp - 1];
-                        if (!float.IsFinite(x) || !float.IsFinite(z))
+                        float sx = ctx.Observation.Self.Position.X;
+                        float sz = ctx.Observation.Self.Position.Z;
+                        if (!float.IsFinite(x) || !float.IsFinite(z) || !float.IsFinite(sx) || !float.IsFinite(sz))
                         {
-                            stack[sp - 1] = 0f;
+                            stack[sp - 1] = float.NaN;
                         }
                         else
                         {
-                            float dx = x - ctx.Observation.Self.Position.X;
-                            float dz = z - ctx.Observation.Self.Position.Z;
-                            stack[sp - 1] = SanitizeFinite(MathF.Sqrt(dx * dx + dz * dz));
+                            float dx = x - sx;
+                            float dz = z - sz;
+                            stack[sp - 1] = MathF.Sqrt(dx * dx + dz * dz);
                         }
                         break;
                     }
@@ -1426,13 +1443,15 @@ namespace GameCult.Einherjar.Policy
                         float z = stack[--sp];
                         float y = stack[--sp];
                         float x = stack[sp - 1];
-                        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))
+                        Vector3 selfPos = ctx.Observation.Self.Position;
+                        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z) ||
+                            !float.IsFinite(selfPos.X) || !float.IsFinite(selfPos.Y) || !float.IsFinite(selfPos.Z))
                         {
-                            stack[sp - 1] = 0f;
+                            stack[sp - 1] = float.NaN;
                         }
                         else
                         {
-                            stack[sp - 1] = SanitizeFinite(Vector3.Distance(ctx.Observation.Self.Position, new Vector3(x, y, z)));
+                            stack[sp - 1] = Vector3.Distance(selfPos, new Vector3(x, y, z));
                         }
                         break;
                     }
@@ -1442,7 +1461,7 @@ namespace GameCult.Einherjar.Policy
                 }
             }
 
-            return sp == 1 ? SanitizeFinite(stack[0]) : 0f;
+            return sp == 1 ? stack[0] : 0f;
         }
 
         private enum QueryFilter : byte

@@ -956,6 +956,24 @@ namespace GameCult.Einherjar.Policy
                         $"branch[{name}].action.fire_policy");
                     return false;
                 }
+                if (act.LootFilter.HasValue)
+                {
+                    const EinheriLootFilter validLootFlags =
+                        EinheriLootFilter.Weapon |
+                        EinheriLootFilter.ChassisOrHull |
+                        EinheriLootFilter.Module |
+                        EinheriLootFilter.Repair |
+                        EinheriLootFilter.AmmoOrEnergy |
+                        EinheriLootFilter.Salvage;
+                    EinheriLootFilter lf = act.LootFilter.Value;
+                    if (lf != EinheriLootFilter.Any && (lf & ~validLootFlags) != 0)
+                    {
+                        error = new PolicyCompileError(
+                            $"Action has invalid EinheriLootFilter '{lf}'.",
+                            $"branch[{name}].action.loot_filter");
+                        return false;
+                    }
+                }
                 if ((act.Kind == TacticalIntentKind.EngageTarget ||
                      act.Kind == TacticalIntentKind.OrbitOrFlank ||
                      act.Kind == TacticalIntentKind.AttackStructure) &&

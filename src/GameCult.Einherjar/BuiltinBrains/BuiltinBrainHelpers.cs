@@ -13,10 +13,6 @@ namespace GameCult.Einherjar.BuiltinBrains
         private ulong _h0, _h1, _h2, _h3;
         private float _t0, _t1, _t2, _t3;
         private uint _seq, _s0, _s1, _s2, _s3;
-        private bool _wasBlockedFeedback;
-        private ulong _lastFeedbackTarget;
-        private ulong _lastFeedbackBlocker;
-        private float _lastFeedbackAge;
         private float _sideFlipCooldown;
 
         public void Reset()
@@ -24,10 +20,6 @@ namespace GameCult.Einherjar.BuiltinBrains
             _h0 = _h1 = _h2 = _h3 = 0;
             _t0 = _t1 = _t2 = _t3 = 0f;
             _seq = _s0 = _s1 = _s2 = _s3 = 0;
-            _wasBlockedFeedback = false;
-            _lastFeedbackTarget = 0;
-            _lastFeedbackBlocker = 0;
-            _lastFeedbackAge = 0f;
             _sideFlipCooldown = 0f;
         }
 
@@ -61,19 +53,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                     Suppress(feedback.BlockerHandle, 2.0f);
                 }
 
-                float age = float.IsFinite(feedback.AgeSec) ? feedback.AgeSec : 0f;
-                bool isNewEdge = !_wasBlockedFeedback
-                    || feedback.TargetHandle != _lastFeedbackTarget
-                    || feedback.BlockerHandle != _lastFeedbackBlocker
-                    || age + 1e-4f < _lastFeedbackAge
-                    || _sideFlipCooldown <= 0f;
-
-                _wasBlockedFeedback = true;
-                _lastFeedbackTarget = feedback.TargetHandle;
-                _lastFeedbackBlocker = feedback.BlockerHandle;
-                _lastFeedbackAge = age;
-
-                if (isNewEdge)
+                if (_sideFlipCooldown <= 0f)
                 {
                     _sideFlipCooldown = SideFlipCooldownSec;
                     return true;
@@ -81,11 +61,6 @@ namespace GameCult.Einherjar.BuiltinBrains
                 return false;
             }
 
-            _wasBlockedFeedback = false;
-            _lastFeedbackTarget = 0;
-            _lastFeedbackBlocker = 0;
-            _lastFeedbackAge = 0f;
-            _sideFlipCooldown = 0f;
             return false;
         }
 

@@ -199,7 +199,8 @@ namespace GameCult.Einherjar.Policy
 
             for (int i = 0; i < _policy.Vars.Length; i++)
             {
-                varsOut[_policy.Vars[i].Name] = _varValues[i];
+                float v = _varValues[i];
+                varsOut[_policy.Vars[i].Name] = float.IsFinite(v) ? v : 0f;
             }
 
             for (int i = 0; i < _policy.Branches.Length; i++)

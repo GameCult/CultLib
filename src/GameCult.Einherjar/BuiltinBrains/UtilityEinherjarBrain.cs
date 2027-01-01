@@ -128,9 +128,11 @@ namespace GameCult.Einherjar.BuiltinBrains
             }
 
             // 3. Retreat & repair when hull is low or overheated.
-            float lowHull = UtilityCurves.Inverse(obs.Self.HealthRatio, slope: 1.5f);
-            float highHeat = UtilityCurves.Quadratic(obs.Self.HeatOrResourceLoad, 2f);
-            if (lowHull > 0.35f || highHeat > 0.72f || (sensed.HasRepair && obs.Self.HealthRatio < 0.75f))
+            bool hasFiniteHealth = float.IsFinite(obs.Self.HealthRatio);
+            bool hasFiniteHeat = float.IsFinite(obs.Self.HeatOrResourceLoad);
+            float lowHull = hasFiniteHealth ? UtilityCurves.Inverse(obs.Self.HealthRatio, slope: 1.5f) : 0f;
+            float highHeat = hasFiniteHeat ? UtilityCurves.Quadratic(obs.Self.HeatOrResourceLoad, 2f) : 0f;
+            if (lowHull > 0.35f || highHeat > 0.72f || (hasFiniteHealth && sensed.HasRepair && obs.Self.HealthRatio < 0.75f))
             {
                 float repairBonus = sensed.HasRepair ? UtilityCurves.Inverse(sensed.RepairDist / 120f) * 0.25f : 0f;
                 ulong repairHandle = sensed.HasRepair ? sensed.Repair.HandleId : 0;

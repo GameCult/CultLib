@@ -1336,6 +1336,7 @@ namespace GameCult.Hamr
             }
             catch (JsonException ex)
             {
+                seat.CmdIoErrorStartTicks = 0L;
                 seat.CmdReadErrorCount++;
                 if (seat.CmdReadErrorCount >= 15)
                 {
@@ -1667,7 +1668,10 @@ namespace GameCult.Hamr
                     // Healthy multi-seat peers keep SubmittedThisStep, PendingCommand, and NextStepIndex intact!
                 }
 
-                _nextStepIndex++;
+                if (!_isMultiSeat)
+                {
+                    _nextStepIndex++;
+                }
                 return;
             }
 
@@ -2701,7 +2705,11 @@ namespace GameCult.Hamr
             return candidate;
         }
 
-        internal static bool TryValidateScenarioPath(
+        /// <summary>
+        /// Validates a command <c>scenario_path</c>, rejecting drive-relative paths, <c>..</c> traversal segments,
+        /// and rooted or escaping paths when <paramref name="baseDir"/> is configured.
+        /// </summary>
+        public static bool TryValidateScenarioPath(
             string? scenarioPath,
             string? baseDir,
             out string? resolvedPath,
@@ -2721,7 +2729,17 @@ namespace GameCult.Hamr
                 return false;
             }
 
-            string[] segments = raw.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            bool hasDrivePrefix = raw.Length >= 2 &&
+                                  ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) &&
+                                  raw[1] == ':';
+            if (hasDrivePrefix && (raw.Length == 2 || (raw[2] != '\\' && raw[2] != '/')))
+            {
+                error = $"scenario_path '{raw}' must not be a drive-relative path.";
+                return false;
+            }
+
+            string pathWithoutDrive = hasDrivePrefix ? raw.Substring(2) : raw;
+            string[] segments = pathWithoutDrive.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
             for (int i = 0; i < segments.Length; i++)
             {
                 if (string.Equals(segments[i], "..", StringComparison.Ordinal))
