@@ -29,6 +29,7 @@ namespace GameCult.Networking
         private readonly Func<CultNetDatabaseSubscribeV1Message, CultNetServerPeer, Task> _subscribeHandlerV1;
         private readonly Func<CultNetDatabaseUnsubscribeMessage, CultNetServerPeer, Task> _unsubscribeHandler;
         private readonly ConcurrentDictionary<string, IDisposable> _subscriptions = new(StringComparer.Ordinal);
+        private readonly object _subscriptionGate = new();
         private bool _disposed;
 
         /// <summary>
@@ -42,6 +43,12 @@ namespace GameCult.Networking
             _server = server ?? throw new ArgumentNullException(nameof(server));
             _database = database ?? throw new ArgumentNullException(nameof(database));
             _options = options ?? new CultNetDatabaseServerOptions();
+            if (_options.MaxSubscriptionsPerPeer <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(options),
+                    "MaxSubscriptionsPerPeer must be greater than zero.");
+            }
             _snapshotHandler = HandleSnapshotRequestAsync;
             _snapshotHandlerV1 = HandleSnapshotRequestV1Async;
             _putHandler = HandlePutAsync;
@@ -63,6 +70,7 @@ namespace GameCult.Networking
             _server.OnCultNet(_subscribeHandler);
             _server.OnCultNet(_subscribeHandlerV1);
             _server.OnCultNet(_unsubscribeHandler);
+            _server.PeerDisconnected += OnPeerDisconnected;
         }
 
         /// <summary>
@@ -216,6 +224,7 @@ namespace GameCult.Networking
             }
 
             _disposed = true;
+            _server.PeerDisconnected -= OnPeerDisconnected;
             _server.RemoveCultNetMessageListener<CultNetSnapshotRequestMessage>(_snapshotHandler);
             _server.RemoveCultNetMessageListener<CultNetSnapshotRequestV1Message>(_snapshotHandlerV1);
             _server.RemoveCultNetMessageListener<CultNetDocumentPutRawMessage>(_putHandler);
@@ -226,12 +235,50 @@ namespace GameCult.Networking
             _server.RemoveCultNetMessageListener<CultNetDatabaseSubscribeMessage>(_subscribeHandler);
             _server.RemoveCultNetMessageListener<CultNetDatabaseSubscribeV1Message>(_subscribeHandlerV1);
             _server.RemoveCultNetMessageListener<CultNetDatabaseUnsubscribeMessage>(_unsubscribeHandler);
-            foreach (var subscription in _subscriptions.Values)
+            lock (_subscriptionGate)
+            {
+                foreach (var subscription in _subscriptions.Values)
+                {
+                    subscription.Dispose();
+                }
+
+                _subscriptions.Clear();
+            }
+        }
+
+        private void OnPeerDisconnected(ICultNetSchemaServerPeer disconnectedPeer)
+        {
+            if (disconnectedPeer is not CultNetServerPeer serverPeer)
+            {
+                return;
+            }
+
+            var prefix = $"{serverPeer.Peer.Id}:";
+            List<IDisposable> removed;
+            lock (_subscriptionGate)
+            {
+                var keys = _subscriptions.Keys
+                    .Where(key => key.StartsWith(prefix, StringComparison.Ordinal))
+                    .ToArray();
+                if (keys.Length == 0)
+                {
+                    return;
+                }
+
+                removed = new List<IDisposable>(keys.Length);
+                foreach (var key in keys)
+                {
+                    if (_subscriptions.TryRemove(key, out var subscription))
+                    {
+                        removed.Add(subscription);
+                    }
+                }
+            }
+
+            foreach (var subscription in removed)
             {
                 subscription.Dispose();
             }
-
-            _subscriptions.Clear();
         }
 
         private Task HandleSnapshotRequestAsync(CultNetSnapshotRequestMessage request, CultNetServerPeer peer)
@@ -615,14 +662,14 @@ namespace GameCult.Networking
             }
 
             var key = SubscriptionKey(peer.Peer, subscriptionId);
-            _subscriptions.AddOrUpdate(
-                key,
-                _ => CreateSubscription(message, subscriptionId, peer),
-                (_, existing) =>
+            if (!TryRegisterSubscription(peer.Peer, key, () => CreateSubscription(message, subscriptionId, peer)))
+            {
+                peer.SendCultNet(new CultNetErrorMessage
                 {
-                    existing.Dispose();
-                    return CreateSubscription(message, subscriptionId, peer);
+                    Error = $"Peer subscription limit ({_options.MaxSubscriptionsPerPeer}) exceeded."
                 });
+                return Task.CompletedTask;
+            }
 
             if (message.IncludeSnapshot)
             {
@@ -689,14 +736,14 @@ namespace GameCult.Networking
             }
 
             var key = SubscriptionKey(peer.Peer, subscriptionId);
-            _subscriptions.AddOrUpdate(
-                key,
-                _ => CreateSubscription(message.Selection, subscriptionId, peer),
-                (_, existing) =>
+            if (!TryRegisterSubscription(peer.Peer, key, () => CreateSubscription(message.Selection, subscriptionId, peer)))
+            {
+                peer.SendCultNet(new CultNetErrorMessage
                 {
-                    existing.Dispose();
-                    return CreateSubscription(message.Selection, subscriptionId, peer);
+                    Error = $"Peer subscription limit ({_options.MaxSubscriptionsPerPeer}) exceeded."
                 });
+                return Task.CompletedTask;
+            }
 
             if (message.IncludeSnapshot)
             {
@@ -738,13 +785,49 @@ namespace GameCult.Networking
             var subscriptionId = string.IsNullOrWhiteSpace(message.SubscriptionId)
                 ? message.MessageId
                 : message.SubscriptionId;
-            if (!string.IsNullOrWhiteSpace(subscriptionId) &&
-                _subscriptions.TryRemove(SubscriptionKey(peer.Peer, subscriptionId), out var subscription))
+            if (!string.IsNullOrWhiteSpace(subscriptionId))
             {
-                subscription.Dispose();
+                IDisposable? removed = null;
+                lock (_subscriptionGate)
+                {
+                    _subscriptions.TryRemove(SubscriptionKey(peer.Peer, subscriptionId), out removed);
+                }
+
+                removed?.Dispose();
             }
 
             return Task.CompletedTask;
+        }
+
+        private bool TryRegisterSubscription(NetPeer peer, string key, Func<IDisposable> createSubscription)
+        {
+            IDisposable? replaced = null;
+            lock (_subscriptionGate)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+
+                if (!_subscriptions.ContainsKey(key))
+                {
+                    var prefix = $"{peer.Id}:";
+                    var currentCount = _subscriptions.Keys.Count(existingKey => existingKey.StartsWith(prefix, StringComparison.Ordinal));
+                    if (currentCount >= _options.MaxSubscriptionsPerPeer)
+                    {
+                        return false;
+                    }
+                }
+                else if (_subscriptions.TryRemove(key, out var existing))
+                {
+                    replaced = existing;
+                }
+
+                _subscriptions[key] = createSubscription();
+            }
+
+            replaced?.Dispose();
+            return true;
         }
 
         private IDisposable CreateSubscription(

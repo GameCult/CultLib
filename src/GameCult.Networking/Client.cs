@@ -55,9 +55,12 @@ namespace GameCult.Networking
         private readonly ConcurrentDictionary<Type, Delegate> _messageDelegates = new();
         private readonly ConcurrentDictionary<Type, Delegate> _cultNetMessageDelegates = new();
 
+        private const int MinPasswordLength = 8;
+        private const int MaxPasswordLength = 1024;
         private string? _sessionToken;
         private string _lastHost = "localhost";
         private int _lastPort;
+        private int _lastLocalPort;
         private readonly ClientSecurityOptions _security;
         private ILogger _logger = new NullLogger();
         
@@ -124,9 +127,9 @@ namespace GameCult.Networking
         public bool Verified => !string.IsNullOrWhiteSpace(_sessionToken);
 
         /// <summary>
-        /// Gets a value indicating whether the network manager has been created.
+        /// Gets a value indicating whether the client currently has an active connected peer.
         /// </summary>
-        public bool Connected => _client is { IsRunning: true } && _peer != null;
+        public bool Connected => _client is { IsRunning: true } && _peer is { ConnectionState: ConnectionState.Connected };
 
         /// <summary>
         /// Initializes a new client instance.
@@ -309,21 +312,31 @@ namespace GameCult.Networking
         /// <param name="password">The plaintext password.</param>
         public void Login(string auth, string password)
         {
-            if (auth.Length > 0)
+            if (string.IsNullOrEmpty(auth))
             {
-                if (password.Length is >= 8 and < 32)
-                {
-                    var nonce = Secret.NewNonce;
-                    Send(new LoginMessage
-                    {
-                        Nonce = nonce,
-                        Auth = Secret.EncryptString(auth, nonce, _security) ?? Array.Empty<byte>(),
-                        Password = Secret.EncryptString(password, nonce, _security) ?? Array.Empty<byte>()
-                    });
-                }
-                else OnError?.Invoke("Password Invalid: needs to be at least 8 characters");
+                OnError?.Invoke("Email/Username Empty");
+                return;
             }
-            else OnError?.Invoke("Email/Username Empty");
+
+            if (string.IsNullOrEmpty(password) || password.Length < MinPasswordLength)
+            {
+                OnError?.Invoke("Password Invalid: needs to be at least 8 characters");
+                return;
+            }
+
+            if (password.Length > MaxPasswordLength)
+            {
+                OnError?.Invoke("Password Invalid: must be at most 1024 characters");
+                return;
+            }
+
+            var nonce = Secret.NewNonce;
+            Send(new LoginMessage
+            {
+                Nonce = nonce,
+                Auth = Secret.EncryptString(auth, Secret.DeriveFieldNonce(nonce, "login.auth"), _security) ?? Array.Empty<byte>(),
+                Password = Secret.EncryptString(password, Secret.DeriveFieldNonce(nonce, "login.password"), _security) ?? Array.Empty<byte>()
+            });
         }
 
         /// <summary>
@@ -334,39 +347,64 @@ namespace GameCult.Networking
         /// <param name="password">The plaintext password.</param>
         public void Register(string email, string username, string password)
         {
-            if (email.Length > 0)
+            if (string.IsNullOrEmpty(email))
             {
-                if (username.Length > 0)
-                {
-                    if (password.Length is >= 8 and < 32)
-                    {
-                        var nonce = Secret.NewNonce;
-                        Send(new RegisterMessage
-                        {
-                            Nonce = nonce,
-                            Email = Secret.EncryptString(email, nonce, _security) ?? Array.Empty<byte>(),
-                            Name = Secret.EncryptString(username, nonce, _security) ?? Array.Empty<byte>(),
-                            Password = Secret.EncryptString(password, nonce, _security) ?? Array.Empty<byte>()
-                        });
-                    }
-                    else OnError?.Invoke("Password Invalid: needs to be at least 8 characters");
-                }
-                else OnError?.Invoke("Username Empty");
+                OnError?.Invoke("Email Empty");
+                return;
             }
-            else OnError?.Invoke("Email Empty");
+
+            if (string.IsNullOrEmpty(username))
+            {
+                OnError?.Invoke("Username Empty");
+                return;
+            }
+
+            if (string.IsNullOrEmpty(password) || password.Length < MinPasswordLength)
+            {
+                OnError?.Invoke("Password Invalid: needs to be at least 8 characters");
+                return;
+            }
+
+            if (password.Length > MaxPasswordLength)
+            {
+                OnError?.Invoke("Password Invalid: must be at most 1024 characters");
+                return;
+            }
+
+            var nonce = Secret.NewNonce;
+            Send(new RegisterMessage
+            {
+                Nonce = nonce,
+                Email = Secret.EncryptString(email, Secret.DeriveFieldNonce(nonce, "register.email"), _security) ?? Array.Empty<byte>(),
+                Name = Secret.EncryptString(username, Secret.DeriveFieldNonce(nonce, "register.name"), _security) ?? Array.Empty<byte>(),
+                Password = Secret.EncryptString(password, Secret.DeriveFieldNonce(nonce, "register.password"), _security) ?? Array.Empty<byte>()
+            });
         }
 
         /// <summary>
-        /// Connects the client to a server and starts polling LiteNetLib events.
+        /// Connects the client to a server using an ephemeral local UDP port and starts polling LiteNetLib events.
         /// </summary>
         /// <param name="host">The remote host name or IP address.</param>
         /// <param name="port">The remote server port.</param>
         public void Connect(string host = "localhost", int port = 3075)
         {
-            ConnectCore(host, port, resetReconnectBackoff: true);
+            ConnectCore(host, port, localPort: 0, resetReconnectBackoff: true);
         }
 
-        private void ConnectCore(string host, int port, bool resetReconnectBackoff)
+        /// <summary>
+        /// Connects the client to a server using an explicit local UDP port and starts polling LiteNetLib events.
+        /// </summary>
+        /// <param name="host">The remote host name or IP address.</param>
+        /// <param name="port">The remote server port.</param>
+        /// <param name="localPort">The local UDP port to bind (0 for ephemeral).</param>
+        public void Connect(string host, int port, int localPort)
+        {
+            if (localPort < 0 || localPort > 65535)
+                throw new ArgumentOutOfRangeException(nameof(localPort), "Local UDP port must be between 0 and 65535.");
+            ConnectCore(host, port, localPort, resetReconnectBackoff: true);
+        }
+
+        private void ConnectCore(string host, int port, int localPort, bool resetReconnectBackoff)
         {
             if (_disposed)
             {
@@ -384,6 +422,7 @@ namespace GameCult.Networking
             _reconnectSubscription = null;
             _lastHost = host;
             _lastPort = port;
+            _lastLocalPort = localPort;
 
             DisposeTransport();
 
@@ -392,9 +431,16 @@ namespace GameCult.Networking
             {
                 NatPunchEnabled = true
             };
-            _client.Start(3074);
+            _client.Start(localPort);
             _peer = _client.Connect(host, port, _security.ConnectionKey);
-            _pollSubscription = Observable.EveryUpdate().Subscribe(_ => _client?.PollEvents());
+            try
+            {
+                _pollSubscription = Observable.EveryUpdate().Subscribe(_ => _client?.PollEvents());
+            }
+            catch (NotSupportedException)
+            {
+                _pollSubscription = Observable.Interval(TimeSpan.FromMilliseconds(10)).Subscribe(_ => _client?.PollEvents());
+            }
             listener.NetworkErrorEvent += (point, code) => Logger.LogInfo($"{point.Address}: Error {code}");
             listener.NetworkReceiveEvent += (peer, reader, channel, method) =>
             {
@@ -485,11 +531,12 @@ namespace GameCult.Networking
         }
 
         /// <summary>
-        /// Disconnects the client and suppresses automatic reconnect.
+        /// Disconnects the client, clears the active session token, and suppresses automatic reconnect.
         /// </summary>
         public void Disconnect()
         {
             _manualDisconnect = true;
+            _sessionToken = null;
             _reconnectSubscription?.Dispose();
             _reconnectSubscription = null;
             _reconnectController.Reset();
@@ -507,6 +554,7 @@ namespace GameCult.Networking
 
             _disposed = true;
             _manualDisconnect = true;
+            _sessionToken = null;
             _reconnectSubscription?.Dispose();
             _reconnectSubscription = null;
             _reconnectController.Reset();
@@ -544,7 +592,7 @@ namespace GameCult.Networking
 
                 try
                 {
-                    ConnectCore(_lastHost, _lastPort, resetReconnectBackoff: false);
+                    ConnectCore(_lastHost, _lastPort, _lastLocalPort, resetReconnectBackoff: false);
                 }
                 catch (Exception ex)
                 {

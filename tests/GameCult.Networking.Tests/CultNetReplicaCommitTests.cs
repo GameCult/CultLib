@@ -1096,7 +1096,11 @@ namespace GameCult.Networking.Tests
             var source = new CultCache();
             Stage(source, ("a", "one"), ("b", "two"));
             using var database = new CultNetDatabase(source);
-            using var server = new Server(source, ServerSecurityOptions.Development()) { Port = 0 };
+            using var server = new Server(source, ServerSecurityOptions.Development())
+            {
+                Port = 0,
+                AllowUnauthenticatedDatabaseMessages = true
+            };
             using var databaseServer = new CultNetDatabaseServer(server, database);
             server.Start();
             var replica = new CultCache();

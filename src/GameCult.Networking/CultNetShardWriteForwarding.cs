@@ -45,6 +45,11 @@ namespace GameCult.Networking
         /// original peer and again at the primary for the forwarder's connection.
         /// </summary>
         public ICultNetRemoteWriteAuthority? RemoteWriteAuthority { get; set; }
+
+        /// <summary>
+        /// Gets or sets the maximum number of active subscriptions allowed per peer. Defaults to 64.
+        /// </summary>
+        public int MaxSubscriptionsPerPeer { get; set; } = 64;
     }
 
     /// <summary>
