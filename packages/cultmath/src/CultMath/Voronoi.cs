@@ -39,6 +39,14 @@ public static class Voronoi
             return;
         }
 
+        if (MemoryMarshal.AsBytes(xs).Overlaps(MemoryMarshal.AsBytes(colors)) ||
+            MemoryMarshal.AsBytes(ys).Overlaps(MemoryMarshal.AsBytes(colors)) ||
+            MemoryMarshal.AsBytes(tones).Overlaps(MemoryMarshal.AsBytes(colors)) ||
+            MemoryMarshal.AsBytes(spans).Overlaps(MemoryMarshal.AsBytes(colors)))
+        {
+            throw new ArgumentException("CultMath Voronoi output buffer must not overlap input buffers.");
+        }
+
         if (NativeAvailable && TrySampleNative(xs, ys, tones, spans, resolutionY, frameIndex, colors))
         {
             return;
@@ -80,6 +88,8 @@ public static class Voronoi
                 {
                     return true;
                 }
+
+                throw new ArgumentException("CultMath native Voronoi rejected invalid, misaligned, or overlapping buffers.");
             }
         }
         catch (DllNotFoundException)

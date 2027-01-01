@@ -56,13 +56,15 @@ public static class BatchMath
                 Vector.Equals(distanceSquaredRaw, distanceSquaredRaw));
             var falloff = Vector.Max(zero, one - distance / radiusVector);
             var magnitude = strengthVector * falloff;
-            var ax = Vector.ConditionalSelect(inRange, dx / distance * magnitude, zero);
-            var ay = Vector.ConditionalSelect(inRange, dy / distance * magnitude, zero);
+            var deltaX = dx / distance * magnitude;
+            var deltaY = dy / distance * magnitude;
 
             var accXSlice = accelerationX.Slice(i, lanes);
             var accYSlice = accelerationY.Slice(i, lanes);
-            StoreVector(accXSlice, LoadVector(accXSlice) + ax);
-            StoreVector(accYSlice, LoadVector(accYSlice) + ay);
+            var accX = LoadVector(accXSlice);
+            var accY = LoadVector(accYSlice);
+            StoreVector(accXSlice, Vector.ConditionalSelect(inRange, accX + deltaX, accX));
+            StoreVector(accYSlice, Vector.ConditionalSelect(inRange, accY + deltaY, accY));
         }
 
         for (; i < positionX.Length; i++)

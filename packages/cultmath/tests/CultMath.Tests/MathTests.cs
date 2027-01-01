@@ -583,6 +583,23 @@ public sealed class MathTests
         Voronoi.SampleTones(xs, ys, tones, spans, float.NaN, 1, colors);
 
         Assert.All(colors, c => Assert.Equal(255, c.a));
-        Assert.Equal(0, colors.Length - 3);
+        Assert.Equal(new Color32(4, 4, 4, 255), colors[0]);
+        Assert.Equal(new Color32(158, 59, 8, 255), colors[1]);
+        Assert.Equal(new Color32(166, 168, 171, 255), colors[2]);
+    }
+
+    [Fact]
+    public void VoronoiRejectsOverlappingOutputBuffer()
+    {
+        var buffer = new float[4];
+        var ys = new float[4];
+        var tones = new CultMathTone[4];
+        var spans = new float[4];
+
+        Assert.Throws<ArgumentException>(() =>
+        {
+            var colors = System.Runtime.InteropServices.MemoryMarshal.Cast<float, Color32>(buffer.AsSpan());
+            Voronoi.SampleTones(buffer, ys, tones, spans, 1080.0f, 1, colors);
+        });
     }
 }

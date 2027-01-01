@@ -747,7 +747,7 @@ public sealed class HlslSourceCompatibilityTests
     /// consumer-overridable default) is not a guard: <paramref name="capacity"/> gives the text it becomes, from its name and value.
     /// </summary>
     internal static string DropGuards(string source, Func<string, string, string> capacity) =>
-        Regex.Replace(source, @"(?m)^#ifndef (CULTMATH_MAX_\w+)\r?\n#define \1 (\d+)\r?\n#endif[ \t]*$|^[ \t]*#(ifndef|define|endif)\b.*$",
+        Regex.Replace(source, @"(?m)^#ifndef (CULTMATH_MAX_\w+)\r?\n#define \1 (\d+)\r?\n#endif[ \t]*\r?$|^[ \t]*#(ifndef|define|endif)\b.*$",
             match => match.Groups[1].Success ? capacity(match.Groups[1].Value, match.Groups[2].Value) : string.Empty);
 
     /// <summary>

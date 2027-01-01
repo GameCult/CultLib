@@ -516,4 +516,28 @@ public sealed class BatchMathTests
         Assert.Equal(7.0f, ax[lanes + 1]);
         Assert.Equal(-9.0f, ay[lanes + 1]);
     }
+
+    [Fact]
+    public void RadialFalloffPreservesNegativeZeroOnSkippedLanesInVectorAndScalarTail()
+    {
+        var lanes = BatchMath.LaneCount;
+        var count = lanes + 2;
+        var px = new float[count];
+        var py = new float[count];
+        var ax = new float[count];
+        var ay = new float[count];
+        Array.Fill(px, 100.0f); // outside radius 5f
+        Array.Fill(py, 100.0f);
+        Array.Fill(ax, -0.0f);
+        Array.Fill(ay, -0.0f);
+
+        BatchMath.AddRadialFalloffAcceleration2D(px, py, 0.0f, 0.0f, 10.0f, 5.0f, ax, ay);
+
+        var negZeroBits = BitConverter.SingleToInt32Bits(-0.0f);
+        for (var i = 0; i < count; i++)
+        {
+            Assert.Equal(negZeroBits, BitConverter.SingleToInt32Bits(ax[i]));
+            Assert.Equal(negZeroBits, BitConverter.SingleToInt32Bits(ay[i]));
+        }
+    }
 }

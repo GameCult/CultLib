@@ -65,6 +65,26 @@ namespace GameCult.Geometry.Tests
         }
 
         [Test]
+        public void GeometryPrimitives_IntersectsRejectsNaNRectAndContainsPreservesDoublePrecision()
+        {
+            var circle = new CultCircle(new float2(5f, 5f), 1f);
+            circle.Intersects(new rect(float.NaN, float.NaN, float.NaN, float.NaN)).Should().BeFalse();
+            circle.Intersects(new rect(float.NaN, 4f, 6f, 6f)).Should().BeFalse();
+            circle.Intersects(new rect(4f, float.NaN, 6f, 6f)).Should().BeFalse();
+            circle.Intersects(new rect(4f, 4f, float.NaN, 6f)).Should().BeFalse();
+            circle.Intersects(new rect(4f, 4f, 6f, float.NaN)).Should().BeFalse();
+
+            // Unit radius boundary precision: 1 + 1e-8 under sqrt rounds to 1f in float32, must be false.
+            var unitCircle = new CultCircle(float2.zero, 1f);
+            unitCircle.Contains(new float2(1f, 0f)).Should().BeTrue();
+            unitCircle.Contains(new float2(1f, 1e-4f)).Should().BeFalse();
+
+            var unitSphere = new CultSphere(float3.zero, 1f);
+            unitSphere.Contains(new float3(1f, 0f, 0f)).Should().BeTrue();
+            unitSphere.Contains(new float3(1f, 1e-4f, 0f)).Should().BeFalse();
+        }
+
+        [Test]
         public void GeometryDocuments_HandleNullArraysAndNormalizeNegativeZero()
         {
             var domain = new CultGeometryDomainDocument

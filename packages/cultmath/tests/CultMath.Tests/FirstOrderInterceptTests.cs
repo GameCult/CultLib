@@ -222,4 +222,38 @@ public sealed class FirstOrderInterceptTests
         var expected = 0.01f / 1001.0f;
         Assert.True(MathF.Abs(time - expected) <= 1e-8f, $"expected {expected:R}, got {time:R}");
     }
+
+    [Fact]
+    public void ExtremeDistanceOverflowReturnsZeroInsteadOfPositiveInfinity()
+    {
+        var time = math.first_order_intercept_time(
+            1.0f,
+            new float3(1e38f, 0.0f, 0.0f),
+            new float3(-1e-3f, 1.0f, 0.0f));
+
+        Assert.Equal(0.0f, time);
+        Assert.True(float.IsFinite(time));
+    }
+
+    [Fact]
+    public void SmallShotSpeedUsesScaledNearLinearThresholdAndSolvesSlowMovingTargets()
+    {
+        // Previously hardcoded |a| < 0.001 falsely routed this to the linear branch (2.14 error).
+        var shotSpeedSmall = 0.02f;
+        var relPSmall = new float3(10.0f, 0.0f, 0.0f);
+        var relVSmall = new float3(-0.035f, 0.0f, 0.0f);
+        var tSmall = math.first_order_intercept_time(shotSpeedSmall, relPSmall, relVSmall);
+        var expectedSmall = 10.0f / (0.02f + 0.035f);
+        Assert.True(MathF.Abs(tSmall - expectedSmall) <= 1e-3f, $"expected {expectedSmall:R}, got {tSmall:R}");
+        AssertShotAndTargetCoincideAtTime(float3.zero, float3.zero, shotSpeedSmall, relPSmall + tSmall * relVSmall, relPSmall, relVSmall, tSmall);
+
+        // Previously hardcoded velocitySquared < 0.001 falsely zeroed out slow moving targets.
+        var shotSpeedSlow = 1.0f;
+        var relPSlow = new float3(10.0f, 0.0f, 0.0f);
+        var relVSlow = new float3(-0.02f, 0.0f, 0.0f);
+        var tSlow = math.first_order_intercept_time(shotSpeedSlow, relPSlow, relVSlow);
+        var expectedSlow = 10.0f / 1.02f;
+        Assert.True(MathF.Abs(tSlow - expectedSlow) <= 1e-4f, $"expected {expectedSlow:R}, got {tSlow:R}");
+        AssertShotAndTargetCoincideAtTime(float3.zero, float3.zero, shotSpeedSlow, relPSlow + tSlow * relVSlow, relPSlow, relVSlow, tSlow);
+    }
 }

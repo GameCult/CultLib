@@ -542,6 +542,15 @@ ivec4 cultmath_pcg4d(vec4 value) { return cultmath_pcg4d(ivec4(int(floatBitsToUi
 // math.smin_grad's comment (math.cs) for why the gradient blend is exact, not an approximation.
 vec4 cultmath_smin_grad(vec4 a, vec4 b, float k)
 {
+    if ((floatBitsToUint(a.w) & 0x7fffffffu) > 0x7f800000u ||
+        (floatBitsToUint(b.w) & 0x7fffffffu) > 0x7f800000u ||
+        (floatBitsToUint(k) & 0x7fffffffu) > 0x7f800000u ||
+        floatBitsToUint(k) == 0x7f800000u)
+    {
+        float qnan = uintBitsToFloat(0x7fc00000u);
+        return vec4(qnan, qnan, qnan, qnan);
+    }
+
     if (k <= 0.0)
     {
         return a.w < b.w ? a : b;

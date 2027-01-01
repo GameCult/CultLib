@@ -50,14 +50,20 @@ namespace GameCult.Geometry
         public bool Contains(float2 point)
         {
             var delta = point - Center;
-            return (float)Math.Sqrt((double)delta.x * delta.x + (double)delta.y * delta.y) <= Radius;
+            return Math.Sqrt((double)delta.x * delta.x + (double)delta.y * delta.y) <= (double)Radius;
         }
 
         /// <summary>Returns whether this circle intersects a rectangle.</summary>
         public bool Intersects(rect rect)
         {
-            var clampedX = math.max(rect.min.x, math.min(Center.x, rect.max.x));
-            var clampedY = math.max(rect.min.y, math.min(Center.y, rect.max.y));
+            if (float.IsNaN(rect.min.x) || float.IsNaN(rect.min.y) ||
+                float.IsNaN(rect.max.x) || float.IsNaN(rect.max.y))
+            {
+                return false;
+            }
+
+            var clampedX = MathF.Max(rect.min.x, MathF.Min(Center.x, rect.max.x));
+            var clampedY = MathF.Max(rect.min.y, MathF.Min(Center.y, rect.max.y));
             return Contains(new float2(clampedX, clampedY));
         }
 
@@ -115,7 +121,7 @@ namespace GameCult.Geometry
         public bool Contains(float3 point)
         {
             var delta = point - Center;
-            return (float)Math.Sqrt((double)delta.x * delta.x + (double)delta.y * delta.y + (double)delta.z * delta.z) <= Radius;
+            return Math.Sqrt((double)delta.x * delta.x + (double)delta.y * delta.y + (double)delta.z * delta.z) <= (double)Radius;
         }
 
         /// <summary>Returns whether this sphere is equal to another sphere.</summary>

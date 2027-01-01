@@ -283,7 +283,7 @@ public static partial class math
         var velocitySquared = (double)targetRelativeVelocity.x * targetRelativeVelocity.x +
                               (double)targetRelativeVelocity.y * targetRelativeVelocity.y +
                               (double)targetRelativeVelocity.z * targetRelativeVelocity.z;
-        if (velocitySquared < 0.001)
+        if (velocitySquared == 0.0)
         {
             return 0.0f;
         }
@@ -295,8 +295,9 @@ public static partial class math
                      (double)targetRelativeVelocity.y * targetRelativePosition.y +
                      (double)targetRelativeVelocity.z * targetRelativePosition.z;
 
-        var a = velocitySquared - (double)shotSpeed * shotSpeed;
-        if (Math.Abs(a) < 0.001)
+        var shotSpeedSq = (double)shotSpeed * shotSpeed;
+        var a = velocitySquared - shotSpeedSq;
+        if (Math.Abs(a) <= 1e-6 * shotSpeedSq)
         {
             var denominator = 2.0 * relDot;
             if (denominator == 0.0)
@@ -305,7 +306,7 @@ public static partial class math
             }
 
             var time = -c / denominator;
-            return time > 0.0 && double.IsFinite(time) ? (float)time : 0.0f;
+            return ToFinitePositiveFloat(time);
         }
 
         var b = 2.0 * relDot;
@@ -320,7 +321,7 @@ public static partial class math
         if (q == 0.0)
         {
             var tFallback = -b / (2.0 * a);
-            return tFallback > 0.0 && double.IsFinite(tFallback) ? (float)tFallback : 0.0f;
+            return ToFinitePositiveFloat(tFallback);
         }
 
         var t1 = q / a;
@@ -339,7 +340,18 @@ public static partial class math
             best = t2;
         }
 
-        return best > 0.0 && double.IsFinite(best) ? (float)best : 0.0f;
+        return ToFinitePositiveFloat(best);
+    }
+
+    private static float ToFinitePositiveFloat(double time)
+    {
+        if (!(time > 0.0) || !double.IsFinite(time))
+        {
+            return 0.0f;
+        }
+
+        var result = (float)time;
+        return float.IsFinite(result) ? result : 0.0f;
     }
 
     public static float3 first_order_intercept(
@@ -931,6 +943,11 @@ public static partial class math
     // F1 = F2 seam needs one).
     public static float4 smin_grad(float4 a, float4 b, float k)
     {
+        if (float.IsNaN(a.w) || float.IsNaN(b.w) || float.IsNaN(k) || float.IsPositiveInfinity(k))
+        {
+            return new float4(float.NaN, float.NaN, float.NaN, float.NaN);
+        }
+
         if (k <= 0.0f)
         {
             return a.w < b.w ? a : b;
