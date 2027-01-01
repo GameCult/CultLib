@@ -123,6 +123,7 @@ namespace GameCult.Networking
         private readonly string _connectPayload;
         private readonly int _maxFragmentBytes;
         private readonly long _resendDelayMs;
+        private readonly int _maxFragmentsPerSet;
         private readonly ConcurrentDictionary<Type, List<Delegate>> _handlers = new();
         private readonly object _handlerLock = new();
         private readonly TaskCompletionSource<Exception> _backgroundFailure = new(
@@ -139,14 +140,17 @@ namespace GameCult.Networking
             uint connectionId = 0x43554c54,
             string connectPayload = "cultnet-schema-rudp",
             int maxFragmentBytes = 1024,
-            long resendDelayMs = 25)
+            long resendDelayMs = 25,
+            int maxFragmentsPerSet = 4096)
         {
             if (string.IsNullOrWhiteSpace(runtimeId)) throw new ArgumentException("Runtime id is required.", nameof(runtimeId));
+            if (maxFragmentsPerSet <= 0) throw new ArgumentOutOfRangeException(nameof(maxFragmentsPerSet));
             _runtimeId = runtimeId;
             _connectionId = connectionId;
             _connectPayload = connectPayload;
             _maxFragmentBytes = maxFragmentBytes;
             _resendDelayMs = resendDelayMs;
+            _maxFragmentsPerSet = maxFragmentsPerSet;
         }
 
         /// <inheritdoc />
@@ -200,7 +204,8 @@ namespace GameCult.Networking
                 ConnectionId = _connectionId,
                 TransportId = "schema-rudp",
                 MaxFragmentBytes = _maxFragmentBytes,
-                ResendDelayMs = _resendDelayMs
+                ResendDelayMs = _resendDelayMs,
+                MaxFragmentsPerSet = _maxFragmentsPerSet
             });
             _transport.Connect(Encoding.UTF8.GetBytes(_connectPayload));
             _pumpThread = new Thread(Pump)

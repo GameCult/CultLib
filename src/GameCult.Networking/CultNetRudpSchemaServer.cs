@@ -66,6 +66,10 @@ namespace GameCult.Networking
         /// </summary>
         public int? MaxPendingReliablePackets { get; set; } = 256;
         /// <summary>
+        /// Gets or sets the maximum number of fragments allowed in a single incomplete fragment set. Defaults to 4096.
+        /// </summary>
+        public int MaxFragmentsPerSet { get; set; } = 4096;
+        /// <summary>
         /// Gets or sets the maximum number of simultaneous peers tracked by this server. Defaults to 1024.
         /// </summary>
         public int MaxPeers { get; set; } = 1024;
@@ -174,6 +178,7 @@ namespace GameCult.Networking
                 TransportId = options.TransportId,
                 MaxFragmentBytes = options.MaxFragmentBytes,
                 MaxPendingReliablePackets = options.MaxPendingReliablePackets,
+                MaxFragmentsPerSet = options.MaxFragmentsPerSet,
                 MaxPeers = options.MaxPeers,
                 PeerTimeoutMs = options.PeerTimeoutMs,
                 AcceptPayload = options.AcceptPayload

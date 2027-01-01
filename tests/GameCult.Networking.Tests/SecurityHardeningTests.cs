@@ -637,7 +637,7 @@ namespace GameCult.Networking.Tests
             }
             Assert.That(dupServer.AcceptConnect(dupConnect, 10).PacketType, Is.EqualTo(CultNetRudpPacketType.Ack));
 
-            // 3. Fragment count and pending byte bounds.
+            // 3. Fragment count and pending byte bounds (default 4096, plus caller-tightened cap).
             Assert.Throws<InvalidOperationException>(() => antiServer.Receive(new CultNetRudpPacket
             {
                 PacketType = CultNetRudpPacketType.Data,
@@ -647,9 +647,29 @@ namespace GameCult.Networking.Tests
                 Reliable = false,
                 FragmentId = 1,
                 FragmentIndex = 0,
-                FragmentCount = 257,
+                FragmentCount = 4097,
                 Payload = new byte[] { 1 }
             }, 2));
+
+            var tightFragBounded = new CultNetRudpSession(new CultNetRudpSessionOptions
+            {
+                ConnectionId = 504,
+                InitialSequence = 1,
+                MaxFragmentsPerSet = 256
+            });
+            tightFragBounded.AcceptConnect(new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = 504, InitialSequence = 1 }).CreateConnect(0), 0);
+            Assert.Throws<InvalidOperationException>(() => tightFragBounded.Receive(new CultNetRudpPacket
+            {
+                PacketType = CultNetRudpPacketType.Data,
+                ConnectionId = 504,
+                Sequence = 2,
+                ChannelId = "realtime",
+                Reliable = false,
+                FragmentId = 1,
+                FragmentIndex = 0,
+                FragmentCount = 257,
+                Payload = new byte[] { 1 }
+            }, 1));
 
             var byteBounded = new CultNetRudpSession(new CultNetRudpSessionOptions
             {
