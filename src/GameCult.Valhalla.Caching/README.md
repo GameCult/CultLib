@@ -7,7 +7,7 @@
 `CultCacheValhallaStore` opens or initializes an isolated CultCache v4 directory store rooted at `DirectoryPath`:
 
 - **`valhalla.cc`**: Manifest file tracking the store metadata and record index.
-- **`valhalla.cc.records/`**: Directory containing length-prefixed, deterministic MessagePack record pages (`*.msgpack`), keyed via `ValhallaKeyEncoding` (`champion`, `candidate`, `hypothesis`, `run_summary`, `run_telemetry`, `replay`, `submission`) scoped by `(VerseId, LeagueId)`.
+- **`valhalla.cc.records/`**: Directory containing content-addressed (SHA-256 hex filename) raw MessagePack record pages (`*.msgpack`), keyed via `ValhallaKeyEncoding` (`champion`, `candidate`, `hypothesis`, `run_summary`, `run_telemetry`, `replay`, `submission`) scoped by `(VerseId, LeagueId)`.
 
 ## Forbidden Store Markers
 

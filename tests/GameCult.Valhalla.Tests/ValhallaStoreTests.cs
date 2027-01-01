@@ -505,7 +505,7 @@ namespace GameCult.Valhalla.Tests
 
             // Process B (stale cache, never called Refresh()) attempts TryPromoteChampion with EvalRunId = "eval-1" and OntologyDigest = Y -> MUST reject!
             var badOntChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_v1", hc, 1, "c1", "k1", ontY, Sha("bot_v1"), ts.AddMinutes(1), "eval-1", 3.0, 1250.0, 26.0, 7.5);
-            Assert.Throws<InvalidOperationException>(() =>
+            var badOntEx = Assert.Throws<InvalidOperationException>(() =>
                 storeB.TryPromoteChampion(
                     "v1",
                     "duelist",
@@ -514,6 +514,7 @@ namespace GameCult.Valhalla.Tests
                     badOntChamp,
                     expectedIncumbentBotId: "b0",
                     new HypothesisRecord("hyp-bad-ont", "v1", "duelist", ts.AddMinutes(1), "t", "s", "bot_v1", "b0", "eval-1", true, "ok")));
+            badOntEx!.Message.Should().Contain("eval-1").And.Contain("OntologyDigest");
 
             // Process A promotes bot_v1 (EvalRunId = "eval-1", OntologyDigest = X)
             var champV1 = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_v1", hc, 1, "c1", "k1", ontX, Sha("bot_v1"), ts.AddMinutes(1), "eval-1", 3.0, 1250.0, 26.0, 7.5);

@@ -112,19 +112,20 @@ namespace BotSubmission
 
         public int Evaluate(int input)
         {
-            int[] literal = new int[] { 1, 2, 3, 4 };
-            int[] scratch = new int[4];
+            ReadOnlySpan<int> literal = new int[] { 1, 2, 3, 4 };
+            Span<int> scratch = new int[4];
             scratch[0] = literal[0] + literal[3];
-            int roVal = scratch[0];
+            ReadOnlySpan<int> ro = scratch;
+            int roVal = ro[0];
 
             var vec = new Vector3(input, 2f, 3f);
             int linqSum = _weights.Values.Where(new Func<int, bool>(IsOdd)).Sum();
 
-            int added = AddOne(input);
-            string formatted = string.Format(CultureInfo.InvariantCulture, ""{0}"", added);
+            int inAdded = AddIn(in input);
+            string formatted = string.Format(CultureInfo.InvariantCulture, ""{0}"", inAdded);
             var handler = new System.Runtime.CompilerServices.DefaultInterpolatedStringHandler(2, 1, CultureInfo.InvariantCulture);
             handler.AppendLiteral(""v="");
-            handler.AppendFormatted(added);
+            handler.AppendFormatted(inAdded);
             string interp = handler.ToStringAndClear();
             int cmp = string.Compare(formatted, interp, StringComparison.Ordinal);
             bool eq = string.Equals(formatted, ""11"", StringComparison.Ordinal);
@@ -137,7 +138,7 @@ namespace BotSubmission
 
         private static bool IsOdd(int v) => (v & 1) != 0;
 
-        private static int AddOne(int v) => v + 1;
+        private static int AddIn(in int v) => v + 1;
     }
 }
 ";
@@ -1896,19 +1897,17 @@ policy ""no_ont"":
         [Test]
         public void Round2_OpcodeHardening_StaticReadOnlyValidation_And_LoadContextClone()
         {
-            // 1. Indirect pointer / native-int conversion opcodes & block/localloc ops must be rejected
+            // 1. Pointer-forgery / native-int conversion opcodes & block/localloc ops must be rejected,
+            //    while safe ldind.*/stind.* (Span<T>/ReadOnlySpan<T>/in/out) remain allowed (verified by ValidClosedWorldBot).
             byte[][] forbiddenPointerOps =
             {
-                new byte[] { 0x46, 0x2A }, // ldind.i1
-                new byte[] { 0x4A, 0x2A }, // ldind.i4
-                new byte[] { 0x4D, 0x2A }, // ldind.i
-                new byte[] { 0x50, 0x2A }, // ldind.ref
-                new byte[] { 0x51, 0x2A }, // stind.ref
-                new byte[] { 0x54, 0x2A }, // stind.i4
-                new byte[] { 0x57, 0x2A }, // stind.r8
                 new byte[] { 0xD3, 0x2A }, // conv.i
-                new byte[] { 0xDF, 0x2A }, // stind.i
                 new byte[] { 0xE0, 0x2A }, // conv.u
+                new byte[] { 0xD4, 0x2A }, // conv.ovf.i
+                new byte[] { 0xD5, 0x2A }, // conv.ovf.u
+                new byte[] { 0x8A, 0x2A }, // conv.ovf.i.un
+                new byte[] { 0x8B, 0x2A }, // conv.ovf.u.un
+                new byte[] { 0x7F, 0x01, 0x00, 0x00, 0x04, 0x26, 0x2A }, // ldsflda
                 new byte[] { 0xFE, 0x0F, 0x2A }, // localloc
                 new byte[] { 0xFE, 0x17, 0x2A }, // cpblk
                 new byte[] { 0xFE, 0x18, 0x2A }  // initblk
@@ -1954,6 +1953,18 @@ policy ""no_ont"":
                   public sealed class BadStructStaticBot : ITestAuditBrain {
                       private static readonly BadStruct s_bad = new BadStruct { Buffer = new int[1] };
                       public int Evaluate(int x) => s_bad.Buffer.Length + x;
+                  }",
+                @"using System.Collections.Immutable;
+                  using GameCult.Valhalla.Tests;
+                  public readonly struct Box<T> { public readonly T Value; public Box(T v) { Value = v; } }
+                  public readonly struct Outer<T> {
+                      public readonly ImmutableArray<T> Items;
+                      public readonly Box<T> Nested;
+                      public Outer(ImmutableArray<T> items, Box<T> nested) { Items = items; Nested = nested; }
+                  }
+                  public sealed class BadGenericOuterBot : ITestAuditBrain {
+                      private static readonly Outer<int[]> s_bad = new Outer<int[]>(ImmutableArray<int[]>.Empty, new Box<int[]>(new int[1]));
+                      public int Evaluate(int x) { Outer<int[]> o = s_bad; return o.Nested.Value.Length + x; }
                   }"
             };
             for (int i = 0; i < badStaticReadonlySources.Length; i++)
@@ -1964,11 +1975,18 @@ policy ""no_ont"":
                     $"Mutable static readonly case #{i} should be rejected");
             }
 
-            // 3. Immutable static readonly fields (string, primitive, enum, ImmutableArray<int>, pure value-type struct) MUST pass
+            // 3. Immutable static readonly fields (string, primitive, enum, ImmutableArray<int>, pure & nested generic value-type structs) MUST pass
             string goodStaticSrc = @"
 using System.Collections.Immutable;
 using GameCult.Valhalla.Tests;
 public enum Mode { Alpha = 1, Beta = 2 }
+public readonly struct Box<T> { public readonly T Value; public Box(T v) { Value = v; } }
+public readonly struct Outer<T>
+{
+    public readonly ImmutableArray<T> Items;
+    public readonly Box<T> Nested;
+    public Outer(ImmutableArray<T> items, Box<T> nested) { Items = items; Nested = nested; }
+}
 public readonly struct PurePoint
 {
     public readonly int X;
@@ -1983,18 +2001,43 @@ public sealed class GoodStaticReadOnlyBot : ITestAuditBrain
     private static readonly Mode s_mode = Mode.Beta;
     private static readonly ImmutableArray<int> s_arr = ImmutableArray.Create(1, 2, 3);
     private static readonly PurePoint s_pt = new PurePoint(4, ""pt"", ImmutableArray.Create(9));
+    private static readonly Outer<int> s_outer = new Outer<int>(ImmutableArray.Create(7), new Box<int>(8));
     public int Evaluate(int x)
     {
         ImmutableArray<int> arr = s_arr;
         PurePoint pt = s_pt;
-        return x + s_name.Length + s_bias + (int)s_mode + arr.Length + pt.X + pt.Tag.Length + pt.Weights[0];
+        Outer<int> o = s_outer;
+        return x + s_name.Length + s_bias + (int)s_mode + arr.Length + pt.X + pt.Tag.Length + pt.Weights[0] + o.Items[0] + o.Nested.Value;
     }
 }";
             string goodStaticDll = CompileCSharpDll("GoodStaticReadOnly", goodStaticSrc, _thisAsmPath);
             using (IsolatedSubmissionHandle<ITestAuditBrain> goodHandle =
                 ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(goodStaticDll, _testHostPolicy))
             {
-                goodHandle.CreateInstance().Evaluate(1).Should().Be(1 + 2 + 5 + 2 + 3 + 4 + 2 + 9);
+                goodHandle.CreateInstance().Evaluate(1).Should().Be(1 + 2 + 5 + 2 + 3 + 4 + 2 + 9 + 7 + 8);
+            }
+
+            // 3b. 22-level diamond struct DAG on static readonly field runs in O(V+E) via memoization (2^22 without memoization would stall)
+            var diamondSb = new StringBuilder();
+            diamondSb.AppendLine("using GameCult.Valhalla.Tests;");
+            diamondSb.AppendLine("public readonly struct D22 { public readonly int V; public D22(int v) { V = v; } }");
+            for (int level = 21; level >= 0; level--)
+            {
+                diamondSb.AppendLine($"public readonly struct D{level} {{ public readonly D{level + 1} A; public readonly D{level + 1} B; }}");
+            }
+            string chain = string.Join(".", Enumerable.Repeat("A", 22));
+            diamondSb.AppendLine($@"public sealed class DiamondStaticBot : ITestAuditBrain {{
+                private static readonly D0 s_root = default;
+                public int Evaluate(int x) {{ D0 r = s_root; return x + r.{chain}.V; }}
+            }}");
+            string diamondDll = CompileCSharpDll("DiamondStaticDag", diamondSb.ToString(), _thisAsmPath);
+            var swDiamond = Stopwatch.StartNew();
+            using (IsolatedSubmissionHandle<ITestAuditBrain> diamondHandle =
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(diamondDll, _testHostPolicy))
+            {
+                swDiamond.Stop();
+                diamondHandle.CreateInstance().Evaluate(3).Should().Be(3);
+                swDiamond.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
             }
 
             // 4. IsolatedBotLoadContext clones caller-supplied byte[] buffers in constructor

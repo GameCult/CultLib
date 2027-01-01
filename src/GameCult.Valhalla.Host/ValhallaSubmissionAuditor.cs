@@ -1056,6 +1056,22 @@ namespace GameCult.Valhalla.Host
                         IsExemptedRoslynAttribute,
                         TypeArguments);
             }
+
+            public TypeAuditResult WithTypeArguments(ImmutableArray<TypeAuditResult> typeArguments)
+            {
+                return new TypeAuditResult(
+                    FullName,
+                    OuterNamespace,
+                    IsPointer,
+                    IsTypedReference,
+                    IsMetadataOnly,
+                    IsGenericParameter,
+                    IsArray,
+                    OwningAssembly,
+                    LocalOrSiblingTypeDef,
+                    IsExemptedRoslynAttribute,
+                    typeArguments);
+            }
         }
 
         private readonly struct EvalContext
@@ -1097,6 +1113,7 @@ namespace GameCult.Valhalla.Host
             private readonly Dictionary<string, BundleAssembly> _bundleAssemblies;
             private readonly ValhallaAuditPolicy _policy;
             private readonly Dictionary<BundleAssembly, AssemblyAuditState> _states = new Dictionary<BundleAssembly, AssemblyAuditState>();
+            private readonly HashSet<string> _knownImmutableStaticTypes = new HashSet<string>(StringComparer.Ordinal);
             private readonly PointerDetectingTypeProvider _typeProvider;
 
             public BundleInspector(Dictionary<string, BundleAssembly> bundleAssemblies, ValhallaAuditPolicy policy)
@@ -1586,6 +1603,7 @@ namespace GameCult.Valhalla.Host
                                     fieldType,
                                     ImmutableArray<TypeAuditResult>.Empty,
                                     new HashSet<(BundleAssembly, TypeDefinitionHandle)>(),
+                                    _knownImmutableStaticTypes,
                                     depth: 0))
                             {
                                 throw new ValhallaAuditViolationException(
@@ -2306,7 +2324,7 @@ namespace GameCult.Valhalla.Host
                 if (op <= 0x0D) return true;
                 if (op >= 0x14 && op <= 0x1E) return true;
                 if (op == 0x25 || op == 0x26 || op == 0x2A) return true;
-                if (op >= 0x58 && op <= 0x6E) return true;
+                if (op >= 0x46 && op <= 0x6E) return true;
                 if (op == 0x76 || op == 0x7A) return true;
                 if (op >= 0x82 && op <= 0x89) return true;
                 if (op == 0x8E) return true;
@@ -2314,6 +2332,7 @@ namespace GameCult.Valhalla.Host
                 if (op >= 0xB3 && op <= 0xBA) return true;
                 if (op == 0xC3) return true;
                 if (op == 0xD1 || op == 0xD2 || (op >= 0xD6 && op <= 0xDC)) return true;
+                if (op == 0xDF) return true;
                 return false;
             }
 
@@ -2456,11 +2475,124 @@ namespace GameCult.Valhalla.Host
                 TypeAuditResult type,
                 ImmutableArray<TypeAuditResult> genericContextArgs,
                 HashSet<(BundleAssembly, TypeDefinitionHandle)> visiting,
+                HashSet<string> knownImmutable,
                 int depth)
             {
                 if (depth > MaxTypeSpecDepth)
                 {
                     return false;
+                }
+
+                TypeAuditResult? resolved = SubstituteGenericArgs(type, genericContextArgs, depth: 0);
+                if (resolved == null)
+                {
+                    return false;
+                }
+
+                if (resolved.IsGenericParameter ||
+                    resolved.IsArray ||
+                    resolved.IsPointer ||
+                    resolved.IsTypedReference ||
+                    resolved.IsMetadataOnly ||
+                    resolved.IsExemptedRoslynAttribute)
+                {
+                    return false;
+                }
+
+                if (resolved.OwningAssembly != null && !resolved.LocalOrSiblingTypeDef.IsNil)
+                {
+                    string? memoKey = BuildStaticTypeMemoKey(resolved, depth: 0);
+                    if (memoKey != null && knownImmutable.Contains(memoKey))
+                    {
+                        return true;
+                    }
+
+                    TypeDefinition td = resolved.OwningAssembly.MetadataReader.GetTypeDefinition(resolved.LocalOrSiblingTypeDef);
+                    if (!td.Attributes.HasFlag(TypeAttributes.Sealed) || td.Attributes.HasFlag(TypeAttributes.Interface) || td.BaseType.IsNil)
+                    {
+                        return false;
+                    }
+
+                    TypeAuditResult baseRes = ResolveEntityType(resolved.OwningAssembly, td.BaseType, allowMetadataOnly: false);
+                    if (string.Equals(baseRes.FullName, "System.Enum", StringComparison.Ordinal))
+                    {
+                        if (memoKey != null) knownImmutable.Add(memoKey);
+                        return true;
+                    }
+
+                    if (!string.Equals(baseRes.FullName, "System.ValueType", StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+
+                    (BundleAssembly, TypeDefinitionHandle) visitKey = (resolved.OwningAssembly, resolved.LocalOrSiblingTypeDef);
+                    if (!visiting.Add(visitKey))
+                    {
+                        return false;
+                    }
+
+                    try
+                    {
+                        MetadataReader md = resolved.OwningAssembly.MetadataReader;
+                        var ctx = new EvalContext(resolved.OwningAssembly, 0, allowMetadataOnly: false);
+                        foreach (FieldDefinitionHandle fh in td.GetFields())
+                        {
+                            FieldDefinition fd = md.GetFieldDefinition(fh);
+                            if (fd.Attributes.HasFlag(FieldAttributes.Static))
+                            {
+                                continue;
+                            }
+                            TypeAuditResult instFieldType = fd.DecodeSignature(_typeProvider, ctx);
+                            if (!IsImmutableStaticFieldType(instFieldType, resolved.TypeArguments, visiting, knownImmutable, depth + 1))
+                            {
+                                return false;
+                            }
+                        }
+
+                        if (memoKey != null) knownImmutable.Add(memoKey);
+                        return true;
+                    }
+                    finally
+                    {
+                        visiting.Remove(visitKey);
+                    }
+                }
+
+                if (resolved.TypeArguments.IsEmpty)
+                {
+                    return s_immutableStaticExternalTypes.Contains(resolved.FullName);
+                }
+
+                if (string.Equals(resolved.FullName, "System.Collections.Immutable.ImmutableArray`1", StringComparison.Ordinal) ||
+                    string.Equals(resolved.FullName, "System.Nullable`1", StringComparison.Ordinal))
+                {
+                    return resolved.TypeArguments.Length == 1 &&
+                           IsImmutableStaticFieldType(resolved.TypeArguments[0], ImmutableArray<TypeAuditResult>.Empty, visiting, knownImmutable, depth + 1);
+                }
+
+                if (resolved.FullName.StartsWith("System.ValueTuple`", StringComparison.Ordinal))
+                {
+                    for (int i = 0; i < resolved.TypeArguments.Length; i++)
+                    {
+                        if (!IsImmutableStaticFieldType(resolved.TypeArguments[i], ImmutableArray<TypeAuditResult>.Empty, visiting, knownImmutable, depth + 1))
+                        {
+                            return false;
+                        }
+                    }
+                    return resolved.TypeArguments.Length > 0;
+                }
+
+                return false;
+            }
+
+            private static TypeAuditResult? SubstituteGenericArgs(
+                TypeAuditResult type,
+                ImmutableArray<TypeAuditResult> genericContextArgs,
+                int depth)
+            {
+                if (depth > MaxTypeSpecDepth)
+                {
+                    return null;
                 }
 
                 if (type.IsGenericParameter)
@@ -2471,91 +2603,66 @@ namespace GameCult.Valhalla.Host
                         argIdx >= 0 &&
                         argIdx < genericContextArgs.Length)
                     {
-                        return IsImmutableStaticFieldType(genericContextArgs[argIdx], ImmutableArray<TypeAuditResult>.Empty, visiting, depth + 1);
+                        return genericContextArgs[argIdx];
                     }
-                    return false;
+                    return type;
                 }
 
-                if (type.IsArray || type.IsPointer || type.IsTypedReference || type.IsMetadataOnly || type.IsExemptedRoslynAttribute)
+                if (type.TypeArguments.IsEmpty || genericContextArgs.IsEmpty)
                 {
-                    return false;
+                    return type;
                 }
 
-                if (type.OwningAssembly != null && !type.LocalOrSiblingTypeDef.IsNil)
+                var builder = ImmutableArray.CreateBuilder<TypeAuditResult>(type.TypeArguments.Length);
+                bool changed = false;
+                for (int i = 0; i < type.TypeArguments.Length; i++)
                 {
-                    TypeDefinition td = type.OwningAssembly.MetadataReader.GetTypeDefinition(type.LocalOrSiblingTypeDef);
-                    if (!td.Attributes.HasFlag(TypeAttributes.Sealed) || td.Attributes.HasFlag(TypeAttributes.Interface) || td.BaseType.IsNil)
+                    TypeAuditResult orig = type.TypeArguments[i];
+                    TypeAuditResult? sub = SubstituteGenericArgs(orig, genericContextArgs, depth + 1);
+                    if (sub == null)
                     {
-                        return false;
+                        return null;
                     }
-
-                    TypeAuditResult baseRes = ResolveEntityType(type.OwningAssembly, td.BaseType, allowMetadataOnly: false);
-                    if (string.Equals(baseRes.FullName, "System.Enum", StringComparison.Ordinal))
+                    if (!ReferenceEquals(sub, orig))
                     {
-                        return true;
+                        changed = true;
                     }
-
-                    if (!string.Equals(baseRes.FullName, "System.ValueType", StringComparison.Ordinal))
-                    {
-                        return false;
-                    }
-
-                    (BundleAssembly, TypeDefinitionHandle) visitKey = (type.OwningAssembly, type.LocalOrSiblingTypeDef);
-                    if (!visiting.Add(visitKey))
-                    {
-                        return false;
-                    }
-
-                    try
-                    {
-                        MetadataReader md = type.OwningAssembly.MetadataReader;
-                        var ctx = new EvalContext(type.OwningAssembly, 0, allowMetadataOnly: false);
-                        foreach (FieldDefinitionHandle fh in td.GetFields())
-                        {
-                            FieldDefinition fd = md.GetFieldDefinition(fh);
-                            if (fd.Attributes.HasFlag(FieldAttributes.Static))
-                            {
-                                continue;
-                            }
-                            TypeAuditResult instFieldType = fd.DecodeSignature(_typeProvider, ctx);
-                            if (!IsImmutableStaticFieldType(instFieldType, type.TypeArguments, visiting, depth + 1))
-                            {
-                                return false;
-                            }
-                        }
-                        return true;
-                    }
-                    finally
-                    {
-                        visiting.Remove(visitKey);
-                    }
+                    builder.Add(sub);
                 }
+
+                return changed ? type.WithTypeArguments(builder.MoveToImmutable()) : type;
+            }
+
+            private static string? BuildStaticTypeMemoKey(TypeAuditResult type, int depth)
+            {
+                if (depth > MaxTypeSpecDepth)
+                {
+                    return null;
+                }
+
+                string head = (type.OwningAssembly != null && !type.LocalOrSiblingTypeDef.IsNil)
+                    ? $"{type.OwningAssembly.Name}:0x{MetadataTokens.GetToken(type.LocalOrSiblingTypeDef):X8}"
+                    : type.FullName;
 
                 if (type.TypeArguments.IsEmpty)
                 {
-                    return s_immutableStaticExternalTypes.Contains(type.FullName);
+                    return head;
                 }
 
-                if (string.Equals(type.FullName, "System.Collections.Immutable.ImmutableArray`1", StringComparison.Ordinal) ||
-                    string.Equals(type.FullName, "System.Nullable`1", StringComparison.Ordinal))
+                var sb = new StringBuilder(head);
+                sb.Append('<');
+                for (int i = 0; i < type.TypeArguments.Length; i++)
                 {
-                    return type.TypeArguments.Length == 1 &&
-                           IsImmutableStaticFieldType(type.TypeArguments[0], ImmutableArray<TypeAuditResult>.Empty, visiting, depth + 1);
-                }
-
-                if (type.FullName.StartsWith("System.ValueTuple`", StringComparison.Ordinal))
-                {
-                    for (int i = 0; i < type.TypeArguments.Length; i++)
+                    if (i > 0) sb.Append(',');
+                    string? argKey = BuildStaticTypeMemoKey(type.TypeArguments[i], depth + 1);
+                    if (argKey == null)
                     {
-                        if (!IsImmutableStaticFieldType(type.TypeArguments[i], ImmutableArray<TypeAuditResult>.Empty, visiting, depth + 1))
-                        {
-                            return false;
-                        }
+                        return null;
                     }
-                    return type.TypeArguments.Length > 0;
+                    sb.Append(argKey);
                 }
-
-                return false;
+                sb.Append('>');
+                return sb.ToString();
             }
 
             private static bool IsExactInstanceInt32ParameterlessSignature(MetadataReader md, BlobHandle signature)
