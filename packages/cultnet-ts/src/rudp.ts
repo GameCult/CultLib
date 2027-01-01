@@ -37,6 +37,11 @@ export const MAX_UDP6_DATAGRAM_BYTES = 65_527;
 const MAX_CHANNEL_ID_BYTES = 255;
 export const CULTNET_RUDP_RELIABLE_SEND_WINDOW_PACKETS = 32;
 const RUDP_RECEIVED_SEQUENCE_WINDOW = 4_096;
+const RUDP_MAX_TRACKED_CHANNELS = 64;
+const RUDP_RECEIVE_AHEAD_WINDOW = 1_024;
+const RUDP_MAX_ORDERED_BUFFERED_FRAMES = 256;
+const RUDP_MAX_ORDERED_BUFFERED_BYTES = 1024 * 1024;
+const RUDP_MAX_ACCEPT_RESENDS = 8;
 // Flow window: a reliable packet is admitted only while its sequence is at most RUDP_FLOW_WINDOW_SEQUENCES above the
 // lowest unacked one and the payload above that sequence stays within RUDP_FLOW_WINDOW_BYTES.
 const RUDP_FLOW_WINDOW_SEQUENCES = 1_023;
@@ -55,6 +60,22 @@ function drawSequence(): number {
   return randomInt(1, 2 ** 31);
 }
 
+function seqBefore(a: number, b: number): boolean {
+  return a !== b && (((b - a) >>> 0) < 0x8000_0000);
+}
+
+function seqAfter(a: number, b: number): boolean {
+  return seqBefore(b, a);
+}
+
+function seqAtOrBefore(a: number, b: number): boolean {
+  return a === b || (((b - a) >>> 0) < 0x8000_0000);
+}
+
+function seqDiff(a: number, b: number): number {
+  return (a - b) >>> 0;
+}
+
 /// Whether `sequence` is at or before `mark` in serial order, within the
 /// receive window. The compare is modular, so it holds across the wrap of the
 /// 32-bit space; a sequence further back than the window is the duplicate
@@ -66,7 +87,7 @@ function atOrBefore(sequence: number, mark: number): boolean {
 function packetAcknowledges(packet: CultNetRudpPacket, sequence: number): boolean {
   if (packet.ack === sequence) return true;
   for (let bit = 0; bit < 32; bit += 1) {
-    if ((packet.ackMask & (1 << bit)) !== 0 && packet.ack - bit - 1 === sequence) return true;
+    if ((packet.ackMask & (1 << bit)) !== 0 && ((packet.ack - bit - 1) >>> 0) === sequence) return true;
   }
   return false;
 }
@@ -107,6 +128,8 @@ export interface CultNetRudpSessionOptions {
   initialSequence?: number;
   resendDelayMs?: number;
   maxPendingReliablePackets?: number;
+  maxOrderedBufferedFrames?: number;
+  maxOrderedBufferedBytes?: number;
 }
 
 export interface CultNetRudpReceiveResult {
@@ -122,6 +145,7 @@ export interface CultNetRudpReceiveResult {
 type PendingReliablePacket = {
   packet: CultNetRudpPacket;
   lastSentAtMs: number;
+  resendCount: number;
 };
 
 type FragmentBuffer = {
@@ -216,6 +240,8 @@ export class CultNetRudpSession {
   /// fresh attempt once `RUDP_CONNECT_ATTEMPT_MS` has passed.
   #connectStartedAtMs = 0;
   readonly #maxPendingReliablePackets: number | undefined;
+  readonly #maxOrderedBufferedFrames: number;
+  readonly #maxOrderedBufferedBytes: number;
   #lastReceivedAtMs: number | undefined;
   #highestReceivedSequence: number | undefined;
   readonly #receivedSequences = new Set<number>();
@@ -253,6 +279,14 @@ export class CultNetRudpSession {
       throw new Error("RUDP maxPendingReliablePackets must be greater than zero.");
     }
     this.#maxPendingReliablePackets = options.maxPendingReliablePackets;
+    this.#maxOrderedBufferedFrames = options.maxOrderedBufferedFrames ?? RUDP_MAX_ORDERED_BUFFERED_FRAMES;
+    this.#maxOrderedBufferedBytes = options.maxOrderedBufferedBytes ?? RUDP_MAX_ORDERED_BUFFERED_BYTES;
+    if (this.#maxOrderedBufferedFrames <= 0) {
+      throw new Error("RUDP maxOrderedBufferedFrames must be greater than zero.");
+    }
+    if (this.#maxOrderedBufferedBytes <= 0) {
+      throw new Error("RUDP maxOrderedBufferedBytes must be greater than zero.");
+    }
   }
 
   get connected(): boolean {
@@ -575,6 +609,14 @@ export class CultNetRudpSession {
       return { delivered: [], readyToSend };
     }
 
+    const farAhead = (packet.reliable ?? false)
+      && this.#highestReceivedSequence !== undefined
+      && seqAfter(packet.sequence, this.#highestReceivedSequence)
+      && seqDiff(packet.sequence, this.#highestReceivedSequence) > RUDP_RECEIVE_AHEAD_WINDOW;
+    if (farAhead) {
+      return { delivered: [], readyToSend };
+    }
+
     const isDuplicate = (packet.reliable ?? false) && this.#wasReceived(packet.sequence);
     if (packet.reliable ?? false) this.#rememberReceived(packet.sequence);
     if (isDuplicate) {
@@ -589,9 +631,15 @@ export class CultNetRudpSession {
       } else if (!(packet.sequenced ?? false)) {
         delivered.push(reassembled.frame);
       } else {
-        const newestSequence = reassembled.nextSequence - 1;
+        if (
+          !this.#latestSequencedByChannel.has(reassembled.frame.channelId)
+          && this.#latestSequencedByChannel.size >= RUDP_MAX_TRACKED_CHANNELS
+        ) {
+          throw new Error("RUDP session has too many sequenced channels.");
+        }
+        const newestSequence = (reassembled.nextSequence - 1) >>> 0;
         const latestSequence = this.#latestSequencedByChannel.get(reassembled.frame.channelId);
-        if (latestSequence === undefined || newestSequence > latestSequence) {
+        if (latestSequence === undefined || seqAfter(newestSequence, latestSequence)) {
           this.#latestSequencedByChannel.set(reassembled.frame.channelId, newestSequence);
           delivered.push(reassembled.frame);
         }
@@ -650,7 +698,7 @@ export class CultNetRudpSession {
       return this.createAck();
     }
     const { ack } = this.#ackState();
-    return ack >= receivedSequence && ack - receivedSequence <= 32
+    return seqAtOrBefore(receivedSequence, ack) && seqDiff(ack, receivedSequence) <= 32
       ? this.createAck()
       : this.createAckFor(receivedSequence);
   }
@@ -701,13 +749,18 @@ export class CultNetRudpSession {
       return [fresh];
     }
     const due: CultNetRudpPacket[] = [];
-    for (const pending of this.#pendingReliable.values()) {
+    for (const [sequence, pending] of this.#pendingReliable) {
       if (nowMs - pending.lastSentAtMs >= this.resendDelayMs) {
+        if (pending.packet.packetType === "accept" && pending.resendCount >= RUDP_MAX_ACCEPT_RESENDS) {
+          this.#pendingReliable.delete(sequence);
+          continue;
+        }
         pending.lastSentAtMs = nowMs;
+        pending.resendCount += 1;
         due.push({ ...pending.packet });
       }
     }
-    return due.sort((left, right) => left.sequence - right.sequence);
+    return due.sort((left, right) => (left.sequence === right.sequence ? 0 : seqBefore(left.sequence, right.sequence) ? -1 : 1));
   }
 
   /// A Connect unanswered for `RUDP_CONNECT_ATTEMPT_MS` is replaced, not
@@ -727,7 +780,7 @@ export class CultNetRudpSession {
     if (this.#connectSequence === undefined) {
       return undefined;
     }
-    this.#nextSequence = Math.min(this.#connectSequence + RUDP_RECEIVED_SEQUENCE_WINDOW - 1, 0xffff_fffe);
+    this.#nextSequence = (this.#connectSequence + RUDP_RECEIVED_SEQUENCE_WINDOW - 1) >>> 0;
     return this.createConnect(nowMs, this.#connectPayload);
   }
 
@@ -745,12 +798,12 @@ export class CultNetRudpSession {
     let sequence = 0;
     if (packet.reliable ?? false) {
       sequence = this.#nextSequence;
-      this.#nextSequence = toUint32(this.#nextSequence + 1, "reliable sequence");
+      this.#nextSequence = (this.#nextSequence + 1) >>> 0;
     } else if (packet.sequenced ?? false) {
       sequence = this.#nextSequencedByChannel.get(packet.channelId) ?? 1;
       this.#nextSequencedByChannel.set(
         packet.channelId,
-        toUint32(sequence + 1, "sequenced channel sequence"),
+        (sequence + 1) >>> 0,
       );
     }
     const { ack, ackMask } = this.#ackState();
@@ -775,7 +828,18 @@ export class CultNetRudpSession {
     this.#pendingReliable.set(packet.sequence, {
       packet: { ...packet, payload: packet.payload ? new Uint8Array(packet.payload) : new Uint8Array() },
       lastSentAtMs: nowMs,
+      resendCount: 0,
     });
+  }
+
+  #lowestPendingSequence(): number | undefined {
+    let lowest: number | undefined;
+    for (const sequence of this.#pendingReliable.keys()) {
+      if (lowest === undefined || seqBefore(sequence, lowest)) {
+        lowest = sequence;
+      }
+    }
+    return lowest;
   }
 
   /**
@@ -784,14 +848,14 @@ export class CultNetRudpSession {
    */
   #windowAdmits(sequence: number, payloadLength: number): boolean {
     if (this.#pendingReliable.size >= CULTNET_RUDP_RELIABLE_SEND_WINDOW_PACKETS) return false;
-    if (this.#pendingReliable.size === 0) return true;
-    const lowest = Math.min(...this.#pendingReliable.keys());
+    const lowest = this.#lowestPendingSequence();
+    if (lowest === undefined) return true;
     let bytesAbove = 0;
     for (const [pendingSequence, pending] of this.#pendingReliable) {
-      if (pendingSequence > lowest) bytesAbove += pending.packet.payload?.length ?? 0;
+      if (seqAfter(pendingSequence, lowest)) bytesAbove += pending.packet.payload?.length ?? 0;
     }
     for (const length of this.#ackedAboveLowest.values()) bytesAbove += length;
-    return sequence - lowest <= RUDP_FLOW_WINDOW_SEQUENCES && bytesAbove + payloadLength <= RUDP_FLOW_WINDOW_BYTES;
+    return seqDiff(sequence, lowest) <= RUDP_FLOW_WINDOW_SEQUENCES && bytesAbove + payloadLength <= RUDP_FLOW_WINDOW_BYTES;
   }
 
   #admitReliablePackets(packets: CultNetRudpPacket[], nowMs: number): CultNetRudpPacket[] {
@@ -832,7 +896,7 @@ export class CultNetRudpSession {
     this.#acknowledge(packet.ack);
     for (let bit = 0; bit < 32; bit += 1) {
       if ((packet.ackMask & (1 << bit)) !== 0) {
-        this.#acknowledge(packet.ack - bit - 1);
+        this.#acknowledge((packet.ack - bit - 1) >>> 0);
       }
     }
     this.#forgetAckedBelowLowest();
@@ -848,13 +912,13 @@ export class CultNetRudpSession {
   /// Acknowledged sizes stop counting once the lowest unacknowledged sequence passes them, and all of them stop
   /// when nothing is unacknowledged.
   #forgetAckedBelowLowest(): void {
-    if (this.#pendingReliable.size === 0) {
+    const lowest = this.#lowestPendingSequence();
+    if (lowest === undefined) {
       this.#ackedAboveLowest.clear();
       return;
     }
-    const lowest = Math.min(...this.#pendingReliable.keys());
     for (const sequence of this.#ackedAboveLowest.keys()) {
-      if (sequence <= lowest) this.#ackedAboveLowest.delete(sequence);
+      if (seqAtOrBefore(sequence, lowest)) this.#ackedAboveLowest.delete(sequence);
     }
   }
 
@@ -874,8 +938,8 @@ export class CultNetRudpSession {
   #wasReceived(sequence: number): boolean {
     return this.#receivedSequences.has(sequence)
       || (this.#highestReceivedSequence !== undefined
-        && sequence < this.#highestReceivedSequence
-        && this.#highestReceivedSequence - sequence >= RUDP_RECEIVED_SEQUENCE_WINDOW)
+        && seqBefore(sequence, this.#highestReceivedSequence)
+        && seqDiff(this.#highestReceivedSequence, sequence) >= RUDP_RECEIVED_SEQUENCE_WINDOW)
       || (this.#receivedThrough !== undefined && atOrBefore(sequence, this.#receivedThrough));
   }
 
@@ -883,16 +947,16 @@ export class CultNetRudpSession {
     this.#receivedSequences.add(sequence);
     if (this.#receivedThrough !== undefined) {
       let through = this.#receivedThrough;
-      while (this.#receivedSequences.has(through + 1)) through += 1;
+      while (this.#receivedSequences.has((through + 1) >>> 0)) through = (through + 1) >>> 0;
       this.#receivedThrough = through;
     }
-    if (this.#highestReceivedSequence === undefined || sequence > this.#highestReceivedSequence) {
+    if (this.#highestReceivedSequence === undefined || seqAfter(sequence, this.#highestReceivedSequence)) {
       this.#highestReceivedSequence = sequence;
     }
     if (this.#receivedSequences.size > RUDP_RECEIVED_SEQUENCE_WINDOW) {
-      const keepFrom = Math.max(0, (this.#highestReceivedSequence ?? sequence) - RUDP_RECEIVED_SEQUENCE_WINDOW + 1);
+      const highest = this.#highestReceivedSequence ?? sequence;
       for (const received of this.#receivedSequences) {
-        if (received < keepFrom) this.#receivedSequences.delete(received);
+        if (seqDiff(highest, received) >= RUDP_RECEIVED_SEQUENCE_WINDOW) this.#receivedSequences.delete(received);
       }
     }
   }
@@ -901,7 +965,7 @@ export class CultNetRudpSession {
     const ack = this.#highestReceivedSequence ?? 0;
     let ackMask = 0;
     for (let bit = 0; bit < 32; bit += 1) {
-      if (ack > bit && this.#receivedSequences.has(ack - bit - 1)) {
+      if (this.#receivedSequences.has((ack - bit - 1) >>> 0)) {
         ackMask |= 1 << bit;
       }
     }
@@ -919,7 +983,7 @@ export class CultNetRudpSession {
           sequence: packet.sequence,
         },
         ordered: packet.ordered ?? false,
-        nextSequence: packet.sequence + 1,
+        nextSequence: (packet.sequence + 1) >>> 0,
       };
     }
 
@@ -991,14 +1055,20 @@ export class CultNetRudpSession {
       offset += chunk.byteLength;
     }
     this.#fragmentBuffers.delete(key);
+    let minSeq = sequences[0]!;
+    let maxSeq = sequences[0]!;
+    for (const seq of sequences) {
+      if (seqBefore(seq, minSeq)) minSeq = seq;
+      if (seqAfter(seq, maxSeq)) maxSeq = seq;
+    }
     return {
       frame: {
         channelId: buffer.channelId,
         payload: merged,
-        sequence: Math.min(...sequences),
+        sequence: minSeq,
       },
       ordered: buffer.ordered,
-      nextSequence: Math.max(...sequences) + 1,
+      nextSequence: (maxSeq + 1) >>> 0,
     };
   }
 
@@ -1008,14 +1078,31 @@ export class CultNetRudpSession {
   /// it, and nothing else releases it.
   #drainOrdered(): CultNetRudpDeliveredFrame[] {
     if (this.#receivedThrough === undefined) return [];
+    const boundary = (this.#receivedThrough + 1) >>> 0;
     const releasable = [...this.#orderedHeld.keys()]
-      .filter((sequence) => sequence <= this.#receivedThrough! + 1)
-      .sort((left, right) => left - right);
-    return releasable.map((sequence) => {
+      .filter((sequence) => seqAtOrBefore(sequence, boundary))
+      .sort((left, right) => (left === right ? 0 : seqBefore(left, right) ? -1 : 1));
+    const delivered = releasable.map((sequence) => {
       const frame = this.#orderedHeld.get(sequence)!;
       this.#orderedHeld.delete(sequence);
       return frame;
     });
+    if (this.#orderedHeld.size > this.#maxOrderedBufferedFrames) {
+      throw new Error("RUDP ordered hold buffer is full.");
+    }
+    let heldBytes = 0;
+    const heldChannels = new Set<string>();
+    for (const frame of this.#orderedHeld.values()) {
+      heldBytes += frame.payload.byteLength;
+      heldChannels.add(frame.channelId);
+    }
+    if (heldBytes > this.#maxOrderedBufferedBytes) {
+      throw new Error("RUDP ordered hold buffer is full.");
+    }
+    if (heldChannels.size > RUDP_MAX_TRACKED_CHANNELS) {
+      throw new Error("RUDP session has too many ordered channels.");
+    }
+    return delivered;
   }
 
   #allocateFragmentId(): number {
@@ -1323,7 +1410,7 @@ export class CultNetRudpSocketTransportConnection extends EventEmitter implement
         this.emit("close");
         return;
       }
-      if (packet.packetType === "accept" || packet.packetType === "data" || result.delivered.length > 0) {
+      if (packet.packetType === "accept" || (packet.packetType === "data" && (packet.reliable ?? false))) {
         this.#sendInPoll(this.#session.createAckForReceived(packet.sequence));
       }
     } catch (error) {
