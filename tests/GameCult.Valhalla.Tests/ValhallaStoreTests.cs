@@ -134,9 +134,13 @@ namespace GameCult.Valhalla.Tests
                 store.SeedChampion(seed).Should().BeTrue();
                 store.SeedChampion(seed).Should().BeFalse();
 
-                // RefreshIncumbentRating expectedBotId CAS guard
-                store.RefreshIncumbentRating("v1", "duelist", "arch", "strat", "wrong_bot", 1.0, 1210.0, 25.5, 7.5).Should().BeFalse();
-                store.RefreshIncumbentRating("v1", "duelist", "arch", "strat", "seed_bot", 2.0, 1230.0, 26.0, 7.0).Should().BeTrue();
+                // RefreshIncumbentRating expectedBotId CAS guard & rating consistency validation
+                Assert.Throws<ArgumentException>(() =>
+                    store.RefreshIncumbentRating("v1", "duelist", "arch", "strat", "seed_bot", 99.0, 1210.0, 25.5, 7.5));
+                Assert.Throws<ArgumentOutOfRangeException>(() =>
+                    store.RefreshIncumbentRating("v1", "duelist", "arch", "strat", "seed_bot", 25.5, 1210.0, 25.5, 0.0));
+                store.RefreshIncumbentRating("v1", "duelist", "arch", "strat", "wrong_bot", 3.0, 1210.0, 25.5, 7.5).Should().BeFalse();
+                store.RefreshIncumbentRating("v1", "duelist", "arch", "strat", "seed_bot", 5.0, 1230.0, 26.0, 7.0).Should().BeTrue();
 
                 // Re-promoting former champion (seed -> A -> B -> A) without ElementKey collision
                 var hyp1 = new HypothesisRecord("h1", "v1", "duelist", ts, "promote A", "sum", "bot_a", "seed_bot", "run-1", true, "ok");
@@ -191,7 +195,7 @@ namespace GameCult.Valhalla.Tests
                 var hc = HostDeterminismClass.Parse("net10-win-x64");
                 string dsl = "rule a:\n  hold()\n";
                 s.SeedChampion(new ChampionSlot("v1", "duelist", "arch", "strat", "b0", hc, 1, "c1", "k1", Sha("ont"), Sha("b0"), pinned, "", 0.0, 1200.0, 25.0, 8.0));
-                s.SaveCandidate(new BotCandidateSpec("c1", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, BotEntryMeta.ComputePolicyDslHash(dsl), pinned, dsl, "note"));
+                s.SaveCandidate(new BotCandidateSpec("c1", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, BotEntryMeta.ComputePolicyDslHash(dsl), pinned, dsl, "note", ontologyDigest: Sha("ont")));
                 s.AppendHypothesis(new HypothesisRecord("h0", "v1", "duelist", pinned, "init", "sum", "c1"));
                 BenchmarkRunResult run = CreateSampleRun("v1", "duelist", "run-det", pinned, withReplay: true);
                 s.SaveRun(run);
@@ -260,7 +264,14 @@ namespace GameCult.Valhalla.Tests
             {
                 if (i % 2 == 0)
                 {
-                    store.SaveReplay("v1", "duelist", "cross-run-race", 0, CreateSampleReplay("v1", "duelist", i));
+                    try
+                    {
+                        store.SaveReplay("v1", "duelist", "cross-run-race", 0, CreateSampleReplay("v1", "duelist", i));
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Expected when a conflicting replay or run already landed
+                    }
                 }
                 else
                 {
@@ -351,6 +362,104 @@ namespace GameCult.Valhalla.Tests
             loaded.Fixtures[0].Fixture.SideBotIds.Should().Equal("a", "b");
             loaded.Fixtures[0].SideResults.Select(s => s.SideId).Should().Equal(0, 1);
             loaded.Fixtures[0].SideResults.Select(s => s.BotId).Should().Equal("a", "b");
+        }
+
+        [Test]
+        public void Refresh_SeesCrossInstanceWrites_OverwriteRefusedOnHypAndReplay_AndGenericMarkersWork()
+        {
+            var ts = new DateTimeOffset(2026, 12, 23, 8, 0, 0, TimeSpan.Zero);
+            var hc = HostDeterminismClass.Parse("net10-win-x64");
+
+            // Generic *.cc marker & caller-configured marker refused
+            string foreignCcDir = NewStoreDir("foreign-cc");
+            File.WriteAllBytes(Path.Combine(foreignCcDir, "custom_game.cc"), new byte[] { 1, 2, 3 });
+            Assert.Throws<InvalidOperationException>(() => new CultCacheValhallaStore(foreignCcDir));
+
+            string customMarkerDir = NewStoreDir("custom-marker");
+            File.WriteAllText(Path.Combine(customMarkerDir, "lock.sentinel"), "x");
+            Assert.Throws<InvalidOperationException>(() =>
+                new CultCacheValhallaStore(customMarkerDir, forbiddenStoreMarkers: new[] { "lock.sentinel" }));
+
+            string dir = NewStoreDir("refresh-and-overwrite");
+            using var writer = new CultCacheValhallaStore(dir, readOnly: false, clock: () => ts);
+            using var reader = new CultCacheValhallaStore(dir, readOnly: true);
+
+            reader.GetRoster("v1", "l1").Candidates.Should().BeEmpty();
+
+            string ontDigest = Sha("ont-dsl");
+            string dsl = "rule go:\n  hold()\n";
+            var cand = new BotCandidateSpec(
+                "cand_dsl", "v1", "l1", "dsl", "strat",
+                SubmissionKind.PolicyDsl, BotEntryMeta.ComputePolicyDslHash(dsl), ts, dsl, "notes", ontDigest);
+            writer.SaveCandidate(cand);
+            writer.AppendHypothesis(new HypothesisRecord("hyp-1", "v1", "l1", ts, "title1", "sum1", "cand_dsl"));
+            writer.SaveReplay("v1", "l1", "run-1", 0, CreateSampleReplay("v1", "l1", 10));
+
+            // Before Refresh, long-lived reader still holds open-time snapshot
+            reader.GetCandidate("v1", "l1", "cand_dsl").Should().BeNull();
+
+            reader.Refresh();
+            BotCandidateSpec? loadedCand = reader.GetCandidate("v1", "l1", "cand_dsl");
+            loadedCand.Should().NotBeNull();
+            loadedCand!.OntologyDigest.Should().Be(ontDigest);
+            reader.ListHypotheses("v1", "l1").Should().HaveCount(1);
+            reader.GetReplay("v1", "l1", "run-1", 0)!.Seed.Should().Be(10);
+
+            // Idempotent same-content AppendHypothesis & SaveReplay succeed; different content throws
+            writer.AppendHypothesis(new HypothesisRecord("hyp-1", "v1", "l1", ts, "title1", "sum1", "cand_dsl"));
+            Assert.Throws<InvalidOperationException>(() =>
+                writer.AppendHypothesis(new HypothesisRecord("hyp-1", "v1", "l1", ts, "tampered", "sum1", "cand_dsl")));
+            writer.ListHypotheses("v1", "l1").Single().Title.Should().Be("title1");
+
+            writer.SaveReplay("v1", "l1", "run-1", 0, CreateSampleReplay("v1", "l1", 10));
+            Assert.Throws<InvalidOperationException>(() =>
+                writer.SaveReplay("v1", "l1", "run-1", 0, CreateSampleReplay("v1", "l1", 99)));
+            writer.GetReplay("v1", "l1", "run-1", 0)!.Seed.Should().Be(10);
+        }
+
+        [Test]
+        public void SoulW1C_TryPromoteChampionOntologyGuards_AndRunMetadataRoundTrip()
+        {
+            string dir = NewStoreDir("soul-w1c");
+            var ts = new DateTimeOffset(2026, 12, 23, 5, 0, 0, TimeSpan.Zero);
+            var hc = HostDeterminismClass.Current();
+            using var store = new CultCacheValhallaStore(dir, readOnly: false, clock: () => ts);
+
+            store.SeedChampion(new ChampionSlot("v1", "duelist", "arch", "strat", "b0", hc, 1, "c1", "k1", Sha("ont"), Sha("b0"), ts, "", 0.0, 1200.0, 25.0, 8.0));
+            string dsl = "rule a:\n  hold()\n";
+            string dslHash = BotEntryMeta.ComputePolicyDslHash(dsl);
+
+            // Empty PolicyDsl BotCandidateSpec.OntologyDigest rejected by TryPromoteChampion
+            store.SaveCandidate(new BotCandidateSpec("c_empty", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, dslHash, ts, dsl, "empty-ont"));
+            store.SaveCandidate(new BotCandidateSpec("c_mismatch", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, dslHash, ts, dsl, "mismatch-ont", ontologyDigest: Sha("wrong-ont")));
+            BenchmarkRunResult evalRun = CreateSampleRun("v1", "duelist", "run-ont-check", ts, withReplay: false);
+            store.SaveRun(evalRun);
+
+            var champEmpty = new ChampionSlot("v1", "duelist", "arch", "strat", "c_empty", hc, 1, "c1", "k1", evalRun.Metadata.OntologyDigest, dslHash, ts, "run-ont-check", 5.0, 1300.0, 28.0, 6.0);
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", champEmpty, "b0",
+                    new HypothesisRecord("h-empty", "v1", "duelist", ts, "t", "s", "c_empty", "b0", "run-ont-check", true, "ok")));
+
+            // Mismatched PolicyDsl BotCandidateSpec.OntologyDigest vs ChampionSlot/evalRun rejected
+            var champMismatch = new ChampionSlot("v1", "duelist", "arch", "strat", "c_mismatch", hc, 1, "c1", "k1", evalRun.Metadata.OntologyDigest, dslHash, ts, "run-ont-check", 5.0, 1300.0, 28.0, 6.0);
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", champMismatch, "b0",
+                    new HypothesisRecord("h-mis", "v1", "duelist", ts, "t", "s", "c_mismatch", "b0", "run-ont-check", true, "ok")));
+
+            // Run metadata & leaderboard round-trip check
+            BenchmarkRunResult? loaded = store.GetRun("v1", "duelist", "run-ont-check");
+            loaded.Should().NotBeNull();
+            loaded!.Metadata.CpuWarmupCalls.Should().Be(evalRun.Metadata.CpuWarmupCalls);
+            loaded.Metadata.CpuConsecutiveViolationsToForfeit.Should().Be(evalRun.Metadata.CpuConsecutiveViolationsToForfeit);
+            loaded.Leaderboard.Select(e => e.OntologyDigest).Should().Equal(evalRun.Leaderboard.Select(e => e.OntologyDigest));
+            for (int i = 0; i < loaded.Fixtures.Count; i++)
+            {
+                for (int s = 0; s < loaded.Fixtures[i].SideResults.Count; s++)
+                {
+                    loaded.Fixtures[i].SideResults[s].PostWarmupDecisionCalls.Should().Be(evalRun.Fixtures[i].SideResults[s].PostWarmupDecisionCalls);
+                    loaded.Fixtures[i].SideResults[s].PostWarmupDecisionStopwatchTicks.Should().Be(evalRun.Fixtures[i].SideResults[s].PostWarmupDecisionStopwatchTicks);
+                }
+            }
         }
     }
 }

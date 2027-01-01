@@ -332,6 +332,9 @@ namespace GameCult.Valhalla.Caching
 
         [Key(22)]
         public List<ValhallaMetricEntryDto> Metrics { get; set; } = new List<ValhallaMetricEntryDto>();
+
+        [Key(23)]
+        public string? OntologyDigest { get; set; }
     }
 
     [MessagePackObject]
@@ -378,6 +381,12 @@ namespace GameCult.Valhalla.Caching
 
         [Key(13)]
         public List<ValhallaMetricEntryDto> Metrics { get; set; } = new List<ValhallaMetricEntryDto>();
+
+        [Key(14)]
+        public long? PostWarmupDecisionStopwatchTicks { get; set; }
+
+        [Key(15)]
+        public long? PostWarmupDecisionCalls { get; set; }
     }
 
     [MessagePackObject]
@@ -518,6 +527,9 @@ namespace GameCult.Valhalla.Caching
 
         [Key(10)]
         public int CreatedOffsetMinutes { get; set; }
+
+        [Key(11)]
+        public string? OntologyDigest { get; set; }
     }
 
     [CultDocument("valhalla.hypothesis", "v1")]
@@ -627,6 +639,12 @@ namespace GameCult.Valhalla.Caching
 
         [Key(20)]
         public List<ValhallaWarningDto> Warnings { get; set; } = new List<ValhallaWarningDto>();
+
+        [Key(21)]
+        public int CpuWarmupCalls { get; set; }
+
+        [Key(22)]
+        public int? CpuConsecutiveViolationsToForfeit { get; set; }
     }
 
     [CultDocument("valhalla.run_telemetry", "v1")]

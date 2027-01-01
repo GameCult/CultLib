@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace GameCult.Valhalla
@@ -11,6 +13,9 @@ namespace GameCult.Valhalla
     /// </summary>
     public static class ValhallaTournamentRunner
     {
+        private static readonly IReadOnlyDictionary<string, double> EmptyMetrics =
+            new Dictionary<string, double>(0, StringComparer.Ordinal);
+
         /// <summary>
         /// Executes a tournament across <paramref name="seeds"/> and <paramref name="botIds"/>.
         /// </summary>
@@ -28,7 +33,8 @@ namespace GameCult.Valhalla
             bool captureReplays = false,
             int maxParallelism = 1,
             string? anchorBotId = null,
-            OpenSkillConfig? openSkillConfig = null)
+            OpenSkillConfig? openSkillConfig = null,
+            CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(runId)) throw new ArgumentException("RunId cannot be null or whitespace.", nameof(runId));
             if (!Enum.IsDefined(typeof(BenchmarkTrack), track)) throw new ArgumentOutOfRangeException(nameof(track));
@@ -43,6 +49,9 @@ namespace GameCult.Valhalla
             if (mirrors < 1) throw new ArgumentOutOfRangeException(nameof(mirrors), "Mirrors must be >= 1.");
             if (maxParallelism < 1) throw new ArgumentOutOfRangeException(nameof(maxParallelism), "MaxParallelism must be >= 1.");
 
+            cancellationToken.ThrowIfCancellationRequested();
+
+            int actualMirrors = Math.Min(mirrors, config.Roster.SideCount);
             IReadOnlyList<MatchFixture> fixtures = TournamentScheduler.BuildSchedule(seeds, botIds, config.Roster, mirrors);
 
             var submissionHashesByBotId = new Dictionary<string, string>(botIds.Count, StringComparer.Ordinal);
@@ -66,7 +75,8 @@ namespace GameCult.Valhalla
                 {
                     for (int idx = 0; idx < fixtures.Count; idx++)
                     {
-                        fixtureResults[idx] = ExecuteFixture(host, fixtures[idx], brainFactory, submissionHashesByBotId, captureReplays);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        fixtureResults[idx] = ExecuteFixture(host, fixtures[idx], brainFactory, submissionHashesByBotId, captureReplays, cancellationToken);
                     }
                 }
                 finally
@@ -76,17 +86,49 @@ namespace GameCult.Valhalla
             }
             else
             {
-                Parallel.For(
-                    0,
-                    fixtures.Count,
-                    new ParallelOptions { MaxDegreeOfParallelism = effectiveParallelism },
-                    () => CreateValidatedHost(hostFactory, config),
-                    (idx, _, host) =>
+                try
+                {
+                    Parallel.For(
+                        0,
+                        fixtures.Count,
+                        new ParallelOptions
+                        {
+                            MaxDegreeOfParallelism = effectiveParallelism,
+                            CancellationToken = cancellationToken
+                        },
+                        () => CreateValidatedHost(hostFactory, config),
+                        (idx, _, host) =>
+                        {
+                            fixtureResults[idx] = ExecuteFixture(host, fixtures[idx], brainFactory, submissionHashesByBotId, captureReplays, cancellationToken);
+                            return host;
+                        },
+                        host => (host as IDisposable)?.Dispose());
+                }
+                catch (AggregateException agEx)
+                {
+                    AggregateException flattened = agEx.Flatten();
+                    OperationCanceledException? firstOce = null;
+                    bool hasNonOce = false;
+                    for (int i = 0; i < flattened.InnerExceptions.Count; i++)
                     {
-                        fixtureResults[idx] = ExecuteFixture(host, fixtures[idx], brainFactory, submissionHashesByBotId, captureReplays);
-                        return host;
-                    },
-                    host => (host as IDisposable)?.Dispose());
+                        if (flattened.InnerExceptions[i] is OperationCanceledException oce)
+                        {
+                            firstOce ??= oce;
+                        }
+                        else
+                        {
+                            hasNonOce = true;
+                            break;
+                        }
+                    }
+
+                    if (!hasNonOce && firstOce != null)
+                    {
+                        ExceptionDispatchInfo.Capture(firstOce).Throw();
+                    }
+
+                    throw;
+                }
             }
 
             // Canonical FixtureIndex OpenSkill rating pass
@@ -106,7 +148,8 @@ namespace GameCult.Valhalla
             for (int i = 0; i < fixtureResults.Length; i++)
             {
                 MatchFixtureResult res = fixtureResults[i];
-                bool ratedMatch = res.EndReason == MatchEndReason.Completed || res.EndReason == MatchEndReason.Timeout;
+                bool hasCpuForfeit = res.HasCpuForfeit;
+                bool ratedMatch = (res.EndReason == MatchEndReason.Completed || res.EndReason == MatchEndReason.Timeout) && !hasCpuForfeit;
 
                 if (ratedMatch)
                 {
@@ -117,6 +160,14 @@ namespace GameCult.Valhalla
                         teams[s] = new TeamPerformance(sr.Rank, new[] { sr.BotId });
                     }
                     os.UpdateMatch(teams);
+                }
+                else if (hasCpuForfeit && res.EndReason == MatchEndReason.Faulted)
+                {
+                    warnings.Add($"Fixture {res.Fixture.FixtureIndex} ({res.Fixture.ScenarioId}:{res.Fixture.Seed}) had a CPU-forfeited side and ended with {res.EndReason} and was excluded from OpenSkill.");
+                }
+                else if (hasCpuForfeit && res.EndReason != MatchEndReason.Disqualified)
+                {
+                    warnings.Add($"Fixture {res.Fixture.FixtureIndex} ({res.Fixture.ScenarioId}:{res.Fixture.Seed}) had a CPU-forfeited side and was excluded from OpenSkill.");
                 }
                 else
                 {
@@ -157,6 +208,8 @@ namespace GameCult.Valhalla
                     if (sr.Faulted) acc.Faulted++;
                     acc.DecisionStopwatchTicks += sr.DecisionStopwatchTicks;
                     acc.DecisionCalls += sr.DecisionCalls;
+                    acc.PostWarmupDecisionStopwatchTicks += sr.PostWarmupDecisionStopwatchTicks;
+                    acc.PostWarmupDecisionCalls += sr.PostWarmupDecisionCalls;
                     if (sr.MaxDecisionMs > acc.MaxCpuMs)
                     {
                         acc.MaxCpuMs = sr.MaxDecisionMs;
@@ -195,8 +248,11 @@ namespace GameCult.Valhalla
                 double avgCpuMs = acc.DecisionCalls > 0
                     ? (acc.DecisionStopwatchTicks * 1000.0 / Stopwatch.Frequency) / acc.DecisionCalls
                     : 0.0;
+                double postWarmupAvgCpuMs = acc.PostWarmupDecisionCalls > 0
+                    ? (acc.PostWarmupDecisionStopwatchTicks * 1000.0 / Stopwatch.Frequency) / acc.PostWarmupDecisionCalls
+                    : 0.0;
 
-                CompetitorStatus status = ClassifyCompetitorStatus(acc, avgCpuMs, config);
+                CompetitorStatus status = ClassifyCompetitorStatus(acc, postWarmupAvgCpuMs, config);
                 if (status != CompetitorStatus.Ok)
                 {
                     warnings.Add($"Competitor '{botId}' finished with status {status}.");
@@ -234,7 +290,8 @@ namespace GameCult.Valhalla
                     mu: rating.Mu,
                     sigma: rating.Sigma,
                     roleCounts: acc.RoleCounts,
-                    metrics: avgMetrics);
+                    metrics: avgMetrics,
+                    ontologyDigest: meta.OntologyDigest);
             }
 
             Array.Sort(leaderboard, static (a, b) =>
@@ -260,7 +317,9 @@ namespace GameCult.Valhalla
                 anchorBotId: anchorBotId,
                 fixtureCount: fixtures.Count,
                 seedCount: seeds.Count,
-                mirrors: mirrors);
+                mirrors: actualMirrors,
+                cpuWarmupCalls: config.CpuWarmupCalls,
+                cpuConsecutiveViolationsToForfeit: config.CpuConsecutiveViolationsToForfeit);
 
             return new BenchmarkRunResult(
                 metadata: metadata,
@@ -286,41 +345,182 @@ namespace GameCult.Valhalla
             MatchFixture fixture,
             Func<string, TBrain> brainFactory,
             IReadOnlyDictionary<string, string> hashesByBotId,
-            bool captureReplays)
+            bool captureReplays,
+            CancellationToken cancellationToken)
         {
             int sideCount = fixture.SideBotIds.Length;
             var brains = new TBrain[sideCount];
             var subHashes = new string[sideCount];
+            MatchFixtureResult? result = null;
+            Exception? primaryException = null;
+            int failedFactorySide = -1;
+            string? factoryFaultMessage = null;
 
             try
             {
                 for (int s = 0; s < sideCount; s++)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     string botId = fixture.SideBotIds[s];
-                    brains[s] = brainFactory(botId);
+                    try
+                    {
+                        brains[s] = brainFactory(botId);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        failedFactorySide = s;
+                        factoryFaultMessage = ex.Message;
+                        break;
+                    }
                     subHashes[s] = hashesByBotId[botId];
                 }
 
-                return ValhallaMatchRunner.Run(
-                    host: host,
-                    fixture: fixture,
-                    sideBrains: brains,
-                    captureReplay: captureReplays,
-                    submissionHashes: subHashes);
+                if (failedFactorySide >= 0)
+                {
+                    var sideResults = new SideMatchResult[sideCount];
+                    for (int s = 0; s < sideCount; s++)
+                    {
+                        bool isFaulted = s == failedFactorySide;
+                        sideResults[s] = new SideMatchResult(
+                            sideId: s,
+                            roleId: fixture.Sides[s].RoleId,
+                            unitCount: fixture.Sides[s].UnitCount,
+                            botId: fixture.SideBotIds[s],
+                            rank: 1,
+                            disqualified: false,
+                            faulted: isFaulted,
+                            faultMessage: isFaulted ? factoryFaultMessage : null,
+                            decisionStopwatchTicks: 0L,
+                            decisionCalls: 0L,
+                            maxDecisionMs: 0.0,
+                            metrics: EmptyMetrics);
+                    }
+
+                    result = new MatchFixtureResult(
+                        fixture: fixture,
+                        endReason: MatchEndReason.Faulted,
+                        simTime: 0.0,
+                        tickCount: 0L,
+                        finalDigest: 0UL,
+                        faultMessage: factoryFaultMessage,
+                        sideResults: sideResults,
+                        replay: null);
+                }
+                else
+                {
+                    result = ValhallaMatchRunner.Run(
+                        host: host,
+                        fixture: fixture,
+                        sideBrains: brains,
+                        captureReplay: captureReplays,
+                        submissionHashes: subHashes,
+                        cancellationToken: cancellationToken);
+                }
+            }
+            catch (Exception ex)
+            {
+                primaryException = ex;
+                throw;
             }
             finally
             {
+                Dictionary<int, string>? disposeFailures = null;
                 for (int s = 0; s < sideCount; s++)
                 {
                     if (brains[s] is IDisposable disposable)
                     {
-                        disposable.Dispose();
+                        try
+                        {
+                            disposable.Dispose();
+                        }
+                        catch (Exception ex)
+                        {
+                            disposeFailures ??= new Dictionary<int, string>();
+                            disposeFailures[s] = ex.Message;
+                        }
                     }
                 }
+
+                if (primaryException == null && disposeFailures != null && result != null)
+                {
+                    var updatedSides = new SideMatchResult[result.SideResults.Count];
+                    string? firstDisposeError = null;
+                    for (int s = 0; s < result.SideResults.Count; s++)
+                    {
+                        SideMatchResult orig = result.SideResults[s];
+                        if (disposeFailures.TryGetValue(s, out string? disposeMsg))
+                        {
+                            firstDisposeError ??= disposeMsg;
+                            updatedSides[s] = new SideMatchResult(
+                                orig.SideId,
+                                orig.RoleId,
+                                orig.UnitCount,
+                                orig.BotId,
+                                orig.Rank,
+                                orig.Disqualified,
+                                faulted: true,
+                                faultMessage: orig.Faulted ? orig.FaultMessage : disposeMsg,
+                                orig.DecisionStopwatchTicks,
+                                orig.DecisionCalls,
+                                orig.MaxDecisionMs,
+                                orig.Metrics);
+                        }
+                        else
+                        {
+                            updatedSides[s] = orig;
+                        }
+                    }
+
+                    ValhallaReplayEnvelope? updatedReplay = result.Replay == null
+                        ? null
+                        : new ValhallaReplayEnvelope(
+                            verseId: result.Replay.VerseId,
+                            verseRev: result.Replay.VerseRev,
+                            leagueId: result.Replay.LeagueId,
+                            codeRev: result.Replay.CodeRev,
+                            catalogRev: result.Replay.CatalogRev,
+                            ontologyDigest: result.Replay.OntologyDigest,
+                            scenarioId: result.Replay.ScenarioId,
+                            seed: result.Replay.Seed,
+                            variantTag: result.Replay.VariantTag,
+                            roster: result.Replay.Roster,
+                            sideBotIds: result.Replay.SideBotIds,
+                            endReason: MatchEndReason.Faulted,
+                            maxSimSeconds: result.Replay.MaxSimSeconds,
+                            simTime: result.Replay.SimTime,
+                            tickCount: result.Replay.TickCount,
+                            fixedDt: result.Replay.FixedDt,
+                            cpuBudgetMs: result.Replay.CpuBudgetMs,
+                            cpuPolicy: result.Replay.CpuPolicy,
+                            hostClass: result.Replay.HostClass,
+                            submissionHashes: result.Replay.SubmissionHashes,
+                            commandFrames: result.Replay.CommandFrames,
+                            digestFrames: result.Replay.DigestFrames,
+                            systemEvents: result.Replay.SystemEvents,
+                            finalDigest: result.Replay.FinalDigest,
+                            cpuWarmupCalls: result.Replay.CpuWarmupCalls,
+                            cpuConsecutiveViolationsToForfeit: result.Replay.CpuConsecutiveViolationsToForfeit);
+
+                    result = new MatchFixtureResult(
+                        result.Fixture,
+                        MatchEndReason.Faulted,
+                        result.SimTime,
+                        result.TickCount,
+                        result.FinalDigest,
+                        result.FaultMessage ?? firstDisposeError,
+                        updatedSides,
+                        updatedReplay);
+                }
             }
+
+            return result!;
         }
 
-        private static CompetitorStatus ClassifyCompetitorStatus(BotAccumulator acc, double avgCpuMs, VerseConfig config)
+        private static CompetitorStatus ClassifyCompetitorStatus(BotAccumulator acc, double postWarmupAvgCpuMs, VerseConfig config)
         {
             if (acc.Faulted > 0)
             {
@@ -328,12 +528,16 @@ namespace GameCult.Valhalla
             }
             if (acc.Disqualified > 0 ||
                 (config.CpuBudgetMs > 0.0 &&
+                 acc.PostWarmupDecisionCalls > 0 &&
                  (config.CpuPolicy == CpuBudgetPolicy.AbortMatch || config.CpuPolicy == CpuBudgetPolicy.ForfeitSide) &&
-                 avgCpuMs > config.CpuBudgetMs))
+                 postWarmupAvgCpuMs > config.CpuBudgetMs))
             {
                 return CompetitorStatus.DisqualifiedCpu;
             }
-            if (config.CpuPolicy == CpuBudgetPolicy.Advisory && config.CpuBudgetMs > 0.0 && avgCpuMs > config.CpuBudgetMs)
+            if (config.CpuPolicy == CpuBudgetPolicy.Advisory &&
+                config.CpuBudgetMs > 0.0 &&
+                acc.PostWarmupDecisionCalls > 0 &&
+                postWarmupAvgCpuMs > config.CpuBudgetMs)
             {
                 return CompetitorStatus.CpuBudgetExceeded;
             }
@@ -354,6 +558,8 @@ namespace GameCult.Valhalla
             public int Faulted;
             public long DecisionStopwatchTicks;
             public long DecisionCalls;
+            public long PostWarmupDecisionStopwatchTicks;
+            public long PostWarmupDecisionCalls;
             public double MaxCpuMs;
             public readonly Dictionary<string, int> RoleCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             public readonly Dictionary<string, double> MetricSums = new Dictionary<string, double>(StringComparer.Ordinal);

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading;
 
 namespace GameCult.Valhalla
 {
@@ -29,10 +30,15 @@ namespace GameCult.Valhalla
     {
         private readonly long[] _stopwatchTicks;
         private readonly long[] _calls;
+        private readonly long[] _postWarmupStopwatchTicks;
+        private readonly long[] _postWarmupCalls;
         private readonly double[] _maxDecisionMs;
+        private readonly int[] _consecutiveViolations;
         private readonly bool[] _disqualified;
         private readonly double _cpuBudgetMs;
         private readonly CpuBudgetPolicy _cpuPolicy;
+        private readonly int _warmupCalls;
+        private readonly int _consecutiveViolationsToForfeit;
 
         private int _activeSide = -1;
         private int _faultedSide = -1;
@@ -41,7 +47,12 @@ namespace GameCult.Valhalla
         /// <summary>
         /// Initializes a <see cref="SlotDecisionMeter"/>.
         /// </summary>
-        public SlotDecisionMeter(int sideCount, double cpuBudgetMs, CpuBudgetPolicy cpuPolicy)
+        public SlotDecisionMeter(
+            int sideCount,
+            double cpuBudgetMs,
+            CpuBudgetPolicy cpuPolicy,
+            int warmupCalls = 0,
+            int consecutiveViolationsToForfeit = 1)
         {
             if (sideCount < 1)
             {
@@ -55,13 +66,32 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentOutOfRangeException(nameof(cpuPolicy), "Invalid CpuBudgetPolicy.");
             }
+            if (warmupCalls < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(warmupCalls), "WarmupCalls must be >= 0.");
+            }
+            if (consecutiveViolationsToForfeit < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(consecutiveViolationsToForfeit), "ConsecutiveViolationsToForfeit must be >= 1.");
+            }
             _stopwatchTicks = new long[sideCount];
             _calls = new long[sideCount];
+            _postWarmupStopwatchTicks = new long[sideCount];
+            _postWarmupCalls = new long[sideCount];
             _maxDecisionMs = new double[sideCount];
+            _consecutiveViolations = new int[sideCount];
             _disqualified = new bool[sideCount];
             _cpuBudgetMs = cpuBudgetMs;
             _cpuPolicy = cpuPolicy;
+            _warmupCalls = warmupCalls;
+            _consecutiveViolationsToForfeit = consecutiveViolationsToForfeit;
         }
+
+        /// <summary>Number of initial decision calls per side excluded from CPU budget enforcement.</summary>
+        public int WarmupCalls => _warmupCalls;
+
+        /// <summary>Number of consecutive over-budget decisions required to trigger disqualification.</summary>
+        public int ConsecutiveViolationsToForfeit => _consecutiveViolationsToForfeit;
 
         /// <summary>Currently active side inside an open <see cref="BeginDecision"/> block, or -1.</summary>
         public int ActiveSideId => _activeSide;
@@ -128,9 +158,25 @@ namespace GameCult.Valhalla
                 _maxDecisionMs[sideId] = elapsedMs;
             }
 
-            if (_cpuPolicy != CpuBudgetPolicy.Advisory && _cpuBudgetMs > 0.0 && elapsedMs > _cpuBudgetMs)
+            if (_calls[sideId] > _warmupCalls)
             {
-                _disqualified[sideId] = true;
+                _postWarmupStopwatchTicks[sideId] += elapsed;
+                _postWarmupCalls[sideId]++;
+                if (_cpuPolicy != CpuBudgetPolicy.Advisory && _cpuBudgetMs > 0.0)
+                {
+                    if (elapsedMs > _cpuBudgetMs)
+                    {
+                        _consecutiveViolations[sideId]++;
+                        if (_consecutiveViolations[sideId] >= _consecutiveViolationsToForfeit)
+                        {
+                            _disqualified[sideId] = true;
+                        }
+                    }
+                    else
+                    {
+                        _consecutiveViolations[sideId] = 0;
+                    }
+                }
             }
         }
 
@@ -185,11 +231,32 @@ namespace GameCult.Valhalla
             return _calls[sideId];
         }
 
+        /// <summary>Cumulative <see cref="Stopwatch"/> ticks recorded after warmup calls for <paramref name="sideId"/>.</summary>
+        public long GetPostWarmupTicks(int sideId)
+        {
+            ValidateSide(sideId);
+            return _postWarmupStopwatchTicks[sideId];
+        }
+
+        /// <summary>Total metered decision calls recorded after warmup calls for <paramref name="sideId"/>.</summary>
+        public long GetPostWarmupCalls(int sideId)
+        {
+            ValidateSide(sideId);
+            return _postWarmupCalls[sideId];
+        }
+
         /// <summary>Maximum single-decision duration in milliseconds for <paramref name="sideId"/>.</summary>
         public double GetMaxMs(int sideId)
         {
             ValidateSide(sideId);
             return _maxDecisionMs[sideId];
+        }
+
+        /// <summary>Current consecutive over-budget violation streak for <paramref name="sideId"/>.</summary>
+        public int GetConsecutiveViolations(int sideId)
+        {
+            ValidateSide(sideId);
+            return _consecutiveViolations[sideId];
         }
 
         private void ValidateSide(int sideId)
@@ -242,6 +309,12 @@ namespace GameCult.Valhalla
         /// <summary>Generic host-reported numeric metrics for this side.</summary>
         public IReadOnlyDictionary<string, double> Metrics { get; }
 
+        /// <summary>Cumulative <see cref="Stopwatch"/> ticks spent inside post-warmup brain decisions for this side.</summary>
+        public long PostWarmupDecisionStopwatchTicks { get; }
+
+        /// <summary>Total number of post-warmup metered brain decision calls for this side.</summary>
+        public long PostWarmupDecisionCalls { get; }
+
         /// <summary>
         /// Initializes a <see cref="SideMatchResult"/>.
         /// </summary>
@@ -257,7 +330,9 @@ namespace GameCult.Valhalla
             long decisionStopwatchTicks,
             long decisionCalls,
             double maxDecisionMs,
-            IReadOnlyDictionary<string, double> metrics)
+            IReadOnlyDictionary<string, double> metrics,
+            long postWarmupDecisionStopwatchTicks = -1L,
+            long postWarmupDecisionCalls = -1L)
         {
             SideId = sideId;
             RoleId = roleId ?? string.Empty;
@@ -271,6 +346,8 @@ namespace GameCult.Valhalla
             DecisionCalls = decisionCalls;
             MaxDecisionMs = maxDecisionMs;
             Metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
+            PostWarmupDecisionStopwatchTicks = postWarmupDecisionStopwatchTicks < 0L ? decisionStopwatchTicks : postWarmupDecisionStopwatchTicks;
+            PostWarmupDecisionCalls = postWarmupDecisionCalls < 0L ? decisionCalls : postWarmupDecisionCalls;
         }
     }
 
@@ -303,6 +380,9 @@ namespace GameCult.Valhalla
         /// <summary>Optional deterministic replay envelope (VHLR v2) when replay capture was enabled.</summary>
         public ValhallaReplayEnvelope? Replay { get; }
 
+        /// <summary>True when at least one side was disqualified/forfeited for CPU budget.</summary>
+        public bool HasCpuForfeit { get; }
+
         /// <summary>
         /// Initializes a <see cref="MatchFixtureResult"/>.
         /// </summary>
@@ -324,6 +404,16 @@ namespace GameCult.Valhalla
             FaultMessage = faultMessage;
             SideResults = sideResults ?? throw new ArgumentNullException(nameof(sideResults));
             Replay = replay;
+            bool anyDq = false;
+            for (int i = 0; i < sideResults.Count; i++)
+            {
+                if (sideResults[i].Disqualified)
+                {
+                    anyDq = true;
+                    break;
+                }
+            }
+            HasCpuForfeit = anyDq;
         }
     }
 
@@ -344,11 +434,14 @@ namespace GameCult.Valhalla
             MatchFixture fixture,
             IReadOnlyList<TBrain> sideBrains,
             bool captureReplay = false,
-            IReadOnlyList<string>? submissionHashes = null)
+            IReadOnlyList<string>? submissionHashes = null,
+            CancellationToken cancellationToken = default)
         {
             if (host == null) throw new ArgumentNullException(nameof(host));
             if (fixture == null) throw new ArgumentNullException(nameof(fixture));
             if (sideBrains == null) throw new ArgumentNullException(nameof(sideBrains));
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             VerseConfig config = host.Config ?? throw new InvalidOperationException("Host Config cannot be null.");
             int sideCount = config.Roster.SideCount;
@@ -370,9 +463,12 @@ namespace GameCult.Valhalla
                 }
             }
 
-            host.InitializeForFixture(fixture, sideBrains);
-
-            var meter = new SlotDecisionMeter(sideCount, config.CpuBudgetMs, config.CpuPolicy);
+            var meter = new SlotDecisionMeter(
+                sideCount,
+                config.CpuBudgetMs,
+                config.CpuPolicy,
+                config.CpuWarmupCalls,
+                config.CpuConsecutiveViolationsToForfeit);
             var notifiedForfeit = new bool[sideCount];
             List<ReplayCommandFrame>? commandFrames = captureReplay ? new List<ReplayCommandFrame>() : null;
             List<ReplayDigestFrame>? digestFrames = captureReplay ? new List<ReplayDigestFrame>() : null;
@@ -384,18 +480,41 @@ namespace GameCult.Valhalla
             MatchEndReason endReason = MatchEndReason.Completed;
             string? faultMessage = null;
             int faultedSide = -1;
+            bool initialized = false;
 
-            while (!host.IsCompleted)
+            try
             {
+                host.InitializeForFixture(fixture, sideBrains);
+                initialized = true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                endReason = MatchEndReason.Faulted;
+                faultMessage = ex.Message;
+            }
+
+            while (initialized && !host.IsCompleted)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
                 if (host.TickCount >= maxTicks)
                 {
                     endReason = MatchEndReason.Timeout;
                     break;
                 }
 
+                long tickBeforeStep = host.TickCount;
                 try
                 {
                     host.Step(fixedDt, meter);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -405,97 +524,157 @@ namespace GameCult.Valhalla
                     break;
                 }
 
-                long tick = host.TickCount;
-
-                IReadOnlyList<RecordedSideCommand>? drainedCmds = host.DrainRecordedCommands();
-
-                bool cpuBreak = false;
-                if (config.CpuPolicy != CpuBudgetPolicy.Advisory && meter.HasAnyDisqualification)
+                try
                 {
-                    if (config.CpuPolicy == CpuBudgetPolicy.AbortMatch)
+                    long tick = host.TickCount;
+                    if (tick < tickBeforeStep || (!host.IsCompleted && tick == tickBeforeStep))
                     {
-                        endReason = MatchEndReason.Disqualified;
-                        cpuBreak = true;
+                        endReason = MatchEndReason.Faulted;
+                        faultMessage = $"Host stalled: TickCount did not advance across Step() (before={tickBeforeStep}, after={tick}).";
+                        break;
                     }
-                    else if (config.CpuPolicy == CpuBudgetPolicy.ForfeitSide)
-                    {
-                        bool allForfeited = true;
-                        for (int s = 0; s < sideCount; s++)
-                        {
-                            if (meter.IsDisqualified(s))
-                            {
-                                if (!notifiedForfeit[s])
-                                {
-                                    notifiedForfeit[s] = true;
-                                    host.OnSideForfeited(s);
-                                }
-                            }
-                            else
-                            {
-                                allForfeited = false;
-                            }
-                        }
 
-                        if (allForfeited)
+                    IReadOnlyList<RecordedSideCommand>? drainedCmds = host.DrainRecordedCommands();
+
+                    bool cpuBreak = false;
+                    if (config.CpuPolicy != CpuBudgetPolicy.Advisory && meter.HasAnyDisqualification)
+                    {
+                        if (config.CpuPolicy == CpuBudgetPolicy.AbortMatch)
                         {
                             endReason = MatchEndReason.Disqualified;
                             cpuBreak = true;
                         }
-                    }
-                }
-
-                IReadOnlyList<RecordedSystemEvent>? drainedEvents = host.DrainSystemEvents();
-
-                if (captureReplay)
-                {
-                    if (drainedCmds != null)
-                    {
-                        for (int i = 0; i < drainedCmds.Count; i++)
+                        else if (config.CpuPolicy == CpuBudgetPolicy.ForfeitSide)
                         {
-                            RecordedSideCommand cmd = drainedCmds[i];
-                            commandFrames!.Add(new ReplayCommandFrame(tick, cmd.SideId, cmd.Payload));
+                            bool allForfeited = true;
+                            for (int s = 0; s < sideCount; s++)
+                            {
+                                if (meter.IsDisqualified(s))
+                                {
+                                    if (!notifiedForfeit[s])
+                                    {
+                                        notifiedForfeit[s] = true;
+                                        host.OnSideForfeited(s);
+                                    }
+                                }
+                                else
+                                {
+                                    allForfeited = false;
+                                }
+                            }
+
+                            if (allForfeited)
+                            {
+                                endReason = MatchEndReason.Disqualified;
+                                cpuBreak = true;
+                            }
                         }
                     }
 
-                    if (drainedEvents != null)
+                    IReadOnlyList<RecordedSystemEvent>? drainedEvents = host.DrainSystemEvents();
+
+                    if (captureReplay)
                     {
-                        for (int i = 0; i < drainedEvents.Count; i++)
+                        if (drainedCmds != null)
                         {
-                            RecordedSystemEvent ev = drainedEvents[i];
-                            systemEvents!.Add(new ReplaySystemEvent(ev.Tick, ev.EventKind, ev.UnsafePayload));
+                            for (int i = 0; i < drainedCmds.Count; i++)
+                            {
+                                RecordedSideCommand cmd = drainedCmds[i];
+                                commandFrames!.Add(new ReplayCommandFrame(tick, cmd.SideId, cmd.Payload));
+                            }
                         }
+
+                        if (drainedEvents != null)
+                        {
+                            for (int i = 0; i < drainedEvents.Count; i++)
+                            {
+                                RecordedSystemEvent ev = drainedEvents[i];
+                                systemEvents!.Add(new ReplaySystemEvent(ev.Tick, ev.EventKind, ev.UnsafePayload));
+                            }
+                        }
+
+                        ulong tickDigest = host.ComputeStateDigest();
+                        digestFrames!.Add(new ReplayDigestFrame(tick, tickDigest));
                     }
 
-                    ulong tickDigest = host.ComputeStateDigest();
-                    digestFrames!.Add(new ReplayDigestFrame(tick, tickDigest));
-                }
+                    if (cpuBreak)
+                    {
+                        break;
+                    }
 
-                if (cpuBreak)
-                {
-                    break;
-                }
+                    if (host.IsCompleted)
+                    {
+                        endReason = MatchEndReason.Completed;
+                        break;
+                    }
 
-                if (host.IsCompleted)
-                {
-                    endReason = MatchEndReason.Completed;
-                    break;
+                    if (host.TickCount >= maxTicks)
+                    {
+                        endReason = MatchEndReason.Timeout;
+                        break;
+                    }
                 }
-
-                if (host.TickCount >= maxTicks)
+                catch (OperationCanceledException)
                 {
-                    endReason = MatchEndReason.Timeout;
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    endReason = MatchEndReason.Faulted;
+                    faultMessage = ex.Message;
                     break;
                 }
             }
 
-            ulong finalDigest = (digestFrames != null && digestFrames.Count > 0)
-                ? digestFrames[digestFrames.Count - 1].Digest
-                : host.ComputeStateDigest();
-
-            IReadOnlyList<int> placements = host.GetPlacements();
-            if (placements == null || placements.Count != sideCount)
+            ulong finalDigest = 0UL;
+            if (digestFrames != null && digestFrames.Count > 0)
             {
-                throw new InvalidOperationException($"Host GetPlacements() must return {sideCount} entries.");
+                finalDigest = digestFrames[digestFrames.Count - 1].Digest;
+            }
+            else if (initialized)
+            {
+                try
+                {
+                    finalDigest = host.ComputeStateDigest();
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    if (endReason != MatchEndReason.Faulted)
+                    {
+                        endReason = MatchEndReason.Faulted;
+                        faultMessage = ex.Message;
+                    }
+                }
+            }
+
+            IReadOnlyList<int>? placements = null;
+            if (initialized)
+            {
+                try
+                {
+                    IReadOnlyList<int> rawPlacements = host.GetPlacements();
+                    if (rawPlacements == null || rawPlacements.Count != sideCount)
+                    {
+                        throw new InvalidOperationException($"Host GetPlacements() must return {sideCount} entries.");
+                    }
+                    placements = rawPlacements;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    if (endReason != MatchEndReason.Faulted)
+                    {
+                        endReason = MatchEndReason.Faulted;
+                        faultMessage = ex.Message;
+                    }
+                }
             }
 
             int maxNonForfeitedRank = 0;
@@ -505,9 +684,10 @@ namespace GameCult.Valhalla
                 if (!meter.IsDisqualified(s))
                 {
                     anyNonForfeited = true;
-                    if (placements[s] > maxNonForfeitedRank)
+                    int r = placements != null ? placements[s] : 1;
+                    if (r > maxNonForfeitedRank)
                     {
-                        maxNonForfeitedRank = placements[s];
+                        maxNonForfeitedRank = r;
                     }
                 }
             }
@@ -516,7 +696,26 @@ namespace GameCult.Valhalla
             var sideResults = new SideMatchResult[sideCount];
             for (int s = 0; s < sideCount; s++)
             {
-                IReadOnlyDictionary<string, double> rawMetrics = host.ReadMetrics(s) ?? EmptyMetrics;
+                IReadOnlyDictionary<string, double> rawMetrics = EmptyMetrics;
+                if (initialized)
+                {
+                    try
+                    {
+                        rawMetrics = host.ReadMetrics(s) ?? EmptyMetrics;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (endReason != MatchEndReason.Faulted)
+                        {
+                            endReason = MatchEndReason.Faulted;
+                            faultMessage = ex.Message;
+                        }
+                    }
+                }
                 var copiedMetrics = new Dictionary<string, double>(rawMetrics.Count, StringComparer.Ordinal);
                 foreach (KeyValuePair<string, double> kvp in rawMetrics)
                 {
@@ -525,19 +724,42 @@ namespace GameCult.Valhalla
 
                 bool isDq = meter.IsDisqualified(s);
                 bool isFaulted = endReason == MatchEndReason.Faulted && faultedSide == s;
+                int baseRank = placements != null ? placements[s] : 1;
                 sideResults[s] = new SideMatchResult(
                     sideId: s,
                     roleId: fixture.Sides[s].RoleId,
                     unitCount: fixture.Sides[s].UnitCount,
                     botId: fixture.SideBotIds[s],
-                    rank: isDq ? forfeitRank : placements[s],
+                    rank: isDq ? forfeitRank : baseRank,
                     disqualified: isDq,
                     faulted: isFaulted,
                     faultMessage: isFaulted ? faultMessage : null,
                     decisionStopwatchTicks: meter.GetTicks(s),
                     decisionCalls: meter.GetCalls(s),
                     maxDecisionMs: meter.GetMaxMs(s),
-                    metrics: copiedMetrics);
+                    metrics: copiedMetrics,
+                    postWarmupDecisionStopwatchTicks: meter.GetPostWarmupTicks(s),
+                    postWarmupDecisionCalls: meter.GetPostWarmupCalls(s));
+            }
+
+            double simTime = 0.0;
+            long tickCount = 0L;
+            if (initialized)
+            {
+                try
+                {
+                    simTime = host.SimTime;
+                    tickCount = host.TickCount;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    simTime = 0.0;
+                    tickCount = 0L;
+                }
             }
 
             ValhallaReplayEnvelope? replay = null;
@@ -557,8 +779,8 @@ namespace GameCult.Valhalla
                     sideBotIds: fixture.SideBotIds,
                     endReason: endReason,
                     maxSimSeconds: config.MaxSimSeconds,
-                    simTime: host.SimTime,
-                    tickCount: host.TickCount,
+                    simTime: simTime,
+                    tickCount: tickCount,
                     fixedDt: config.FixedDt,
                     cpuBudgetMs: config.CpuBudgetMs,
                     cpuPolicy: config.CpuPolicy,
@@ -567,14 +789,16 @@ namespace GameCult.Valhalla
                     commandFrames: commandFrames!.ToArray(),
                     digestFrames: digestFrames!.ToArray(),
                     systemEvents: systemEvents!.ToArray(),
-                    finalDigest: finalDigest);
+                    finalDigest: finalDigest,
+                    cpuWarmupCalls: config.CpuWarmupCalls,
+                    cpuConsecutiveViolationsToForfeit: config.CpuConsecutiveViolationsToForfeit);
             }
 
             return new MatchFixtureResult(
                 fixture: fixture,
                 endReason: endReason,
-                simTime: host.SimTime,
-                tickCount: host.TickCount,
+                simTime: simTime,
+                tickCount: tickCount,
                 finalDigest: finalDigest,
                 faultMessage: faultMessage,
                 sideResults: sideResults,

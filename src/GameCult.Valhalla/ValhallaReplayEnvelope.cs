@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace GameCult.Valhalla
 {
@@ -221,8 +222,8 @@ namespace GameCult.Valhalla
         /// <summary>Binary format magic bytes (<c>"VHLR"</c> little-endian).</summary>
         public const uint BinaryMagic = 0x524C4856u;
 
-        /// <summary>Current binary envelope format version (v2).</summary>
-        public const int FormatVersion = 2;
+        /// <summary>Current binary envelope format version (v3; v2 also accepted on read).</summary>
+        public const int FormatVersion = 3;
 
         /// <summary>Maximum allowed submission hash entries in a single replay envelope.</summary>
         public const int MaxSubmissionHashes = 1024;
@@ -316,8 +317,14 @@ namespace GameCult.Valhalla
         /// <summary>Final 64-bit state digest at match end.</summary>
         public ulong FinalDigest { get; }
 
+        /// <summary>Number of initial decision calls per side excluded from CPU budget enforcement.</summary>
+        public int CpuWarmupCalls { get; }
+
+        /// <summary>Consecutive over-budget decision calls required to trigger CPU budget enforcement.</summary>
+        public int CpuConsecutiveViolationsToForfeit { get; }
+
         /// <summary>
-        /// Initializes an immutable <see cref="ValhallaReplayEnvelope"/> (VHLR v2).
+        /// Initializes an immutable <see cref="ValhallaReplayEnvelope"/> (VHLR v3).
         /// </summary>
         public ValhallaReplayEnvelope(
             string verseId,
@@ -343,7 +350,9 @@ namespace GameCult.Valhalla
             IReadOnlyList<ReplayCommandFrame> commandFrames,
             IReadOnlyList<ReplayDigestFrame> digestFrames,
             IReadOnlyList<ReplaySystemEvent> systemEvents,
-            ulong finalDigest)
+            ulong finalDigest,
+            int cpuWarmupCalls = 0,
+            int cpuConsecutiveViolationsToForfeit = 1)
         {
             if (string.IsNullOrWhiteSpace(verseId)) throw new ArgumentException("VerseId cannot be null or whitespace.", nameof(verseId));
             if (verseRev < 0) throw new ArgumentOutOfRangeException(nameof(verseRev), "VerseRev must be >= 0.");
@@ -362,6 +371,8 @@ namespace GameCult.Valhalla
             if (!double.IsFinite(fixedDt) || fixedDt <= 0.0) throw new ArgumentOutOfRangeException(nameof(fixedDt));
             if (!double.IsFinite(cpuBudgetMs) || cpuBudgetMs < 0.0) throw new ArgumentOutOfRangeException(nameof(cpuBudgetMs));
             if (!Enum.IsDefined(typeof(CpuBudgetPolicy), cpuPolicy)) throw new ArgumentOutOfRangeException(nameof(cpuPolicy));
+            if (cpuWarmupCalls < 0) throw new ArgumentOutOfRangeException(nameof(cpuWarmupCalls));
+            if (cpuConsecutiveViolationsToForfeit < 1) throw new ArgumentOutOfRangeException(nameof(cpuConsecutiveViolationsToForfeit));
             if (hostClass == null) throw new ArgumentNullException(nameof(hostClass));
             if (submissionHashes == null) throw new ArgumentNullException(nameof(submissionHashes));
             if (commandFrames == null) throw new ArgumentNullException(nameof(commandFrames));
@@ -468,6 +479,8 @@ namespace GameCult.Valhalla
             DigestFrames = digCopy;
             SystemEvents = evtCopy;
             FinalDigest = finalDigest;
+            CpuWarmupCalls = cpuWarmupCalls;
+            CpuConsecutiveViolationsToForfeit = cpuConsecutiveViolationsToForfeit;
         }
 
         internal static bool IsValidSha256Hex(string? value)
@@ -580,6 +593,8 @@ namespace GameCult.Valhalla
             }
 
             writer.Write(FinalDigest);
+            writer.Write(CpuWarmupCalls);
+            writer.Write(CpuConsecutiveViolationsToForfeit);
         }
 
         /// <summary>
@@ -631,9 +646,9 @@ namespace GameCult.Valhalla
             }
 
             int version = reader.ReadInt32();
-            if (version != FormatVersion)
+            if (version != 2 && version != FormatVersion)
             {
-                throw new InvalidDataException($"Unsupported ValhallaReplayEnvelope version {version} (expected {FormatVersion}).");
+                throw new InvalidDataException($"Unsupported ValhallaReplayEnvelope version {version} (expected {FormatVersion} or 2).");
             }
 
             string verseId = ReadBoundedString(reader, MaxStringBytes);
@@ -807,6 +822,21 @@ namespace GameCult.Valhalla
             }
 
             ulong finalDigest = reader.ReadUInt64();
+            int cpuWarmupCalls = 0;
+            int cpuConsecutiveViolationsToForfeit = 1;
+            if (version >= 3)
+            {
+                cpuWarmupCalls = reader.ReadInt32();
+                cpuConsecutiveViolationsToForfeit = reader.ReadInt32();
+                if (cpuWarmupCalls < 0)
+                {
+                    throw new InvalidDataException($"Negative replay CpuWarmupCalls {cpuWarmupCalls}.");
+                }
+                if (cpuConsecutiveViolationsToForfeit < 1)
+                {
+                    throw new InvalidDataException($"Invalid replay CpuConsecutiveViolationsToForfeit {cpuConsecutiveViolationsToForfeit}.");
+                }
+            }
 
             if (reader.BaseStream.CanSeek && reader.BaseStream.Position != reader.BaseStream.Length)
             {
@@ -837,7 +867,9 @@ namespace GameCult.Valhalla
                 cmds,
                 digs,
                 evts,
-                finalDigest);
+                finalDigest,
+                cpuWarmupCalls,
+                cpuConsecutiveViolationsToForfeit);
         }
 
         private static long RemainingBytes(BinaryReader reader)
@@ -1147,6 +1179,14 @@ namespace GameCult.Valhalla
             {
                 return ReplayVerifyResult.MetadataMismatch($"CpuPolicy mismatch: expected {expected.CpuPolicy}, actual {actual.CpuPolicy}.");
             }
+            if (expected.CpuWarmupCalls != actual.CpuWarmupCalls)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"CpuWarmupCalls mismatch: expected {expected.CpuWarmupCalls}, actual {actual.CpuWarmupCalls}.");
+            }
+            if (expected.CpuConsecutiveViolationsToForfeit != actual.CpuConsecutiveViolationsToForfeit)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"CpuConsecutiveViolationsToForfeit mismatch: expected {expected.CpuConsecutiveViolationsToForfeit}, actual {actual.CpuConsecutiveViolationsToForfeit}.");
+            }
 
             if (expected.SubmissionHashes.Count != actual.SubmissionHashes.Count)
             {
@@ -1259,12 +1299,15 @@ namespace GameCult.Valhalla
             IVerseHost<TBrain> host,
             MatchFixture fixture,
             IReadOnlyList<TBrain> sideBrains,
-            IReadOnlyList<string>? submissionHashes = null)
+            IReadOnlyList<string>? submissionHashes = null,
+            CancellationToken cancellationToken = default)
         {
             if (expected == null) throw new ArgumentNullException(nameof(expected));
             if (host == null) throw new ArgumentNullException(nameof(host));
             if (fixture == null) throw new ArgumentNullException(nameof(fixture));
             if (sideBrains == null) throw new ArgumentNullException(nameof(sideBrains));
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             VerseConfig config = host.Config ?? throw new InvalidOperationException("Host Config cannot be null.");
             if (!expected.HostClass.Equals(config.HostClass))
@@ -1326,6 +1369,14 @@ namespace GameCult.Valhalla
             {
                 return ReplayVerifyResult.MetadataMismatch($"CpuPolicy mismatch: expected {expected.CpuPolicy}, actual {config.CpuPolicy}.");
             }
+            if (expected.CpuWarmupCalls != config.CpuWarmupCalls)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"CpuWarmupCalls mismatch: expected {expected.CpuWarmupCalls}, actual {config.CpuWarmupCalls}.");
+            }
+            if (expected.CpuConsecutiveViolationsToForfeit != config.CpuConsecutiveViolationsToForfeit)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"CpuConsecutiveViolationsToForfeit mismatch: expected {expected.CpuConsecutiveViolationsToForfeit}, actual {config.CpuConsecutiveViolationsToForfeit}.");
+            }
             if (!string.Equals(expected.ScenarioId, fixture.ScenarioId, StringComparison.Ordinal))
             {
                 return ReplayVerifyResult.MetadataMismatch($"ScenarioId mismatch: expected '{expected.ScenarioId}', actual '{fixture.ScenarioId}'.");
@@ -1375,7 +1426,8 @@ namespace GameCult.Valhalla
                 fixture,
                 sideBrains,
                 captureReplay: true,
-                submissionHashes: effectiveHashes);
+                submissionHashes: effectiveHashes,
+                cancellationToken: cancellationToken);
 
             return Verify(expected, rerun.Replay!);
         }

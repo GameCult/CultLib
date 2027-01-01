@@ -99,10 +99,13 @@ namespace GameCult.Valhalla.Host
     /// </summary>
     public sealed class IsolatedSubmissionHandle<TBrain> : IsolatedSubmissionHandle
     {
+        private readonly object _sync = new object();
         private IsolatedBotLoadContext? _loadContext;
         private Assembly? _loadedAssembly;
         private Type? _resolvedType;
         private Func<Type, TBrain>? _instanceFactory;
+        private int _activeActivations;
+        private bool _unloadRequested;
         private bool _disposed;
 
         /// <summary>Resolved public concrete bot type implementing <typeparamref name="TBrain"/>.</summary>
@@ -110,11 +113,14 @@ namespace GameCult.Valhalla.Host
         {
             get
             {
-                if (_disposed || _resolvedType == null)
+                lock (_sync)
                 {
-                    throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                    if (_disposed || _resolvedType == null)
+                    {
+                        throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                    }
+                    return _resolvedType;
                 }
-                return _resolvedType;
             }
         }
 
@@ -123,16 +129,28 @@ namespace GameCult.Valhalla.Host
         {
             get
             {
-                if (_disposed || _loadedAssembly == null)
+                lock (_sync)
                 {
-                    throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                    if (_disposed || _loadedAssembly == null)
+                    {
+                        throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                    }
+                    return _loadedAssembly;
                 }
-                return _loadedAssembly;
             }
         }
 
         /// <inheritdoc />
-        public override bool IsDisposed => _disposed;
+        public override bool IsDisposed
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _disposed;
+                }
+            }
+        }
 
         internal IsolatedSubmissionHandle(
             string sourceSha256,
@@ -155,39 +173,78 @@ namespace GameCult.Valhalla.Host
         /// </summary>
         public TBrain CreateInstance()
         {
-            if (_disposed || _resolvedType == null)
+            Type resolvedType;
+            Func<Type, TBrain>? instanceFactory;
+            lock (_sync)
             {
-                throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                if (_disposed || _unloadRequested || _resolvedType == null)
+                {
+                    throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                }
+
+                resolvedType = _resolvedType;
+                instanceFactory = _instanceFactory;
+                _activeActivations++;
             }
 
-            object? raw = _instanceFactory != null
-                ? _instanceFactory(_resolvedType)
-                : Activator.CreateInstance(_resolvedType);
-
-            if (raw is TBrain typed)
+            IsolatedBotLoadContext? deferredUnload = null;
+            try
             {
-                return typed;
-            }
+                object? raw = instanceFactory != null
+                    ? instanceFactory(resolvedType)
+                    : Activator.CreateInstance(resolvedType);
 
-            throw new ValhallaAuditViolationException(
-                $"Activation of '{_resolvedType.FullName}' produced null or incompatible instance for '{typeof(TBrain).FullName}'.");
+                if (raw is TBrain typed)
+                {
+                    return typed;
+                }
+
+                throw new ValhallaAuditViolationException(
+                    $"Activation of '{resolvedType.FullName}' produced null or incompatible instance for '{typeof(TBrain).FullName}'.");
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    _activeActivations--;
+                    if (_activeActivations == 0 && _unloadRequested && _loadContext != null)
+                    {
+                        deferredUnload = _loadContext;
+                        _loadContext = null;
+                        _loadedAssembly = null;
+                        _resolvedType = null;
+                        _instanceFactory = null;
+                    }
+                }
+
+                deferredUnload?.Unload();
+            }
         }
 
         /// <inheritdoc />
         [MethodImpl(MethodImplOptions.NoInlining)]
         public override void Unload()
         {
-            if (_disposed)
+            IsolatedBotLoadContext? alc = null;
+            lock (_sync)
             {
-                return;
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                _unloadRequested = true;
+                if (_activeActivations == 0)
+                {
+                    alc = _loadContext;
+                    _loadContext = null;
+                    _loadedAssembly = null;
+                    _resolvedType = null;
+                    _instanceFactory = null;
+                }
             }
 
-            _disposed = true;
-            IsolatedBotLoadContext? alc = _loadContext;
-            _loadContext = null;
-            _loadedAssembly = null;
-            _resolvedType = null;
-            _instanceFactory = null;
             alc?.Unload();
         }
     }
@@ -426,6 +483,7 @@ namespace GameCult.Valhalla.Host
         {
             string fullMainPath = Path.GetFullPath(dllPath);
             string baseDir = Path.GetFullPath(Path.GetDirectoryName(fullMainPath) ?? ".");
+            EnsureNotReparsePoint(fullMainPath, $"Main assembly '{Path.GetFileName(fullMainPath)}'");
 
             byte[] mainBytes = ReadFileBounded(fullMainPath, policy.MaxAssemblyBytes);
             BundleAssembly mainAsm = ParseAssembly(mainBytes, expectedExactName: null, pathForError: fullMainPath);
@@ -608,9 +666,13 @@ namespace GameCult.Valhalla.Host
                 throw new ValhallaAuditViolationException($"Sibling assembly name '{refName}' contains invalid characters.");
             }
 
+            StringComparison pathCmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
             string candidate = Path.GetFullPath(Path.Combine(baseDir, refName + ".dll"));
             string candidateDir = Path.GetFullPath(Path.GetDirectoryName(candidate) ?? string.Empty);
-            if (!string.Equals(candidateDir, baseDir, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(candidateDir, baseDir, pathCmp))
             {
                 throw new ValhallaAuditViolationException($"Sibling assembly '{refName}' escaped base directory.");
             }
@@ -632,7 +694,38 @@ namespace GameCult.Valhalla.Host
                     $"Sibling DLL filename on disk '{matches[0]}.dll' does not match AssemblyReference '{refName}' by exact Ordinal casing.");
             }
 
+            if (!File.Exists(candidate))
+            {
+                throw new ValhallaAuditViolationException($"Missing sibling assembly '{refName}.dll' in submission directory.");
+            }
+
+            EnsureNotReparsePoint(candidate, $"Sibling assembly '{refName}.dll'");
+
             return candidate;
+        }
+
+        private static void EnsureNotReparsePoint(string path, string label)
+        {
+            if (!File.Exists(path))
+            {
+                return;
+            }
+
+            try
+            {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new ValhallaAuditViolationException($"{label} cannot be a symlink or reparse point.");
+                }
+            }
+            catch (IOException ex)
+            {
+                throw new ValhallaAuditViolationException($"{label} attributes could not be verified: {ex.Message}", ex);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                throw new ValhallaAuditViolationException($"{label} attributes could not be verified: {ex.Message}", ex);
+            }
         }
 
         private static bool IsInvalidAssemblyName(string name)

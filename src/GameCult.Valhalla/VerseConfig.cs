@@ -541,6 +541,12 @@ namespace GameCult.Valhalla
         /// <summary>Policy enforced when a side exceeds <see cref="CpuBudgetMs"/>.</summary>
         public CpuBudgetPolicy CpuPolicy { get; }
 
+        /// <summary>Number of initial decision calls per side excluded from CPU budget enforcement.</summary>
+        public int CpuWarmupCalls { get; }
+
+        /// <summary>Consecutive over-budget decision calls required to trigger CPU budget enforcement.</summary>
+        public int CpuConsecutiveViolationsToForfeit { get; }
+
         /// <summary>Ontology schema/contract digest bound to this verse configuration.</summary>
         public string OntologyDigest { get; }
 
@@ -559,7 +565,9 @@ namespace GameCult.Valhalla
             double fixedDt,
             double cpuBudgetMs = 0.0,
             CpuBudgetPolicy cpuPolicy = CpuBudgetPolicy.Advisory,
-            string ontologyDigest = "")
+            string ontologyDigest = "",
+            int cpuWarmupCalls = 0,
+            int cpuConsecutiveViolationsToForfeit = 1)
         {
             if (string.IsNullOrWhiteSpace(verseId))
             {
@@ -597,6 +605,14 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentOutOfRangeException(nameof(cpuPolicy), "Invalid CpuBudgetPolicy.");
             }
+            if (cpuWarmupCalls < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(cpuWarmupCalls), "CpuWarmupCalls must be >= 0.");
+            }
+            if (cpuConsecutiveViolationsToForfeit < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(cpuConsecutiveViolationsToForfeit), "CpuConsecutiveViolationsToForfeit must be >= 1.");
+            }
 
             VerseId = verseId;
             Revision = revision;
@@ -611,6 +627,8 @@ namespace GameCult.Valhalla
             CpuBudgetMs = cpuBudgetMs;
             CpuPolicy = cpuPolicy;
             OntologyDigest = ontologyDigest ?? string.Empty;
+            CpuWarmupCalls = cpuWarmupCalls;
+            CpuConsecutiveViolationsToForfeit = cpuConsecutiveViolationsToForfeit;
         }
 
         /// <inheritdoc />
@@ -630,7 +648,9 @@ namespace GameCult.Valhalla
                 && MaxTicks == other.MaxTicks
                 && CpuBudgetMs.Equals(other.CpuBudgetMs)
                 && CpuPolicy == other.CpuPolicy
-                && string.Equals(OntologyDigest, other.OntologyDigest, StringComparison.Ordinal);
+                && string.Equals(OntologyDigest, other.OntologyDigest, StringComparison.Ordinal)
+                && CpuWarmupCalls == other.CpuWarmupCalls
+                && CpuConsecutiveViolationsToForfeit == other.CpuConsecutiveViolationsToForfeit;
         }
 
         /// <inheritdoc />
@@ -653,6 +673,8 @@ namespace GameCult.Valhalla
             hc.Add(CpuBudgetMs);
             hc.Add(CpuPolicy);
             hc.Add(OntologyDigest, StringComparer.Ordinal);
+            hc.Add(CpuWarmupCalls);
+            hc.Add(CpuConsecutiveViolationsToForfeit);
             return hc.ToHashCode();
         }
     }

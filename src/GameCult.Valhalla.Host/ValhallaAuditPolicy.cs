@@ -188,6 +188,8 @@ namespace GameCult.Valhalla.Host
             "System.Collections.CaseInsensitiveHashCodeProvider",
             "System.Collections.Hashtable",
             "System.Collections.Comparer",
+            "System.Collections.Generic.Comparer`1",
+            "System.Collections.Generic.EqualityComparer`1",
             "System.Collections.Generic.ReferenceEqualityComparer",
             "System.Activator",
             "System.AppContext",

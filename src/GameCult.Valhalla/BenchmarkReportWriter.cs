@@ -64,12 +64,12 @@ namespace GameCult.Valhalla
             if (result == null) throw new ArgumentNullException(nameof(result));
             BenchmarkRunMetadata m = result.Metadata;
             var sb = new StringBuilder();
-            sb.AppendLine($"# Valhalla Benchmark Run: {m.RunId}");
+            sb.AppendLine($"# Valhalla Benchmark Run: {EscapeMarkdownText(m.RunId)}");
             sb.AppendLine();
-            sb.AppendLine($"- **Verse**: `{m.VerseId}` (rev {m.VerseRev}) | **League**: `{m.LeagueId}` | **Track**: `{m.Track}`");
-            sb.AppendLine($"- **HostClass**: `{m.HostClass}` | **TimestampUtc**: `{m.TimestampUtc:O}`");
-            sb.AppendLine($"- **CodeRev**: `{m.CodeRev}` | **CatalogRev**: `{m.CatalogRev}` | **Ontology**: `{ShortHash(m.OntologyDigest)}`");
-            sb.AppendLine($"- **Fixtures**: {m.FixtureCount} ({m.SeedCount} seeds, {m.Mirrors} mirrors) | **CPU Budget**: {FormatDouble(m.CpuBudgetMs, "F2")} ms ({m.CpuPolicy})");
+            sb.AppendLine($"- **Verse**: {FormatInlineCode(m.VerseId)} (rev {m.VerseRev}) | **League**: {FormatInlineCode(m.LeagueId)} | **Track**: {FormatInlineCode(m.Track.ToString())}");
+            sb.AppendLine($"- **HostClass**: {FormatInlineCode(m.HostClass.ToString())} | **TimestampUtc**: `{m.TimestampUtc:O}`");
+            sb.AppendLine($"- **CodeRev**: {FormatInlineCode(m.CodeRev)} | **CatalogRev**: {FormatInlineCode(m.CatalogRev)} | **Ontology**: {FormatInlineCode(ShortHash(m.OntologyDigest))}");
+            sb.AppendLine($"- **Fixtures**: {m.FixtureCount} ({m.SeedCount} seeds, {m.Mirrors} mirrors) | **CPU Budget**: {FormatDouble(m.CpuBudgetMs, "F2")} ms ({m.CpuPolicy}, warmup={m.CpuWarmupCalls}, consecutive={m.CpuConsecutiveViolationsToForfeit})");
             sb.AppendLine();
             sb.AppendLine("| BotId | Status | Matches | W-L-D | AvgCpuMs | Conservative | Elo | Mu | Sigma |");
             sb.AppendLine("| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |");
@@ -80,7 +80,7 @@ namespace GameCult.Valhalla
                 sb.AppendLine(string.Format(
                     CultureInfo.InvariantCulture,
                     "| {0} | {1} | {2} | {3}-{4}-{5} | {6} | {7} | {8} | {9} | {10} |",
-                    e.BotId,
+                    EscapeMarkdownCell(e.BotId),
                     e.Status,
                     e.Matches,
                     e.Wins,
@@ -115,9 +115,9 @@ namespace GameCult.Valhalla
                         var parts = new List<string>(sorted.Count);
                         foreach (KeyValuePair<string, double> kvp in sorted)
                         {
-                            parts.Add($"{kvp.Key}={FormatDouble(kvp.Value, "G6")}");
+                            parts.Add($"{EscapeMarkdownText(kvp.Key)}={FormatDouble(kvp.Value, "G6")}");
                         }
-                        sb.AppendLine($"- `{e.BotId}`: {string.Join(", ", parts)}");
+                        sb.AppendLine($"- {FormatInlineCode(e.BotId)}: {string.Join(", ", parts)}");
                     }
                 }
             }
@@ -133,12 +133,12 @@ namespace GameCult.Valhalla
             return JsonSerializer.Serialize(dto, JsonOptions);
         }
 
-        /// <summary>Writes <see cref="FormatJson"/> to <paramref name="path"/> as UTF-8 without BOM.</summary>
+        /// <summary>Writes <see cref="FormatJson"/> to <paramref name="path"/> atomically as UTF-8 without BOM.</summary>
         public static void WriteJson(BenchmarkRunResult result, string path)
         {
             if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("Path cannot be null or whitespace.", nameof(path));
             string json = FormatJson(result);
-            File.WriteAllText(path, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            WriteTextAtomically(path, json);
         }
 
         /// <summary>Formats per-fixture, per-side telemetry rows as NDJSON.</summary>
@@ -180,12 +180,120 @@ namespace GameCult.Valhalla
             return sb.ToString();
         }
 
-        /// <summary>Writes <see cref="FormatTelemetryNdjson"/> to <paramref name="path"/> as UTF-8 without BOM.</summary>
+        /// <summary>Writes <see cref="FormatTelemetryNdjson"/> to <paramref name="path"/> atomically as UTF-8 without BOM.</summary>
         public static void WriteTelemetryNdjson(BenchmarkRunResult result, string path)
         {
             if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("Path cannot be null or whitespace.", nameof(path));
             string ndjson = FormatTelemetryNdjson(result);
-            File.WriteAllText(path, ndjson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            WriteTextAtomically(path, ndjson);
+        }
+
+        private static string EscapeMarkdownCell(string? value)
+        {
+            if (string.IsNullOrEmpty(value)) return string.Empty;
+            return value!
+                .Replace("\\", "\\\\")
+                .Replace("\r\n", " ")
+                .Replace("\r", " ")
+                .Replace("\n", " ")
+                .Replace("|", "\\|")
+                .Replace("`", "\\`");
+        }
+
+        private static string EscapeMarkdownText(string? value)
+        {
+            if (string.IsNullOrEmpty(value)) return string.Empty;
+            return value!
+                .Replace("\\", "\\\\")
+                .Replace("\r\n", " ")
+                .Replace("\r", " ")
+                .Replace("\n", " ")
+                .Replace("|", "\\|")
+                .Replace("`", "\\`");
+        }
+
+        private static string FormatInlineCode(string? value)
+        {
+            string sanitized = string.IsNullOrEmpty(value)
+                ? string.Empty
+                : value!.Replace("\r\n", " ").Replace("\r", " ").Replace("\n", " ");
+
+            int maxRun = 0;
+            int currentRun = 0;
+            for (int i = 0; i < sanitized.Length; i++)
+            {
+                if (sanitized[i] == '`')
+                {
+                    currentRun++;
+                    if (currentRun > maxRun) maxRun = currentRun;
+                }
+                else
+                {
+                    currentRun = 0;
+                }
+            }
+
+            string fence = new string('`', maxRun + 1);
+            bool pad = sanitized.Length > 0 && (sanitized[0] == '`' || sanitized[sanitized.Length - 1] == '`');
+            return pad ? $"{fence} {sanitized} {fence}" : $"{fence}{sanitized}{fence}";
+        }
+
+        private static void WriteTextAtomically(string path, string content)
+        {
+            string fullPath = Path.GetFullPath(path);
+            string? directory = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            byte[] utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(content);
+            string tmpPath = Path.Combine(
+                directory ?? ".",
+                $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                using (var fs = new FileStream(
+                    tmpPath,
+                    FileMode.CreateNew,
+                    FileAccess.Write,
+                    FileShare.None,
+                    bufferSize: 4096,
+                    FileOptions.WriteThrough))
+                {
+                    fs.Write(utf8, 0, utf8.Length);
+                    fs.Flush(flushToDisk: true);
+                }
+
+                if (File.Exists(fullPath))
+                {
+                    File.Replace(tmpPath, fullPath, destinationBackupFileName: null);
+                }
+                else
+                {
+                    try
+                    {
+                        File.Move(tmpPath, fullPath);
+                    }
+                    catch (IOException) when (File.Exists(fullPath))
+                    {
+                        File.Replace(tmpPath, fullPath, destinationBackupFileName: null);
+                    }
+                }
+            }
+            finally
+            {
+                if (File.Exists(tmpPath))
+                {
+                    try
+                    {
+                        File.Delete(tmpPath);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
         }
 
         /// <summary>Formats a concise Markdown card for a <see cref="BenchmarkSubmissionReport"/>.</summary>
@@ -193,19 +301,19 @@ namespace GameCult.Valhalla
         {
             if (report == null) throw new ArgumentNullException(nameof(report));
             var sb = new StringBuilder();
-            sb.AppendLine($"## Submission {report.SubmissionId} ({(report.Verdict.Accepted ? "ACCEPTED" : "REJECTED")})");
+            sb.AppendLine($"## Submission {EscapeMarkdownText(report.SubmissionId)} ({(report.Verdict.Accepted ? "ACCEPTED" : "REJECTED")})");
             sb.AppendLine();
-            sb.AppendLine($"- **RunId**: `{report.RunId}` | **Verse**: `{report.VerseId}` | **League**: `{report.LeagueId}` | **Track**: `{report.Track}`");
-            sb.AppendLine($"- **HostClass**: `{report.HostClass}` | **TimestampUtc**: `{report.TimestampUtc:O}`");
-            sb.AppendLine($"- **Candidate**: `{report.CandidateBotId}` (`{ShortHash(report.CandidateSourceSha256)}`)");
-            sb.AppendLine($"- **Incumbent**: `{report.IncumbentBotId ?? "(none)"}` (`{ShortHash(report.IncumbentSourceSha256)}`)");
+            sb.AppendLine($"- **RunId**: {FormatInlineCode(report.RunId)} | **Verse**: {FormatInlineCode(report.VerseId)} | **League**: {FormatInlineCode(report.LeagueId)} | **Track**: {FormatInlineCode(report.Track.ToString())}");
+            sb.AppendLine($"- **HostClass**: {FormatInlineCode(report.HostClass.ToString())} | **TimestampUtc**: `{report.TimestampUtc:O}`");
+            sb.AppendLine($"- **Candidate**: {FormatInlineCode(report.CandidateBotId)} (`{ShortHash(report.CandidateSourceSha256)}`)");
+            sb.AppendLine($"- **Incumbent**: {(report.IncumbentBotId == null ? "`(none)`" : FormatInlineCode(report.IncumbentBotId))} (`{ShortHash(report.IncumbentSourceSha256)}`)");
             sb.AppendLine($"- **ConservativeLift**: {FormatDouble(report.Verdict.ConservativeLift, "F4")}");
             if (report.Verdict.Reasons.Count > 0)
             {
                 sb.AppendLine("- **Reasons**:");
                 for (int i = 0; i < report.Verdict.Reasons.Count; i++)
                 {
-                    sb.AppendLine($"  - {report.Verdict.Reasons[i]}");
+                    sb.AppendLine($"  - {EscapeMarkdownText(report.Verdict.Reasons[i])}");
                 }
             }
             return sb.ToString();
@@ -264,7 +372,8 @@ namespace GameCult.Valhalla
                     Mu = e.Mu,
                     Sigma = e.Sigma,
                     RoleCounts = sortedRoles,
-                    Metrics = SortMetricsOrdinal(e.Metrics)
+                    Metrics = SortMetricsOrdinal(e.Metrics),
+                    OntologyDigest = e.OntologyDigest
                 });
             }
 
@@ -293,7 +402,9 @@ namespace GameCult.Valhalla
                     AnchorBotId = m.AnchorBotId,
                     FixtureCount = m.FixtureCount,
                     SeedCount = m.SeedCount,
-                    Mirrors = m.Mirrors
+                    Mirrors = m.Mirrors,
+                    CpuWarmupCalls = m.CpuWarmupCalls,
+                    CpuConsecutiveViolationsToForfeit = m.CpuConsecutiveViolationsToForfeit
                 },
                 Leaderboard = lb,
                 SubmissionHashesByBotId = sortedHashes,
@@ -327,6 +438,8 @@ namespace GameCult.Valhalla
             public int FixtureCount { get; set; }
             public int SeedCount { get; set; }
             public int Mirrors { get; set; }
+            public int CpuWarmupCalls { get; set; }
+            public int CpuConsecutiveViolationsToForfeit { get; set; }
         }
 
         private sealed class LeaderboardDto
@@ -352,6 +465,7 @@ namespace GameCult.Valhalla
             public double Sigma { get; set; }
             public SortedDictionary<string, int> RoleCounts { get; set; } = default!;
             public SortedDictionary<string, double> Metrics { get; set; } = default!;
+            public string? OntologyDigest { get; set; }
         }
 
         private sealed class TelemetryRowDto

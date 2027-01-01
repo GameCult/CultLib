@@ -219,6 +219,7 @@ namespace GameCult.Valhalla.Tests
             };
             MatchFixtureResult forfeitTimeoutRes = ValhallaMatchRunner.Run(timeoutHost, fixture, brains, captureReplay: true);
             forfeitTimeoutRes.EndReason.Should().Be(MatchEndReason.Timeout);
+            forfeitTimeoutRes.HasCpuForfeit.Should().BeTrue();
             timeoutHost.ForfeitNotifications[1].Should().Be(1);
             runawayCalls.Should().Be(1);
             forfeitTimeoutRes.SideResults[0].Rank.Should().Be(1);
@@ -266,8 +267,8 @@ namespace GameCult.Valhalla.Tests
             var bots = new[] { "inc", "cand" };
             var meta = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
             {
-                ["inc"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("inc")),
-                ["cand"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("cand"))
+                ["inc"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("inc"), Sha("ont2")),
+                ["cand"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("cand"), Sha("ont2"))
             };
             var ts = new DateTimeOffset(2026, 12, 23, 2, 0, 0, TimeSpan.Zero);
 
@@ -476,6 +477,613 @@ namespace GameCult.Valhalla.Tests
                 "sub-1", "run-nan", ts, BenchmarkTrack.Eval, "v", "duelist", hc, "a", null,
                 Sha("a"), null, new PromotionVerdict(true, Array.Empty<string>(), 1.0, lb[0], null, "a", null), "");
             BenchmarkReportWriter.FormatSubmissionCardMarkdown(card).Should().Contain("ACCEPTED");
+        }
+
+        [Test]
+        public void Wave1C_ForfeitSideNoOpenSkillPollution_FaultIsolation_StallGuard_Cancellation_AndWarmup()
+        {
+            var hc = HostDeterminismClass.Current();
+            var roster = VerseRosterSpec.Symmetric(2, 1, "duelist");
+            var ts = new DateTimeOffset(2026, 12, 23, 9, 0, 0, TimeSpan.Zero);
+
+            // 1. ForfeitSide does NOT pollute OpenSkill ratings even when match finishes Completed/Timeout
+            var forfeitCfg = new VerseConfig("duel", 1, "duelist", "c", "k", hc, roster, 0.5, 0.1, cpuBudgetMs: 2.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide);
+            var forfeitMeta = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["fast"] = new BotEntryMeta("a", "s", SubmissionKind.BuiltIn, Sha("fast")),
+                ["slow"] = new BotEntryMeta("a", "s", SubmissionKind.BuiltIn, Sha("slow"))
+            };
+            BenchmarkRunResult forfeitRun = ValhallaTournamentRunner.Run(
+                "forfeit-noskill",
+                BenchmarkTrack.Eval,
+                forfeitCfg,
+                new[] { new ScenarioSeedSpec("s1", 1) },
+                new[] { "fast", "slow" },
+                forfeitMeta,
+                () => new PipelineTestHost(forfeitCfg, completeAtTick: 3),
+                id => id == "slow"
+                    ? new TestBrain(id, 0, (t, s) => { Thread.Sleep(15); return new[] { (byte)t }; })
+                    : new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts,
+                mirrors: 5);
+
+            forfeitRun.Metadata.Mirrors.Should().Be(2); // clamped from 5 to SideCount=2
+            forfeitRun.Fixtures.Should().OnlyContain(f => f.HasCpuForfeit);
+            forfeitRun.Leaderboard.Should().OnlyContain(e => Math.Abs(e.Mu - 25.0) < 1e-12 && e.Wins == 0 && e.Losses == 0);
+            forfeitRun.Leaderboard.First(e => e.BotId == "slow").Status.Should().Be(CompetitorStatus.DisqualifiedCpu);
+            forfeitRun.Leaderboard.First(e => e.BotId == "slow").Disqualified.Should().Be(2);
+            PromotionGate.Evaluate(forfeitRun, "slow").Accepted.Should().BeFalse();
+
+            // 2. Per-fixture fault isolation: InitializeForFixture throw, brainFactory throw, GetPlacements throw, Dispose throw
+            var normalCfg = new VerseConfig("duel", 1, "duelist", "c", "k", hc, roster, 0.5, 0.1);
+            var bots3 = new[] { "ok_a", "bad_factory", "bad_dispose" };
+            var meta3 = bots3.ToDictionary(b => b, b => new BotEntryMeta("a", "s", SubmissionKind.BuiltIn, Sha(b)), StringComparer.Ordinal);
+            var seeds3 = new[]
+            {
+                new ScenarioSeedSpec("ok", 1),
+                new ScenarioSeedSpec("init_fail", 2),
+                new ScenarioSeedSpec("place_fail", 3)
+            };
+
+            BenchmarkRunResult isolatedRun = ValhallaTournamentRunner.Run(
+                "fault-iso",
+                BenchmarkTrack.Dev,
+                normalCfg,
+                seeds3,
+                bots3,
+                meta3,
+                () => new FaultInjectingHost(normalCfg),
+                id =>
+                {
+                    if (id == "bad_factory") throw new InvalidOperationException("brainFactory boom");
+                    if (id == "bad_dispose") return new TestBrain(id, 0, (t, s) => new[] { (byte)t }, () => throw new InvalidOperationException("dispose boom"));
+                    return new TestBrain(id, 0, (t, s) => new[] { (byte)t });
+                },
+                ts,
+                mirrors: 2,
+                maxParallelism: 2);
+
+            isolatedRun.Fixtures.Should().HaveCount(6);
+            isolatedRun.Fixtures.Should().OnlyContain(f => f.EndReason == MatchEndReason.Faulted);
+
+            // Dedicated 2-bot Dispose isolation: throwing brain[0].Dispose() still disposes brain[1] and maintains Replay.EndReason consistency
+            int okBDisposedCount = 0;
+            var disposePair = new[] { "bad_dispose", "ok_b" };
+            var disposeMeta = disposePair.ToDictionary(b => b, b => new BotEntryMeta("a", "s", SubmissionKind.BuiltIn, Sha(b)), StringComparer.Ordinal);
+            BenchmarkRunResult disposeRun = ValhallaTournamentRunner.Run(
+                "dispose-iso",
+                BenchmarkTrack.Dev,
+                normalCfg,
+                new[] { new ScenarioSeedSpec("ok", 1) },
+                disposePair,
+                disposeMeta,
+                () => new FaultInjectingHost(normalCfg),
+                id => id == "bad_dispose"
+                    ? new TestBrain(id, 0, (t, s) => new[] { (byte)t }, () => throw new InvalidOperationException("dispose boom"))
+                    : new TestBrain(id, 0, (t, s) => new[] { (byte)t }, () => Interlocked.Increment(ref okBDisposedCount)),
+                ts,
+                mirrors: 2,
+                captureReplays: true);
+            disposeRun.Fixtures.Should().HaveCount(2);
+            okBDisposedCount.Should().Be(2);
+            disposeRun.Fixtures.Should().OnlyContain(f => f.EndReason == MatchEndReason.Faulted && f.Replay != null && f.Replay.EndReason == MatchEndReason.Faulted);
+
+            using (var cancelWithThrowDisposeCts = new CancellationTokenSource())
+            {
+                int okBDisposedOnCancel = 0;
+                Assert.Throws<OperationCanceledException>(() => ValhallaTournamentRunner.Run(
+                    "dispose-cancel",
+                    BenchmarkTrack.Dev,
+                    normalCfg,
+                    new[] { new ScenarioSeedSpec("ok", 1) },
+                    disposePair,
+                    disposeMeta,
+                    () => new FaultInjectingHost(normalCfg),
+                    id => id == "bad_dispose"
+                        ? new TestBrain(id, 0, (t, s) => { cancelWithThrowDisposeCts.Cancel(); return new[] { (byte)t }; }, () => throw new InvalidOperationException("dispose boom"))
+                        : new TestBrain(id, 0, (t, s) => new[] { (byte)t }, () => Interlocked.Increment(ref okBDisposedOnCancel)),
+                    ts,
+                    mirrors: 1,
+                    cancellationToken: cancelWithThrowDisposeCts.Token));
+                okBDisposedOnCancel.Should().Be(1);
+            }
+
+            // 3. Host stall guard: Step fails to advance TickCount while !IsCompleted
+            var stallHost = new StallHost(normalCfg);
+            var stallFixture = new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "a", "b" });
+            var pairBrains = new[]
+            {
+                new TestBrain("a", 0, (t, s) => new[] { (byte)t }),
+                new TestBrain("b", 0, (t, s) => new[] { (byte)t })
+            };
+            MatchFixtureResult stallRes = ValhallaMatchRunner.Run(stallHost, stallFixture, pairBrains);
+            stallRes.EndReason.Should().Be(MatchEndReason.Faulted);
+            stallRes.FaultMessage.Should().Contain("stalled");
+
+            // 4. CancellationToken across MatchRunner, TournamentRunner (seq & par), and ReplayVerifier
+            using (var cts = new CancellationTokenSource())
+            {
+                var cancelBrains = new[]
+                {
+                    new TestBrain("a", 0, (t, s) => { if (t == 2) cts.Cancel(); return new[] { (byte)t }; }),
+                    new TestBrain("b", 0, (t, s) => new[] { (byte)t })
+                };
+                Assert.Throws<OperationCanceledException>(() =>
+                    ValhallaMatchRunner.Run(new PipelineTestHost(normalCfg, completeAtTick: 5), stallFixture, cancelBrains, cancellationToken: cts.Token));
+            }
+            using (var preCanceled = new CancellationTokenSource())
+            {
+                preCanceled.Cancel();
+                Assert.Throws<OperationCanceledException>(() =>
+                    ValhallaTournamentRunner.Run("c1", BenchmarkTrack.Quick, normalCfg, new[] { new ScenarioSeedSpec("s", 1) },
+                        new[] { "fast", "slow" }, forfeitMeta, () => new PipelineTestHost(normalCfg, 2),
+                        id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }), ts, maxParallelism: 1, cancellationToken: preCanceled.Token));
+                Assert.Throws<OperationCanceledException>(() =>
+                    ValhallaTournamentRunner.Run("c2", BenchmarkTrack.Quick, normalCfg, new[] { new ScenarioSeedSpec("s", 1), new ScenarioSeedSpec("s", 2) },
+                        new[] { "fast", "slow" }, forfeitMeta, () => new PipelineTestHost(normalCfg, 2),
+                        id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }), ts, maxParallelism: 2, cancellationToken: preCanceled.Token));
+
+                ValhallaReplayEnvelope sampleEnv = ValhallaMatchRunner.Run(new PipelineTestHost(normalCfg, 2), stallFixture, pairBrains, captureReplay: true).Replay!;
+                Assert.Throws<OperationCanceledException>(() =>
+                    ValhallaReplayVerifier.Verify(sampleEnv, new PipelineTestHost(normalCfg, 2), stallFixture, pairBrains, cancellationToken: preCanceled.Token));
+            }
+
+            // 5. SlotDecisionMeter WarmupCalls and ConsecutiveViolationsToForfeit
+            var meter = new SlotDecisionMeter(2, cpuBudgetMs: 2.0, CpuBudgetPolicy.ForfeitSide, warmupCalls: 2, consecutiveViolationsToForfeit: 2);
+            meter.Measure(0, () => { Thread.Sleep(10); return 1; }); // warmup 1
+            meter.Measure(0, () => { Thread.Sleep(10); return 2; }); // warmup 2
+            meter.IsDisqualified(0).Should().BeFalse();
+            meter.Measure(0, () => { Thread.Sleep(10); return 3; }); // post-warmup violation 1
+            meter.IsDisqualified(0).Should().BeFalse();
+            meter.GetConsecutiveViolations(0).Should().Be(1);
+            meter.Measure(0, () => 4); // fast call resets streak
+            meter.GetConsecutiveViolations(0).Should().Be(0);
+            meter.Measure(0, () => { Thread.Sleep(10); return 5; }); // post-warmup violation 1
+            meter.IsDisqualified(0).Should().BeFalse();
+            meter.Measure(0, () => { Thread.Sleep(10); return 6; }); // post-warmup violation 2 -> forfeit
+            meter.IsDisqualified(0).Should().BeTrue();
+        }
+
+        [Test]
+        public void Wave1C_SchedulerOrderInvariance_PromotionGateTightening_AndReportWriterHardening()
+        {
+            var hc = HostDeterminismClass.Current();
+            var roster = VerseRosterSpec.Symmetric(2, 1, "contender");
+            var seeds = new[]
+            {
+                new ScenarioSeedSpec("s1", 10),
+                new ScenarioSeedSpec("s2", 20),
+                new ScenarioSeedSpec("s1", 30),
+                new ScenarioSeedSpec("s2", 40)
+            };
+
+            // 1. TournamentScheduler order invariance
+            IReadOnlyList<MatchFixture> schedA = TournamentScheduler.BuildSchedule(seeds, new[] { "alpha", "beta", "gamma", "delta" }, roster, mirrors: 2);
+            IReadOnlyList<MatchFixture> schedB = TournamentScheduler.BuildSchedule(seeds, new[] { "gamma", "alpha", "delta", "beta" }, roster, mirrors: 2);
+            schedA.Should().HaveCount(schedB.Count);
+            for (int i = 0; i < schedA.Count; i++)
+            {
+                schedA[i].FixtureIndex.Should().Be(schedB[i].FixtureIndex);
+                schedA[i].ScenarioId.Should().Be(schedB[i].ScenarioId);
+                schedA[i].Seed.Should().Be(schedB[i].Seed);
+                schedA[i].SideBotIds.Should().Equal(schedB[i].SideBotIds);
+            }
+
+            // 2. PromotionGate tightened checks
+            var cfg = new VerseConfig("v1", 1, "l1", "c1", "k1", hc, roster, 1.0, 0.1, cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont"));
+            var ts = new DateTimeOffset(2026, 12, 23, 10, 0, 0, TimeSpan.Zero);
+            var bots = new[] { "inc", "cand", "unrelated1", "unrelated2" };
+            var meta = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), Sha("ont")),
+                ["cand"] = new BotEntryMeta("dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), Sha("ont")),
+                ["unrelated1"] = new BotEntryMeta("b", "s", SubmissionKind.BuiltIn, Sha("unrelated1")),
+                ["unrelated2"] = new BotEntryMeta("b", "s", SubmissionKind.BuiltIn, Sha("unrelated2"))
+            };
+            BenchmarkRunResult baseRun = ValhallaTournamentRunner.Run(
+                "gate-base",
+                BenchmarkTrack.Eval,
+                cfg,
+                seeds,
+                bots,
+                meta,
+                () => new PipelineTestHost(cfg, 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts,
+                mirrors: 2);
+            var incumbentSlot = new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", Sha("ont"), Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 8.0,
+                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 8.0) });
+
+            // Sigma <= 0 rejected
+            var zeroSigmaLb = baseRun.Leaderboard.Select(e => e.BotId == "cand"
+                ? new LeaderboardEntry(e.BotId, e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256,
+                    e.Status, e.Matches, e.Wins, e.Losses, e.Draws, e.Disqualified, e.Faulted, e.DecisionCalls,
+                    e.AvgCpuMs, e.MaxCpuMs, e.Mu, e.Elo, e.Mu, 0.0, e.RoleCounts, e.Metrics)
+                : e).ToArray();
+            PromotionGate.Evaluate(new BenchmarkRunResult(baseRun.Metadata, zeroSigmaLb, baseRun.Fixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings), "cand", incumbentSlot)
+                .Accepted.Should().BeFalse();
+
+            // Tampered ConservativeScore != Mu - 3 * Sigma rejected
+            var tamperedScoreLb = baseRun.Leaderboard.Select(e => e.BotId == "cand"
+                ? new LeaderboardEntry(e.BotId, e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256,
+                    e.Status, e.Matches, e.Wins, e.Losses, e.Draws, e.Disqualified, e.Faulted, e.DecisionCalls,
+                    e.AvgCpuMs, e.MaxCpuMs, e.ConservativeScore + 1.0, e.Elo, e.Mu, e.Sigma, e.RoleCounts, e.Metrics)
+                : e).ToArray();
+            PromotionGate.Evaluate(new BenchmarkRunResult(baseRun.Metadata, tamperedScoreLb, baseRun.Fixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings), "cand", incumbentSlot)
+                .Accepted.Should().BeFalse();
+
+            // Empty OntologyDigest with PolicyDsl rejected
+            var emptyOntMeta = new BenchmarkRunMetadata("gate-no-ont", ts, BenchmarkTrack.Eval, cfg.VerseId, cfg.LeagueId, cfg.Revision, cfg.CodeRev, cfg.CatalogRev,
+                "", hc, cfg.CpuBudgetMs, cfg.CpuPolicy, cfg.Roster, null, baseRun.Fixtures.Count, seeds.Length, 2);
+            var noOntInc = new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", "", Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 8.0,
+                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 8.0) });
+            PromotionGate.Evaluate(new BenchmarkRunResult(emptyOntMeta, baseRun.Leaderboard, baseRun.Fixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings), "cand", noOntInc)
+                .Accepted.Should().BeFalse();
+
+            // Disconnected graph component between candidate and incumbent rejected
+            var fx1 = new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "unrelated1" });
+            var fx2 = new MatchFixture(1, "s1", 2, "", roster.Sides.ToArray(), new[] { "inc", "unrelated2" });
+            var emptyM = new Dictionary<string, double>(StringComparer.Ordinal);
+            var roleC = new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 1 };
+            var discFixtures = new[]
+            {
+                new MatchFixtureResult(fx1, MatchEndReason.Completed, 0.3, 3, 1UL, null, new[]
+                {
+                    new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 10, 3, 0.1, emptyM),
+                    new SideMatchResult(1, "contender", 1, "unrelated1", 2, false, false, null, 10, 3, 0.1, emptyM)
+                }, null),
+                new MatchFixtureResult(fx2, MatchEndReason.Completed, 0.3, 3, 2UL, null, new[]
+                {
+                    new SideMatchResult(0, "contender", 1, "inc", 1, false, false, null, 10, 3, 0.1, emptyM),
+                    new SideMatchResult(1, "contender", 1, "unrelated2", 2, false, false, null, 10, 3, 0.1, emptyM)
+                }, null)
+            };
+            var discLb = new[]
+            {
+                new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, 0.1, 0.1, 4.0, 1250.0, 28.0, 8.0, roleC, emptyM),
+                new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, 0.1, 0.1, 1.0, 1200.0, 25.0, 8.0, roleC, emptyM)
+            };
+            var discRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("disc", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 2, 2, 1),
+                discLb, discFixtures,
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["cand"] = Sha("cand"), ["inc"] = Sha("inc") },
+                Array.Empty<string>());
+            PromotionGate.Evaluate(discRun, "cand", incumbentSlot).Accepted.Should().BeFalse();
+
+            // Zero decisions in Timeout fixture rejected
+            var timeoutZeroFx = new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" });
+            var timeoutZeroRes = new MatchFixtureResult(timeoutZeroFx, MatchEndReason.Timeout, 1.0, 10, 1UL, null, new[]
+            {
+                new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 0, 0, 0.0, emptyM),
+                new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 10, 0.1, emptyM)
+            }, null);
+            var timeoutZeroLb = new[]
+            {
+                new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 2, 2, 0, 0, 0, 0, 3, 0.1, 0.1, 4.0, 1250.0, 28.0, 8.0,
+                    new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 2 }, emptyM),
+                new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 2, 0, 2, 0, 0, 0, 13, 0.1, 0.1, 1.0, 1200.0, 25.0, 8.0,
+                    new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 2 }, emptyM)
+            };
+            var timeoutZeroRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("tz", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 2, 2, 1),
+                timeoutZeroLb,
+                new[]
+                {
+                    timeoutZeroRes,
+                    new MatchFixtureResult(timeoutZeroFx, MatchEndReason.Completed, 0.3, 3, 2UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 10, 3, 0.1, emptyM),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null)
+                },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["cand"] = Sha("cand"), ["inc"] = Sha("inc") },
+                Array.Empty<string>());
+            PromotionGate.Evaluate(timeoutZeroRun, "cand", incumbentSlot, minCompletionRate: 0.5).Accepted.Should().BeFalse();
+
+            // Unrelated bots timing out does NOT dilute candidate/incumbent completion rate
+            var fxCandInc = new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" });
+            var fxUnrel1 = new MatchFixture(1, "s1", 2, "", roster.Sides.ToArray(), new[] { "unrelated1", "unrelated2" });
+            var fxUnrel2 = new MatchFixture(2, "s1", 3, "", roster.Sides.ToArray(), new[] { "unrelated1", "unrelated2" });
+            var nonDilutedRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("nd", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 3, 3, 1),
+                new[]
+                {
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, 0.1, 0.1, 4.0, 1250.0, 28.0, 8.0, roleC, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, 0.1, 0.1, 1.0, 1200.0, 25.0, 8.0, roleC, emptyM, Sha("ont"))
+                },
+                new[]
+                {
+                    new MatchFixtureResult(fxCandInc, MatchEndReason.Completed, 0.3, 3, 1UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 10, 3, 0.1, emptyM),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null),
+                    new MatchFixtureResult(fxUnrel1, MatchEndReason.Timeout, 1.0, 10, 2UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "unrelated1", 1, false, false, null, 10, 3, 0.1, emptyM),
+                        new SideMatchResult(1, "contender", 1, "unrelated2", 2, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null),
+                    new MatchFixtureResult(fxUnrel2, MatchEndReason.Timeout, 1.0, 10, 3UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "unrelated1", 1, false, false, null, 10, 3, 0.1, emptyM),
+                        new SideMatchResult(1, "contender", 1, "unrelated2", 2, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null)
+                },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["cand"] = Sha("cand"), ["inc"] = Sha("inc") },
+                Array.Empty<string>());
+            PromotionGate.Evaluate(nonDilutedRun, "cand", incumbentSlot, minCompletionRate: 0.9).Accepted.Should().BeTrue();
+
+            // 3. BenchmarkReportWriter creates missing parent dirs & escapes Markdown pipe/newlines
+            string tempOut = Path.Combine(Path.GetTempPath(), "valhalla-report-test-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string jsonPath = Path.Combine(tempOut, "nested", "a", "report.json");
+                string ndjsonPath = Path.Combine(tempOut, "nested", "b", "telemetry.ndjson");
+                BenchmarkReportWriter.WriteJson(nonDilutedRun, jsonPath);
+                BenchmarkReportWriter.WriteTelemetryNdjson(nonDilutedRun, ndjsonPath);
+                File.Exists(jsonPath).Should().BeTrue();
+                File.Exists(ndjsonPath).Should().BeTrue();
+
+                var pipeLb = new[]
+                {
+                    new LeaderboardEntry("bot|line\nbreak", "a", "s", SubmissionKind.BuiltIn, Sha("x"), CompetitorStatus.Ok,
+                        1, 1, 0, 0, 0, 0, 1, 0.1, 0.1, 1.0, 1200.0, 25.0, 8.0, roleC, emptyM)
+                };
+                string pipeMd = BenchmarkReportWriter.FormatMarkdown(new BenchmarkRunResult(
+                    nonDilutedRun.Metadata, pipeLb, nonDilutedRun.Fixtures, nonDilutedRun.SubmissionHashesByBotId, nonDilutedRun.Warnings));
+                pipeMd.Should().Contain(@"bot\|line break");
+            }
+            finally
+            {
+                if (Directory.Exists(tempOut)) Directory.Delete(tempOut, recursive: true);
+            }
+        }
+
+        [Test]
+        public void SoulW1C_Regressions_WarmupGating_OntologyMeta_ParallelOce_Markdown_AndCombinedWarning()
+        {
+            var hc = HostDeterminismClass.Current();
+            var roster = VerseRosterSpec.Asymmetric(new SideSpec("convoy", 1), new SideSpec("raider", 1));
+            var seeds = new[] { new ScenarioSeedSpec("s1", 1), new ScenarioSeedSpec("s2", 2) };
+            var bots = new[] { "inc", "cand" };
+            var ts = new DateTimeOffset(2026, 12, 23, 6, 0, 0, TimeSpan.Zero);
+
+            // 1. P3: Replay envelope persists CpuWarmupCalls & CpuConsecutiveViolationsToForfeit and Verifier rejects mismatches
+            var cfgWarm = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 2, cpuConsecutiveViolationsToForfeit: 3);
+            var cfgDefault = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 0, cpuConsecutiveViolationsToForfeit: 1);
+            var fx1 = new MatchFixture(0, "s1", 1, "m0", roster.Sides.ToArray(), new[] { "inc", "cand" });
+            MatchFixtureResult mrWarm = ValhallaMatchRunner.Run(new PipelineTestHost(cfgWarm, 3, "cand"), fx1,
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
+                captureReplay: true);
+            MatchFixtureResult mrDefault = ValhallaMatchRunner.Run(new PipelineTestHost(cfgDefault, 3, "cand"), fx1,
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
+                captureReplay: true);
+
+            byte[] warmBytes = mrWarm.Replay!.ToBytes();
+            ValhallaReplayEnvelope decodedWarm = ValhallaReplayEnvelope.Read(warmBytes);
+            decodedWarm.CpuWarmupCalls.Should().Be(2);
+            decodedWarm.CpuConsecutiveViolationsToForfeit.Should().Be(3);
+
+            ValhallaReplayVerifier.Verify(decodedWarm, mrWarm.Replay!).IsMatch.Should().BeTrue();
+            ValhallaReplayVerifier.Verify(mrWarm.Replay, mrDefault.Replay!).IsMatch.Should().BeFalse();
+            ValhallaReplayVerifier.Verify(mrWarm.Replay, new PipelineTestHost(cfgDefault, 3, "cand"), fx1,
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) })
+                .IsMatch.Should().BeFalse();
+
+            var cfgWarmConsecDiff = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 2, cpuConsecutiveViolationsToForfeit: 1);
+            MatchFixtureResult mrConsecDiff = ValhallaMatchRunner.Run(new PipelineTestHost(cfgWarmConsecDiff, 3, "cand"), fx1,
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
+                captureReplay: true);
+            ValhallaReplayVerifier.Verify(mrWarm.Replay, mrConsecDiff.Replay!).IsMatch.Should().BeFalse();
+            ValhallaReplayVerifier.Verify(mrWarm.Replay, new PipelineTestHost(cfgWarmConsecDiff, 3, "cand"), fx1,
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) })
+                .IsMatch.Should().BeFalse();
+
+            // 2. P3d & P3b: Warmup within budget finishes Ok & passes gate; exceeding gate limits or 0 post-warmup calls fails
+            var metaDslOk = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("inc"), Sha("ont2")),
+                ["cand"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("cand"), Sha("ont2"))
+            };
+            var slowWarmupCfg = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 5.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 1, cpuConsecutiveViolationsToForfeit: 1);
+            BenchmarkRunResult warmupOkRun = ValhallaTournamentRunner.Run(
+                "warmup-ok", BenchmarkTrack.Eval, slowWarmupCfg, new[] { seeds[0] }, bots, metaDslOk,
+                () => new PipelineTestHost(slowWarmupCfg, completeAtTick: 4, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) =>
+                {
+                    if (id == "cand" && t == 1) Thread.Sleep(35); // warmup JIT pause covered by cpuWarmupCalls=1
+                    return new[] { (byte)t };
+                }),
+                ts, mirrors: 2);
+
+            LeaderboardEntry candEntry = warmupOkRun.Leaderboard.Single(e => e.BotId == "cand");
+            candEntry.Status.Should().Be(CompetitorStatus.Ok);
+            candEntry.Disqualified.Should().Be(0);
+            candEntry.AvgCpuMs.Should().BeGreaterThan(5.0); // raw avg exceeds budget, post-warmup does not
+            candEntry.OntologyDigest.Should().Be(Sha("ont2"));
+
+            var bootstrapSlot = new ChampionSlot(
+                "escort", "escort", "dsl", "escort", "inc", hc,
+                verseRev: 1, codeRev: "code1", catalogRev: "cat1", ontologyDigest: Sha("ont1"),
+                sourceSha256: Sha("inc"), promotedUtc: ts, evalRunId: "",
+                conservativeScore: 0.0, elo: 1200.0, mu: 25.0, sigma: 25.0 / 3.0);
+
+            // Default maxCpuWarmupCalls=0 rejects warmupOkRun, while maxCpuWarmupCalls=1 accepts it
+            PromotionGate.Evaluate(warmupOkRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true)
+                .Accepted.Should().BeFalse();
+            PromotionGate.Evaluate(warmupOkRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true,
+                maxCpuWarmupCalls: 1, maxCpuConsecutiveViolationsToForfeit: 1).Accepted.Should().BeTrue();
+
+            // P3d: Disqualified if maxCpuConsecutiveViolationsToForfeit exceeded
+            var relaxedConsecCfg = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 0, cpuConsecutiveViolationsToForfeit: 3);
+            BenchmarkRunResult consecRun = ValhallaTournamentRunner.Run(
+                "consec-exceed", BenchmarkTrack.Eval, relaxedConsecCfg, new[] { seeds[0] }, bots, metaDslOk,
+                () => new PipelineTestHost(relaxedConsecCfg, completeAtTick: 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }), ts, mirrors: 2);
+            PromotionGate.Evaluate(consecRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true,
+                maxCpuWarmupCalls: 0, maxCpuConsecutiveViolationsToForfeit: 1).Accepted.Should().BeFalse();
+
+            // P3d: Zero post-warmup decisions rejected even when maxCpuWarmupCalls matches config
+            var allWarmupCfg = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 5, cpuConsecutiveViolationsToForfeit: 1);
+            BenchmarkRunResult zeroPostWarmRun = ValhallaTournamentRunner.Run(
+                "zero-post-warm", BenchmarkTrack.Eval, allWarmupCfg, new[] { seeds[0] }, bots, metaDslOk,
+                () => new PipelineTestHost(allWarmupCfg, completeAtTick: 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }), ts, mirrors: 2);
+            PromotionGate.Evaluate(zeroPostWarmRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true,
+                maxCpuWarmupCalls: 5, maxCpuConsecutiveViolationsToForfeit: 1).Accepted.Should().BeFalse();
+
+            // 3. Finding 3: PolicyDsl BotEntryMeta.OntologyDigest missing or mismatched fails PromotionGate
+            var metaEmptyOnt = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("inc"), Sha("ont2")),
+                ["cand"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("cand"), null)
+            };
+            BenchmarkRunResult emptyBotOntRun = ValhallaTournamentRunner.Run(
+                "empty-bot-ont", BenchmarkTrack.Eval, cfgDefault, new[] { seeds[0] }, bots, metaEmptyOnt,
+                () => new PipelineTestHost(cfgDefault, completeAtTick: 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }), ts, mirrors: 2);
+            PromotionGate.Evaluate(emptyBotOntRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true)
+                .Accepted.Should().BeFalse();
+
+            var metaMismatchOnt = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("inc"), Sha("ont2")),
+                ["cand"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("cand"), Sha("wrong-ont"))
+            };
+            BenchmarkRunResult mismatchBotOntRun = ValhallaTournamentRunner.Run(
+                "mismatch-bot-ont", BenchmarkTrack.Eval, cfgDefault, new[] { seeds[0] }, bots, metaMismatchOnt,
+                () => new PipelineTestHost(cfgDefault, completeAtTick: 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }), ts, mirrors: 2);
+            PromotionGate.Evaluate(mismatchBotOntRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true)
+                .Accepted.Should().BeFalse();
+
+            // 4. Finding 4: Parallel.For unwraps non-matching OperationCanceledException instead of wrapping in AggregateException
+            using var outerCts = new CancellationTokenSource();
+            using var innerCts = new CancellationTokenSource();
+            innerCts.Cancel();
+            Assert.Throws<OperationCanceledException>(() =>
+                ValhallaTournamentRunner.Run(
+                    "par-oce", BenchmarkTrack.Dev, cfgDefault, seeds, bots, metaDslOk,
+                    () => new PipelineTestHost(cfgDefault, 3),
+                    id => new TestBrain(id, 0, (t, s) => throw new OperationCanceledException(innerCts.Token)),
+                    ts, mirrors: 2, maxParallelism: 2, cancellationToken: outerCts.Token));
+
+            // 5. Finding 5: BenchmarkReportWriter escapes backslashes before pipes, backticks, newlines & SubmissionCardMarkdown
+            var strangeMetrics = new Dictionary<string, double>(StringComparer.Ordinal) { ["k`1|2\\3\n4"] = 1.5 };
+            var roleC = new Dictionary<string, int>(StringComparer.Ordinal) { ["convoy"] = 1 };
+            var strangeLb = new[]
+            {
+                new LeaderboardEntry(@"a\|b", "arch`x", "strat|y", SubmissionKind.PolicyDsl, Sha("x"), CompetitorStatus.Ok,
+                    1, 1, 0, 0, 0, 0, 1, 0.1, 0.1, 1.0, 1200.0, 25.0, 8.0, roleC, strangeMetrics, Sha("ont2"))
+            };
+            var strangeRun = new BenchmarkRunResult(warmupOkRun.Metadata, strangeLb, warmupOkRun.Fixtures, warmupOkRun.SubmissionHashesByBotId, warmupOkRun.Warnings);
+            string mdOut = BenchmarkReportWriter.FormatMarkdown(strangeRun);
+            mdOut.Should().Contain(@"a\\\|b");
+            mdOut.Should().Contain(@"k\`1\|2\\3 4");
+
+            var subReport = new BenchmarkSubmissionReport(
+                "sub|1", "eval|1", ts, BenchmarkTrack.Eval, "escort", "escort", hc,
+                "cand`1|a\\b", "inc", Sha("c"), Sha("inc"),
+                new PromotionVerdict(true, new[] { "ok|reason`1\nline2" }, 1.0, null, null, "cand`1|a\\b", "inc"),
+                mdOut);
+            string cardMd = BenchmarkReportWriter.FormatSubmissionCardMarkdown(subReport);
+            cardMd.Should().Contain(@"sub\|1");
+            cardMd.Should().Contain("``cand`1|a\\b``");
+            cardMd.Should().Contain(@"ok\|reason\`1 line2");
+
+            // 6. Finding 7: Fixture with BOTH CPU forfeit and Faulted emits both reasons in warning
+            var bothCfg = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 1.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"));
+            var builtInMeta = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("a", "s", SubmissionKind.BuiltIn, Sha("inc")),
+                ["cand"] = new BotEntryMeta("a", "s", SubmissionKind.BuiltIn, Sha("cand"))
+            };
+            BenchmarkRunResult combinedRun = ValhallaTournamentRunner.Run(
+                "forfeit-and-fault", BenchmarkTrack.Dev, bothCfg, new[] { seeds[0] }, bots, builtInMeta,
+                () => new PipelineTestHost(bothCfg, completeAtTick: 3),
+                id => new TestBrain(id, 0, (t, s) =>
+                {
+                    if (id == "cand" && t == 1) Thread.Sleep(15); // triggers CPU forfeit on tick 1
+                    if (id == "inc" && t == 2) throw new InvalidOperationException("crash after forfeit"); // faults fixture on tick 2
+                    return new[] { (byte)t };
+                }),
+                ts, mirrors: 1);
+            combinedRun.Warnings.Should().Contain(w => w.Contains("CPU-forfeited") && w.Contains("Faulted"));
+        }
+
+        private sealed class StallHost : IVerseHost<TestBrain>
+        {
+            public StallHost(VerseConfig config) => Config = config;
+            public VerseConfig Config { get; }
+            public bool IsCompleted => false;
+            public double SimTime => 0.0;
+            public long TickCount => 0L;
+            public void InitializeForFixture(MatchFixture fixture, IReadOnlyList<TestBrain> sideBrains) { }
+            public void Step(double fixedDt, SlotDecisionMeter? decisionMeter = null) { /* intentionally stalls TickCount */ }
+            public void OnSideForfeited(int sideId) { }
+            public IReadOnlyList<int> GetPlacements() => new[] { 1, 1 };
+            public ulong ComputeStateDigest() => 0UL;
+            public IReadOnlyDictionary<string, double> ReadMetrics(int sideId) => new Dictionary<string, double>();
+            public IReadOnlyList<RecordedSideCommand> DrainRecordedCommands() => Array.Empty<RecordedSideCommand>();
+            public IReadOnlyList<RecordedSystemEvent> DrainSystemEvents() => Array.Empty<RecordedSystemEvent>();
+        }
+
+        private sealed class FaultInjectingHost : IVerseHost<TestBrain>, IDisposable
+        {
+            private readonly VerseConfig _config;
+            private MatchFixture _fixture = default!;
+            private IReadOnlyList<TestBrain> _brains = Array.Empty<TestBrain>();
+            private long _tick;
+
+            public FaultInjectingHost(VerseConfig config) => _config = config;
+            public VerseConfig Config => _config;
+            public bool IsCompleted => _tick >= 2;
+            public double SimTime => _tick * _config.FixedDt;
+            public long TickCount => _tick;
+
+            public void InitializeForFixture(MatchFixture fixture, IReadOnlyList<TestBrain> sideBrains)
+            {
+                if (fixture.ScenarioId == "init_fail") throw new InvalidOperationException("init failed");
+                _fixture = fixture;
+                _brains = sideBrains;
+                _tick = 0;
+            }
+
+            public void Step(double fixedDt, SlotDecisionMeter? decisionMeter = null)
+            {
+                _tick++;
+                for (int s = 0; s < _brains.Count; s++)
+                {
+                    int captured = s;
+                    if (decisionMeter != null) decisionMeter.Measure(s, () => _brains[captured].Decide(_tick, captured));
+                    else _brains[s].Decide(_tick, s);
+                }
+            }
+
+            public void OnSideForfeited(int sideId) { }
+            public IReadOnlyList<int> GetPlacements()
+            {
+                if (_fixture.ScenarioId == "place_fail") throw new InvalidOperationException("placements failed");
+                return new[] { 1, 2 };
+            }
+            public ulong ComputeStateDigest() => (ulong)_tick;
+            public IReadOnlyDictionary<string, double> ReadMetrics(int sideId) => new Dictionary<string, double>();
+            public IReadOnlyList<RecordedSideCommand> DrainRecordedCommands() => Array.Empty<RecordedSideCommand>();
+            public IReadOnlyList<RecordedSystemEvent> DrainSystemEvents() => Array.Empty<RecordedSystemEvent>();
+            public void Dispose() { }
         }
 
         private sealed class TestBrain : IDisposable

@@ -1757,6 +1757,98 @@ public sealed class ConstrainedAllowedHashBot : ITestAuditBrain
             }
         }
 
+        [Test]
+        public void Wave1C_AuditorBlocksEqualityComparerAndComparerDefault_AndSynchronizesHandleUnload()
+        {
+            // 1. EqualityComparer<T>.Default and Comparer<T>.Default must be blocked
+            string eqComparerDll = CompileCSharpDll("EqComparerBot", @"
+using System.Collections.Generic;
+using GameCult.Valhalla.Tests;
+public sealed class EqComparerBot : ITestAuditBrain
+{
+    public int Evaluate(int x) => EqualityComparer<string>.Default.GetHashCode(x.ToString(System.Globalization.CultureInfo.InvariantCulture));
+}", _thisAsmPath);
+            Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(eqComparerDll, _testHostPolicy));
+
+            string comparerDll = CompileCSharpDll("ComparerBot", @"
+using System.Collections.Generic;
+using GameCult.Valhalla.Tests;
+public sealed class ComparerBot : ITestAuditBrain
+{
+    public int Evaluate(int x) => Comparer<string>.Default.Compare(""a"", ""b"") + x;
+}", _thisAsmPath);
+            Assert.Throws<ValhallaAuditViolationException>(() =>
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(comparerDll, _testHostPolicy));
+
+            // 2. Concurrent CreateInstance() + Unload() never races into NullReferenceException/ArgumentNullException
+            string validBotDll = CompileCSharpDll("SyncUnloadBot", @"
+using GameCult.Valhalla.Tests;
+public sealed class SyncUnloadBot : ITestAuditBrain
+{
+    public int Evaluate(int x) => x * 2;
+}", _thisAsmPath);
+            for (int trial = 0; trial < 20; trial++)
+            {
+                using IsolatedSubmissionHandle<ITestAuditBrain> handle =
+                    ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(validBotDll, _testHostPolicy);
+                using var barrier = new System.Threading.Barrier(2);
+                var t1 = System.Threading.Tasks.Task.Run(() =>
+                {
+                    barrier.SignalAndWait();
+                    try
+                    {
+                        ITestAuditBrain inst = handle.CreateInstance();
+                        inst.Evaluate(3).Should().Be(6);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                });
+                var t2 = System.Threading.Tasks.Task.Run(() =>
+                {
+                    barrier.SignalAndWait();
+                    handle.Unload();
+                });
+                System.Threading.Tasks.Task.WaitAll(t1, t2);
+            }
+
+            // 3. Symlink sibling DLL pointing outside baseDir must be rejected
+            string symDir = CreateSubDir("sym_bundle");
+            string outsideDir = CreateSubDir("sym_outside");
+            string sibSrc = "namespace SymSib { public static class Helper { public static int V() => 7; } }";
+            string realSib = CompileCSharpDll("SymHelper", sibSrc, Array.Empty<string>(), outputDir: outsideDir);
+            string symMain = CompileCSharpDll("SymMain", @"
+using GameCult.Valhalla.Tests;
+using SymSib;
+public sealed class SymBot : ITestAuditBrain { public int Evaluate(int x) => Helper.V() + x; }",
+                new[] { _thisAsmPath, realSib }, outputDir: symDir);
+
+            string linkPath = Path.Combine(symDir, "SymHelper.dll");
+            if (File.Exists(linkPath))
+            {
+                File.Delete(linkPath);
+            }
+            bool symlinkCreated = false;
+            try
+            {
+                File.CreateSymbolicLink(linkPath, realSib);
+                symlinkCreated = true;
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+
+            if (symlinkCreated)
+            {
+                Assert.Throws<ValhallaAuditViolationException>(() =>
+                    ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(symMain, _testHostPolicy));
+            }
+        }
+
         private enum ProbeState { Idle, Active }
         private enum ProbeVerb { Activate }
 

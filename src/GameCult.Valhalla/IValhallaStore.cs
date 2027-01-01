@@ -92,5 +92,10 @@ namespace GameCult.Valhalla
 
         /// <summary>Lists all submission reports in <paramref name="verseId"/> and <paramref name="leagueId"/>.</summary>
         IReadOnlyList<BenchmarkSubmissionReport> ListSubmissions(string verseId, string leagueId);
+
+        /// <summary>
+        /// Pulls the latest committed state from durable storage so long-lived readers observe cross-instance writes.
+        /// </summary>
+        void Refresh();
     }
 }
