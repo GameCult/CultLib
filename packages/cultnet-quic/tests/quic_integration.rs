@@ -1999,7 +1999,9 @@ fn ffi_hardening_post_fin_allowlist_overflow_lifecycle_cap_and_revoke_disconnect
             e.event_type == CULTNET_QUIC_EVENT_CONNECTION_CONNECTED && e.connection_id == cli_conn2
         });
         let mut hit_backpressure = false;
-        for _ in 0..5000 {
+        let bp_deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let mut sent_streams = 0usize;
+        while std::time::Instant::now() < bp_deadline {
             let mut s = 0u64;
             let rc = cultnet_quic_stream_open(rt, cli_conn2, 0, &mut s);
             if rc == CULTNET_QUIC_ERR_BACKPRESSURE {
@@ -2007,10 +2009,222 @@ fn ffi_hardening_post_fin_allowlist_overflow_lifecycle_cap_and_revoke_disconnect
                 break;
             }
             assert_eq!(rc, CULTNET_QUIC_OK);
-            cultnet_quic_stream_close(rt, s, 1);
+            let _ = cultnet_quic_stream_send(rt, s, std::ptr::null(), 0, 1);
+            cultnet_quic_stream_close(rt, s, 0);
+            sent_streams += 1;
+            if sent_streams >= 3600 {
+                std::thread::sleep(Duration::from_millis(5));
+            } else if sent_streams % 32 == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
-        assert!(hit_backpressure, "lifecycle queue cap must trigger CULTNET_QUIC_ERR_BACKPRESSURE");
+        assert!(
+            hit_backpressure,
+            "lifecycle queue cap must trigger CULTNET_QUIC_ERR_BACKPRESSURE (sent {sent_streams})"
+        );
+
+        // 6. Verify subsequent OK FFI call clears stale LAST_FFI_ERROR, and BAD_CALL populates descriptive error.
+        let mut ok_seed = [0u8; 32];
+        assert_eq!(cultnet_quic_generate_seed(ok_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        let cleared_len = cultnet_quic_last_error(rt, err_buf.as_mut_ptr(), 256);
+        assert_eq!(cleared_len, 0, "successful FFI call must clear stale thread-local last_error");
+
+        let mut bad_max = 0i32;
+        assert_eq!(
+            cultnet_quic_connection_max_datagram_size(rt, 0, &mut bad_max),
+            CULTNET_QUIC_ERR_BAD_CALL
+        );
+        let bad_len = cultnet_quic_last_error(rt, err_buf.as_mut_ptr(), 256);
+        assert!(bad_len > 0, "BAD_CALL must record descriptive thread-local error");
 
         cultnet_quic_runtime_close(rt);
     }
+}
+
+#[test]
+fn ffi_terminal_lifecycle_events_never_dropped_under_saturation_16x240() {
+    unsafe {
+        let mut rt: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(cultnet_quic_runtime_open(&mut rt), CULTNET_QUIC_OK);
+
+        let mut srv_seed = [0u8; 32];
+        let mut cli_seed = [0u8; 32];
+        assert_eq!(cultnet_quic_generate_seed(srv_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        assert_eq!(cultnet_quic_generate_seed(cli_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        let mut srv_pid = [0u8; 32];
+        let mut cli_pid = [0u8; 32];
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(srv_seed.as_ptr(), srv_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(cli_seed.as_ptr(), cli_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+
+        let bind_addr = CString::new("127.0.0.1:0").unwrap();
+        let mut srv_ep = 0u64;
+        let mut srv_port = 0u16;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                srv_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                cli_pid.as_ptr(),
+                1,
+                &mut srv_ep,
+                &mut srv_port,
+                std::ptr::null(),
+            ),
+            CULTNET_QUIC_OK
+        );
+        let mut cli_ep = 0u64;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                cli_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                srv_pid.as_ptr(),
+                1,
+                &mut cli_ep,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let remote_addr = CString::new(format!("127.0.0.1:{srv_port}")).unwrap();
+        let sni = CString::new("localhost").unwrap();
+
+        let mut cli_conns = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let mut cid = 0u64;
+            assert_eq!(
+                cultnet_quic_connection_open(rt, cli_ep, remote_addr.as_ptr(), sni.as_ptr(), srv_pid.as_ptr(), &mut cid),
+                CULTNET_QUIC_OK
+            );
+            cli_conns.push(cid);
+        }
+
+        let mut srv_conns = Vec::new();
+        let mut connected_set = HashSet::new();
+        poll_until(rt, Duration::from_secs(5), |e, _| {
+            if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED {
+                srv_conns.push(e.connection_id);
+            } else if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_CONNECTED {
+                connected_set.insert(e.connection_id);
+            }
+            srv_conns.len() == 16 && cli_conns.iter().all(|c| connected_set.contains(c))
+        });
+
+        // Open and close up to 240 streams on each of the 16 connections WITHOUT polling.
+        // Terminal STREAM_CLOSED and CONNECTION_SHUTDOWN events must NEVER be dropped.
+        let mut opened_streams = HashSet::new();
+        for &cid in &cli_conns {
+            for _ in 0..240 {
+                let mut sid = 0u64;
+                let rc = cultnet_quic_stream_open(rt, cid, 0, &mut sid);
+                if rc == CULTNET_QUIC_ERR_BACKPRESSURE {
+                    break;
+                }
+                assert_eq!(rc, CULTNET_QUIC_OK);
+                opened_streams.insert(sid);
+                cultnet_quic_stream_close(rt, sid, 1);
+            }
+        }
+        assert!(!opened_streams.is_empty());
+
+        for &cid in &cli_conns {
+            cultnet_quic_connection_close(rt, cid, 0, std::ptr::null());
+        }
+        for &cid in &srv_conns {
+            cultnet_quic_connection_close(rt, cid, 0, std::ptr::null());
+        }
+
+        let mut closed_streams = HashSet::new();
+        let mut shutdown_conns = HashSet::new();
+        let mut evt = CultNetQuicEvent::default();
+        let mut buf = vec![0u8; 4096];
+        let mut req = 0i32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && (shutdown_conns.len() < 32 || !opened_streams.is_subset(&closed_streams))
+        {
+            let rc = cultnet_quic_next_event(rt, 25, &mut evt, buf.as_mut_ptr(), buf.len() as i32, &mut req);
+            if rc == CULTNET_QUIC_BUFFER_TOO_SMALL {
+                buf.resize(req as usize, 0);
+                continue;
+            }
+            if rc == CULTNET_QUIC_OK {
+                continue;
+            }
+            assert_eq!(rc, CULTNET_QUIC_EVENT_DELIVERED);
+            if evt.event_type == CULTNET_QUIC_EVENT_STREAM_CLOSED {
+                closed_streams.insert(evt.stream_id);
+            } else if evt.event_type == CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN {
+                shutdown_conns.insert(evt.connection_id);
+            }
+        }
+
+        assert_eq!(
+            shutdown_conns.len(),
+            32,
+            "all 32 CONNECTION_SHUTDOWN events (16 client + 16 server) must be delivered unconditionally"
+        );
+        assert!(
+            opened_streams.is_subset(&closed_streams),
+            "every opened stream must receive STREAM_CLOSED ({} opened, {} closed)",
+            opened_streams.len(),
+            closed_streams.len()
+        );
+
+        cultnet_quic_runtime_close(rt);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accept_rechecks_trust_policy_after_handshake_and_rejects_revoked_peer() {
+    let server_id = Arc::new(RpkIdentity::generate().unwrap());
+    let client_id = Arc::new(RpkIdentity::generate().unwrap());
+    let server_trust = TrustPolicy::allow_list([client_id.peer_id()]);
+    let server = QuicEndpoint::bind_server(
+        loopback_ephemeral(),
+        Arc::clone(&server_id),
+        server_trust.clone(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let client = QuicEndpoint::bind_client(
+        loopback_ephemeral(),
+        Arc::clone(&client_id),
+        TrustPolicy::pinned(server_id.peer_id()),
+        QuicConfig::default(),
+    )
+    .unwrap();
+
+    // Complete the TLS RPK handshake while allowed, then revoke before server admission —
+    // post-handshake re-check inside admit_accepted (used by accept()) must reject it.
+    let accept_and_finish = async {
+        let incoming = server.accept_incoming().await.unwrap();
+        QuicEndpoint::finish_incoming(incoming).await
+    };
+    let (srv_res, cli_res) = tokio::join!(
+        accept_and_finish,
+        client.connect(server.local_addr().unwrap(), "localhost", None)
+    );
+    let srv_conn = srv_res.unwrap();
+    let cli_conn = cli_res.unwrap();
+    assert!(server.revoke_peer(client_id.peer_id()));
+    let admitted = server.admit_accepted(srv_conn);
+    assert!(
+        matches!(admitted, Err(CultNetQuicError::UntrustedPeer(_))),
+        "admit_accepted() must reject peer revoked before admission, got {admitted:?}"
+    );
+    cli_conn.close(0, b"done");
+    client.wait_idle().await;
+    server.wait_idle().await;
 }

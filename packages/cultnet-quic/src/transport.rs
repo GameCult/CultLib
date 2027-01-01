@@ -330,11 +330,28 @@ impl QuicEndpoint {
     /// Accepts the next inbound connection and completes its mutual RPK handshake.
     pub async fn accept(&self) -> Option<Result<QuicConnection, CultNetQuicError>> {
         let incoming = self.endpoint.accept().await?;
-        let res = Self::finish_incoming(incoming).await;
-        if let Ok(ref conn) = res {
-            self.track_connection(conn);
+        let conn = match Self::finish_incoming(incoming).await {
+            Ok(conn) => conn,
+            Err(err) => return Some(Err(err)),
+        };
+        Some(self.admit_accepted(conn))
+    }
+
+    /// Validates post-handshake trust policy and tracks an already-completed inbound connection.
+    pub fn admit_accepted(&self, conn: QuicConnection) -> Result<QuicConnection, CultNetQuicError> {
+        self.track_connection(&conn);
+        if let Some(ref trust) = self.client_trust
+            && !trust.is_allowed(conn.remote_peer_id())
+        {
+            conn.close(0, b"peer trust revoked");
+            if let Ok(mut guard) = self.active_connections.lock() {
+                guard.retain(|(_, c)| c.stable_id() != conn.stable_id());
+            }
+            return Err(CultNetQuicError::UntrustedPeer(
+                conn.remote_peer_id().to_hex(),
+            ));
         }
-        Some(res)
+        Ok(conn)
     }
 
     /// Awaits the next raw `quinn::Incoming` connection without awaiting its TLS handshake.
@@ -371,6 +388,18 @@ impl QuicEndpoint {
         let conn = connecting.await?;
         let quic_conn = QuicConnection::from_quinn(conn)?;
         self.track_connection(&quic_conn);
+        if expected_peer.is_none()
+            && let Some(ref trust) = self.server_trust
+            && !trust.is_allowed(quic_conn.remote_peer_id())
+        {
+            quic_conn.close(0, b"peer trust revoked");
+            if let Ok(mut guard) = self.active_connections.lock() {
+                guard.retain(|(_, c)| c.stable_id() != quic_conn.stable_id());
+            }
+            return Err(CultNetQuicError::UntrustedPeer(
+                quic_conn.remote_peer_id().to_hex(),
+            ));
+        }
         Ok(quic_conn)
     }
 
