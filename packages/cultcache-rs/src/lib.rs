@@ -1879,9 +1879,8 @@ impl SingleFileMessagePackBackingStore {
         D: FnOnce(anyhow::Error),
     {
         let lock_path = self.lock_path();
-        let lock = OpenOptions::new()
-            .read(true)
-            .open(&lock_path)
+        refuse_linked(&lock_path)?;
+        let lock = open_lock_read_only_once(&lock_path)
             .with_context(|| format!("failed to open pre-created {}", lock_path.display()))?;
         lock_with_timeout(&lock, &lock_path, true, LOCK_TIMEOUT)?;
         let guard = ReadOnlySharedLockGuard::new(lock, unlock, on_unlock_failure);
@@ -2148,14 +2147,42 @@ impl SingleFileMessagePackBackingStore {
     /// completely, as exactly one store or one legacy envelope array; bytes this runtime cannot read are refused with
     /// [`CultCacheStoreUnreadable`], so a rewrite never overwrites what it cannot see.
     fn read_store_unlocked(&self) -> Result<DiskStore> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && is_absent(&self.path)? => {
-                return Ok(DiskStore::absent());
-            }
-            Err(error) => {
-                return Err(anyhow::Error::new(error)
-                    .context(format!("failed to read {}", self.path.display())));
+        self.read_store_with_retry(false)
+    }
+
+    fn read_store_lock_free(&self) -> Result<DiskStore> {
+        self.read_store_with_retry(cfg!(windows))
+    }
+
+    fn read_store_with_retry(&self, wait_absent_on_windows: bool) -> Result<DiskStore> {
+        let mut deadline: Option<std::time::Instant> = None;
+        let bytes = loop {
+            match fs::read(&self.path) {
+                Ok(bytes) => break bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !is_absent(&self.path)? {
+                        return Err(anyhow::Error::new(error)
+                            .context(format!("failed to read {}", self.path.display())));
+                    }
+                    if wait_absent_on_windows {
+                        let lock_path = self.lock_path();
+                        refuse_linked(&lock_path)?;
+                        if !is_absent(&lock_path)? {
+                            let limit = *deadline.get_or_insert_with(|| {
+                                std::time::Instant::now() + std::time::Duration::from_millis(500)
+                            });
+                            if std::time::Instant::now() < limit {
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                                continue;
+                            }
+                        }
+                    }
+                    return Ok(DiskStore::absent());
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("failed to read {}", self.path.display())));
+                }
             }
         };
         let head = store_header(&bytes);
@@ -2200,7 +2227,7 @@ impl SingleFileMessagePackBackingStore {
     /// the provider directory. An absent file is an empty snapshot. Writers
     /// and locally owned stores must continue to use the locked APIs.
     pub fn pull_all_read_only_snapshot(&self) -> Result<Vec<CultCacheEnvelope>> {
-        self.read_all_unlocked()
+        Ok(self.read_store_lock_free()?.envelopes)
     }
 
     /// The schema catalog the store file publishes, read under the same shared lock [`CacheBackingStore::pull_all`] takes. An absent
@@ -2210,7 +2237,14 @@ impl SingleFileMessagePackBackingStore {
         if is_absent(&self.path)? && is_absent(&self.lock_path())? {
             return Ok(Vec::new());
         }
-        self.with_shared_lock(|| Ok(self.read_store_unlocked()?.catalog.iter().map(SchemaCatalogEntry::from).collect()))
+        self.with_shared_lock(|lock_free| {
+            let disk = if lock_free {
+                self.read_store_lock_free()?
+            } else {
+                self.read_store_unlocked()?
+            };
+            Ok(disk.catalog.iter().map(SchemaCatalogEntry::from).collect())
+        })
     }
 
     fn write_all_unlocked(&self, entries: &[CultCacheEnvelope]) -> Result<()> {
@@ -2256,11 +2290,16 @@ impl SingleFileMessagePackBackingStore {
         Ok(())
     }
 
-    fn with_shared_lock<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    fn with_shared_lock<T>(&self, action: impl FnOnce(bool) -> Result<T>) -> Result<T> {
         let lock_path = self.lock_path();
-        let lock = self.open_lock_file()?;
-        lock_with_timeout(&lock, &lock_path, true, LOCK_TIMEOUT)?;
-        release_lock(lock, action())
+        refuse_linked(&lock_path)?;
+        match self.open_lock_file_for_read()? {
+            Some(lock) => {
+                lock_with_timeout(&lock, &lock_path, true, LOCK_TIMEOUT)?;
+                release_lock(lock, action(false))
+            }
+            None => action(true),
+        }
     }
 
     fn with_exclusive_lock<T>(&self, action: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -2402,6 +2441,7 @@ impl SingleFileMessagePackBackingStore {
     /// Opens the lock file, waiting through a Windows sharing violation the way the lock itself waits.
     fn open_lock_file(&self) -> Result<File> {
         let lock_path = self.prepare_lock_dir()?;
+        refuse_linked(&lock_path)?;
         retry_while_busy(
             || open_lock_once(&lock_path),
             is_sharing_violation,
@@ -2411,16 +2451,60 @@ impl SingleFileMessagePackBackingStore {
         .with_context(|| format!("failed to open {}", lock_path.display()))
     }
 
+    /// Opens the lock file for a shared reader, falling back cleanly to `None` (lock-free atomic snapshot read)
+    /// when `<path>.lock` cannot be opened read+write due to read-only filesystem or permission denial and cannot
+    /// be opened read-only for a shared lock. Never swallows symlink/reparse-point errors on `.lock`.
+    fn open_lock_file_for_read(&self) -> Result<Option<File>> {
+        let lock_path = self.prepare_lock_dir()?;
+        refuse_linked(&lock_path)?;
+        match retry_while_busy(
+            || open_lock_once(&lock_path),
+            is_sharing_violation,
+            || std::thread::sleep(std::time::Duration::from_millis(5)),
+            LOCK_TIMEOUT,
+        ) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if is_read_only_lock_open_error(&error) => {
+                refuse_linked(&lock_path)?;
+                if is_absent(&lock_path)? {
+                    return Ok(None);
+                }
+                match retry_while_busy(
+                    || open_lock_read_only_once(&lock_path),
+                    is_sharing_violation,
+                    || std::thread::sleep(std::time::Duration::from_millis(5)),
+                    LOCK_TIMEOUT,
+                ) {
+                    Ok(file) => Ok(Some(file)),
+                    Err(ro_error)
+                        if ro_error.kind() == std::io::ErrorKind::NotFound
+                            || is_read_only_lock_open_error(&ro_error) =>
+                    {
+                        refuse_linked(&lock_path)?;
+                        Ok(None)
+                    }
+                    Err(ro_error) => Err(anyhow::Error::new(ro_error)
+                        .context(format!("failed to open {}", lock_path.display()))),
+                }
+            }
+            Err(error) => Err(anyhow::Error::new(error)
+                .context(format!("failed to open {}", lock_path.display()))),
+        }
+    }
+
     /// The single-attempt open for the try entry: a sharing violation is `None`, the same answer as a held lock.
     fn try_open_lock_file(&self) -> Result<Option<File>> {
         let lock_path = self.prepare_lock_dir()?;
+        refuse_linked(&lock_path)?;
         open_unless_busy(|| open_lock_once(&lock_path), is_sharing_violation)
             .with_context(|| format!("failed to open {}", lock_path.display()))
     }
 
     fn prepare_lock_dir(&self) -> Result<PathBuf> {
         let lock_path = self.lock_path();
-        if let Some(parent) = lock_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(parent) = lock_path.parent().filter(|parent| !parent.as_os_str().is_empty())
+            && !parent.is_dir()
+        {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
@@ -2514,8 +2598,12 @@ impl CacheBackingStore for SingleFileMessagePackBackingStore {
             self.last_read.set_all(&[]);
             return Ok(Vec::new());
         }
-        self.with_shared_lock(|| {
-            let entries = self.read_all_unlocked()?;
+        self.with_shared_lock(|lock_free| {
+            let entries = if lock_free {
+                self.read_store_lock_free()?.envelopes
+            } else {
+                self.read_all_unlocked()?
+            };
             self.last_read.set_all(&entries);
             Ok(entries)
         })
@@ -2539,9 +2627,13 @@ impl CacheBackingStore for SingleFileMessagePackBackingStore {
         if is_absent(&self.path)? && is_absent(&self.lock_path())? {
             return Ok(None);
         }
-        self.with_shared_lock(|| {
-            Ok(self
-                .read_all_unlocked()?
+        self.with_shared_lock(|lock_free| {
+            let entries = if lock_free {
+                self.read_store_lock_free()?.envelopes
+            } else {
+                self.read_all_unlocked()?
+            };
+            Ok(entries
                 .into_iter()
                 .find(|entry| entry.key == key)
                 .map(|envelope| CultStoredRecord { version: record_version(&envelope), envelope }))
@@ -2691,16 +2783,13 @@ impl RedbMessagePackBackingStore {
         if let Some(parent) = lock_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
+            && !parent.is_dir()
         {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        let lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
+        refuse_linked(&lock_path)?;
+        let lock = open_lock_once(&lock_path)
             .with_context(|| format!("failed to open {}", lock_path.display()))?;
         lock_with_timeout(&lock, &lock_path, false, LOCK_TIMEOUT)?;
         release_lock(lock, self.open_database().and_then(|database| action(&database)))
@@ -5643,6 +5732,19 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 #[cfg(all(windows, feature = "store"))]
+fn windows_extended_path(path: &Path) -> std::io::Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    let s = abs.to_string_lossy();
+    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        return Ok(abs);
+    }
+    if let Some(unc_tail) = s.strip_prefix(r"\\") {
+        return Ok(PathBuf::from(format!(r"\\?\UNC\{unc_tail}")));
+    }
+    Ok(PathBuf::from(format!(r"\\?\{s}")))
+}
+
+#[cfg(all(windows, feature = "store"))]
 impl ReplaceKernel for WindowsKernel {
     fn rename_posix(&self, staged: &Path, destination: &Path) -> u32 {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
@@ -5654,12 +5756,16 @@ impl ReplaceKernel for WindowsKernel {
             FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
         };
 
-        let abs_destination = match std::path::absolute(destination) {
+        let ext_staged = match windows_extended_path(staged) {
             Ok(path) => path,
             Err(_) => return windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER,
         };
-        let staged_wide = wide(staged);
-        let destination_wide = wide(&abs_destination);
+        let ext_destination = match windows_extended_path(destination) {
+            Ok(path) => path,
+            Err(_) => return windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER,
+        };
+        let staged_wide = wide(&ext_staged);
+        let destination_wide = wide(&ext_destination);
         // FILE_RENAME_INFO ends in a variable-length name: allocate it as u64s for alignment.
         let name_bytes = (destination_wide.len() - 1) * 2;
         let header = std::mem::size_of::<FILE_RENAME_INFO>();
@@ -5695,7 +5801,9 @@ impl ReplaceKernel for WindowsKernel {
     fn move_file_ex(&self, staged: &Path, destination: &Path, flags: u32) -> u32 {
         use windows_sys::Win32::Foundation::GetLastError;
         use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-        let ok = unsafe { MoveFileExW(wide(staged).as_ptr(), wide(destination).as_ptr(), flags) };
+        let staged_ext = windows_extended_path(staged).unwrap_or_else(|_| staged.to_path_buf());
+        let dest_ext = windows_extended_path(destination).unwrap_or_else(|_| destination.to_path_buf());
+        let ok = unsafe { MoveFileExW(wide(&staged_ext).as_ptr(), wide(&dest_ext).as_ptr(), flags) };
         if ok != 0 {
             0
         } else {
@@ -5709,13 +5817,91 @@ impl ReplaceKernel for WindowsKernel {
 }
 
 #[cfg(feature = "store")]
+fn apply_no_follow(opts: &mut OpenOptions) {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "arm", target_arch = "riscv64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400000);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100);
+    }
+    let _ = opts;
+}
+
+#[cfg(feature = "store")]
+fn map_lock_open_error(error: std::io::Error, lock_path: &Path) -> std::io::Error {
+    #[cfg(unix)]
+    {
+        let is_eloop = {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            { error.raw_os_error() == Some(40) }
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            { error.raw_os_error() == Some(62) }
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "dragonfly",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
+            { false }
+        };
+        if is_eloop {
+            return std::io::Error::other(StoreLinkedError {
+                path: lock_path.to_path_buf(),
+            });
+        }
+    }
+    let _ = lock_path;
+    error
+}
+
+#[cfg(feature = "store")]
 fn open_lock_once(lock_path: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .read(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_path)
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).truncate(false).write(true);
+    apply_no_follow(&mut opts);
+    opts.open(lock_path).map_err(|error| map_lock_open_error(error, lock_path))
+}
+
+#[cfg(feature = "store")]
+fn open_lock_read_only_once(lock_path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    apply_no_follow(&mut opts);
+    opts.open(lock_path).map_err(|error| map_lock_open_error(error, lock_path))
+}
+
+#[cfg(feature = "store")]
+fn is_read_only_lock_open_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    ) || (cfg!(unix) && error.raw_os_error() == Some(30))
+        || (cfg!(windows) && error.raw_os_error() == Some(19))
 }
 
 /// Windows ERROR_SHARING_VIOLATION (raw os error 32): another handle holds the lock file open without sharing. On Unix
@@ -10711,6 +10897,180 @@ mod tests {
         }
         let err = refuse_linked(&junction).expect_err("NTFS junction must be refused");
         assert!(err.downcast_ref::<StoreLinkedError>().is_some(), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn reading_existing_store_in_read_only_dir_succeeds_without_creating_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ro_dir = temp.path().join("readonly");
+        fs::create_dir(&ro_dir)?;
+        let store_path = ro_dir.join("cache.cc");
+        let lock_path = ro_dir.join("cache.cc.lock");
+
+        store_with(&store_path, |cache| cache.put("k1", &settings_one()).map(drop))?;
+        fs::remove_file(&lock_path)?;
+
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            let orig = fs::metadata(&ro_dir)?.permissions();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555))?;
+            struct Guard(PathBuf, fs::Permissions);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, self.1.clone());
+                }
+            }
+            Guard(ro_dir.clone(), orig)
+        };
+
+        #[cfg(windows)]
+        let _restore = {
+            let status = std::process::Command::new("icacls")
+                .args([
+                    ro_dir.to_string_lossy().as_ref(),
+                    "/deny",
+                    "*S-1-1-0:(WD,AD)",
+                ])
+                .output()?;
+            assert!(status.status.success(), "icacls deny failed: {:?}", status);
+            struct Guard(PathBuf);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    let _ = std::process::Command::new("icacls")
+                        .args([self.0.to_string_lossy().as_ref(), "/remove:d", "*S-1-1-0"])
+                        .output();
+                }
+            }
+            Guard(ro_dir.clone())
+        };
+
+        let store = SingleFileMessagePackBackingStore::new(&store_path);
+        let pulled = store.pull_all()?;
+        assert_eq!(pulled.len(), 1);
+        assert_eq!(pulled[0].key, "k1");
+        assert!(store.read("k1")?.is_some());
+        assert!(!store.pull_schema_catalog()?.is_empty());
+        assert!(!lock_path.exists(), "read must not create .lock");
+
+        let mut cache = CultCache::new();
+        cache.register_entry_type::<Settings>()?;
+        cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&store_path))?;
+        cache.pull_all_backing_stores()?;
+        assert_eq!(cache.get_required::<Settings>("k1")?, settings_one());
+        assert!(!lock_path.exists(), "pull_all_backing_stores must not create .lock");
+        Ok(())
+    }
+
+    #[test]
+    fn reading_existing_store_with_read_only_lock_file_succeeds() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store_path = temp.path().join("cache.cc");
+        let lock_path = temp.path().join("cache.cc.lock");
+        let mut writer = SingleFileMessagePackBackingStore::new(&store_path);
+        writer.push(&snapshot_envelope("k1", b"v1"))?;
+
+        let mut perms = fs::metadata(&lock_path)?.permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&lock_path, perms.clone())?;
+        struct Restore(PathBuf, fs::Permissions);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let mut p = self.1.clone();
+                p.set_readonly(false);
+                let _ = fs::set_permissions(&self.0, p);
+            }
+        }
+        let _restore = Restore(lock_path.clone(), perms);
+
+        let store = SingleFileMessagePackBackingStore::new(&store_path);
+        assert_eq!(store.pull_all()?.len(), 1);
+        assert!(store.read("k1")?.is_some());
+        assert!(!store.pull_schema_catalog()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn linked_lock_file_is_refused_on_read_and_write() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("real.lock");
+        fs::write(&target, b"")?;
+        let store_path = temp.path().join("store.cc");
+        SingleFileMessagePackBackingStore::new(&store_path).push(&snapshot_envelope("k", b"v"))?;
+        let lock_path = temp.path().join("store.cc.lock");
+        fs::remove_file(&lock_path)?;
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &lock_path)?;
+        #[cfg(windows)]
+        {
+            let target_dir = temp.path().join("lock_target_dir");
+            fs::create_dir(&target_dir)?;
+            let out = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J", lock_path.to_string_lossy().as_ref(), target_dir.to_string_lossy().as_ref()])
+                .output()?;
+            if !out.status.success() {
+                return Ok(());
+            }
+        }
+
+        let mut store = SingleFileMessagePackBackingStore::new(&store_path);
+        for err in [
+            store.pull_all().unwrap_err(),
+            store.read("k").unwrap_err(),
+            store.pull_schema_catalog().unwrap_err(),
+            store.push(&snapshot_envelope("k2", b"v2")).unwrap_err(),
+        ] {
+            assert!(err.downcast_ref::<StoreLinkedError>().is_some(), "expected StoreLinkedError, got: {err:#}");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_posix_succeeds_for_long_extended_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut deep = temp.path().to_path_buf();
+        for i in 0..8 {
+            deep = deep.join(format!("segment_{i}_0123456789abcdef0123456789"));
+        }
+        let ext_deep = windows_extended_path(&deep)?;
+        fs::create_dir_all(&ext_deep)?;
+        let staged = deep.join("staged.tmp");
+        let dest = deep.join("store.cc");
+        assert!(dest.to_string_lossy().len() >= 260, "expected path >= 260 chars, got {}", dest.display());
+        fs::write(windows_extended_path(&staged)?, b"new-long-bytes")?;
+        fs::write(windows_extended_path(&dest)?, b"old-long-bytes")?;
+        let code = WindowsKernel.rename_posix(&staged, &dest);
+        assert_eq!(code, 0, "rename_posix failed on long path with Win32 error {code}");
+        assert_eq!(fs::read(windows_extended_path(&dest)?)?, b"new-long-bytes");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lock_free_read_retries_transient_not_found_when_lock_exists() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store_path = temp.path().join("store.cc");
+        let lock_path = temp.path().join("store.cc.lock");
+        let mut writer = SingleFileMessagePackBackingStore::new(&store_path);
+        writer.push(&snapshot_envelope("k1", b"v1"))?;
+        let bytes = fs::read(&store_path)?;
+        fs::remove_file(&store_path)?;
+        assert!(lock_path.exists());
+
+        let delayed_path = store_path.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            fs::write(&delayed_path, bytes).expect("restore store");
+        });
+
+        let reader = SingleFileMessagePackBackingStore::new(&store_path);
+        let envelopes = reader.pull_all_read_only_snapshot()?;
+        handle.join().expect("restorer thread");
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(envelopes[0].key, "k1");
         Ok(())
     }
 }
