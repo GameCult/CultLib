@@ -1004,29 +1004,51 @@ fn payload_and_snapshot_output_budgets_fail_closed() -> Result<()> {
         message_id: "budget-exact".into(),
         document: document("budget", vec![7; 64]),
     };
-    let encoded = encode_cultnet_message_to_vec(&message, CultNetWireContract::CultNetSchemaV0)?;
+    let _encoded = encode_cultnet_message_to_vec(&message, CultNetWireContract::CultNetSchemaV0)?;
     // The put's frame is exactly both budgets, so the first put is admitted only
     // if a charge equal to a limit fits it.
-    let budget = encoded.len();
-    assert!(
-        served_alone_bytes(&document("budget", vec![7; 64]))? <= budget,
-        "fixture: the snapshot limit must admit the put"
-    );
+    let snap_req = CultNetMessage::SnapshotRequest {
+        message_id: "0".into(),
+        schema_ids: None,
+        record_keys: Some(vec!["budget".into()]),
+    };
+    let snap_req_bytes =
+        encode_cultnet_message_to_vec(&snap_req, CultNetWireContract::CultNetSchemaV0)?.len();
+    let snap_doc = document("budget", vec![7; 64]);
+    let snap_bytes = served_alone_bytes(&snap_doc)?;
+    let budget = snap_bytes + snap_req_bytes;
     let options = CultMeshRudpDocumentServerOptions {
         max_admitted_payload_bytes: budget,
         max_admitted_payload_bytes_per_session: budget,
-        max_snapshot_response_bytes: budget,
+        max_snapshot_response_bytes: snap_bytes,
         ..Default::default()
     };
-    let mut budget_server = server(options, clock, sink.clone(), Source::default())?;
+    let mut budget_server = server(
+        options,
+        clock,
+        sink.clone(),
+        Source::documents(vec![snap_doc]),
+    )?;
     let target = budget_server.local_addr()?;
     let mut first = client(target, 111)?;
     let mut second = client(target, 112)?;
     connect(&mut budget_server, &mut [&mut first, &mut second])?;
-    send(&mut first, &message)?;
-    budget_server.poll_once()?;
+    while !matches!(budget_server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    // First holds an unacknowledged snapshot reply (`snap_bytes`) in flight.
+    send(&mut first, &snap_req)?;
+    while !matches!(budget_server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    // While first's snapshot reply (`snap_bytes`) is unacknowledged, second's put (`encoded.len() > snap_req_bytes`)
+    // exceeds `max_admitted_payload_bytes`.
     send(&mut second, &message)?;
-    budget_server.poll_once()?;
+    while !matches!(budget_server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    assert_eq!(sink.0.lock().unwrap().receipts.len(), 0);
+    // Once first receives & acknowledges the snapshot reply, the in-flight budget frees up.
+    while first.receive_once()?.is_some() {}
+    first.ping(Vec::new())?;
+    while !matches!(budget_server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    thread::sleep(Duration::from_millis(60));
+    second.poll_resends()?;
+    while !matches!(budget_server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
     assert_eq!(sink.0.lock().unwrap().receipts.len(), 1);
 
     let oversized = Source::documents(vec![document("oversized", vec![8; 512])]);
@@ -2397,9 +2419,7 @@ fn a_receipt_session_that_runs_out_of_payload_budget_is_ended_not_left_silent() 
     let mut peer = client(server.local_addr()?, 214)?;
     connect(&mut server, &mut [&mut peer])?;
     send_reliable(&mut peer, &receipt_hello())?;
-    for index in 0..20 {
-        send_reliable(&mut peer, &put(&format!("w{index}"), &format!("note:{index}"), vec![1; 64]))?;
-    }
+    send_reliable(&mut peer, &put("w-over", "note:over", vec![1; 420]))?;
     frames_after(&mut server, &mut peer, usize::MAX)?;
     assert_eq!(server.session_count(), 0, "the writes the budget dropped were answered by ending the session");
     Ok(())
@@ -3802,5 +3822,302 @@ fn an_ungranted_peer_is_refused_for_authority_before_its_stamp_is_judged() -> Re
         Some(CultMeshRudpRejectionReason::SinkRefused(_))
     ));
     assert!(sink.0.lock().unwrap().receipts.is_empty());
+    Ok(())
+}
+
+/// A healthy RUDP session transferring > 5 MiB across sequential writes and snapshot reads
+/// stays alive under the default 4 MiB per-session in-flight cap (B5 regression).
+#[test]
+fn rudp_document_server_transfers_over_5_mib_sequentially() -> Result<()> {
+    let chunk = vec![0xcd_u8; 32 * 1024];
+    let options = CultMeshRudpDocumentServerOptions::default();
+    assert_eq!(options.max_admitted_payload_bytes_per_session, 4 * 1024 * 1024);
+
+    let sink = Sink::default();
+    let source = Source::documents(vec![document("stream-key", chunk.clone())]);
+    let clock = Clock::new(80_000);
+    let mut server = server(options, clock.clone(), sink.clone(), source)?;
+    let mut peer = client(server.local_addr()?, 955)?;
+    connect(&mut server, &mut [&mut peer])?;
+
+    let drain_until = |server: &mut CultMeshRudpDocumentServer<Sink, Source, Clock>,
+                       peer: &mut CultNetRudpSocketTransportConnection|
+     -> Result<CultNetMessage> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+            peer.poll_resends()?;
+            while let Some(frame) = peer.receive_once()? {
+                if frame.channel_id == "schema" {
+                    return decode_cultnet_message_from_slice(
+                        &frame.payload,
+                        CultNetWireContract::CultNetSchemaV0,
+                    );
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        anyhow::bail!("timed out waiting for RUDP schema message");
+    };
+
+    send_reliable(&mut peer, &receipt_hello())?;
+    let hello_reply = drain_until(&mut server, &mut peer)?;
+    assert!(matches!(hello_reply, CultNetMessage::Hello { .. }));
+
+    let iterations = 90usize; // 90 * 32 KiB write + 90 * 32 KiB snapshot = ~5.76 MiB (> 5 MiB)
+    for idx in 0..iterations {
+        clock.set(80_000 + (idx as u64) * 50);
+        let msg_id = format!("rudp-put-{idx}");
+        let snap_id = format!("rudp-snap-{idx}");
+        send_reliable(
+            &mut peer,
+            &CultNetMessage::DocumentPutRaw {
+                message_id: msg_id.clone(),
+                document: document("stream-key", chunk.clone()),
+            },
+        )?;
+        let ack = drain_until(&mut server, &mut peer)?;
+        assert!(
+            matches!(&ack, CultNetMessage::WriteAdmitted { message_id, .. } if *message_id == msg_id),
+            "expected WriteAdmitted for {msg_id}, got {ack:?}"
+        );
+
+        send_reliable(
+            &mut peer,
+            &CultNetMessage::SnapshotRequest {
+                message_id: snap_id.clone(),
+                schema_ids: None,
+                record_keys: Some(vec!["stream-key".into()]),
+            },
+        )?;
+        match drain_until(&mut server, &mut peer)? {
+            CultNetMessage::SnapshotResponseRaw { message_id, documents } => {
+                assert_eq!(message_id, snap_id);
+                assert_eq!(documents.len(), 1);
+                assert_eq!(documents[0].payload.len(), chunk.len());
+            }
+            other => panic!("expected SnapshotResponseRaw for {snap_id}, got {other:?}"),
+        }
+        while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    }
+    assert_eq!(server.session_count(), 1);
+    assert_eq!(sink.0.lock().unwrap().receipts.len(), iterations);
+    Ok(())
+}
+
+#[test]
+fn rudp_document_server_does_not_leak_budget_on_duplicate_or_evicted_fragments() -> Result<()> {
+    let options = CultMeshRudpDocumentServerOptions {
+        max_admitted_payload_bytes: 600,
+        max_admitted_payload_bytes_per_session: 600,
+        max_snapshot_response_bytes: 600,
+        ..Default::default()
+    };
+    let sink = Sink::default();
+    let mut server = server(options, Clock::new(85_000), sink.clone(), Source::default())?;
+    let mut peer = RawPeer::connect(&mut server, 960)?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+
+    // Send 70 incomplete 2-fragment unreliable sets (exceeding the 64-set fragment buffer,
+    // causing eviction) plus duplicate fragment_index=0 packets totaling > 20 KiB >> 600B budget.
+    for frag_id in 1_u16..=70_u16 {
+        for _dup in 0..2 {
+            let pkt = cultnet_rs::CultNetRudpPacket {
+                packet_type: cultnet_rs::CultNetRudpPacketType::Data,
+                connection_id: 960,
+                sequence: 0,
+                ack: 0,
+                ack_mask: 0,
+                channel_id: "schema".into(),
+                reliable: false,
+                ordered: false,
+                sequenced: false,
+                fragment_id: frag_id,
+                fragment_index: 0,
+                fragment_count: 2,
+                payload: vec![0xaa; 250],
+            };
+            peer.send_packet(&pkt)?;
+            while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+        }
+    }
+
+    // Valid put under 600B still succeeds cleanly because duplicate/evicted fragments leaked 0 budget.
+    peer.send(&CultNetMessage::DocumentPutRaw {
+        message_id: "after-frag-evict".into(),
+        document: document("frag-ok", vec![1; 64]),
+    })?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    assert_eq!(sink.0.lock().unwrap().receipts.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn rudp_document_server_does_not_leak_queued_snapshot_budget_while_one_packet_remains_unacked()
+-> Result<()> {
+    let payload_doc = document("snap-doc", vec![0x55; 2_500]);
+    let options = CultMeshRudpDocumentServerOptions {
+        max_fragment_bytes: 64,
+        max_pending_reliable_packets_per_session: 128,
+        max_admitted_payload_bytes: 6_000,
+        max_admitted_payload_bytes_per_session: 6_000,
+        max_snapshot_response_bytes: 4_000,
+        ..Default::default()
+    };
+    let sink = Sink::default();
+    let source = Source::documents(vec![payload_doc]);
+    let mut server = server(options, Clock::new(86_000), sink.clone(), source)?;
+    let mut peer = RawPeer::connect(&mut server, 961)?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+
+    // Negotiate write receipts and ACK server's Hello.
+    peer.send(&receipt_hello())?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    let hello_pkt = peer.receive().expect("server hello");
+    let ack_hello = cultnet_rs::CultNetRudpPacket {
+        packet_type: cultnet_rs::CultNetRudpPacketType::Ack,
+        connection_id: 961,
+        sequence: 0,
+        ack: hello_pkt.sequence,
+        ack_mask: 0,
+        channel_id: "control".into(),
+        reliable: false,
+        ordered: false,
+        sequenced: false,
+        fragment_id: 0,
+        fragment_index: 0,
+        fragment_count: 0,
+        payload: Vec::new(),
+    };
+    peer.send_packet(&ack_hello)?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+
+    // Trigger one WriteAdmitted packet (`unacked_seq`) and intentionally NEVER ACK it,
+    // keeping `outstanding_reliable_packet_count() >= 1` for the entire test!
+    peer.send(&CultNetMessage::DocumentPutRaw {
+        message_id: "hold-unacked".into(),
+        document: document("held", vec![1; 16]),
+    })?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    let unacked_pkt = peer.receive().expect("write admitted packet");
+    let unacked_seq = unacked_pkt.sequence;
+
+    // Now request 5 large fragmented snapshots (> 32 fragments each, forcing `queued_reliable`
+    // + `ready_to_send` promotion). Total snapshot bytes (~13 KiB) > 6,000B budget.
+    let mut last_ack = unacked_seq;
+    for idx in 0..5 {
+        peer.send(&CultNetMessage::SnapshotRequest {
+            message_id: format!("qsnap-{idx}"),
+            schema_ids: None,
+            record_keys: Some(vec!["snap-doc".into()]),
+        })?;
+        while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+
+        let mut received_seqs = Vec::new();
+        let mut received_bytes = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Some(pkt) = peer.receive() {
+                if pkt.sequence == unacked_seq {
+                    continue;
+                }
+                received_seqs.push(pkt.sequence);
+                received_bytes += pkt.payload.len();
+                // ACK each received snapshot fragment immediately without ACKing `unacked_seq`,
+                // driving `ready_to_send` promotion from `queued_reliable`.
+                if pkt.sequence > last_ack {
+                    last_ack = pkt.sequence;
+                }
+                let mut mask = 0_u32;
+                for bit in 0..32 {
+                    let s = last_ack.wrapping_sub(bit + 1);
+                    if s != unacked_seq && s > unacked_seq {
+                        mask |= 1_u32 << bit;
+                    }
+                }
+                peer.send_packet(&cultnet_rs::CultNetRudpPacket {
+                    packet_type: cultnet_rs::CultNetRudpPacketType::Ack,
+                    connection_id: 961,
+                    sequence: 0,
+                    ack: last_ack,
+                    ack_mask: mask,
+                    channel_id: "control".into(),
+                    reliable: false,
+                    ordered: false,
+                    sequenced: false,
+                    fragment_id: 0,
+                    fragment_index: 0,
+                    fragment_count: 0,
+                    payload: Vec::new(),
+                })?;
+                while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+                if received_bytes >= 2_500 && pkt.fragment_index + 1 == pkt.fragment_count {
+                    break;
+                }
+            }
+        }
+        assert!(
+            received_seqs.len() > 32,
+            "iteration {idx}: expected > 32 fragments to exercise queued_reliable, got {}",
+            received_seqs.len()
+        );
+    }
+    assert_eq!(server.session_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn rudp_document_server_bounds_oversized_schema_fragments_to_session_payload_cap() -> Result<()> {
+    let options = CultMeshRudpDocumentServerOptions {
+        max_admitted_payload_bytes: 4_096,
+        max_admitted_payload_bytes_per_session: 2_048,
+        max_snapshot_response_bytes: 2_048,
+        ..Default::default()
+    };
+    let sink = Sink::default();
+    let mut server = server(options, Clock::new(87_000), sink.clone(), Source::default())?;
+    let mut attacker = RawPeer::connect(&mut server, 962)?;
+    let mut honest = RawPeer::connect(&mut server, 963)?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    assert_eq!(server.session_count(), 2);
+
+    // Send reliable fragmented schema frames totaling 5 x 1,000 = 5,000 bytes (> 2,048B cap).
+    // Each 1,000B packet is under `payload_budget_allows`, so `CultNetRudpSession::set_max_payload_bytes(Some(2_048))`
+    // is what catches the oversized fragment set inside `session.receive` and ends only the attacker's session.
+    for frag_idx in 0_u16..5_u16 {
+        let pkt = cultnet_rs::CultNetRudpPacket {
+            packet_type: cultnet_rs::CultNetRudpPacketType::Data,
+            connection_id: 962,
+            sequence: 101 + u32::from(frag_idx),
+            ack: 0,
+            ack_mask: 0,
+            channel_id: "schema".into(),
+            reliable: true,
+            ordered: true,
+            sequenced: false,
+            fragment_id: 1,
+            fragment_index: frag_idx,
+            fragment_count: 5,
+            payload: vec![0xbb; 1_000],
+        };
+        attacker.send_packet(&pkt)?;
+        while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    }
+    assert_eq!(server.session_count(), 1);
+
+    // Honest peer still succeeds cleanly while attacker session is rejected/ended.
+    honest.send(&CultNetMessage::DocumentPutRaw {
+        message_id: "honest-after-oversized-frag".into(),
+        document: document("honest-key", vec![7; 64]),
+    })?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    assert_eq!(sink.0.lock().unwrap().receipts.len(), 1);
+
+    attacker.send(&CultNetMessage::DocumentPutRaw {
+        message_id: "attacker-follow-up".into(),
+        document: document("attacker-key", vec![9; 64]),
+    })?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    assert_eq!(sink.0.lock().unwrap().receipts.len(), 1);
     Ok(())
 }

@@ -1,3 +1,20 @@
+from .authority import (
+    AUTHENTICATED_REMOTE,
+    LOCAL_DEVELOPMENT,
+    AuthorityRoute,
+    AuthorityRouteRefusal,
+    AuthorityTrustPolicy,
+    P256PublicKey,
+    RouteCertificate,
+    SessionAccepted,
+    SessionOpen,
+    VerifiedRoute,
+    canonical_route,
+    canonical_session,
+    is_loopback_endpoint,
+    is_protected_endpoint,
+    verify_session_proof,
+)
 from .client import (
     CultMeshDiscoveryClient,
     CultMeshDocumentSubscription,
@@ -26,6 +43,8 @@ from .node import (
 )
 from .server import CULTMESH_RUDP_DEFAULT_MAX_FRAGMENT_BYTES, CultMeshLocalServer
 from .session import (
+    AuthorityResolver,
+    CultMeshAuthorityResolver,
     CultMeshGameSession,
     CultMeshGameSessionOptions,
     CultMeshPrediction,
@@ -73,6 +92,13 @@ from cultnet_py.cultmesh_contracts import (
 )
 
 __all__ = [
+    "AUTHENTICATED_REMOTE",
+    "LOCAL_DEVELOPMENT",
+    "AuthorityResolver",
+    "AuthorityRoute",
+    "AuthorityRouteRefusal",
+    "AuthorityTrustPolicy",
+    "CultMeshAuthorityResolver",
     "CultMeshNode",
     "CultMeshNodeOptions",
     "CultMeshDatabase",
@@ -123,18 +149,28 @@ __all__ = [
     "CultMeshVerseCatalog",
     "CultMeshVerseCompatibility",
     "CultMeshVerseDescriptor",
+    "P256PublicKey",
     "READY_SCHEMA_VERSION",
     "PEER_EXCHANGE_REQUEST",
     "PEER_EXCHANGE_RESPONSE",
+    "RouteCertificate",
     "SIMULATION_FACT_DOCUMENT_TYPE",
     "SIMULATION_FACT_SCHEMA_VERSION",
+    "SessionAccepted",
+    "SessionOpen",
     "VERSE_CATALOG_REQUEST",
     "VERSE_CATALOG_RESPONSE",
+    "VerifiedRoute",
+    "canonical_route",
+    "canonical_session",
     "create_node",
     "daemon_ready_document",
+    "is_loopback_endpoint",
+    "is_protected_endpoint",
     "peer_from_wire",
     "peer_exchange_request",
     "simulation_fact_document",
+    "verify_session_proof",
     "verse_catalog_request",
     "verse_from_wire",
 ]

@@ -1229,7 +1229,11 @@ test("P8: a reliable send still queued behind reliableSendTail rejects instead o
 
 test("ERR_BACKPRESSURE (-3) retries on clear and never calls streamClose after concurrent dispose() releases runtime", async (t) => {
   if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
-  const provider = await CultMeshQuicRealtimeProvider.listen({ host: "127.0.0.1", port: 0 });
+  const provider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+    clientTrust: "allow-any-rpk",
+  });
   try {
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const candidate: CultMeshRealtimeCandidate = {
@@ -1370,6 +1374,7 @@ test("connectAnyAddress dual-stack localhost disposes settled losing attempt and
   }
 
   const serverIdentity = generateQuicRpkIdentity();
+  const clientIdentity = generateQuicRpkIdentity();
   let providerV6: CultMeshQuicRealtimeProvider | undefined;
   let providerV4: CultMeshQuicRealtimeProvider | undefined;
   let sharedPort = 0;
@@ -1379,6 +1384,8 @@ test("connectAnyAddress dual-stack localhost disposes settled losing attempt and
       host: "::1",
       port: 0,
       serverIdentity,
+      clientTrust: "allow-list",
+      allowedClientPeerIds: [clientIdentity.peerIdHex],
     });
     const port = parseQuicRealtimeEndpoint(v6.advertisedEndpoint).port;
     try {
@@ -1386,6 +1393,8 @@ test("connectAnyAddress dual-stack localhost disposes settled losing attempt and
         host: "127.0.0.1",
         port,
         serverIdentity,
+        clientTrust: "allow-list",
+        allowedClientPeerIds: [clientIdentity.peerIdHex],
       });
       providerV6 = v6;
       providerV4 = v4;
@@ -1424,7 +1433,7 @@ test("connectAnyAddress dual-stack localhost disposes settled losing attempt and
       );
     };
 
-    const connector = new CultMeshQuicRealtimeConnector({ handshakeTimeoutMs: 5_000 });
+    const connector = new CultMeshQuicRealtimeConnector({ clientIdentity, handshakeTimeoutMs: 5_000 });
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const winner = await connector.connect(
       {
@@ -1474,6 +1483,7 @@ test("connectAnyAddress returns winning Attempt 2 when Attempt 1 rejects in the 
   }
 
   const serverIdentity = generateQuicRpkIdentity();
+  const clientIdentity = generateQuicRpkIdentity();
   let providerV6: CultMeshQuicRealtimeProvider | undefined;
   let providerV4: CultMeshQuicRealtimeProvider | undefined;
   let sharedPort = 0;
@@ -1483,6 +1493,8 @@ test("connectAnyAddress returns winning Attempt 2 when Attempt 1 rejects in the 
       host: "::1",
       port: 0,
       serverIdentity,
+      clientTrust: "allow-list",
+      allowedClientPeerIds: [clientIdentity.peerIdHex],
     });
     const port = parseQuicRealtimeEndpoint(v6.advertisedEndpoint).port;
     try {
@@ -1490,6 +1502,8 @@ test("connectAnyAddress returns winning Attempt 2 when Attempt 1 rejects in the 
         host: "127.0.0.1",
         port,
         serverIdentity,
+        clientTrust: "allow-list",
+        allowedClientPeerIds: [clientIdentity.peerIdHex],
       });
       providerV6 = v6;
       providerV4 = v4;
@@ -1531,7 +1545,7 @@ test("connectAnyAddress returns winning Attempt 2 when Attempt 1 rejects in the 
       );
     };
 
-    const connector = new CultMeshQuicRealtimeConnector({ handshakeTimeoutMs: 5_000 });
+    const connector = new CultMeshQuicRealtimeConnector({ clientIdentity, handshakeTimeoutMs: 5_000 });
     const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
     const winner = await connector.connect(
       {

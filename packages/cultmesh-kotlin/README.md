@@ -465,6 +465,12 @@ luma frames and microphone PCM blocks. The document is observation transport,
 not synchronization authority: the device owns capture and local timestamps,
 while Mimir or another consumer owns alignment and interpretation.
 
+## Scope & Trust Boundary
+
+- **WebSocket transport (`CultNetWebSocketClient`)**: supports `ws://` and TLS `wss://` (with HTTPS hostname verification + SNI, RFC 6455 `Sec-WebSocket-Accept` verification, bounded 64 KiB handshake headers, and bounded `maxPayloadBytes`, default 16 MiB).
+- **Authority lease catalog (`CultMeshAuthorityLeaseCatalog`)**: fails closed by default (`allowUnsignedLocalLeases = false`), requiring verified lease signatures (`CultMeshHmacAuthorityLeaseVerifier` or custom `CultMeshAuthorityLeaseVerifier`), monotonic `authorityEpoch`, and non-revocation.
+- **Current Kotlin scope limits**: Kotlin does not yet implement the Ed25519 RPK QUIC transport (`cultnet+quic` / `cultmesh-state+quic`) or Odin ECDSA P-256 route-certificate verification (`CultMeshAuthorityProof`); use `wss://` or a WireGuard/authenticated overlay for remote connections, and keep `rudp://` on trusted loopback or overlay links.
+
 ## Build
 
 ```powershell

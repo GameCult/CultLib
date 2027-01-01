@@ -325,8 +325,17 @@ pub fn is_loopback_endpoint(endpoint: &str) -> bool {
 }
 
 pub fn is_protected_endpoint(endpoint: &str) -> bool {
-    split_endpoint(endpoint)
-        .is_some_and(|(scheme, _)| scheme == "wss" || scheme == "https" || scheme.contains("quic"))
+    split_endpoint(endpoint).is_some_and(|(scheme, _)| {
+        matches!(
+            scheme.as_str(),
+            "wss"
+                | "https"
+                | "quic"
+                | "cultnet-quic"
+                | "cultnet+quic"
+                | "cultmesh-state+quic"
+        )
+    })
 }
 
 /// Consumer-owned policy. Fails closed unless a route is valid under it.

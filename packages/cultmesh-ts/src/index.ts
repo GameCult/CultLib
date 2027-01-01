@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { createSocket, type Socket } from "node:dgram";
 import { decodeWireValue, encodeWireValue } from "@gamecult/cultnet-ts/wire";
 
@@ -4396,11 +4397,95 @@ export interface CultMeshAuthorityLease {
   shardIds?: readonly string[];
   validFrom: Date;
   expiresAt: Date;
+  issuerRuntimeId?: string;
+  authorityEpoch?: number;
+  signature?: string;
+  revoked?: boolean;
+}
+
+export type CultMeshAuthorityLeaseVerifier = (lease: CultMeshAuthorityLease) => boolean;
+
+export interface CultMeshAuthorityLeaseCatalogOptions {
+  readonly signatureVerifier?: CultMeshAuthorityLeaseVerifier;
+  readonly allowUnsignedLocalLeases?: boolean;
+}
+
+export class CultMeshHmacAuthorityLeaseVerifier {
+  readonly #keysByIssuer = new Map<string, Buffer>();
+
+  public constructor(keysByIssuer: Record<string, Uint8Array | string>) {
+    for (const [issuer, key] of Object.entries(keysByIssuer)) {
+      requireNonEmpty(issuer, "issuer");
+      this.#keysByIssuer.set(
+        issuer,
+        typeof key === "string" ? Buffer.from(key, "utf8") : Buffer.from(key),
+      );
+    }
+  }
+
+  public static canonicalPayload(lease: CultMeshAuthorityLease): Uint8Array {
+    return encodeWireValue([
+      "cultmesh.authority_lease.v1",
+      lease.leaseId,
+      lease.verseId,
+      lease.peerId,
+      [...lease.roles],
+      lease.validFrom.toISOString(),
+      lease.expiresAt.toISOString(),
+      [...(lease.shardIds ?? [])],
+      lease.issuerRuntimeId ?? "local",
+      lease.authorityEpoch ?? 0,
+    ]);
+  }
+
+  public sign(lease: CultMeshAuthorityLease): string {
+    const issuer = lease.issuerRuntimeId ?? "local";
+    const key = this.#keysByIssuer.get(issuer);
+    if (!key) {
+      throw new Error(`No HMAC lease key registered for issuer '${issuer}'.`);
+    }
+    const digest = createHmac("sha256", key)
+      .update(CultMeshHmacAuthorityLeaseVerifier.canonicalPayload(lease))
+      .digest("base64url");
+    return `hmac-sha256:${digest}`;
+  }
+
+  public issue(lease: CultMeshAuthorityLease): CultMeshAuthorityLease {
+    return { ...lease, signature: this.sign(lease) };
+  }
+
+  public verify(lease: CultMeshAuthorityLease): boolean {
+    if (!lease.signature || lease.signature.trim().length === 0) {
+      return false;
+    }
+    let expected: string;
+    try {
+      expected = this.sign(lease);
+    } catch {
+      return false;
+    }
+    const actualBuf = Buffer.from(lease.signature, "utf8");
+    const expectedBuf = Buffer.from(expected, "utf8");
+    return actualBuf.length === expectedBuf.length && timingSafeEqual(actualBuf, expectedBuf);
+  }
+}
+
+function leaseScopeKey(verseId: string, peerId: string): string {
+  return JSON.stringify([verseId, peerId]);
 }
 
 export class CultMeshAuthorityLeaseCatalog {
   readonly #leases = new Map<string, CultMeshAuthorityLease>();
+  readonly #revokedLeaseIds = new Set<string>();
+  readonly #maxEpochByScope = new Map<string, number>();
   readonly #subscribers = new Set<(lease: CultMeshAuthorityLease) => void>();
+  readonly #signatureVerifier?: CultMeshAuthorityLeaseVerifier;
+  readonly #allowUnsignedLocalLeases: boolean;
+
+  public constructor(options: CultMeshAuthorityLeaseCatalogOptions = {}) {
+    this.#signatureVerifier = options.signatureVerifier;
+    this.#allowUnsignedLocalLeases = options.allowUnsignedLocalLeases ?? false;
+  }
 
   public get leases(): readonly CultMeshAuthorityLease[] {
     return [...this.#leases.values()].sort((left, right) =>
@@ -4415,12 +4500,49 @@ export class CultMeshAuthorityLeaseCatalog {
     };
   }
 
+  public revoke(leaseId: string): boolean {
+    requireNonEmpty(leaseId, "leaseId");
+    const existed = this.#leases.has(leaseId);
+    this.#revokedLeaseIds.add(leaseId);
+    return existed;
+  }
+
   public upsert(lease: CultMeshAuthorityLease): void {
     requireNonEmpty(lease.leaseId, "lease.leaseId");
     requireNonEmpty(lease.verseId, "lease.verseId");
     requireNonEmpty(lease.peerId, "lease.peerId");
     if (lease.expiresAt <= lease.validFrom) {
       throw new Error("CultMesh authority lease expiry must be after validFrom.");
+    }
+    if (lease.authorityEpoch !== undefined && (!Number.isInteger(lease.authorityEpoch) || lease.authorityEpoch < 0)) {
+      throw new RangeError("CultMesh authority lease authorityEpoch must be a non-negative integer.");
+    }
+
+    // Verify proof/signature BEFORE mutating #maxEpochByScope, #revokedLeaseIds, or #leases.
+    if (this.#signatureVerifier) {
+      if (!lease.signature || lease.signature.trim().length === 0 || !this.#signatureVerifier(lease)) {
+        throw new Error("CultMesh authority lease failed signature verification.");
+      }
+    } else if (!this.#allowUnsignedLocalLeases) {
+      throw new Error(
+        "CultMesh authority lease catalog requires a signatureVerifier unless allowUnsignedLocalLeases is enabled.",
+      );
+    }
+
+    if (!this.#allowUnsignedLocalLeases && lease.authorityEpoch === undefined) {
+      throw new Error("CultMesh authority lease requires authorityEpoch unless allowUnsignedLocalLeases is enabled.");
+    }
+
+    if (lease.authorityEpoch !== undefined) {
+      const scopeKey = leaseScopeKey(lease.verseId, lease.peerId);
+      const previousEpoch = this.#maxEpochByScope.get(scopeKey);
+      if (previousEpoch !== undefined && lease.authorityEpoch < previousEpoch) {
+        throw new Error("CultMesh authority lease authorityEpoch must not regress.");
+      }
+      this.#maxEpochByScope.set(scopeKey, lease.authorityEpoch);
+    }
+    if (lease.revoked) {
+      this.#revokedLeaseIds.add(lease.leaseId);
     }
 
     this.#leases.set(lease.leaseId, lease);
@@ -4447,6 +4569,32 @@ export class CultMeshAuthorityLeaseCatalog {
 
     const lease = this.#leases.get(peer.authorityLeaseId);
     if (!lease) {
+      return false;
+    }
+    if (lease.revoked || this.#revokedLeaseIds.has(lease.leaseId)) {
+      return false;
+    }
+    if (lease.authorityEpoch !== undefined) {
+      if (!Number.isInteger(lease.authorityEpoch) || lease.authorityEpoch < 0) {
+        return false;
+      }
+      const scopeKey = leaseScopeKey(lease.verseId, lease.peerId);
+      const maxEpoch = this.#maxEpochByScope.get(scopeKey);
+      if (maxEpoch !== undefined && lease.authorityEpoch < maxEpoch) {
+        return false;
+      }
+    } else if (!this.#allowUnsignedLocalLeases) {
+      return false;
+    }
+
+    if (this.#signatureVerifier) {
+      if (!lease.signature || lease.signature.trim().length === 0) {
+        return false;
+      }
+      if (!this.#signatureVerifier(lease)) {
+        return false;
+      }
+    } else if (!this.#allowUnsignedLocalLeases) {
       return false;
     }
 
@@ -5579,8 +5727,10 @@ export class CultMesh {
     return new CultMeshPeerCatalog();
   }
 
-  public static createAuthorityLeaseCatalog(): CultMeshAuthorityLeaseCatalog {
-    return new CultMeshAuthorityLeaseCatalog();
+  public static createAuthorityLeaseCatalog(
+    options: CultMeshAuthorityLeaseCatalogOptions = {},
+  ): CultMeshAuthorityLeaseCatalog {
+    return new CultMeshAuthorityLeaseCatalog(options);
   }
 
   public static createStreamCatalog(): CultMeshStreamCatalog {

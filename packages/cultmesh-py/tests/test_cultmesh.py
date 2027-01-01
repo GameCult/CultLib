@@ -2026,6 +2026,45 @@ class CultMeshTests(unittest.TestCase):
             self.assertEqual(stored.committed_at, "2026-06-13T00:00:00Z")
             self.assertEqual(committed.fact.fact_id, stored.fact_id)
 
+    @staticmethod
+    def _signed_session_authority(
+        node: Any,
+        *extra_peer_ids: str,
+        peer_catalog: CultMeshPeerCatalog | None = None,
+    ) -> tuple[CultMeshPeerCatalog, CultMeshAuthorityLeaseCatalog, CultMeshPeerCard]:
+        verifier = CultMeshHmacAuthorityLeaseVerifier({"odin": b"test-session-secret"})
+        leases = CultMeshAuthorityLeaseCatalog(
+            signature_verifier=verifier.verify,
+            require_verified_signatures=True,
+        )
+        peers = peer_catalog or CultMeshPeerCatalog()
+        now = datetime.now(UTC)
+        roles = ("client-prediction", "shard-primary", "simulation-observer", "simulation-authority")
+        local_card: CultMeshPeerCard | None = None
+        for peer_id in (node.runtime_id, *extra_peer_ids):
+            lease_id = f"lease:{peer_id}"
+            card = CultMeshPeerCard(
+                peer_id=peer_id,
+                verse_id="local",
+                endpoints=("rudp://127.0.0.1:0",),
+                roles=roles,
+                authority_lease_id=lease_id,
+            )
+            peers.upsert(card)
+            leases.upsert(verifier.issue(CultMeshAuthorityLease(
+                lease_id=lease_id,
+                verse_id="local",
+                peer_id=peer_id,
+                roles=roles,
+                valid_from=now - timedelta(seconds=5),
+                expires_at=now + timedelta(seconds=600),
+                issuer_runtime_id="odin",
+            )))
+            if local_card is None:
+                local_card = card
+        assert local_card is not None
+        return peers, leases, local_card
+
     def test_cultmesh_game_session_submits_observations_and_commits_quorum_once(self) -> None:
         claim_hash = compute_simulation_claim_hash("hit", "alice", "bob", "frame:100")
         first = simulation_observation(
@@ -2053,9 +2092,13 @@ class CultMeshTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             node = CultMesh.create_node(Path(tmp) / "session.cc", runtime_id="mesh-session")
+            peers, leases, local_peer = self._signed_session_authority(node, "watcher-1", "watcher-2")
             session = CultMesh.create_game_session(
                 node,
                 CultMeshGameSessionOptions(
+                    peer_catalog=peers,
+                    authority_leases=leases,
+                    local_peer=local_peer,
                     consensus_options=CultNetSimulationConsensusOptions(minimum_witnesses=2, quorum_ratio=1.0)
                 ),
             )
@@ -2212,9 +2255,13 @@ class CultMeshTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             node = CultMesh.create_node(Path(tmp) / "prediction.cc", runtime_id="client-a")
             node.register_document(note_doc)
+            peers, leases, local_peer = self._signed_session_authority(node)
             session = CultMesh.create_game_session(
                 node,
                 CultMeshGameSessionOptions(
+                    peer_catalog=peers,
+                    authority_leases=leases,
+                    local_peer=local_peer,
                     client_authority_scopes=(
                         CultNetClientAuthorityScope(
                             "client-a",
@@ -2268,9 +2315,13 @@ class CultMeshTests(unittest.TestCase):
         )
         node = CultMesh.create_node(runtime_id="client-partial")
         node.register_document(note_doc)
+        peers, leases, local_peer = self._signed_session_authority(node)
         session = CultMesh.create_game_session(
             node,
             CultMeshGameSessionOptions(
+                peer_catalog=peers,
+                authority_leases=leases,
+                local_peer=local_peer,
                 client_authority_scopes=(
                     CultNetClientAuthorityScope(
                         "client-partial",
@@ -2325,9 +2376,13 @@ class CultMeshTests(unittest.TestCase):
         node = CultMesh.create_node(runtime_id="client-rollback")
         node.register_document(note_doc)
         node.put(note_doc, "input:client-rollback:existing", {"body": "previous"})
+        peers, leases, local_peer = self._signed_session_authority(node)
         session = CultMesh.create_game_session(
             node,
             CultMeshGameSessionOptions(
+                peer_catalog=peers,
+                authority_leases=leases,
+                local_peer=local_peer,
                 client_authority_scopes=(
                     CultNetClientAuthorityScope(
                         "client-rollback",
@@ -2371,9 +2426,13 @@ class CultMeshTests(unittest.TestCase):
         )
         node = CultMesh.create_node(runtime_id="client-delete")
         node.register_document(note_doc)
+        peers, leases, local_peer = self._signed_session_authority(node)
         session = CultMesh.create_game_session(
             node,
             CultMeshGameSessionOptions(
+                peer_catalog=peers,
+                authority_leases=leases,
+                local_peer=local_peer,
                 client_authority_scopes=(
                     CultNetClientAuthorityScope(
                         "client-delete",
@@ -2422,9 +2481,13 @@ class CultMeshTests(unittest.TestCase):
         node.database.register_document(note_doc)
         seen: list[CultMeshDatabaseChange] = []
         node.database.watch_record(note_doc, "input:client-watch:move", seen.append)
+        peers, leases, local_peer = self._signed_session_authority(node)
         session = CultMesh.create_game_session(
             node,
             CultMeshGameSessionOptions(
+                peer_catalog=peers,
+                authority_leases=leases,
+                local_peer=local_peer,
                 client_authority_scopes=(
                     CultNetClientAuthorityScope(
                         "client-watch",

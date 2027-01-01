@@ -2,6 +2,7 @@ use cultmesh_rs::{
     CultMeshQuicSubscriptionClient, CultMeshQuicSubscriptionOptions, CultMeshSubscriptionEvent,
     MemberRows, NoMembersReason,
 };
+use cultnet_quic::{RpkIdentity, TrustPolicy};
 use cultnet_rs::{
     CultNetMessage, CultNetQuicServerEvent, CultNetQuicServerHub, CultNetQuicServerHubOptions,
     CultNetQuicServerSessionContext, CultNetSchemaDescriptor, CultNetSchemaKind,
@@ -25,6 +26,7 @@ enum PeerCommand {
 struct QuicPeer {
     endpoint: String,
     server_addr: SocketAddr,
+    client_identity: Arc<RpkIdentity>,
     commands: Sender<PeerCommand>,
     received: Receiver<CultNetMessage>,
     thread: Option<JoinHandle<()>>,
@@ -32,8 +34,10 @@ struct QuicPeer {
 
 impl QuicPeer {
     fn start() -> Self {
-        let hub = CultNetQuicServerHub::new(CultNetQuicServerHubOptions::new("quic-sub-peer"))
-            .unwrap();
+        let client_identity = Arc::new(RpkIdentity::generate().unwrap());
+        let mut opts = CultNetQuicServerHubOptions::new("quic-sub-peer");
+        opts.client_trust = Some(TrustPolicy::allow_list([client_identity.peer_id()]));
+        let hub = CultNetQuicServerHub::new(opts).unwrap();
         let endpoint = hub.endpoint_uri().to_string();
         let server_addr = hub.local_addr().unwrap();
         let (commands, cmd_rx) = mpsc::channel();
@@ -42,6 +46,7 @@ impl QuicPeer {
         Self {
             endpoint,
             server_addr,
+            client_identity,
             commands,
             received,
             thread: Some(thread),
@@ -225,8 +230,10 @@ fn quic_subscription_delivers_snapshot_commit_member_rows_wake_and_clean_close()
     let gate = WakeGate::new();
     let wake_gate = Arc::clone(&gate);
 
+    let mut sub_opts = CultMeshQuicSubscriptionOptions::new(&peer.endpoint, "quic-sub-client");
+    sub_opts.identity = Some(Arc::clone(&peer.client_identity));
     let client = CultMeshQuicSubscriptionClient::connect_with_wake(
-        CultMeshQuicSubscriptionOptions::new(&peer.endpoint, "quic-sub-client"),
+        sub_opts,
         move || wake_gate.signal(),
     )
     .unwrap();
@@ -433,8 +440,11 @@ fn quic_subscription_blackholed_unsubscribe_returns_acked_false() {
     let gate = WakeGate::new();
     let wake_gate = Arc::clone(&gate);
 
+    let mut sub_opts =
+        CultMeshQuicSubscriptionOptions::new(&proxy.endpoint, "quic-blackhole-client");
+    sub_opts.identity = Some(Arc::clone(&peer.client_identity));
     let client = CultMeshQuicSubscriptionClient::connect_with_wake(
-        CultMeshQuicSubscriptionOptions::new(&proxy.endpoint, "quic-blackhole-client"),
+        sub_opts,
         move || wake_gate.signal(),
     )
     .unwrap();

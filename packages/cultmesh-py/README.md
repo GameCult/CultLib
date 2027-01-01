@@ -258,14 +258,24 @@ unsubscribe()
 
 ## Authority route verification
 
-`cultmesh_py.authority` ports the C# reference
-(`src/GameCult.Mesh/CultMeshAuthorityProof.cs`): `AuthorityTrustPolicy.validate`
-judges an Odin-signed ECDSA P-256 route (channel protection, trusted root,
-validity window, IEEE P1363 signature over the canonical bytes) and
-`verify_session_proof` checks the provider nonce proof. Refusals raise
-`AuthorityRouteRefusal` with the C# message text. It needs `cryptography`.
+`cultmesh_py.authority` (re-exported from `cultmesh_py` and wired on `CultMesh`)
+ports the C# reference (`src/GameCult.Mesh/CultMeshAuthorityProof.cs`):
+`AuthorityTrustPolicy.validate` judges an Odin-signed ECDSA P-256 route
+(channel protection, trusted root, validity window, IEEE P1363 signature over
+the canonical bytes) and `verify_session_proof` checks the provider nonce proof.
+Refusals raise `AuthorityRouteRefusal` with the C# message text. P-256 signature
+verification requires `cryptography`.
 `tests/test_authority_route_vectors.py` judges
 `contracts/cultmesh/authority-route-vectors*.json`.
+
+## Trust boundary (local TCP / RUDP)
+
+`CultMeshLocalServer` serves framed TCP and RUDP over **plaintext** sockets
+(`host="127.0.0.1"` by default) with a bounded TCP connection cap (`max_connections=256`).
+It does not terminate TLS or QUIC RPK on the wire: bind only to loopback or a
+pre-authenticated WireGuard / overlay interface, and gate peer writes with an
+explicit `CultMeshRemoteWriteAuthority` (omitting `write_authority` fails closed
+for all peer puts and deletes).
 
 ## Verify
 

@@ -66,11 +66,15 @@ function testFrame(overrides: Partial<CultMeshRealtimeFrame> = {}): CultMeshReal
   };
 }
 
+const testClientIdentity = generateQuicRpkIdentity();
+
 async function startProvider(): Promise<CultMeshQuicRealtimeProvider> {
   return await CultMeshQuicRealtimeProvider.listen({
     host: "127.0.0.1",
     port: 0,
     serverIdentity: generateQuicRpkIdentity(),
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
   });
 }
 
@@ -82,7 +86,7 @@ async function dialProvider(provider: CultMeshQuicRealtimeProvider): Promise<Cul
     priority: 0,
     generation: "gen-1",
   };
-  const connector = new CultMeshQuicRealtimeConnector();
+  const connector = new CultMeshQuicRealtimeConnector({ clientIdentity: testClientIdentity });
   return await connector.connect(candidate, target);
 }
 
@@ -139,10 +143,11 @@ test("advertisedEndpoint carries lowercase ?peer-id=, ephemeral default works, s
     provider.dispose();
   }
 
-  // Ephemeral default when serverIdentity is omitted.
+  // Ephemeral default when serverIdentity is omitted (explicit allow-any-rpk for open dial).
   const ephemeralProvider = await CultMeshQuicRealtimeProvider.listen({
     host: "127.0.0.1",
     port: 0,
+    clientTrust: "allow-any-rpk",
   });
   try {
     assert.match(
@@ -351,7 +356,7 @@ test(
               provider as unknown as {
                 received: { pending: Map<string, CultMeshRealtimeFrame> };
               }
-            ).received.pending.get("aetheria.entities\u001fbody:aetheria:entities")?.sequence === BigInt(total),
+            ).received.pending.get(JSON.stringify(["aetheria.entities", "body:aetheria:entities"]))?.sequence === BigInt(total),
           60_000,
         );
 
@@ -749,6 +754,8 @@ test(
       host: "127.0.0.1",
       port: 0,
       handshakeTimeoutMs,
+      clientTrust: "allow-list",
+      allowedClientPeerIds: [testClientIdentity.peerIdHex],
     });
     try {
       const consumer = await dialProvider(provider);
@@ -1056,6 +1063,8 @@ test("fix 1: a publish-only provider faults a client that sends streams or datag
     host: "127.0.0.1",
     port: 0,
     acceptClientFrames: false,
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
   });
   try {
     const consumer = await dialProvider(provider);
@@ -1099,6 +1108,8 @@ test("fix 2: a connection beyond maxConnections is refused and existing peers ar
     host: "127.0.0.1",
     port: 0,
     maxConnections: 1,
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
   });
   try {
     const first = await dialProvider(provider);
@@ -1124,6 +1135,200 @@ test("fix 2: a connection beyond maxConnections is refused and existing peers ar
       assert.equal((await first.receiveFrame()).sequence, 7n, "the existing peer must still be fully usable");
     } finally {
       first.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});
+
+test("B2: default clientTrust fails closed and rejects unknown client peers", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+  });
+  try {
+    const unknownClient = generateQuicRpkIdentity();
+    const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
+    const candidate: CultMeshRealtimeCandidate = {
+      endpoint: provider.advertisedEndpoint,
+      authorityRuntimeId: target.authorityRuntimeId,
+      priority: 0,
+      generation: "gen-1",
+    };
+    const connector = new CultMeshQuicRealtimeConnector({ clientIdentity: unknownClient, handshakeTimeoutMs: 1_500 });
+    try {
+      const transport = await connector.connect(candidate, target);
+      try {
+        await assert.rejects(transport.receiveFrame(), /closed|ApplicationVerificationFailure|rejected/i);
+      } finally {
+        transport.dispose();
+      }
+    } catch (error) {
+      assert.match(error instanceof Error ? error.message : String(error), /closed|timed out|rejected/i);
+    }
+  } finally {
+    provider.dispose();
+  }
+});
+
+test("B4: retained latest-only map uses bounded LRU eviction, removeRetained clears stale keys, and unkeyed inbox is bounded", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
+    maxRetainedKeys: 2,
+    maxReceiveQueueFrames: 3,
+  });
+  try {
+    // 1. Retained latest-only LRU eviction (maxRetainedKeys = 2) + removeRetained.
+    await provider.broadcast(testFrame({ bodyId: "b1", sequence: 1n }));
+    await provider.broadcast(testFrame({ bodyId: "b2", sequence: 1n }));
+    // Touch b1 so b2 becomes least-recently-used.
+    await provider.broadcast(testFrame({ bodyId: "b1", sequence: 2n }));
+    await provider.broadcast(testFrame({ bodyId: "b3", sequence: 1n }));
+    assert.equal(provider.retainedCount, 2);
+
+    const late = await dialProvider(provider);
+    try {
+      const seededIds: string[] = [];
+      seededIds.push((await late.receiveFrame()).bodyId);
+      seededIds.push((await late.receiveFrame()).bodyId);
+      assert.deepEqual(seededIds.sort(), ["b1", "b3"]);
+    } finally {
+      late.dispose();
+    }
+    await waitUntil(() => provider.connectionCount === 0);
+
+    assert.equal(provider.removeRetained("aetheria.entities", "b1"), true);
+    assert.equal(provider.removeRetained("aetheria.entities", "b1"), false);
+    assert.equal(provider.retainedCount, 1);
+
+    // 2. Bounded unkeyed unreliable receive queue (maxReceiveQueueFrames = 3 drops oldest).
+    const sender = await dialProvider(provider);
+    try {
+      await waitUntil(() => provider.connectionCount === 1);
+      for (let seq = 1n; seq <= 6n; seq += 1n) {
+        await sender.sendFrame(testFrame({ delivery: "unreliable", sequence: seq }));
+      }
+      await waitUntil(() => provider.receiveQueueSize === 3);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(provider.receiveQueueSize, 3);
+      const drained: bigint[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        drained.push((await provider.receive()).sequence);
+      }
+      assert.equal(drained.length, 3);
+      assert.ok(drained[0]! >= 4n, `expected oldest unreliable frames dropped, got ${drained.join(",")}`);
+    } finally {
+      sender.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});
+
+test("B4-H1: 2,000 unreliable frames cannot evict a queued reliable-ordered frame", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
+    maxReceiveQueueFrames: 8,
+  });
+  try {
+    const sender = await dialProvider(provider);
+    try {
+      await waitUntil(() => provider.connectionCount === 1);
+      await sender.sendFrame(testFrame({ delivery: "reliable-ordered", sequence: 999n }));
+      await waitUntil(() => provider.receiveQueueSize === 1);
+
+      for (let seq = 1n; seq <= 2_000n; seq += 1n) {
+        await sender.sendFrame(testFrame({ delivery: "unreliable", sequence: seq }));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.ok(
+        provider.receiveQueueSize <= 9,
+        `expected 1 reliable + at most 8 unreliable frames, got ${provider.receiveQueueSize}`,
+      );
+
+      const first = await provider.receive();
+      assert.equal(first.delivery, "reliable-ordered");
+      assert.equal(first.sequence, 999n);
+    } finally {
+      sender.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});
+
+test("B4-H2: reliable-ordered inbox overflow closes the QUIC connection on provider-accepted peers", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
+    maxReceiveQueueFrames: 2,
+  });
+  try {
+    const sender = await dialProvider(provider);
+    try {
+      await waitUntil(() => provider.connectionCount === 1);
+      // Provider does not call receive(), so pumpReceivedFrom stalls after 2 frames and
+      // transport.inbox (cap 1024) overflows -> transport.fault() closes QUIC connection immediately.
+      for (let seq = 1n; seq <= 1_100n; seq += 1n) {
+        try {
+          await sender.sendFrame(testFrame({ delivery: "reliable-ordered", sequence: seq }));
+        } catch {
+          break;
+        }
+      }
+      await waitUntil(() => provider.connectionCount === 0, 3_000);
+      await assert.rejects(sender.receiveFrame(), /closed|disposed/i);
+    } finally {
+      sender.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});
+
+test("stale latest-only frames do not refresh latestGenerations LRU recency or evict active keys", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await startProvider();
+  try {
+    const sender = await dialProvider(provider);
+    try {
+      const internal = sender as unknown as {
+        publishReceived(frame: CultMeshRealtimeFrame): void;
+        latestGenerations: Map<string, { producerEpoch: bigint; sequence: bigint }>;
+        inbox: { pending: Map<string, CultMeshRealtimeFrame> };
+      };
+      for (let i = 0; i < 8192; i += 1) {
+        internal.publishReceived(testFrame({ bodyId: `body:${i}`, sequence: 2n }));
+      }
+      assert.equal(internal.latestGenerations.size, 8192);
+
+      // Replay a stale frame for the oldest key (`body:0`, sequence 1 < 2).
+      internal.publishReceived(testFrame({ bodyId: "body:0", sequence: 1n }));
+      const key0 = JSON.stringify(["aetheria.entities", "body:0"]);
+      const key1 = JSON.stringify(["aetheria.entities", "body:1"]);
+      const keyNew = JSON.stringify(["aetheria.entities", "body:8192"]);
+      assert.equal(internal.inbox.pending.get(key0)?.sequence, 2n);
+
+      // Inserting key 8192 must evict `body:0` (still oldest), NOT `body:1`.
+      internal.publishReceived(testFrame({ bodyId: "body:8192", sequence: 2n }));
+      assert.equal(internal.latestGenerations.size, 8192);
+      assert.equal(internal.latestGenerations.has(key0), false);
+      assert.equal(internal.latestGenerations.has(key1), true);
+      assert.equal(internal.latestGenerations.has(keyNew), true);
+    } finally {
+      sender.dispose();
     }
   } finally {
     provider.dispose();

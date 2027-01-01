@@ -93,6 +93,7 @@ async function serveAsync(args: Map<string, string>): Promise<void> {
   const provider = await CultMeshQuicRealtimeProvider.listen({
     host: "127.0.0.1",
     port,
+    clientTrust: "allow-any-rpk",
   });
   writeJsonLine({ status: "ready", endpoint: provider.advertisedEndpoint });
 

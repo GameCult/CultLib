@@ -196,39 +196,102 @@ function compareGeneration(a: LatestGeneration, b: LatestGeneration): number {
   return a.sequence < b.sequence ? -1 : 1;
 }
 
-/** A direct entry, or a coalesced `key` to resolve against `pending` at delivery time. */
-type InboxToken<T> = { readonly value: T } | { readonly key: string };
+function frameRetentionKey(channelId: string, bodyId: string): string {
+  return JSON.stringify([channelId, bodyId]);
+}
+
+type UnkeyedDeliveryClass = "unreliable" | "reliable-ordered";
+
+/** A direct entry tagged with its delivery class, or a coalesced `key` to resolve against `pending` at delivery time. */
+type InboxToken<T> =
+  | { readonly value: T; readonly deliveryClass: UnkeyedDeliveryClass }
+  | { readonly key: string };
 
 /**
  * Mirrors the C# reference's `CultMeshRealtimeInbox`: publishing under `key`
  * coalesces to at most one pending entry per key, keeping that key's
  * first-arrival queue position while a later publish overwrites its value;
- * publishing with no `key` always queues, unbounded. `receive` drains
+ * publishing with no `key` tracks `unreliable` and `reliable-ordered` counts
+ * independently (each capped by `maxUnkeyedFrames`), so `"drop-oldest"` on
+ * `unreliable` never evicts a queued `reliable-ordered` frame. `receive` drains
  * whatever is queued before a `complete(error)` rejects further calls.
  */
 class CultMeshRealtimeInbox<T> {
   private readonly pending = new Map<string, T>();
   private readonly ready: InboxToken<T>[] = [];
   private readonly waiters: { resolve(value: T): void; reject(error: Error): void }[] = [];
+  private readonly reliableCapacityWaiters: (() => void)[] = [];
+  private readonly maxUnkeyedFrames: number;
+  private unreliableCount = 0;
+  private reliableCount = 0;
   private completed = false;
   private terminalError: Error | undefined;
+
+  constructor(maxUnkeyedFrames = 1024) {
+    if (!Number.isInteger(maxUnkeyedFrames) || maxUnkeyedFrames <= 0) {
+      throw new RangeError(`maxUnkeyedFrames must be a positive integer, got ${maxUnkeyedFrames}.`);
+    }
+    this.maxUnkeyedFrames = maxUnkeyedFrames;
+  }
 
   /** Entries queued but not yet delivered: one per ready key, or one per unkeyed entry. Test-visible. */
   get size(): number {
     return this.ready.length;
   }
 
-  /** Publishes `value`, coalescing on `key` when given. Returns `false` once `complete()` has run. */
-  publish(value: T, key?: string): boolean {
+  /** Unkeyed entries currently queued in the inbox across unreliable + reliable-ordered. */
+  get unkeyedSize(): number {
+    return this.unreliableCount + this.reliableCount;
+  }
+
+  /**
+   * Publishes `value`, coalescing on `key` when given.
+   * Unkeyed entries enforce `maxUnkeyedFrames` separately per delivery class:
+   * - `"drop-oldest"` (`"unreliable"`) evicts only the oldest `"unreliable"` entry.
+   * - `"reject"` (`"reliable-ordered"`) returns `false` when the `"reliable-ordered"` queue is at capacity.
+   */
+  publish(value: T, key?: string, overflowPolicy: "drop-oldest" | "reject" = "drop-oldest"): boolean {
     if (this.completed) return false;
     if (key === undefined) {
-      this.deliver({ value });
+      const deliveryClass: UnkeyedDeliveryClass =
+        overflowPolicy === "reject" ? "reliable-ordered" : "unreliable";
+      if (this.waiters.length > 0) {
+        this.deliver({ value, deliveryClass });
+        return true;
+      }
+      if (deliveryClass === "reliable-ordered") {
+        if (this.reliableCount >= this.maxUnkeyedFrames) {
+          return false;
+        }
+        this.ready.push({ value, deliveryClass });
+        this.reliableCount += 1;
+        return true;
+      }
+      if (this.unreliableCount >= this.maxUnkeyedFrames) {
+        const oldestIndex = this.ready.findIndex(
+          (token) => "value" in token && token.deliveryClass === "unreliable",
+        );
+        if (oldestIndex >= 0) {
+          this.ready.splice(oldestIndex, 1);
+          this.unreliableCount -= 1;
+        }
+      }
+      this.ready.push({ value, deliveryClass });
+      this.unreliableCount += 1;
       return true;
     }
     const alreadyPending = this.pending.has(key);
     this.pending.set(key, value);
     if (!alreadyPending) this.deliver({ key });
     return true;
+  }
+
+  /** Waits until reliable-ordered unkeyed queue capacity opens up or the inbox completes. */
+  async waitForUnkeyedCapacity(): Promise<void> {
+    if (this.completed || this.reliableCount < this.maxUnkeyedFrames) return;
+    await new Promise<void>((resolve) => {
+      this.reliableCapacityWaiters.push(resolve);
+    });
   }
 
   /** Resolves the oldest ready entry, or waits for one; rejects once `complete(error)` has drained the backlog. */
@@ -265,21 +328,47 @@ class CultMeshRealtimeInbox<T> {
     for (const waiter of this.waiters.splice(0, this.waiters.length)) {
       waiter.reject(error ?? new Error("CultMesh realtime inbox is completed."));
     }
+    for (const wake of this.reliableCapacityWaiters.splice(0, this.reliableCapacityWaiters.length)) {
+      wake();
+    }
   }
 
   private deliver(token: InboxToken<T>): void {
     const waiter = this.waiters.shift();
     if (waiter) {
-      waiter.resolve(this.take(token));
+      waiter.resolve("value" in token ? token.value : this.takePending(token.key));
       return;
+    }
+    if ("value" in token) {
+      if (token.deliveryClass === "reliable-ordered") {
+        this.reliableCount += 1;
+      } else {
+        this.unreliableCount += 1;
+      }
     }
     this.ready.push(token);
   }
 
   private take(token: InboxToken<T>): T {
-    if ("value" in token) return token.value;
-    const value = this.pending.get(token.key)!;
-    this.pending.delete(token.key);
+    if ("value" in token) {
+      if (token.deliveryClass === "reliable-ordered") {
+        this.reliableCount = Math.max(0, this.reliableCount - 1);
+        if (this.reliableCount < this.maxUnkeyedFrames && this.reliableCapacityWaiters.length > 0) {
+          for (const wake of this.reliableCapacityWaiters.splice(0, this.reliableCapacityWaiters.length)) {
+            wake();
+          }
+        }
+      } else {
+        this.unreliableCount = Math.max(0, this.unreliableCount - 1);
+      }
+      return token.value;
+    }
+    return this.takePending(token.key);
+  }
+
+  private takePending(key: string): T {
+    const value = this.pending.get(key)!;
+    this.pending.delete(key);
     return value;
   }
 }
@@ -720,7 +809,8 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
   private reliableSendTail: Promise<void> = Promise.resolve();
   /** Peer-opened stream id to its framing parser state, pruned on `STREAM_CLOSED`. */
   private readonly streams = new Map<bigint, InboundStreamState>();
-  /** Generation staleness filter: the newest `(channel, body)` generation delivered so far. */
+  private static readonly MAX_TRACKED_GENERATIONS = 8192;
+  /** Generation staleness filter: the newest `(channel, body)` generation delivered so far (LRU-bounded). */
   private readonly latestGenerations = new Map<string, LatestGeneration>();
   /** Inbound frame queue: bounded to one pending latest-only frame per key. */
   private readonly inbox = new CultMeshRealtimeInbox<CultMeshRealtimeFrame>();
@@ -879,22 +969,7 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    if (!this.runtime.isClosed) {
-      if (this.reliableOutboundStreamId !== undefined) {
-        try {
-          this.runtime.streamClose(this.reliableOutboundStreamId, 0n);
-        } catch {
-          // Best-effort: the stream or connection may already be gone.
-        }
-      }
-      try {
-        this.runtime.connectionClose(this.connectionId, CULTMESH_REALTIME_CONNECTION_CLOSE_CODE, "disposed");
-      } catch {
-        // Best-effort: the connection may already be gone.
-      }
-    }
-    this.cleanup();
+    this.cleanup(undefined, true);
   }
 
   /**
@@ -903,15 +978,33 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
    * STREAM_CLOSED).
    */
   fault(error: Error): void {
-    this.cleanup(error);
+    this.cleanup(error, true);
   }
 
-  private cleanup(error?: Error): void {
+  private cleanup(error?: Error, closeConnection = true): void {
     if (this.disposed) return;
     this.disposed = true;
     this.terminalError = error;
     this.runtime.offConnectionEvent(this.connectionId);
     this.streams.clear();
+    if (closeConnection && !this.runtime.isClosed) {
+      if (this.reliableOutboundStreamId !== undefined) {
+        try {
+          this.runtime.streamClose(this.reliableOutboundStreamId, 0n);
+        } catch {
+          // Best-effort: the stream or connection may already be gone.
+        }
+      }
+      try {
+        this.runtime.connectionClose(
+          this.connectionId,
+          CULTMESH_REALTIME_CONNECTION_CLOSE_CODE,
+          error ? "faulted" : "disposed",
+        );
+      } catch {
+        // Best-effort: the connection may already be gone.
+      }
+    }
     if (this.ownedEndpointId !== undefined && !this.runtime.isClosed) {
       try {
         this.runtime.endpointClose(this.ownedEndpointId);
@@ -955,7 +1048,7 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
         this.onDatagramReceived(event);
         return;
       case CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN:
-        this.cleanup(new Error("CultMesh QUIC connection was closed by the remote peer."));
+        this.cleanup(new Error("CultMesh QUIC connection was closed by the remote peer."), false);
         return;
       default:
         return;
@@ -1054,15 +1147,29 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
 
   private publishReceived(frame: CultMeshRealtimeFrame): void {
     if (frame.delivery === "latest-only") {
-      const key = frame.channelId + "\u001f" + frame.bodyId;
+      const key = frameRetentionKey(frame.channelId, frame.bodyId);
       const candidate: LatestGeneration = { producerEpoch: frame.producerEpoch, sequence: frame.sequence };
       const current = this.latestGenerations.get(key);
-      if (current && compareGeneration(candidate, current) <= 0) return;
+      if (current && compareGeneration(candidate, current) <= 0) {
+        return;
+      }
+      if (this.latestGenerations.has(key)) {
+        this.latestGenerations.delete(key);
+      } else if (this.latestGenerations.size >= CultMeshQuicRealtimeTransport.MAX_TRACKED_GENERATIONS) {
+        const oldestKey = this.latestGenerations.keys().next().value;
+        if (oldestKey !== undefined) this.latestGenerations.delete(oldestKey);
+      }
       this.latestGenerations.set(key, candidate);
       this.inbox.publish(frame, key);
       return;
     }
-    this.inbox.publish(frame);
+    if (frame.delivery === "unreliable") {
+      this.inbox.publish(frame, undefined, "drop-oldest");
+      return;
+    }
+    if (!this.inbox.publish(frame, undefined, "reject")) {
+      this.fault(new Error("CultMesh reliable-ordered receive queue exceeded maximum capacity."));
+    }
   }
 }
 
@@ -1132,7 +1239,7 @@ export interface CultMeshQuicRealtimeProviderOptions {
   readonly port: number;
   /** Server RFC 7250 Ed25519 RPK identity. Generates an ephemeral identity when omitted. */
   readonly serverIdentity?: CultMeshQuicRpkIdentity;
-  /** Client RPK trust mode. Defaults to `"allow-any-rpk"` when omitted. */
+  /** Client RPK trust mode. Defaults to `"allow-list"` (fail-closed empty allowlist unless peers or `"allow-any-rpk"` are configured). */
   readonly clientTrust?: CultMeshQuicProviderClientTrust;
   /** Allowed client peer ids (64-hex) when `clientTrust` is `"allow-list"`. */
   readonly allowedClientPeerIds?: readonly string[];
@@ -1142,6 +1249,10 @@ export interface CultMeshQuicRealtimeProviderOptions {
   readonly advertisedHost?: string;
   readonly acceptClientFrames?: boolean;
   readonly maxConnections?: number;
+  /** Maximum distinct `(channelId, bodyId)` `latest-only` keys retained for late joiners (LRU-evicted). Defaults to `4096`. */
+  readonly maxRetainedKeys?: number;
+  /** Maximum unkeyed frames queued in the fan-in inbox (`receive()`). Defaults to `1024`. */
+  readonly maxReceiveQueueFrames?: number;
 }
 
 /**
@@ -1160,9 +1271,10 @@ export class CultMeshQuicRealtimeProvider {
   private readonly peers = new Set<CultMeshQuicRealtimeTransport>();
   private readonly outboxes = new Map<CultMeshQuicRealtimeTransport, CultMeshQuicRealtimeProviderOutbox>();
   private readonly retained = new Map<string, { frame: CultMeshRealtimeFrame; encoded: Uint8Array; generation: LatestGeneration }>();
-  private readonly received = new CultMeshRealtimeInbox<CultMeshRealtimeFrame>();
+  private readonly received: CultMeshRealtimeInbox<CultMeshRealtimeFrame>;
   private readonly acceptClientFrames: boolean;
   private readonly maxConnections: number;
+  private readonly maxRetainedKeys: number;
   private disposed = false;
 
   private constructor(
@@ -1172,6 +1284,8 @@ export class CultMeshQuicRealtimeProvider {
     localPeerIdHex: string,
     acceptClientFrames: boolean,
     maxConnections: number,
+    maxRetainedKeys: number,
+    maxReceiveQueueFrames: number,
   ) {
     this.runtime = runtime;
     this.endpointId = endpointId;
@@ -1179,6 +1293,8 @@ export class CultMeshQuicRealtimeProvider {
     this.localPeerIdHex = localPeerIdHex;
     this.acceptClientFrames = acceptClientFrames;
     this.maxConnections = maxConnections;
+    this.maxRetainedKeys = maxRetainedKeys;
+    this.received = new CultMeshRealtimeInbox<CultMeshRealtimeFrame>(maxReceiveQueueFrames);
   }
 
   /** Number of currently accepted peer connections. */
@@ -1189,6 +1305,16 @@ export class CultMeshQuicRealtimeProvider {
   /** Frames fanned in from peers but not yet drained by `receive()`. Test-visible: proves the fan-in queue is bounded. */
   get receiveQueueSize(): number {
     return this.received.size;
+  }
+
+  /** Number of `latest-only` keys currently retained for late joiners. */
+  get retainedCount(): number {
+    return this.retained.size;
+  }
+
+  /** Removes a retained `latest-only` entry so stale keys no longer replay to late joiners. */
+  removeRetained(channelId: string, bodyId: string): boolean {
+    return this.retained.delete(frameRetentionKey(channelId, bodyId));
   }
 
   static async listen(options: CultMeshQuicRealtimeProviderOptions): Promise<CultMeshQuicRealtimeProvider> {
@@ -1205,7 +1331,15 @@ export class CultMeshQuicRealtimeProvider {
     if (applicationProtocol.trim().length === 0) {
       throw new Error("QUIC applicationProtocol is required.");
     }
-    const clientTrust = options.clientTrust ?? "allow-any-rpk";
+    const maxRetainedKeys = options.maxRetainedKeys ?? 4096;
+    if (!Number.isInteger(maxRetainedKeys) || maxRetainedKeys < 0) {
+      throw new RangeError(`maxRetainedKeys must be a non-negative integer, got ${maxRetainedKeys}.`);
+    }
+    const maxReceiveQueueFrames = options.maxReceiveQueueFrames ?? 1024;
+    if (!Number.isInteger(maxReceiveQueueFrames) || maxReceiveQueueFrames <= 0) {
+      throw new RangeError(`maxReceiveQueueFrames must be a positive integer, got ${maxReceiveQueueFrames}.`);
+    }
+    const clientTrust = options.clientTrust ?? "allow-list";
     const allowListBytes = (options.allowedClientPeerIds ?? []).map((hex) => parsePeerIdHex(hex));
     const trustMode = clientTrust === "allow-list" ? CULTNET_QUIC_TRUST_ALLOW_LIST : CULTNET_QUIC_TRUST_ALLOW_ANY_RPK;
 
@@ -1243,6 +1377,8 @@ export class CultMeshQuicRealtimeProvider {
       identity.peerIdHex,
       options.acceptClientFrames ?? true,
       options.maxConnections ?? 1024,
+      maxRetainedKeys,
+      maxReceiveQueueFrames,
     );
     runtime.onEndpointEvent(endpointId, (event) => {
       if (event.type === CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED) {
@@ -1262,10 +1398,16 @@ export class CultMeshQuicRealtimeProvider {
     if (this.disposed) throw new Error("CultMesh QUIC realtime provider is disposed.");
     const encoded = encodeRealtimeFrame(frame);
     if (frame.delivery === "latest-only") {
-      const key = frame.channelId + "\u001f" + frame.bodyId;
+      const key = frameRetentionKey(frame.channelId, frame.bodyId);
       const current = this.retained.get(key);
       const candidate: LatestGeneration = { producerEpoch: frame.producerEpoch, sequence: frame.sequence };
-      if (!current || compareGeneration(candidate, current.generation) > 0) {
+      if ((!current || compareGeneration(candidate, current.generation) > 0) && this.maxRetainedKeys > 0) {
+        if (this.retained.has(key)) {
+          this.retained.delete(key);
+        } else if (this.retained.size >= this.maxRetainedKeys) {
+          const oldestKey = this.retained.keys().next().value;
+          if (oldestKey !== undefined) this.retained.delete(oldestKey);
+        }
         this.retained.set(key, { frame, encoded, generation: candidate });
       }
       for (const outbox of this.outboxes.values()) outbox.publish(frame, encoded);
@@ -1327,9 +1469,14 @@ export class CultMeshQuicRealtimeProvider {
         return;
       }
       if (frame.delivery === "latest-only") {
-        this.received.publish(frame, frame.channelId + "\u001f" + frame.bodyId);
+        this.received.publish(frame, frameRetentionKey(frame.channelId, frame.bodyId));
+      } else if (frame.delivery === "unreliable") {
+        this.received.publish(frame, undefined, "drop-oldest");
       } else {
-        this.received.publish(frame);
+        while (!this.received.publish(frame, undefined, "reject")) {
+          if (this.disposed) return;
+          await this.received.waitForUnkeyedCapacity();
+        }
       }
     }
   }

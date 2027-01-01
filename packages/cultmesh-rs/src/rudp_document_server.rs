@@ -195,9 +195,60 @@ struct SessionEntry {
     session: CultNetRudpSession,
     created_at_monotonic_millis: u64,
     last_activity_monotonic_millis: u64,
-    admitted_payload_bytes: usize,
+    inbound_in_flight_bytes: usize,
+    outbound_snapshot_in_flight_bytes: usize,
+    outbound_snapshot_packets: Vec<(u32, usize)>,
+    untracked_queued_snapshot_bytes: usize,
     ending_deadline_monotonic_millis: Option<u64>,
     tracker: SessionWriteTracker,
+}
+
+impl SessionEntry {
+    fn in_flight_payload_bytes(&self) -> usize {
+        self.inbound_in_flight_bytes
+            .saturating_add(self.outbound_snapshot_in_flight_bytes)
+    }
+
+    fn reconcile_outbound_snapshot_bytes(&mut self) {
+        if self.outbound_snapshot_in_flight_bytes == 0 {
+            return;
+        }
+        if self.session.outstanding_reliable_packet_count() == 0 {
+            self.outbound_snapshot_packets.clear();
+            self.untracked_queued_snapshot_bytes = 0;
+            self.outbound_snapshot_in_flight_bytes = 0;
+            return;
+        }
+        if self.session.queued_reliable_packet_count() == 0 {
+            self.untracked_queued_snapshot_bytes = 0;
+        }
+        let pending = self.session.pending_reliable_sequences();
+        self.outbound_snapshot_packets
+            .retain(|(seq, _)| pending.contains(seq));
+        let tracked: usize = self
+            .outbound_snapshot_packets
+            .iter()
+            .map(|(_, bytes)| *bytes)
+            .sum();
+        self.outbound_snapshot_in_flight_bytes =
+            tracked.saturating_add(self.untracked_queued_snapshot_bytes);
+    }
+
+    fn promote_tracked_snapshot_packets(&mut self, promoted: &[CultNetRudpPacket]) {
+        if self.untracked_queued_snapshot_bytes == 0 || promoted.is_empty() {
+            return;
+        }
+        for packet in promoted {
+            if self.untracked_queued_snapshot_bytes == 0 {
+                break;
+            }
+            let moved = packet.payload.len().min(self.untracked_queued_snapshot_bytes);
+            if moved > 0 {
+                self.untracked_queued_snapshot_bytes -= moved;
+                self.outbound_snapshot_packets.push((packet.sequence, moved));
+            }
+        }
+    }
 }
 
 /// A synchronous, multi-session CultNet RUDP raw-document server.
@@ -343,8 +394,8 @@ where
                 .get_mut(&key)
                 .expect("checked session must remain present");
             entry.last_activity_monotonic_millis = now_monotonic;
-            entry.admitted_payload_bytes =
-                entry.admitted_payload_bytes.saturating_add(payload_charge);
+            entry.inbound_in_flight_bytes =
+                entry.inbound_in_flight_bytes.saturating_add(payload_charge);
             entry.session.receive(&packet, now_monotonic)
         };
         let result = match result {
@@ -355,6 +406,15 @@ where
                 return Ok(CultMeshRudpPollOutcome::Handled);
             }
         };
+        if let Some(entry) = self.sessions.get_mut(&key) {
+            entry.promote_tracked_snapshot_packets(&result.ready_to_send);
+            entry.reconcile_outbound_snapshot_bytes();
+            // Per-fragment-set and ordered-hold memory are bounded inside `CultNetRudpSession`
+            // (via `set_max_payload_bytes` and internal fragment/ordered-hold caps), while
+            // delivered `"schema"` frames are charged against `inbound_in_flight_bytes` below.
+            entry.inbound_in_flight_bytes =
+                entry.inbound_in_flight_bytes.saturating_sub(payload_charge);
+        }
 
         let mut unsendable = match result.reply {
             Some(mut reply) => {
@@ -374,6 +434,20 @@ where
         if result.disconnected {
             self.drop_session(key);
             return Ok(CultMeshRudpPollOutcome::Handled);
+        }
+
+        if unsendable.is_none()
+            && self
+                .sessions
+                .get(&key)
+                .is_some_and(|entry| entry.ending_deadline_monotonic_millis.is_none())
+        {
+            for ready in &result.ready_to_send {
+                if let Some(error) = self.send_packet(key.remote_addr, ready)? {
+                    unsendable = Some(error);
+                    break;
+                }
+            }
         }
 
         let mut kept_rejection = None;
@@ -396,8 +470,20 @@ where
             }
         }
         for frame in result.delivered {
+            let frame_bytes = frame.payload.len();
             if frame.channel_id != "schema" {
                 continue;
+            }
+            if !self.payload_budget_allows(key, frame_bytes) {
+                if self.receipts(key) {
+                    self.end_session(key, SessionEnd::Refused)?;
+                    break;
+                }
+                continue;
+            }
+            if let Some(entry) = self.sessions.get_mut(&key) {
+                entry.inbound_in_flight_bytes =
+                    entry.inbound_in_flight_bytes.saturating_add(frame_bytes);
             }
             if refuse_sequenced && sequence_at_or_before(frame.sequence, packet.sequence) {
                 if let CultMeshRudpPollOutcome::ApplicationRejected(rejection) =
@@ -405,6 +491,7 @@ where
                 {
                     kept_rejection = Some(rejection);
                 }
+                self.release_inbound_payload(key, frame_bytes);
                 continue;
             }
             if self
@@ -412,6 +499,7 @@ where
                 .get(&key)
                 .is_some_and(|entry| entry.ending_deadline_monotonic_millis.is_some())
             {
+                self.release_inbound_payload(key, frame_bytes);
                 break;
             }
             let decoded = decode_cultnet_message_from_slice(
@@ -427,21 +515,23 @@ where
                 .sessions
                 .get_mut(&key)
                 .map(|entry| entry.tracker.record_frame_streak(is_unreadable, is_delete));
-            let rejection = match decoded {
+            let deliver_result = match decoded {
                 Ok(message) => self.deliver_application_message(
                     key,
                     frame.sequence,
                     message,
                     now_unix,
                     now_monotonic,
-                )?,
-                Err(error) => Some(rejection_for_unreadable(
+                ),
+                Err(error) => Ok(Some(rejection_for_unreadable(
                     key,
                     &frame.payload,
                     error,
                     receipt_session,
-                )),
+                ))),
             };
+            self.release_inbound_payload(key, frame_bytes);
+            let rejection = deliver_result?;
             if let Some(rejection) = rejection {
                 if (is_unreadable || is_delete)
                     && run.is_some_and(|run| run < MAX_CONSECUTIVE_REFUSED_FRAMES)
@@ -598,6 +688,7 @@ where
                 }
                 resends.push((*key, packet));
             }
+            entry.reconcile_outbound_snapshot_bytes();
         }
         for (key, packet) in &resends {
             if !self.sessions.contains_key(key) {
@@ -667,6 +758,9 @@ where
                         self.options.max_pending_reliable_packets_per_session,
                     ),
                 });
+                session.set_max_payload_bytes(Some(
+                    self.options.max_admitted_payload_bytes_per_session,
+                ));
                 let accept = session.accept_connect(packet, now, Vec::new())?;
                 self.sessions.insert(
                     key,
@@ -674,7 +768,10 @@ where
                         session,
                         created_at_monotonic_millis: now,
                         last_activity_monotonic_millis: now,
-                        admitted_payload_bytes: 0,
+                        inbound_in_flight_bytes: 0,
+                        outbound_snapshot_in_flight_bytes: 0,
+                        outbound_snapshot_packets: Vec::new(),
+                        untracked_queued_snapshot_bytes: 0,
                         ending_deadline_monotonic_millis: None,
                         tracker: SessionWriteTracker::new(),
                     },
@@ -853,8 +950,16 @@ where
                         }));
                     }
                 };
-                entry.admitted_payload_bytes =
-                    entry.admitted_payload_bytes.saturating_add(payload_bytes);
+                let tracked_bytes: usize = packets.iter().map(|packet| packet.payload.len()).sum();
+                entry
+                    .outbound_snapshot_packets
+                    .extend(packets.iter().map(|packet| (packet.sequence, packet.payload.len())));
+                entry.untracked_queued_snapshot_bytes = entry
+                    .untracked_queued_snapshot_bytes
+                    .saturating_add(payload_bytes.saturating_sub(tracked_bytes));
+                entry.outbound_snapshot_in_flight_bytes = entry
+                    .outbound_snapshot_in_flight_bytes
+                    .saturating_add(payload_bytes);
                 for packet in &packets {
                     if let Some(error) = self.send_packet(key.remote_addr, packet)? {
                         let code = send_error_code(&error);
@@ -1116,11 +1221,17 @@ where
         MAX_FRAGMENTS_PER_MESSAGE.min(self.options.max_pending_reliable_packets_per_session)
     }
 
+    fn release_inbound_payload(&mut self, key: CultMeshRudpSessionKey, bytes: usize) {
+        if let Some(entry) = self.sessions.get_mut(&key) {
+            entry.inbound_in_flight_bytes = entry.inbound_in_flight_bytes.saturating_sub(bytes);
+        }
+    }
+
     fn payload_budget_allows(&self, key: CultMeshRudpSessionKey, bytes: usize) -> bool {
         let Some(session_bytes) = self
             .sessions
             .get(&key)
-            .map(|entry| entry.admitted_payload_bytes)
+            .map(SessionEntry::in_flight_payload_bytes)
         else {
             return false;
         };
@@ -1133,7 +1244,7 @@ where
         self.sessions
             .values()
             .try_fold(0_usize, |total, entry| {
-                total.checked_add(entry.admitted_payload_bytes)
+                total.checked_add(entry.in_flight_payload_bytes())
             })
             .and_then(|total| total.checked_add(bytes))
             .is_some_and(|total| total <= self.options.max_admitted_payload_bytes)
