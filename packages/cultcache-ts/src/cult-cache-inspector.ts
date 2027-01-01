@@ -1,7 +1,7 @@
 import { decode } from "@msgpack/msgpack";
 
 import { checkPayloadDepth, checkPayloadIsOneValue, safeMsgpackDecodeOptions } from "./payload-depth";
-import { type StoreFormat, isStoreSnapshot, refuseUnreadStoreBytes, requireStoreSlots, requireV1RecordSlots } from "./store-format";
+import { type StoreFormat, isStoreSnapshot, refuseUnreadStoreBytes, requireStoreSlots, requireUniqueKeys, requireV1RecordSlots } from "./store-format";
 
 export interface CultCacheInspection {
   filePath: string;
@@ -86,6 +86,7 @@ function inspectV1Snapshot(filePath: string, fileSizeBytes: number, decoded: [St
     }
   }
   const records = recordsRaw.map((record) => decodeV1Record(record, catalogBySchemaId));
+  requireUniqueKeys(records);
   return {
     filePath,
     fileSizeBytes,
@@ -169,7 +170,7 @@ function decodeCatalogMember(value: unknown): InspectedCatalogMember {
     indexAlias = null,
   ] = value;
 
-  if (!Number.isInteger(slot) || !isNonEmptyString(memberName) || !isNonEmptyString(typeName)) {
+  if (!Number.isInteger(slot) || slot < 0 || !isNonEmptyString(memberName) || !isNonEmptyString(typeName)) {
     throw new Error("CultCache schema catalog member has invalid slot, name, or type.");
   }
 

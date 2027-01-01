@@ -13,7 +13,7 @@ import { decode, encode } from "@msgpack/msgpack";
 import { StoreLinkedError as PackageStoreLinkedError } from "../src/index";
 import { inspectCultCacheBytes } from "../src/cult-cache-inspector";
 import { documentPayloadBytes, documentPayloadFromBytes } from "../src/document";
-import { SingleFileMessagePackBackingStore, readSingleFileStore } from "../src/single-file-messagepack-backing-store";
+import { SingleFileMessagePackBackingStore, readSingleFileStore, readStoreBytes } from "../src/single-file-messagepack-backing-store";
 import { SchemaConflictError, StoreUnreadableError } from "../src/store-format";
 import type { CultCacheEnvelope } from "../src/types";
 
@@ -942,5 +942,89 @@ test("v1 snapshot record with missing slot 3 payload or non-binary payload throw
     }
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("inspectCultCacheBytes rejects duplicate keys in v1 snapshot and negative member slots", () => {
+  const catalogEntry = ["s1", "note", "note.v1", "s1", "{}", ["s1"], [[0, "title", "System.String", false, false, null, false, null]]];
+  const dupBytes = encode([
+    "cultcache.store.v1",
+    [catalogEntry],
+    [
+      ["k1", "s1", "2026-10-20T00:00:00Z", Uint8Array.of(0x91, 0xa1, 0x61)],
+      ["k1", "s1", "2026-10-20T00:00:01Z", Uint8Array.of(0x91, 0xa1, 0x62)],
+    ],
+  ]);
+  assert.throws(() => inspectCultCacheBytes("dup.cc", dupBytes), /appears more than once/);
+
+  const badMemberCatalog = ["s1", "note", "note.v1", "s1", "{}", ["s1"], [[-1, "title", "System.String", false, false, null, false, null]]];
+  const badMemberBytes = encode(["cultcache.store.v1", [badMemberCatalog], []]);
+  assert.throws(() => inspectCultCacheBytes("bad-member.cc", badMemberBytes), /invalid slot/);
+});
+
+test("withStoreWriteLock refuses a linked .lock file", async () => {
+  const directory = await scratch();
+  try {
+    const storePath = join(directory, "store.cc");
+    const lockPath = `${storePath}.lock`;
+    const targetDir = join(directory, "target-dir");
+    await fsp.mkdir(targetDir);
+    if (process.platform === "win32") {
+      await fsp.symlink(targetDir, lockPath, "junction");
+    } else {
+      const targetFile = join(targetDir, "real.lock");
+      await writeFile(targetFile, "");
+      await fsp.symlink(targetFile, lockPath);
+    }
+
+    await assert.rejects(
+      withStoreWriteLock(storePath, async () => undefined),
+      (error: unknown) => error instanceof PackageStoreLinkedError && error.path === lockPath,
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("windowsKernel.renamePosix succeeds on long (>260 char) paths and readStoreBytes retries transient ENOENT when .lock exists", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Windows only");
+    return;
+  }
+
+  const directory = await scratch();
+  try {
+    let deep = directory;
+    for (let i = 0; i < 8; i++) {
+      deep = join(deep, `segment_${i}_0123456789abcdef0123456789`);
+    }
+    const extDeep = `\\\\?\\${resolve(deep)}`;
+    await fsp.mkdir(extDeep, { recursive: true });
+    const staged = join(deep, "staged.tmp");
+    const dest = join(deep, "store.cc");
+    assert.ok(dest.length >= 260);
+    await writeFile(`\\\\?\\${resolve(staged)}`, Uint8Array.of(7, 8));
+    await writeFile(`\\\\?\\${resolve(dest)}`, Uint8Array.of(1, 2));
+
+    const code = windowsKernel().renamePosix(staged, dest);
+    assert.equal(code, 0);
+    assert.deepEqual([...(await readFile(`\\\\?\\${resolve(dest)}`))], [7, 8]);
+
+    // Transient ENOENT while .lock exists: restore store asynchronously from a worker thread
+    const transientStore = join(directory, "transient.cc");
+    await writeFile(`${transientStore}.lock`, "");
+    const { Worker } = require("node:worker_threads");
+    const worker = new Worker(
+      `const fs = require("node:fs"); setTimeout(() => fs.writeFileSync(${JSON.stringify(transientStore)}, Buffer.from([1, 2, 3])), 80);`,
+      { eval: true },
+    );
+    try {
+      const read = readStoreBytes(transientStore);
+      assert.deepEqual([...(read ?? Uint8Array.of())], [1, 2, 3]);
+    } finally {
+      await worker.terminate();
+    }
+  } finally {
+    await rm(`\\\\?\\${resolve(directory)}`, { recursive: true, force: true });
   }
 });
