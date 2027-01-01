@@ -112,23 +112,19 @@ namespace BotSubmission
 
         public int Evaluate(int input)
         {
-            ReadOnlySpan<int> literal = new int[] { 1, 2, 3, 4 };
-            Span<int> scratch = new int[4];
+            int[] literal = new int[] { 1, 2, 3, 4 };
+            int[] scratch = new int[4];
             scratch[0] = literal[0] + literal[3];
-            ReadOnlySpan<int> ro = scratch;
-            int roVal = ro[0];
+            int roVal = scratch[0];
 
             var vec = new Vector3(input, 2f, 3f);
             int linqSum = _weights.Values.Where(new Func<int, bool>(IsOdd)).Sum();
 
-            nint ptr = (nint)10;
-            WriteNint(out ptr, 2);
-
-            int inAdded = AddIn(in input);
-            string formatted = string.Format(CultureInfo.InvariantCulture, ""{0}"", inAdded);
+            int added = AddOne(input);
+            string formatted = string.Format(CultureInfo.InvariantCulture, ""{0}"", added);
             var handler = new System.Runtime.CompilerServices.DefaultInterpolatedStringHandler(2, 1, CultureInfo.InvariantCulture);
             handler.AppendLiteral(""v="");
-            handler.AppendFormatted(inAdded);
+            handler.AppendFormatted(added);
             string interp = handler.ToStringAndClear();
             int cmp = string.Compare(formatted, interp, StringComparison.Ordinal);
             bool eq = string.Equals(formatted, ""11"", StringComparison.Ordinal);
@@ -136,17 +132,12 @@ namespace BotSubmission
             bool seqEq = MemoryExtensions.SequenceEqual(""ab"".AsSpan(), ""ab"".AsSpan());
             System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
             var utf8 = System.Text.Encoding.UTF8;
-            return roVal + (int)vec.X + linqSum + ptr.ToInt32() + formatted.Length + interp.Length + (eq ? 1 : 0) + (starts ? 1 : 0) + (seqEq ? 1 : 0) + (utf8 != null ? 1 : 0) + (cmp == 0 ? 0 : 1);
+            return roVal + (int)vec.X + linqSum + formatted.Length + interp.Length + (eq ? 1 : 0) + (starts ? 1 : 0) + (seqEq ? 1 : 0) + (utf8 != null ? 1 : 0) + (cmp == 0 ? 0 : 1);
         }
 
         private static bool IsOdd(int v) => (v & 1) != 0;
 
-        private static void WriteNint(out nint target, int v)
-        {
-            target = (nint)v;
-        }
-
-        private static int AddIn(in int v) => v + 1;
+        private static int AddOne(int v) => v + 1;
     }
 }
 ";
@@ -1900,6 +1891,130 @@ policy ""no_ont"":
             PolicySubmissionResult noOntRes = ValhallaPolicyDslCompiler.CompilePolicyDsl(noOntDsl);
             noOntRes.OntologyDigest.Should().BeEmpty();
             noOntRes.SourceSha256.Should().Be(BotEntryMeta.ComputePolicyDslHash(noOntDsl));
+        }
+
+        [Test]
+        public void Round2_OpcodeHardening_StaticReadOnlyValidation_And_LoadContextClone()
+        {
+            // 1. Indirect pointer / native-int conversion opcodes & block/localloc ops must be rejected
+            byte[][] forbiddenPointerOps =
+            {
+                new byte[] { 0x46, 0x2A }, // ldind.i1
+                new byte[] { 0x4A, 0x2A }, // ldind.i4
+                new byte[] { 0x4D, 0x2A }, // ldind.i
+                new byte[] { 0x50, 0x2A }, // ldind.ref
+                new byte[] { 0x51, 0x2A }, // stind.ref
+                new byte[] { 0x54, 0x2A }, // stind.i4
+                new byte[] { 0x57, 0x2A }, // stind.r8
+                new byte[] { 0xD3, 0x2A }, // conv.i
+                new byte[] { 0xDF, 0x2A }, // stind.i
+                new byte[] { 0xE0, 0x2A }, // conv.u
+                new byte[] { 0xFE, 0x0F, 0x2A }, // localloc
+                new byte[] { 0xFE, 0x17, 0x2A }, // cpblk
+                new byte[] { 0xFE, 0x18, 0x2A }  // initblk
+            };
+            for (int i = 0; i < forbiddenPointerOps.Length; i++)
+            {
+                byte[] ilSeq = forbiddenPointerOps[i];
+                string badOpDll = EmitCustomPe($"BadPtrOp_{i}", (mb, il) => EmitMinimalValidBody(mb, il, ilBytes: ilSeq));
+                var ex = Assert.Throws<ValhallaAuditViolationException>(() =>
+                    ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(badOpDll, _testHostPolicy),
+                    $"Forbidden pointer opcode sequence #{i} should be rejected");
+                ex!.Message.Should().NotContain("No public concrete implementation");
+            }
+
+            // 2. Mutable static readonly reference-type fields must be rejected
+            string[] badStaticReadonlySources =
+            {
+                @"using GameCult.Valhalla.Tests;
+                  public sealed class ArrBot : ITestAuditBrain {
+                      private static readonly int[] s_arr = new int[] { 1, 2 };
+                      public int Evaluate(int x) => s_arr[0] + x;
+                  }",
+                @"using System.Collections.Generic;
+                  using GameCult.Valhalla.Tests;
+                  public sealed class ListBot : ITestAuditBrain {
+                      private static readonly List<int> s_list = new List<int> { 1 };
+                      public int Evaluate(int x) => s_list.Count + x;
+                  }",
+                @"using System.Collections.Generic;
+                  using GameCult.Valhalla.Tests;
+                  public sealed class DictBot : ITestAuditBrain {
+                      private static readonly Dictionary<int, int> s_dict = new Dictionary<int, int>();
+                      public int Evaluate(int x) => s_dict.Count + x;
+                  }",
+                @"using System.Collections.Immutable;
+                  using GameCult.Valhalla.Tests;
+                  public sealed class ImmMutableElemBot : ITestAuditBrain {
+                      private static readonly ImmutableArray<int[]> s_bad = ImmutableArray<int[]>.Empty;
+                      public int Evaluate(int x) => s_bad.Length + x;
+                  }",
+                @"using GameCult.Valhalla.Tests;
+                  public struct BadStruct { public int[] Buffer; }
+                  public sealed class BadStructStaticBot : ITestAuditBrain {
+                      private static readonly BadStruct s_bad = new BadStruct { Buffer = new int[1] };
+                      public int Evaluate(int x) => s_bad.Buffer.Length + x;
+                  }"
+            };
+            for (int i = 0; i < badStaticReadonlySources.Length; i++)
+            {
+                string badStaticDll = CompileCSharpDll($"BadStaticReadonly_{i}", badStaticReadonlySources[i], _thisAsmPath);
+                Assert.Throws<ValhallaAuditViolationException>(() =>
+                    ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(badStaticDll, _testHostPolicy),
+                    $"Mutable static readonly case #{i} should be rejected");
+            }
+
+            // 3. Immutable static readonly fields (string, primitive, enum, ImmutableArray<int>, pure value-type struct) MUST pass
+            string goodStaticSrc = @"
+using System.Collections.Immutable;
+using GameCult.Valhalla.Tests;
+public enum Mode { Alpha = 1, Beta = 2 }
+public readonly struct PurePoint
+{
+    public readonly int X;
+    public readonly string Tag;
+    public readonly ImmutableArray<int> Weights;
+    public PurePoint(int x, string tag, ImmutableArray<int> weights) { X = x; Tag = tag; Weights = weights; }
+}
+public sealed class GoodStaticReadOnlyBot : ITestAuditBrain
+{
+    private static readonly string s_name = ""ok"";
+    private static readonly int s_bias = 5;
+    private static readonly Mode s_mode = Mode.Beta;
+    private static readonly ImmutableArray<int> s_arr = ImmutableArray.Create(1, 2, 3);
+    private static readonly PurePoint s_pt = new PurePoint(4, ""pt"", ImmutableArray.Create(9));
+    public int Evaluate(int x)
+    {
+        ImmutableArray<int> arr = s_arr;
+        PurePoint pt = s_pt;
+        return x + s_name.Length + s_bias + (int)s_mode + arr.Length + pt.X + pt.Tag.Length + pt.Weights[0];
+    }
+}";
+            string goodStaticDll = CompileCSharpDll("GoodStaticReadOnly", goodStaticSrc, _thisAsmPath);
+            using (IsolatedSubmissionHandle<ITestAuditBrain> goodHandle =
+                ValhallaSubmissionAuditor.LoadIsolatedBrain<ITestAuditBrain>(goodStaticDll, _testHostPolicy))
+            {
+                goodHandle.CreateInstance().Evaluate(1).Should().Be(1 + 2 + 5 + 2 + 3 + 4 + 2 + 9);
+            }
+
+            // 4. IsolatedBotLoadContext clones caller-supplied byte[] buffers in constructor
+            string sibDll = CompileCSharpDll("ClonedSib", "public static class ClonedSibHelper { public static int V() => 42; }", Array.Empty<string>());
+            byte[] callerBytes = File.ReadAllBytes(sibDll);
+            var callerDict = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["ClonedSib"] = callerBytes
+            };
+            var alc = new IsolatedBotLoadContext(callerDict, _testHostPolicy);
+            try
+            {
+                Array.Clear(callerBytes, 0, callerBytes.Length);
+                Assembly loaded = alc.LoadFromAssemblyName(new AssemblyName("ClonedSib"));
+                loaded.GetName().Name.Should().Be("ClonedSib");
+            }
+            finally
+            {
+                alc.Unload();
+            }
         }
 
         private static SmartObjectOntology BuildSampleOntology(float cost)

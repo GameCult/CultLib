@@ -71,26 +71,38 @@ namespace GameCult.Valhalla
             sb.AppendLine($"- **CodeRev**: {FormatInlineCode(m.CodeRev)} | **CatalogRev**: {FormatInlineCode(m.CatalogRev)} | **Ontology**: {FormatInlineCode(ShortHash(m.OntologyDigest))}");
             sb.AppendLine($"- **Fixtures**: {m.FixtureCount} ({m.SeedCount} seeds, {m.Mirrors} mirrors) | **CPU Budget**: {FormatDouble(m.CpuBudgetMs, "F2")} ms ({m.CpuPolicy}, warmup={m.CpuWarmupCalls}, consecutive={m.CpuConsecutiveViolationsToForfeit})");
             sb.AppendLine();
-            sb.AppendLine("| BotId | Status | Matches | W-L-D | AvgCpuMs | Conservative | Elo | Mu | Sigma |");
-            sb.AppendLine("| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |");
+            sb.AppendLine("| BotId | Status | Matches | W-L-D | Disqualified | Faulted | AvgCpuMs | Conservative | Elo | Mu | Sigma |");
+            sb.AppendLine("| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
 
             for (int i = 0; i < result.Leaderboard.Count; i++)
             {
                 LeaderboardEntry e = result.Leaderboard[i];
                 sb.AppendLine(string.Format(
                     CultureInfo.InvariantCulture,
-                    "| {0} | {1} | {2} | {3}-{4}-{5} | {6} | {7} | {8} | {9} | {10} |",
+                    "| {0} | {1} | {2} | {3}-{4}-{5} | {6} | {7} | {8} | {9} | {10} | {11} | {12} |",
                     EscapeMarkdownCell(e.BotId),
                     e.Status,
                     e.Matches,
                     e.Wins,
                     e.Losses,
                     e.Draws,
+                    e.Disqualified,
+                    e.Faulted,
                     FormatDouble(e.AvgCpuMs, "F3"),
                     FormatDouble(e.ConservativeScore, "F3"),
                     FormatDouble(e.Elo, "F1"),
                     FormatDouble(e.Mu, "F3"),
                     FormatDouble(e.Sigma, "F3")));
+            }
+
+            if (result.Warnings.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("## Warnings");
+                for (int i = 0; i < result.Warnings.Count; i++)
+                {
+                    sb.AppendLine($"- {EscapeMarkdownText(result.Warnings[i])}");
+                }
             }
 
             if (result.Leaderboard.Count > 0)
@@ -189,16 +201,7 @@ namespace GameCult.Valhalla
         }
 
         private static string EscapeMarkdownCell(string? value)
-        {
-            if (string.IsNullOrEmpty(value)) return string.Empty;
-            return value!
-                .Replace("\\", "\\\\")
-                .Replace("\r\n", " ")
-                .Replace("\r", " ")
-                .Replace("\n", " ")
-                .Replace("|", "\\|")
-                .Replace("`", "\\`");
-        }
+            => EscapeMarkdownText(value);
 
         private static string EscapeMarkdownText(string? value)
         {
@@ -208,6 +211,11 @@ namespace GameCult.Valhalla
                 .Replace("\r\n", " ")
                 .Replace("\r", " ")
                 .Replace("\n", " ")
+                .Replace("&", "&amp;")
+                .Replace("<", "&lt;")
+                .Replace(">", "&gt;")
+                .Replace("[", "\\[")
+                .Replace("]", "\\]")
                 .Replace("|", "\\|")
                 .Replace("`", "\\`");
         }
@@ -383,6 +391,17 @@ namespace GameCult.Valhalla
                 sortedHashes[kvp.Key] = kvp.Value;
             }
 
+            var rosterSides = new List<SideSpecDto>(m.Roster.Sides.Count);
+            for (int i = 0; i < m.Roster.Sides.Count; i++)
+            {
+                SideSpec side = m.Roster.Sides[i];
+                rosterSides.Add(new SideSpecDto
+                {
+                    RoleId = side.RoleId,
+                    UnitCount = side.UnitCount
+                });
+            }
+
             return new RunReportDto
             {
                 Metadata = new RunMetadataDto
@@ -399,6 +418,14 @@ namespace GameCult.Valhalla
                     HostClass = m.HostClass.ToString(),
                     CpuBudgetMs = m.CpuBudgetMs,
                     CpuPolicy = m.CpuPolicy,
+                    Roster = new RosterDto
+                    {
+                        SideCount = m.Roster.SideCount,
+                        TotalUnits = m.Roster.TotalUnits,
+                        IsSymmetric = m.Roster.IsSymmetric,
+                        DistinctRoles = m.Roster.DistinctRoles,
+                        Sides = rosterSides
+                    },
                     AnchorBotId = m.AnchorBotId,
                     FixtureCount = m.FixtureCount,
                     SeedCount = m.SeedCount,
@@ -434,12 +461,28 @@ namespace GameCult.Valhalla
             public string HostClass { get; set; } = "";
             public double CpuBudgetMs { get; set; }
             public CpuBudgetPolicy CpuPolicy { get; set; }
+            public RosterDto Roster { get; set; } = default!;
             public string? AnchorBotId { get; set; }
             public int FixtureCount { get; set; }
             public int SeedCount { get; set; }
             public int Mirrors { get; set; }
             public int CpuWarmupCalls { get; set; }
             public int CpuConsecutiveViolationsToForfeit { get; set; }
+        }
+
+        private sealed class RosterDto
+        {
+            public int SideCount { get; set; }
+            public int TotalUnits { get; set; }
+            public bool IsSymmetric { get; set; }
+            public IReadOnlyList<string> DistinctRoles { get; set; } = default!;
+            public List<SideSpecDto> Sides { get; set; } = default!;
+        }
+
+        private sealed class SideSpecDto
+        {
+            public string RoleId { get; set; } = "";
+            public int UnitCount { get; set; }
         }
 
         private sealed class LeaderboardDto

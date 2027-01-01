@@ -334,6 +334,41 @@ namespace GameCult.Valhalla.Host
 
         private static readonly HashSet<string> s_getHashCodeAllowedExternalTypes = BuildGetHashCodeAllowedExternalTypes();
 
+        private static readonly HashSet<string> s_immutableStaticExternalTypes = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "System.String",
+            "System.Boolean",
+            "System.Byte",
+            "System.SByte",
+            "System.Int16",
+            "System.UInt16",
+            "System.Int32",
+            "System.UInt32",
+            "System.Int64",
+            "System.UInt64",
+            "System.IntPtr",
+            "System.UIntPtr",
+            "System.Single",
+            "System.Double",
+            "System.Decimal",
+            "System.Char",
+            "System.TimeSpan",
+            "System.Range",
+            "System.Index",
+            "System.StringComparison",
+            "System.StringSplitOptions",
+            "System.MidpointRounding",
+            "System.Globalization.NumberStyles",
+            "System.Numerics.Vector2",
+            "System.Numerics.Vector3",
+            "System.Numerics.Vector4",
+            "System.Numerics.Matrix3x2",
+            "System.Numerics.Matrix4x4",
+            "System.Numerics.Plane",
+            "System.Numerics.Quaternion",
+            "System.ValueTuple"
+        };
+
         /// <summary>
         /// Reads, audits, and loads an isolated bot DLL bundle into a collectible <see cref="IsolatedBotLoadContext"/>,
         /// resolving the unique public concrete implementation of <typeparamref name="TBrain"/>.
@@ -488,96 +523,97 @@ namespace GameCult.Valhalla.Host
             byte[] mainBytes = ReadFileBounded(fullMainPath, policy.MaxAssemblyBytes);
             BundleAssembly mainAsm = ParseAssembly(mainBytes, expectedExactName: null, pathForError: fullMainPath);
 
-            if (policy.AllowedAssemblyReferences.Contains(mainAsm.Name) ||
-                policy.HostAssemblyBindings.ContainsKey(mainAsm.Name))
-            {
-                throw new ValhallaAuditViolationException(
-                    $"Submission main assembly name '{mainAsm.Name}' collides with a reserved host or framework assembly name.");
-            }
-
-            Dictionary<string, List<string>>? diskDllIndex = null;
-            int totalBundleBytes = mainBytes.Length;
-            var siblingsByName = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-            var siblingExactNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var parsedAssemblies = new Dictionary<string, BundleAssembly>(StringComparer.OrdinalIgnoreCase)
             {
                 [mainAsm.Name] = mainAsm
             };
-            var queue = new Queue<BundleAssembly>();
-            queue.Enqueue(mainAsm);
-
-            while (queue.Count > 0)
-            {
-                BundleAssembly current = queue.Dequeue();
-                MetadataReader md = current.MetadataReader;
-                var seenRefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-                foreach (AssemblyReferenceHandle refHandle in md.AssemblyReferences)
-                {
-                    AssemblyReference asmRef = md.GetAssemblyReference(refHandle);
-                    string refName = md.GetString(asmRef.Name);
-
-                    if (string.IsNullOrWhiteSpace(refName) || IsInvalidAssemblyName(refName))
-                    {
-                        throw new ValhallaAuditViolationException(
-                            $"Assembly '{current.Name}' contains invalid AssemblyReference name '{refName}'.");
-                    }
-
-                    if (!seenRefs.Add(refName))
-                    {
-                        throw new ValhallaAuditViolationException(
-                            $"Assembly '{current.Name}' contains duplicate case-insensitive AssemblyReference '{refName}'.");
-                    }
-
-                    if (policy.AllowedAssemblyReferences.Contains(refName) ||
-                        policy.HostAssemblyBindings.ContainsKey(refName))
-                    {
-                        continue;
-                    }
-
-                    if (string.Equals(refName, mainAsm.Name, StringComparison.OrdinalIgnoreCase))
-                    {
-                        throw new ValhallaAuditViolationException(
-                            $"Assembly '{current.Name}' cannot reference main assembly '{refName}' as a sibling dependency.");
-                    }
-
-                    if (siblingExactNames.TryGetValue(refName, out string? existingExactName))
-                    {
-                        if (!string.Equals(existingExactName, refName, StringComparison.Ordinal))
-                        {
-                            throw new ValhallaAuditViolationException(
-                                $"Sibling assembly reference casing mismatch: '{existingExactName}' vs '{refName}'.");
-                        }
-                        continue;
-                    }
-
-                    if (siblingsByName.Count >= policy.MaxSiblingAssemblies)
-                    {
-                        throw new ValhallaAuditViolationException(
-                            $"Submission exceeds MaxSiblingAssemblies ({policy.MaxSiblingAssemblies}).");
-                    }
-
-                    diskDllIndex ??= BuildDiskDllIndex(baseDir);
-                    string siblingPath = ResolveSafeSiblingPath(baseDir, refName, diskDllIndex);
-
-                    byte[] siblingBytes = ReadFileBounded(siblingPath, policy.MaxAssemblyBytes);
-                    totalBundleBytes += siblingBytes.Length;
-                    if (totalBundleBytes > policy.MaxTotalBundleBytes)
-                    {
-                        throw new ValhallaAuditViolationException(
-                            $"Submission bundle exceeds MaxTotalBundleBytes ({policy.MaxTotalBundleBytes} bytes).");
-                    }
-
-                    BundleAssembly siblingAsm = ParseAssembly(siblingBytes, expectedExactName: refName, pathForError: siblingPath);
-                    siblingsByName.Add(refName, siblingBytes);
-                    siblingExactNames.Add(refName, siblingAsm.Name);
-                    parsedAssemblies.Add(siblingAsm.Name, siblingAsm);
-                    queue.Enqueue(siblingAsm);
-                }
-            }
 
             try
             {
+                if (policy.AllowedAssemblyReferences.Contains(mainAsm.Name) ||
+                    policy.HostAssemblyBindings.ContainsKey(mainAsm.Name))
+                {
+                    throw new ValhallaAuditViolationException(
+                        $"Submission main assembly name '{mainAsm.Name}' collides with a reserved host or framework assembly name.");
+                }
+
+                Dictionary<string, List<string>>? diskDllIndex = null;
+                int totalBundleBytes = mainBytes.Length;
+                var siblingsByName = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+                var siblingExactNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var queue = new Queue<BundleAssembly>();
+                queue.Enqueue(mainAsm);
+
+                while (queue.Count > 0)
+                {
+                    BundleAssembly current = queue.Dequeue();
+                    MetadataReader md = current.MetadataReader;
+                    var seenRefs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (AssemblyReferenceHandle refHandle in md.AssemblyReferences)
+                    {
+                        AssemblyReference asmRef = md.GetAssemblyReference(refHandle);
+                        string refName = md.GetString(asmRef.Name);
+
+                        if (string.IsNullOrWhiteSpace(refName) || IsInvalidAssemblyName(refName))
+                        {
+                            throw new ValhallaAuditViolationException(
+                                $"Assembly '{current.Name}' contains invalid AssemblyReference name '{refName}'.");
+                        }
+
+                        if (!seenRefs.Add(refName))
+                        {
+                            throw new ValhallaAuditViolationException(
+                                $"Assembly '{current.Name}' contains duplicate case-insensitive AssemblyReference '{refName}'.");
+                        }
+
+                        if (policy.AllowedAssemblyReferences.Contains(refName) ||
+                            policy.HostAssemblyBindings.ContainsKey(refName))
+                        {
+                            continue;
+                        }
+
+                        if (string.Equals(refName, mainAsm.Name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new ValhallaAuditViolationException(
+                                $"Assembly '{current.Name}' cannot reference main assembly '{refName}' as a sibling dependency.");
+                        }
+
+                        if (siblingExactNames.TryGetValue(refName, out string? existingExactName))
+                        {
+                            if (!string.Equals(existingExactName, refName, StringComparison.Ordinal))
+                            {
+                                throw new ValhallaAuditViolationException(
+                                    $"Sibling assembly reference casing mismatch: '{existingExactName}' vs '{refName}'.");
+                            }
+                            continue;
+                        }
+
+                        if (siblingsByName.Count >= policy.MaxSiblingAssemblies)
+                        {
+                            throw new ValhallaAuditViolationException(
+                                $"Submission exceeds MaxSiblingAssemblies ({policy.MaxSiblingAssemblies}).");
+                        }
+
+                        diskDllIndex ??= BuildDiskDllIndex(baseDir);
+                        string siblingPath = ResolveSafeSiblingPath(baseDir, refName, diskDllIndex);
+
+                        byte[] siblingBytes = ReadFileBounded(siblingPath, policy.MaxAssemblyBytes);
+                        totalBundleBytes += siblingBytes.Length;
+                        if (totalBundleBytes > policy.MaxTotalBundleBytes)
+                        {
+                            throw new ValhallaAuditViolationException(
+                                $"Submission bundle exceeds MaxTotalBundleBytes ({policy.MaxTotalBundleBytes} bytes).");
+                        }
+
+                        BundleAssembly siblingAsm = ParseAssembly(siblingBytes, expectedExactName: refName, pathForError: siblingPath);
+                        siblingsByName.Add(refName, siblingBytes);
+                        siblingExactNames.Add(refName, siblingAsm.Name);
+                        parsedAssemblies.Add(siblingAsm.Name, siblingAsm);
+                        queue.Enqueue(siblingAsm);
+                    }
+                }
+
                 InspectBundle(mainAsm, parsedAssemblies, policy);
 
                 var digests = new List<BundleAssemblyDigest>(1 + siblingsByName.Count)
@@ -975,6 +1011,7 @@ namespace GameCult.Valhalla.Host
             public BundleAssembly? OwningAssembly { get; }
             public TypeDefinitionHandle LocalOrSiblingTypeDef { get; }
             public bool IsExemptedRoslynAttribute { get; }
+            public ImmutableArray<TypeAuditResult> TypeArguments { get; }
 
             public TypeAuditResult(
                 string fullName,
@@ -986,7 +1023,8 @@ namespace GameCult.Valhalla.Host
                 bool isArray = false,
                 BundleAssembly? owningAssembly = null,
                 TypeDefinitionHandle localOrSiblingTypeDef = default,
-                bool isExemptedRoslynAttribute = false)
+                bool isExemptedRoslynAttribute = false,
+                ImmutableArray<TypeAuditResult> typeArguments = default)
             {
                 FullName = fullName;
                 OuterNamespace = outerNamespace;
@@ -998,6 +1036,7 @@ namespace GameCult.Valhalla.Host
                 OwningAssembly = owningAssembly;
                 LocalOrSiblingTypeDef = localOrSiblingTypeDef;
                 IsExemptedRoslynAttribute = isExemptedRoslynAttribute;
+                TypeArguments = typeArguments.IsDefault ? ImmutableArray<TypeAuditResult>.Empty : typeArguments;
             }
 
             public TypeAuditResult WithMetadataOnly(bool isMetadataOnly)
@@ -1014,7 +1053,8 @@ namespace GameCult.Valhalla.Host
                         IsArray,
                         OwningAssembly,
                         LocalOrSiblingTypeDef,
-                        IsExemptedRoslynAttribute);
+                        IsExemptedRoslynAttribute,
+                        TypeArguments);
             }
         }
 
@@ -1528,6 +1568,9 @@ namespace GameCult.Valhalla.Host
                         }
                         FieldDefinition fd = md.GetFieldDefinition(fh);
                         string fieldName = md.GetString(fd.Name);
+                        TypeAuditResult fieldType = fd.DecodeSignature(_typeProvider, ctx);
+                        EnsureNoDisallowedTypeShape(fieldType, asm.Name, $"Field({fullName}.{fieldName})", allowMetadataOnly: false);
+
                         if (fd.Attributes.HasFlag(FieldAttributes.Static))
                         {
                             bool isConst = fd.Attributes.HasFlag(FieldAttributes.Literal);
@@ -1538,9 +1581,17 @@ namespace GameCult.Valhalla.Host
                                 throw new ValhallaAuditViolationException(
                                     $"Assembly '{asm.Name}' defines mutable static field '{fullName}.{fieldName}'.");
                             }
+
+                            if (!isConst && !IsImmutableStaticFieldType(
+                                    fieldType,
+                                    ImmutableArray<TypeAuditResult>.Empty,
+                                    new HashSet<(BundleAssembly, TypeDefinitionHandle)>(),
+                                    depth: 0))
+                            {
+                                throw new ValhallaAuditViolationException(
+                                    $"Assembly '{asm.Name}' defines static field '{fullName}.{fieldName}' of potentially mutable or disallowed type '{fieldType.FullName}'.");
+                            }
                         }
-                        TypeAuditResult fieldType = fd.DecodeSignature(_typeProvider, ctx);
-                        EnsureNoDisallowedTypeShape(fieldType, asm.Name, $"Field({fullName}.{fieldName})", allowMetadataOnly: false);
                     }
 
                     foreach (PropertyDefinitionHandle ph in td.GetProperties())
@@ -2255,15 +2306,14 @@ namespace GameCult.Valhalla.Host
                 if (op <= 0x0D) return true;
                 if (op >= 0x14 && op <= 0x1E) return true;
                 if (op == 0x25 || op == 0x26 || op == 0x2A) return true;
-                if (op >= 0x46 && op <= 0x6E) return true;
+                if (op >= 0x58 && op <= 0x6E) return true;
                 if (op == 0x76 || op == 0x7A) return true;
-                if (op >= 0x82 && op <= 0x8B) return true;
+                if (op >= 0x82 && op <= 0x89) return true;
                 if (op == 0x8E) return true;
                 if (op >= 0x90 && op <= 0xA2) return true;
                 if (op >= 0xB3 && op <= 0xBA) return true;
                 if (op == 0xC3) return true;
-                if (op >= 0xD1 && op <= 0xDC) return true;
-                if (op == 0xDF || op == 0xE0) return true;
+                if (op == 0xD1 || op == 0xD2 || (op >= 0xD6 && op <= 0xDC)) return true;
                 return false;
             }
 
@@ -2400,6 +2450,112 @@ namespace GameCult.Valhalla.Host
                 }
 
                 return IsUserValueType(constrainedType) && !IsTypeWithoutGetHashCodeOverride(constrainedType);
+            }
+
+            private bool IsImmutableStaticFieldType(
+                TypeAuditResult type,
+                ImmutableArray<TypeAuditResult> genericContextArgs,
+                HashSet<(BundleAssembly, TypeDefinitionHandle)> visiting,
+                int depth)
+            {
+                if (depth > MaxTypeSpecDepth)
+                {
+                    return false;
+                }
+
+                if (type.IsGenericParameter)
+                {
+                    if (type.FullName.StartsWith("!", StringComparison.Ordinal) &&
+                        !type.FullName.StartsWith("!!", StringComparison.Ordinal) &&
+                        int.TryParse(type.FullName.Substring(1), NumberStyles.None, CultureInfo.InvariantCulture, out int argIdx) &&
+                        argIdx >= 0 &&
+                        argIdx < genericContextArgs.Length)
+                    {
+                        return IsImmutableStaticFieldType(genericContextArgs[argIdx], ImmutableArray<TypeAuditResult>.Empty, visiting, depth + 1);
+                    }
+                    return false;
+                }
+
+                if (type.IsArray || type.IsPointer || type.IsTypedReference || type.IsMetadataOnly || type.IsExemptedRoslynAttribute)
+                {
+                    return false;
+                }
+
+                if (type.OwningAssembly != null && !type.LocalOrSiblingTypeDef.IsNil)
+                {
+                    TypeDefinition td = type.OwningAssembly.MetadataReader.GetTypeDefinition(type.LocalOrSiblingTypeDef);
+                    if (!td.Attributes.HasFlag(TypeAttributes.Sealed) || td.Attributes.HasFlag(TypeAttributes.Interface) || td.BaseType.IsNil)
+                    {
+                        return false;
+                    }
+
+                    TypeAuditResult baseRes = ResolveEntityType(type.OwningAssembly, td.BaseType, allowMetadataOnly: false);
+                    if (string.Equals(baseRes.FullName, "System.Enum", StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+
+                    if (!string.Equals(baseRes.FullName, "System.ValueType", StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+
+                    (BundleAssembly, TypeDefinitionHandle) visitKey = (type.OwningAssembly, type.LocalOrSiblingTypeDef);
+                    if (!visiting.Add(visitKey))
+                    {
+                        return false;
+                    }
+
+                    try
+                    {
+                        MetadataReader md = type.OwningAssembly.MetadataReader;
+                        var ctx = new EvalContext(type.OwningAssembly, 0, allowMetadataOnly: false);
+                        foreach (FieldDefinitionHandle fh in td.GetFields())
+                        {
+                            FieldDefinition fd = md.GetFieldDefinition(fh);
+                            if (fd.Attributes.HasFlag(FieldAttributes.Static))
+                            {
+                                continue;
+                            }
+                            TypeAuditResult instFieldType = fd.DecodeSignature(_typeProvider, ctx);
+                            if (!IsImmutableStaticFieldType(instFieldType, type.TypeArguments, visiting, depth + 1))
+                            {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    finally
+                    {
+                        visiting.Remove(visitKey);
+                    }
+                }
+
+                if (type.TypeArguments.IsEmpty)
+                {
+                    return s_immutableStaticExternalTypes.Contains(type.FullName);
+                }
+
+                if (string.Equals(type.FullName, "System.Collections.Immutable.ImmutableArray`1", StringComparison.Ordinal) ||
+                    string.Equals(type.FullName, "System.Nullable`1", StringComparison.Ordinal))
+                {
+                    return type.TypeArguments.Length == 1 &&
+                           IsImmutableStaticFieldType(type.TypeArguments[0], ImmutableArray<TypeAuditResult>.Empty, visiting, depth + 1);
+                }
+
+                if (type.FullName.StartsWith("System.ValueTuple`", StringComparison.Ordinal))
+                {
+                    for (int i = 0; i < type.TypeArguments.Length; i++)
+                    {
+                        if (!IsImmutableStaticFieldType(type.TypeArguments[i], ImmutableArray<TypeAuditResult>.Empty, visiting, depth + 1))
+                        {
+                            return false;
+                        }
+                    }
+                    return type.TypeArguments.Length > 0;
+                }
+
+                return false;
             }
 
             private static bool IsExactInstanceInt32ParameterlessSignature(MetadataReader md, BlobHandle signature)
@@ -2835,7 +2991,8 @@ namespace GameCult.Valhalla.Host
                         genericType.OuterNamespace,
                         isMetadataOnly: genericType.IsMetadataOnly,
                         owningAssembly: genericType.OwningAssembly,
-                        localOrSiblingTypeDef: genericType.LocalOrSiblingTypeDef);
+                        localOrSiblingTypeDef: genericType.LocalOrSiblingTypeDef,
+                        typeArguments: typeArguments);
                 }
 
                 public TypeAuditResult GetGenericMethodParameter(EvalContext genericContext, int index)

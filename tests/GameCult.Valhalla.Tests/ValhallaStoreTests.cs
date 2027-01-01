@@ -461,5 +461,88 @@ namespace GameCult.Valhalla.Tests
                 }
             }
         }
+
+        [Test]
+        public void Round2_TryPromoteChampion_MultiInstanceStaleCache_PullsEvalRunAndIncumbent()
+        {
+            string dir = NewStoreDir("r2-stale-promote");
+            var ts = new DateTimeOffset(2027, 1, 1, 12, 0, 0, TimeSpan.Zero);
+            var hc = HostDeterminismClass.Current();
+            string ontX = Sha("ont-X");
+            string ontY = Sha("ont-Y");
+
+            using var storeA = new CultCacheValhallaStore(dir, readOnly: false, clock: () => ts);
+            storeA.SeedChampion(new ChampionSlot("v1", "duelist", "arch", "strat", "b0", hc, 1, "c1", "k1", ontX, Sha("b0"), ts, "", 0.0, 1200.0, 25.0, 8.0))
+                .Should().BeTrue();
+
+            // Open stale stores B and C BEFORE storeA saves eval-1 and promotes bot_v1; neither calls Refresh().
+            using var storeB = new CultCacheValhallaStore(dir, readOnly: false, clock: () => ts);
+            using var storeC = new CultCacheValhallaStore(dir, readOnly: false, clock: () => ts);
+
+            // Process A saves eval-1 with OntologyDigest = X
+            var roster = VerseRosterSpec.Symmetric(2);
+            var fx = new MatchFixture(0, "scen", 7, "std", roster.Sides.ToArray(), new[] { "bot_v1", "b0" });
+            var emptyM = new Dictionary<string, double>(StringComparer.Ordinal);
+            var roleA = new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 1 };
+            var evalRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("eval-1", ts, BenchmarkTrack.Eval, "v1", "duelist", 1, "c1", "k1", ontX, hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1),
+                new[]
+                {
+                    new LeaderboardEntry("bot_v1", "arch", "strat", SubmissionKind.BuiltIn, Sha("bot_v1"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 2, 0.1, 0.2, 3.0, 1250.0, 26.0, 7.5, roleA, emptyM),
+                    new LeaderboardEntry("b0", "arch", "strat", SubmissionKind.BuiltIn, Sha("b0"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 2, 0.1, 0.2, 1.0, 1150.0, 24.0, 7.5, roleA, emptyM)
+                },
+                new[]
+                {
+                    new MatchFixtureResult(fx, MatchEndReason.Completed, 0.2, 2, 99UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "bot_v1", 1, false, false, null, 10, 2, 0.2, emptyM),
+                        new SideMatchResult(1, "contender", 1, "b0", 2, false, false, null, 10, 2, 0.2, emptyM)
+                    }, null)
+                },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["bot_v1"] = Sha("bot_v1"), ["b0"] = Sha("b0") },
+                Array.Empty<string>());
+            storeA.SaveRun(evalRun);
+
+            // Process B (stale cache, never called Refresh()) attempts TryPromoteChampion with EvalRunId = "eval-1" and OntologyDigest = Y -> MUST reject!
+            var badOntChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_v1", hc, 1, "c1", "k1", ontY, Sha("bot_v1"), ts.AddMinutes(1), "eval-1", 3.0, 1250.0, 26.0, 7.5);
+            Assert.Throws<InvalidOperationException>(() =>
+                storeB.TryPromoteChampion(
+                    "v1",
+                    "duelist",
+                    "arch",
+                    "strat",
+                    badOntChamp,
+                    expectedIncumbentBotId: "b0",
+                    new HypothesisRecord("hyp-bad-ont", "v1", "duelist", ts.AddMinutes(1), "t", "s", "bot_v1", "b0", "eval-1", true, "ok")));
+
+            // Process A promotes bot_v1 (EvalRunId = "eval-1", OntologyDigest = X)
+            var champV1 = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_v1", hc, 1, "c1", "k1", ontX, Sha("bot_v1"), ts.AddMinutes(1), "eval-1", 3.0, 1250.0, 26.0, 7.5);
+            storeA.TryPromoteChampion(
+                    "v1",
+                    "duelist",
+                    "arch",
+                    "strat",
+                    champV1,
+                    expectedIncumbentBotId: "b0",
+                    new HypothesisRecord("hyp-v1", "v1", "duelist", ts.AddMinutes(1), "v1", "s", "bot_v1", "b0", "eval-1", true, "ok"))
+                .Should().BeTrue();
+
+            // Process C (stale cache, never called Refresh()) promotes bot_v2 expecting incumbent "bot_v1" -> MUST succeed cleanly!
+            var champV2 = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_v2", hc, 1, "c1", "k1", ontX, Sha("bot_v2"), ts.AddMinutes(2), "eval-1", 4.0, 1280.0, 27.0, 6.5);
+            storeC.TryPromoteChampion(
+                    "v1",
+                    "duelist",
+                    "arch",
+                    "strat",
+                    champV2,
+                    expectedIncumbentBotId: "bot_v1",
+                    new HypothesisRecord("hyp-v2", "v1", "duelist", ts.AddMinutes(2), "v2", "s", "bot_v2", "bot_v1", "eval-1", true, "ok"))
+                .Should().BeTrue();
+
+            storeA.Refresh();
+            ChampionSlot active = storeA.GetRoster("v1", "duelist").Champions.Single();
+            active.BotId.Should().Be("bot_v2");
+            active.History.Select(h => h.BotId).Should().Equal("bot_v1", "bot_v2");
+        }
     }
 }

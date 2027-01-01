@@ -1024,6 +1024,206 @@ namespace GameCult.Valhalla.Tests
             combinedRun.Warnings.Should().Contain(w => w.Contains("CPU-forfeited") && w.Contains("Faulted"));
         }
 
+        [Test]
+        public void Round2_DisposeFaultPreservesPostWarmup_DisposeCancellationPropagates_ReportEscapingAndRoster_AndForfeitRankClamp()
+        {
+            var hc = HostDeterminismClass.Current();
+            var roster = VerseRosterSpec.Asymmetric(new SideSpec("convoy", 2), new SideSpec("raider", 1));
+            var seeds = new[] { new ScenarioSeedSpec("s1", 1) };
+            var bots = new[] { "inc", "cand" };
+            var ts = new DateTimeOffset(2027, 1, 1, 12, 0, 0, TimeSpan.Zero);
+            var meta = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("a", "s", SubmissionKind.BuiltIn, Sha("inc")),
+                ["cand"] = new BotEntryMeta("a", "s", SubmissionKind.BuiltIn, Sha("cand"))
+            };
+
+            // 1. Dispose() fault preserves PostWarmupDecisionStopwatchTicks & PostWarmupDecisionCalls (does not overwrite with -1L -> un-warmed totals)
+            var warmCfg = new VerseConfig("escort", 1, "escort", "c1", "k1", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, cpuWarmupCalls: 1, cpuConsecutiveViolationsToForfeit: 1);
+            BenchmarkRunResult disposeFaultRun = ValhallaTournamentRunner.Run(
+                "dispose-postwarmup", BenchmarkTrack.Dev, warmCfg, seeds, bots, meta,
+                () => new PipelineTestHost(warmCfg, completeAtTick: 3, winnerBotId: "cand"),
+                id => new TestBrain(
+                    id,
+                    0,
+                    (t, s) =>
+                    {
+                        if (id == "cand" && t == 1) Thread.Sleep(35);
+                        return new[] { (byte)t };
+                    },
+                    onDispose: id == "cand" ? () => throw new InvalidOperationException("dispose boom") : (Action?)null),
+                ts, mirrors: 1);
+
+            disposeFaultRun.Fixtures.Should().HaveCount(1);
+            disposeFaultRun.Fixtures[0].EndReason.Should().Be(MatchEndReason.Faulted);
+            SideMatchResult candDisposeRes = disposeFaultRun.Fixtures[0].SideResults.Single(sr => sr.BotId == "cand");
+            candDisposeRes.Faulted.Should().BeTrue();
+            candDisposeRes.FaultMessage.Should().Be("dispose boom");
+            candDisposeRes.DecisionCalls.Should().Be(3);
+            candDisposeRes.PostWarmupDecisionCalls.Should().Be(2);
+            candDisposeRes.PostWarmupDecisionStopwatchTicks.Should().BeLessThan(candDisposeRes.DecisionStopwatchTicks);
+
+            // 2. OperationCanceledException from Dispose() propagates when cancellationToken.IsCancellationRequested (seq & parallel),
+            //    while rogue OperationCanceledException without token cancellation still becomes Faulted.
+            foreach (int par in new[] { 1, 2 })
+            {
+                using var cts = new CancellationTokenSource();
+                Assert.Throws<OperationCanceledException>(() =>
+                    ValhallaTournamentRunner.Run(
+                        $"dispose-oce-{par}", BenchmarkTrack.Dev, warmCfg, seeds, bots, meta,
+                        () => new PipelineTestHost(warmCfg, completeAtTick: 2),
+                        id => new TestBrain(
+                            id,
+                            0,
+                            (t, s) => new[] { (byte)t },
+                            onDispose: id == "cand"
+                                ? () =>
+                                {
+                                    cts.Cancel();
+                                    throw new OperationCanceledException(cts.Token);
+                                }
+                                : (Action?)null),
+                        ts, mirrors: 1, maxParallelism: par, cancellationToken: cts.Token));
+            }
+
+            using var activeCts = new CancellationTokenSource();
+            BenchmarkRunResult rogueOceRun = ValhallaTournamentRunner.Run(
+                "dispose-rogue-oce", BenchmarkTrack.Dev, warmCfg, seeds, bots, meta,
+                () => new PipelineTestHost(warmCfg, completeAtTick: 2),
+                id => new TestBrain(
+                    id,
+                    0,
+                    (t, s) => new[] { (byte)t },
+                    onDispose: id == "cand" ? () => throw new OperationCanceledException() : (Action?)null),
+                ts, mirrors: 1, cancellationToken: activeCts.Token);
+            rogueOceRun.Fixtures[0].EndReason.Should().Be(MatchEndReason.Faulted);
+
+            // 3. BenchmarkReportWriter: JSON includes Roster, Markdown includes Disqualified/Faulted/Warnings and escapes <, >, &, [, ]
+            string json = BenchmarkReportWriter.FormatJson(disposeFaultRun);
+            using (JsonDocument doc = JsonDocument.Parse(json))
+            {
+                JsonElement rosterEl = doc.RootElement.GetProperty("metadata").GetProperty("roster");
+                rosterEl.GetProperty("sideCount").GetInt32().Should().Be(2);
+                rosterEl.GetProperty("totalUnits").GetInt32().Should().Be(3);
+                rosterEl.GetProperty("isSymmetric").GetBoolean().Should().BeFalse();
+                rosterEl.GetProperty("distinctRoles").EnumerateArray().Select(x => x.GetString()).Should().Equal("convoy", "raider");
+                JsonElement sidesEl = rosterEl.GetProperty("sides");
+                sidesEl.GetArrayLength().Should().Be(2);
+                sidesEl[0].GetProperty("roleId").GetString().Should().Be("convoy");
+                sidesEl[0].GetProperty("unitCount").GetInt32().Should().Be(2);
+                sidesEl[1].GetProperty("roleId").GetString().Should().Be("raider");
+                sidesEl[1].GetProperty("unitCount").GetInt32().Should().Be(1);
+            }
+
+            var roleCounts = new Dictionary<string, int>(StringComparer.Ordinal) { ["convoy"] = 1 };
+            var xssMetrics = new Dictionary<string, double>(StringComparer.Ordinal) { ["<img src=x>&[link](js)"] = 1.0 };
+            var xssMeta = new BenchmarkRunMetadata(
+                "run<script>alert(1)</script>&[click](javascript:alert(1))",
+                ts, BenchmarkTrack.Eval, "escort", "escort", 1, "c1", "k1", Sha("ont"), hc,
+                10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1);
+            var xssLb = new[]
+            {
+                new LeaderboardEntry("bot<script>&[click](http://x)", "a", "s", SubmissionKind.BuiltIn, Sha("x"),
+                    CompetitorStatus.Faulted, 1, 0, 0, 0, disqualified: 2, faulted: 3, 1, 0.1, 0.1, 1.0, 1200.0, 25.0, 8.0, roleCounts, xssMetrics)
+            };
+            var xssRun = new BenchmarkRunResult(
+                xssMeta, xssLb, disposeFaultRun.Fixtures, disposeFaultRun.SubmissionHashesByBotId,
+                new[] { "Fixture 0 <script>bad</script> & [link](bad)" });
+            string md = BenchmarkReportWriter.FormatMarkdown(xssRun);
+            md.Should().Contain("| Disqualified | Faulted |");
+            md.Should().Contain("| 2 | 3 |");
+            md.Should().Contain("## Warnings");
+            md.Should().Contain("run&lt;script&gt;alert(1)&lt;/script&gt;&amp;\\[click\\](javascript:alert(1))");
+            md.Should().Contain("| bot&lt;script&gt;&amp;\\[click\\](http://x) |");
+            md.Should().Contain("- Fixture 0 &lt;script&gt;bad&lt;/script&gt; &amp; \\[link\\](bad)");
+            md.Should().Contain("&lt;img src=x&gt;&amp;\\[link\\](js)=1");
+            md.Should().NotContain("<script>alert");
+            md.Should().NotContain("<img");
+            md.Should().NotContain("[click](javascript:");
+            md.Should().NotContain("[link](bad)");
+
+            var xssCard = new BenchmarkSubmissionReport(
+                "sub<script>&[click](javascript:1)", "run1", ts, BenchmarkTrack.Eval, "escort", "escort", hc,
+                "cand", "inc", Sha("c"), Sha("inc"),
+                new PromotionVerdict(false, new[] { "<img src=x> & [bad](javascript:2)" }, -0.1, null, null, "cand", "inc"),
+                "");
+            string xssCardMd = BenchmarkReportWriter.FormatSubmissionCardMarkdown(xssCard);
+            xssCardMd.Should().Contain("sub&lt;script&gt;&amp;\\[click\\](javascript:1)");
+            xssCardMd.Should().Contain("&lt;img src=x&gt; &amp; \\[bad\\](javascript:2)");
+            xssCardMd.Should().NotContain("<script>");
+            xssCardMd.Should().NotContain("<img");
+
+            // 4. ValhallaMatchRunner forfeitRank saturates at int.MaxValue and validates placements >= 1
+            var symRoster = VerseRosterSpec.Symmetric(2);
+            var symCfg = new VerseConfig("duel", 1, "duel", "c1", "k1", hc, symRoster, 1.0, 0.1,
+                cpuBudgetMs: 2.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide);
+            var symFx = new MatchFixture(0, "s1", 1, "m0", symRoster.Sides.ToArray(), new[] { "fast", "slow" });
+
+            MatchFixtureResult maxRankRes = ValhallaMatchRunner.Run(
+                new CustomPlacementsHost(symCfg, new[] { int.MaxValue, 1 }),
+                symFx,
+                new[]
+                {
+                    new TestBrain("fast", 0, (t, s) => new[] { (byte)t }),
+                    new TestBrain("slow", 0, (t, s) => { Thread.Sleep(15); return new[] { (byte)t }; })
+                });
+            maxRankRes.EndReason.Should().Be(MatchEndReason.Completed);
+            maxRankRes.SideResults[0].Rank.Should().Be(int.MaxValue);
+            maxRankRes.SideResults[1].Disqualified.Should().BeTrue();
+            maxRankRes.SideResults[1].Rank.Should().Be(int.MaxValue);
+
+            MatchFixtureResult badPlacementRes = ValhallaMatchRunner.Run(
+                new CustomPlacementsHost(symCfg, new[] { 0, 1 }),
+                symFx,
+                new[]
+                {
+                    new TestBrain("fast", 0, (t, s) => new[] { (byte)t }),
+                    new TestBrain("slow", 0, (t, s) => new[] { (byte)t })
+                });
+            badPlacementRes.EndReason.Should().Be(MatchEndReason.Faulted);
+            badPlacementRes.FaultMessage.Should().Contain(">= 1");
+        }
+
+        private sealed class CustomPlacementsHost : IVerseHost<TestBrain>
+        {
+            private readonly int[] _placements;
+            private IReadOnlyList<TestBrain> _brains = Array.Empty<TestBrain>();
+            private long _tick;
+
+            public CustomPlacementsHost(VerseConfig config, int[] placements)
+            {
+                Config = config;
+                _placements = placements;
+            }
+
+            public VerseConfig Config { get; }
+            public bool IsCompleted => _tick >= 2;
+            public double SimTime => _tick * Config.FixedDt;
+            public long TickCount => _tick;
+            public void InitializeForFixture(MatchFixture fixture, IReadOnlyList<TestBrain> sideBrains)
+            {
+                _brains = sideBrains;
+                _tick = 0;
+            }
+            public void Step(double fixedDt, SlotDecisionMeter? decisionMeter = null)
+            {
+                _tick++;
+                for (int s = 0; s < _brains.Count; s++)
+                {
+                    int captured = s;
+                    if (decisionMeter != null) decisionMeter.Measure(s, () => _brains[captured].Decide(_tick, captured));
+                    else _brains[s].Decide(_tick, s);
+                }
+            }
+            public void OnSideForfeited(int sideId) { }
+            public IReadOnlyList<int> GetPlacements() => _placements;
+            public ulong ComputeStateDigest() => (ulong)_tick;
+            public IReadOnlyDictionary<string, double> ReadMetrics(int sideId) => new Dictionary<string, double>();
+            public IReadOnlyList<RecordedSideCommand> DrainRecordedCommands() => Array.Empty<RecordedSideCommand>();
+            public IReadOnlyList<RecordedSystemEvent> DrainSystemEvents() => Array.Empty<RecordedSystemEvent>();
+        }
+
         private sealed class StallHost : IVerseHost<TestBrain>
         {
             public StallHost(VerseConfig config) => Config = config;

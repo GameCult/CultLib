@@ -750,7 +750,7 @@ namespace GameCult.Valhalla
     }
 
     /// <summary>
-    /// Kind of host-emitted deterministic system event recorded in VHLR v2 replays.
+    /// Kind of host-emitted deterministic system event recorded in VHLR v3 (v2 read-compatible) replays.
     /// </summary>
     public enum RecordedSystemEventKind
     {
