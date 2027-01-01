@@ -848,4 +848,109 @@ public class CultNetQuicTransportTests
         using var id = QuicRpkIdentity.Generate();
         _ = QuicEndpoint.BindServer(rt, LoopbackAny, id, QuicTrustPolicy.Default);
     }
+
+    [Test]
+    public async Task FatalPumpExit_RejectsSubsequentRegistrationsAndConnects_InsteadOfHanging()
+    {
+        using var runtime = new QuicRuntime();
+        using var serverId = QuicRpkIdentity.Generate();
+        using var clientId = QuicRpkIdentity.Generate();
+
+        using var server = QuicEndpoint.BindServer(runtime, LoopbackAny, serverId, QuicTrustPolicy.Pinned(clientId.PeerId));
+        using var client = QuicEndpoint.BindClient(runtime, LoopbackAny, clientId, QuicTrustPolicy.Pinned(serverId.PeerId));
+
+        var serverEp = new IPEndPoint(IPAddress.Loopback, server.BoundPort);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var acceptTask = server.AcceptAsync(cts.Token).AsTask();
+        using var clientConn = await client.ConnectAsync(serverEp, serverId.PeerId, "localhost", cts.Token);
+        using var serverConn = (await acceptTask)!;
+        using var clientStream = await clientConn.OpenBidirectionalStreamAsync(cts.Token);
+
+        var pumpFailure = new InvalidOperationException("simulated native pump failure");
+        runtime.FailAllActive("QUIC runtime pump exited with error: simulated native pump failure", pumpFailure);
+
+        // Active operations fail/complete cleanly.
+        (await server.AcceptAsync(cts.Token)).Should().BeNull();
+        await clientConn.WaitForDisconnectedAsync(cts.Token).WaitAsync(TimeSpan.FromSeconds(1));
+        Func<Task> readClosed = async () => await clientStream.ReadAsync(cts.Token);
+        await readClosed.Should().ThrowAsync<IOException>();
+
+        // Subsequent BindServer / BindClient / BindDual fail immediately instead of hanging.
+        Action bindServer = () => QuicEndpoint.BindServer(runtime, LoopbackAny, serverId, QuicTrustPolicy.Default);
+        bindServer.Should().Throw<IOException>()
+            .WithMessage("*QUIC runtime pump has failed*")
+            .WithInnerException<InvalidOperationException>();
+
+        Action bindClient = () => QuicEndpoint.BindClient(runtime, LoopbackAny, clientId, QuicTrustPolicy.Default);
+        bindClient.Should().Throw<IOException>()
+            .WithMessage("*QUIC runtime pump has failed*");
+
+        Action bindDual = () => QuicEndpoint.BindDual(runtime, LoopbackAny, clientId, QuicTrustPolicy.Default);
+        bindDual.Should().Throw<IOException>()
+            .WithMessage("*QUIC runtime pump has failed*");
+
+        // Direct Register* calls also reject immediately under RegistrationGate.
+        Action registerEp = () => runtime.RegisterEndpoint(999991, server);
+        registerEp.Should().Throw<IOException>().WithMessage("*QUIC runtime pump has failed*");
+        Action registerConn = () => runtime.RegisterConnection(999992, clientConn);
+        registerConn.Should().Throw<IOException>().WithMessage("*QUIC runtime pump has failed*");
+        Action registerStream = () => runtime.RegisterStream(999993, clientStream);
+        registerStream.Should().Throw<IOException>().WithMessage("*QUIC runtime pump has failed*");
+
+        // Even a pre-existing endpoint or connection cannot slip a ConnectAsync / OpenStream past RegistrationGate.
+        Func<Task> connectAfterFail = () => client.ConnectAsync(serverEp, serverId.PeerId, "localhost", cts.Token);
+        await connectAfterFail.Should().ThrowAsync<Exception>();
+        Func<Task> openStreamAfterFail = () => clientConn.OpenBidirectionalStreamAsync(cts.Token);
+        await openStreamAfterFail.Should().ThrowAsync<IOException>();
+    }
+
+    [Test]
+    public async Task ClosedResourcesAndChunkCountOverflow_DoNotMisreportSaturationOrLeakStreams()
+    {
+        using var runtime = new QuicRuntime();
+        var pumpErrors = new List<Exception>();
+        runtime.PumpError += ex =>
+        {
+            lock (pumpErrors) pumpErrors.Add(ex);
+        };
+
+        using var serverId = QuicRpkIdentity.Generate();
+        using var clientId = QuicRpkIdentity.Generate();
+        using var server = QuicEndpoint.BindServer(runtime, LoopbackAny, serverId, QuicTrustPolicy.Pinned(clientId.PeerId));
+        using var client = QuicEndpoint.BindClient(runtime, LoopbackAny, clientId, QuicTrustPolicy.Pinned(serverId.PeerId));
+
+        var serverEp = new IPEndPoint(IPAddress.Loopback, server.BoundPort);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var acceptTask = server.AcceptAsync(cts.Token).AsTask();
+        using var clientConn = await client.ConnectAsync(serverEp, serverId.PeerId, "localhost", cts.Token);
+        using var serverConn = (await acceptTask)!;
+
+        // 1. Chunk-count overflow (4096 small chunks succeed, 4097th rejects and fails stream cleanly).
+        using var stream = await clientConn.OpenBidirectionalStreamAsync(cts.Token);
+        for (int i = 0; i < QuicStream.MaxStreamRecvChunks; i++)
+        {
+            stream.TryOnData(new byte[] { (byte)i }, fin: false).Should().BeTrue();
+        }
+        stream.TryOnData(new byte[] { 0xFF }, fin: false).Should().BeFalse();
+        stream.FailOverflow(new IOException("chunk-count overflow"));
+        Func<Task> readAfterChunkOverflow = async () => await stream.ReadAsync(cts.Token);
+        await readAfterChunkOverflow.Should().ThrowAsync<IOException>().WithMessage("*chunk-count overflow*");
+
+        // 2. Closed connection returns EnqueueStatus.Closed (not Full) and does not leak into _childStreams.
+        serverConn.Close(0, "test-close");
+        var lateStream = new QuicStream(runtime, serverConn, 888888, isUnidirectional: true, isInbound: true);
+        serverConn.TryOnStreamOpened(lateStream).Should().Be(AsyncQueue<QuicStream>.EnqueueStatus.Closed);
+
+        // 3. Closed endpoint returns EnqueueStatus.Closed (not Full) without disposing inside TryOnConnectionAccepted.
+        server.Dispose();
+        var lateConn = new QuicConnection(runtime, 777777, clientId.PeerId, isConnected: true);
+        server.TryOnConnectionAccepted(lateConn).Should().Be(AsyncQueue<QuicConnection>.EnqueueStatus.Closed);
+        lateConn.IsClosed.Should().BeFalse("TryOnConnectionAccepted must not dispose while caller holds RegistrationGate");
+        lateConn.Dispose();
+
+        lock (pumpErrors)
+        {
+            pumpErrors.Should().BeEmpty();
+        }
+    }
 }

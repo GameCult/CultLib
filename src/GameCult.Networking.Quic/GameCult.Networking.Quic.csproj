@@ -11,6 +11,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="GameCult.Networking.Quic.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Condition="Exists('..\..\artifacts\cultnet-quic-native\win-x64\cultnet_quic.dll')"
           Include="..\..\artifacts\cultnet-quic-native\win-x64\cultnet_quic.dll"
           Pack="true"

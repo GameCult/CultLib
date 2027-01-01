@@ -493,9 +493,21 @@ fn decode_datagram_frame(bytes: &[u8]) -> Option<(&str, &[u8])> {
     Some((channel_id, &bytes[1 + ch_len..]))
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum QueueEventKind {
+    Data,
+    Connected,
+    Disconnected,
+}
+
+trait ClassifiedEvent {
+    fn kind(&self) -> QueueEventKind;
+}
+
 struct BoundedEventQueueInner<T> {
     items: VecDeque<T>,
     data_count: usize,
+    connected_count: usize,
     closed: bool,
 }
 
@@ -506,18 +518,23 @@ struct BoundedEventQueue<T> {
     space_notify: Notify,
 }
 
-impl<T> BoundedEventQueue<T> {
+impl<T: ClassifiedEvent> BoundedEventQueue<T> {
     fn new(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             capacity,
             inner: Mutex::new(BoundedEventQueueInner {
                 items: VecDeque::new(),
                 data_count: 0,
+                connected_count: 0,
                 closed: false,
             }),
             item_notify: Notify::new(),
             space_notify: Notify::new(),
         })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.lock().map(|g| g.closed).unwrap_or(true)
     }
 
     fn data_has_space(&self) -> bool {
@@ -527,16 +544,35 @@ impl<T> BoundedEventQueue<T> {
             .unwrap_or(false)
     }
 
-    fn try_push_data(&self, item: T) -> bool {
+    fn connected_has_space(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| !g.closed && g.connected_count < self.capacity)
+            .unwrap_or(false)
+    }
+
+    fn try_push_data(&self, item: T) -> std::result::Result<(), T> {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if g.closed || g.data_count >= self.capacity {
-            return false;
+            return Err(item);
         }
         g.data_count += 1;
         g.items.push_back(item);
         drop(g);
         self.item_notify.notify_waiters();
-        true
+        Ok(())
+    }
+
+    fn try_push_connected(&self, item: T) -> std::result::Result<(), T> {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if g.closed || g.connected_count >= self.capacity {
+            return Err(item);
+        }
+        g.connected_count += 1;
+        g.items.push_back(item);
+        drop(g);
+        self.item_notify.notify_waiters();
+        Ok(())
     }
 
     fn push_lifecycle(&self, item: T) {
@@ -549,21 +585,33 @@ impl<T> BoundedEventQueue<T> {
         self.item_notify.notify_waiters();
     }
 
-    fn try_pop(&self, is_data: fn(&T) -> bool) -> Option<T> {
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+    fn pop_front_locked(g: &mut BoundedEventQueueInner<T>) -> Option<(T, bool)> {
         let item = g.items.pop_front()?;
-        let data = is_data(&item);
-        if data {
-            g.data_count = g.data_count.saturating_sub(1);
-        }
+        let notify_space = match item.kind() {
+            QueueEventKind::Data => {
+                g.data_count = g.data_count.saturating_sub(1);
+                true
+            }
+            QueueEventKind::Connected => {
+                g.connected_count = g.connected_count.saturating_sub(1);
+                false
+            }
+            QueueEventKind::Disconnected => false,
+        };
+        Some((item, notify_space))
+    }
+
+    fn try_pop(&self) -> Option<T> {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let (item, notify_space) = Self::pop_front_locked(&mut g)?;
         drop(g);
-        if data {
+        if notify_space {
             self.space_notify.notify_waiters();
         }
         Some(item)
     }
 
-    async fn pop_timeout(&self, timeout: Duration, is_data: fn(&T) -> bool) -> Option<T> {
+    async fn pop_timeout(&self, timeout: Duration) -> Option<T> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = self.item_notify.notified();
@@ -571,13 +619,9 @@ impl<T> BoundedEventQueue<T> {
             notified.as_mut().enable();
             {
                 let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(item) = g.items.pop_front() {
-                    let data = is_data(&item);
-                    if data {
-                        g.data_count = g.data_count.saturating_sub(1);
-                    }
+                if let Some((item, notify_space)) = Self::pop_front_locked(&mut g) {
                     drop(g);
-                    if data {
+                    if notify_space {
                         self.space_notify.notify_waiters();
                     }
                     return Some(item);
@@ -633,9 +677,12 @@ enum ClientInbound {
     Disconnected(Vec<u8>),
 }
 
-impl ClientInbound {
-    fn is_data(item: &Self) -> bool {
-        matches!(item, Self::Frame(_))
+impl ClassifiedEvent for ClientInbound {
+    fn kind(&self) -> QueueEventKind {
+        match self {
+            Self::Frame(_) => QueueEventKind::Data,
+            Self::Disconnected(_) => QueueEventKind::Disconnected,
+        }
     }
 }
 
@@ -885,7 +932,7 @@ impl CultNetQuicTransportConnection {
 
     pub fn receive_once(&mut self) -> Result<Option<CultNetTransportFrame>> {
         loop {
-            match self.inbound_queue.try_pop(ClientInbound::is_data) {
+            match self.inbound_queue.try_pop() {
                 Some(ClientInbound::Frame(frame)) => return Ok(Some(frame)),
                 Some(ClientInbound::Disconnected(reason)) => {
                     self.connected.store(false, Ordering::SeqCst);
@@ -907,9 +954,7 @@ impl CultNetQuicTransportConnection {
             return Ok(None);
         };
         let queue = Arc::clone(&self.inbound_queue);
-        let received = run_on_scoped_rt(rt, async move {
-            queue.pop_timeout(timeout, ClientInbound::is_data).await
-        })?;
+        let received = run_on_scoped_rt(rt, async move { queue.pop_timeout(timeout).await })?;
         match received {
             Some(ClientInbound::Frame(frame)) => Ok(Some(frame)),
             Some(ClientInbound::Disconnected(reason)) => {
@@ -990,6 +1035,13 @@ enum FrameSink {
 }
 
 impl FrameSink {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Client(q) => q.is_closed(),
+            Self::Server { queue, .. } => queue.is_closed(),
+        }
+    }
+
     fn data_has_space(&self) -> bool {
         match self {
             Self::Client(q) => q.data_has_space(),
@@ -1004,13 +1056,21 @@ impl FrameSink {
         }
     }
 
-    fn try_push_data(&self, frame: CultNetTransportFrame) -> bool {
+    fn try_push_data(&self, frame: CultNetTransportFrame) -> std::result::Result<(), CultNetTransportFrame> {
         match self {
-            Self::Client(q) => q.try_push_data(ClientInbound::Frame(frame)),
-            Self::Server { session, queue } => queue.try_push_data(CultNetQuicServerEvent::Frame {
-                session: session.clone(),
-                frame,
+            Self::Client(q) => q.try_push_data(ClientInbound::Frame(frame)).map_err(|event| match event {
+                ClientInbound::Frame(frame) => frame,
+                ClientInbound::Disconnected(_) => unreachable!(),
             }),
+            Self::Server { session, queue } => queue
+                .try_push_data(CultNetQuicServerEvent::Frame {
+                    session: session.clone(),
+                    frame,
+                })
+                .map_err(|event| match event {
+                    CultNetQuicServerEvent::Frame { frame, .. } => frame,
+                    _ => unreachable!(),
+                }),
         }
     }
 }
@@ -1065,14 +1125,35 @@ async fn run_connection_driver(
     let mut flush_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut schema_send = None;
     let mut datagrams_enabled = conn.max_datagram_size().is_some();
+    let mut pending_reliable: Option<Vec<u8>> = None;
 
     let close_reason = loop {
-        let data_space = sink.data_has_space();
+        // Register & enable space_notified BEFORE checking data_has_space() or calling try_push_data()
+        // so concurrent consumer pops cannot slip a notify_waiters() between the check and waiting.
         let space_notified = sink.space_notified();
         tokio::pin!(space_notified);
-        if !data_space {
-            space_notified.as_mut().enable();
+        space_notified.as_mut().enable();
+
+        if *shutdown_rx.borrow() || sink.is_closed() {
+            conn.close(0, b"shutdown");
+            break b"shutdown".to_vec();
         }
+
+        if let Some(payload) = pending_reliable.take() {
+            let payload_len = payload.len();
+            let frame = CultNetTransportFrame {
+                channel_id: "schema".to_string(),
+                payload,
+            };
+            match sink.try_push_data(frame) {
+                Ok(()) => record_received_stats(&stats, payload_len),
+                Err(rejected) => pending_reliable = Some(rejected.payload),
+            }
+        }
+
+        let data_space = sink.data_has_space();
+        let can_recv_stream = pending_reliable.is_none() && data_space;
+        let wait_for_space = pending_reliable.is_some() || !data_space;
 
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -1163,18 +1244,28 @@ async fn run_connection_driver(
                         let _ = ack_tx.send(());
                         break reason;
                     }
-                    None => break b"closed".to_vec(),
+                    None => {
+                        conn.close(0, b"closed");
+                        break b"closed".to_vec();
+                    }
                 }
             }
             err = conn.closed() => {
                 break err.to_string().into_bytes();
             }
-            _ = &mut space_notified, if !data_space => {
+            _ = &mut space_notified, if wait_for_space => {
                 continue;
             }
-            Some(payload) = stream_frame_rx.recv(), if data_space => {
-                let frame = record_received_frame(&stats, "schema", payload);
-                let _ = sink.try_push_data(frame);
+            Some(payload) = stream_frame_rx.recv(), if can_recv_stream => {
+                let payload_len = payload.len();
+                let frame = CultNetTransportFrame {
+                    channel_id: "schema".to_string(),
+                    payload,
+                };
+                match sink.try_push_data(frame) {
+                    Ok(()) => record_received_stats(&stats, payload_len),
+                    Err(rejected) => pending_reliable = Some(rejected.payload),
+                }
             }
             accepted_bi = conn.accept_bi() => {
                 match accepted_bi {
@@ -1211,10 +1302,15 @@ async fn run_connection_driver(
                 match datagram {
                     Ok(bytes) => {
                         if let Some((channel_id, payload)) = decode_datagram_frame(&bytes) {
-                            let frame = record_received_frame(&stats, channel_id, payload.to_vec());
-                            if !sink.try_push_data(frame)
-                                && let Ok(mut s) = stats.lock()
-                            {
+                            let payload_vec = payload.to_vec();
+                            let payload_len = payload_vec.len();
+                            let frame = CultNetTransportFrame {
+                                channel_id: channel_id.to_string(),
+                                payload: payload_vec,
+                            };
+                            if sink.try_push_data(frame).is_ok() {
+                                record_received_stats(&stats, payload_len);
+                            } else if let Ok(mut s) = stats.lock() {
                                 s.packets_dropped += 1;
                             }
                         } else if let Ok(mut s) = stats.lock() {
@@ -1230,15 +1326,62 @@ async fn run_connection_driver(
         }
     };
 
-    let _ = reader_cancel_tx.send(true);
-    drop(stream_frame_tx);
     for handle in flush_tasks {
         handle.abort();
     }
-    while let Ok(payload) = stream_frame_rx.try_recv() {
-        let frame = record_received_frame(&stats, "schema", payload);
-        let _ = sink.try_push_data(frame);
+    drop(stream_frame_tx);
+
+    // Drain all reliable frames cleanly before pushing Disconnected unless the whole hub/client
+    // is shutting down (or the queue was closed).
+    while !*shutdown_rx.borrow() && !sink.is_closed() {
+        if pending_reliable.is_none() {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                recv_opt = stream_frame_rx.recv() => {
+                    match recv_opt {
+                        Some(payload) => pending_reliable = Some(payload),
+                        None => break,
+                    }
+                }
+            }
+        }
+        if let Some(payload) = pending_reliable.take() {
+            let space_notified = sink.space_notified();
+            tokio::pin!(space_notified);
+            space_notified.as_mut().enable();
+
+            let payload_len = payload.len();
+            let frame = CultNetTransportFrame {
+                channel_id: "schema".to_string(),
+                payload,
+            };
+            match sink.try_push_data(frame) {
+                Ok(()) => record_received_stats(&stats, payload_len),
+                Err(rejected) => {
+                    if *shutdown_rx.borrow() || sink.is_closed() {
+                        break;
+                    }
+                    pending_reliable = Some(rejected.payload);
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = &mut space_notified => {}
+                    }
+                }
+            }
+        }
     }
+
+    let _ = reader_cancel_tx.send(true);
     for handle in reader_tasks {
         if tokio::time::timeout(Duration::from_millis(50), handle)
             .await
@@ -1250,18 +1393,10 @@ async fn run_connection_driver(
     close_reason
 }
 
-fn record_received_frame(
-    stats: &Arc<Mutex<CultNetTransportStats>>,
-    channel_id: &str,
-    payload: Vec<u8>,
-) -> CultNetTransportFrame {
+fn record_received_stats(stats: &Arc<Mutex<CultNetTransportStats>>, payload_len: usize) {
     if let Ok(mut s) = stats.lock() {
         s.frames_received += 1;
-        s.bytes_received += payload.len() as u64;
-    }
-    CultNetTransportFrame {
-        channel_id: channel_id.to_string(),
-        payload,
+        s.bytes_received += payload_len as u64;
     }
 }
 
@@ -1303,9 +1438,13 @@ pub enum CultNetQuicServerEvent {
     },
 }
 
-impl CultNetQuicServerEvent {
-    fn is_data(event: &Self) -> bool {
-        matches!(event, Self::Frame { .. })
+impl ClassifiedEvent for CultNetQuicServerEvent {
+    fn kind(&self) -> QueueEventKind {
+        match self {
+            Self::Frame { .. } => QueueEventKind::Data,
+            Self::Connected { .. } => QueueEventKind::Connected,
+            Self::Disconnected { .. } => QueueEventKind::Disconnected,
+        }
     }
 }
 
@@ -1555,7 +1694,7 @@ impl CultNetQuicServerHub {
     }
 
     pub fn receive_event_once(&mut self) -> Result<Option<CultNetQuicServerEvent>> {
-        Ok(self.events_queue.try_pop(CultNetQuicServerEvent::is_data))
+        Ok(self.events_queue.try_pop())
     }
 
     pub fn receive_event_timeout(
@@ -1569,9 +1708,7 @@ impl CultNetQuicServerHub {
             return Ok(None);
         };
         let queue = Arc::clone(&self.events_queue);
-        run_on_scoped_rt(rt, async move {
-            queue.pop_timeout(timeout, CultNetQuicServerEvent::is_data).await
-        })
+        run_on_scoped_rt(rt, async move { queue.pop_timeout(timeout).await })
     }
 }
 
@@ -1629,7 +1766,7 @@ async fn run_server_accept_loop(
             .lock()
             .map(|guard| guard.len() >= max_peers)
             .unwrap_or(true);
-        if at_peer_cap {
+        if at_peer_cap || !events_queue.connected_has_space() {
             incoming.refuse();
             continue;
         }
@@ -1681,6 +1818,15 @@ async fn run_server_accept_loop(
                     conn.close(1, b"max-peers");
                     return;
                 }
+                if events_queue_hs
+                    .try_push_connected(CultNetQuicServerEvent::Connected {
+                        session: context.clone(),
+                    })
+                    .is_err()
+                {
+                    conn.close(1, b"accept-queue-saturated");
+                    return;
+                }
                 guard.insert(
                     generation,
                     ServerPeerHandle {
@@ -1689,9 +1835,6 @@ async fn run_server_accept_loop(
                     },
                 );
             }
-            events_queue_hs.push_lifecycle(CultNetQuicServerEvent::Connected {
-                session: context.clone(),
-            });
             run_server_peer_driver(
                 conn,
                 context,
@@ -1738,4 +1881,82 @@ async fn run_server_peer_driver(
         session: context,
         reason: close_reason,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session(generation: u64) -> CultNetQuicServerSessionContext {
+        CultNetQuicServerSessionContext {
+            remote_addr: "127.0.0.1:1234".parse().unwrap(),
+            remote_peer_id: PeerId::from_bytes([generation as u8; 32]),
+            session_generation: generation,
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_event_queue_returns_rejected_data_caps_connected_and_keeps_disconnected() {
+        let queue = BoundedEventQueue::<CultNetQuicServerEvent>::new(4);
+
+        // Connected is capped at capacity (4) while Disconnected remains unconditional.
+        for g in 1..=4_u64 {
+            assert!(queue
+                .try_push_connected(CultNetQuicServerEvent::Connected {
+                    session: test_session(g),
+                })
+                .is_ok());
+            queue.push_lifecycle(CultNetQuicServerEvent::Disconnected {
+                session: test_session(g),
+                reason: b"bye".to_vec(),
+            });
+        }
+        assert!(!queue.connected_has_space());
+        let rejected_conn = queue.try_push_connected(CultNetQuicServerEvent::Connected {
+            session: test_session(5),
+        });
+        assert!(rejected_conn.is_err());
+
+        // Data frames are capped independently at capacity (4) and return Err(event) on overflow.
+        for i in 0..4_u8 {
+            assert!(queue
+                .try_push_data(CultNetQuicServerEvent::Frame {
+                    session: test_session(1),
+                    frame: CultNetTransportFrame {
+                        channel_id: "schema".to_string(),
+                        payload: vec![i],
+                    },
+                })
+                .is_ok());
+        }
+        assert!(!queue.data_has_space());
+        let overflow_frame = CultNetQuicServerEvent::Frame {
+            session: test_session(1),
+            frame: CultNetTransportFrame {
+                channel_id: "schema".to_string(),
+                payload: vec![99],
+            },
+        };
+        let returned = queue.try_push_data(overflow_frame.clone()).unwrap_err();
+        assert_eq!(returned, overflow_frame);
+
+        // Enable space_notify BEFORE checking data_has_space, then pop until a Frame frees space.
+        let space_notified = queue.space_notify.notified();
+        tokio::pin!(space_notified);
+        space_notified.as_mut().enable();
+        assert!(!queue.data_has_space());
+
+        // Pop 4 Connected + 4 Disconnected (lifecycle only, should not free data space yet).
+        for _ in 0..8 {
+            assert!(queue.try_pop().is_some());
+        }
+        assert!(queue.connected_has_space());
+        assert!(!queue.data_has_space());
+
+        // Popping one Frame wakes space_notify and restores data + connected slots.
+        assert!(matches!(queue.try_pop(), Some(CultNetQuicServerEvent::Frame { .. })));
+        space_notified.await;
+        assert!(queue.data_has_space());
+        assert!(queue.try_push_data(overflow_frame).is_ok());
+    }
 }

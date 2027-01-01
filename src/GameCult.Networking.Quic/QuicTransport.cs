@@ -220,11 +220,20 @@ internal sealed class AsyncQueue<T>
         }
     }
 
-    public bool TryEnqueue(T item)
+    internal enum EnqueueStatus
+    {
+        Enqueued,
+        Closed,
+        Full,
+    }
+
+    public bool TryEnqueue(T item) => TryEnqueueDetailed(item) != EnqueueStatus.Full;
+
+    public EnqueueStatus TryEnqueueDetailed(T item)
     {
         lock (_gate)
         {
-            if (_closed) return true;
+            if (_closed) return EnqueueStatus.Closed;
             int itemBytes = _byteSizer != null ? Math.Max(0, _byteSizer(item)) : 0;
             if (_dropOldest)
             {
@@ -239,7 +248,7 @@ internal sealed class AsyncQueue<T>
             }
             else if (_items.Count >= _capacity || (_maxBytes > 0 && itemBytes > 0 && _totalBytes + itemBytes > _maxBytes))
             {
-                return false;
+                return EnqueueStatus.Full;
             }
 
             _items.Enqueue(item);
@@ -252,7 +261,7 @@ internal sealed class AsyncQueue<T>
                     break;
                 }
             }
-            return true;
+            return EnqueueStatus.Enqueued;
         }
     }
 
@@ -483,6 +492,7 @@ public sealed class QuicEndpoint : IDisposable
         QuicEndpoint endpoint;
         lock (runtime.RegistrationGate)
         {
+            runtime.ThrowIfPumpFailed();
             fixed (byte* pBind = bindUtf8)
             fixed (byte* pSeed = seed)
             fixed (byte* pAllow = allowBytes)
@@ -568,6 +578,7 @@ public sealed class QuicEndpoint : IDisposable
         QuicConnection conn;
         lock (_runtime.RegistrationGate)
         {
+            _runtime.ThrowIfPumpFailed();
             ulong connId;
             unsafe
             {
@@ -608,14 +619,13 @@ public sealed class QuicEndpoint : IDisposable
 
     internal bool IsAcceptQueueFull => _acceptQueue.IsFull;
 
-    internal bool TryOnConnectionAccepted(QuicConnection connection)
+    internal AsyncQueue<QuicConnection>.EnqueueStatus TryOnConnectionAccepted(QuicConnection connection)
     {
         if (Volatile.Read(ref _closed) != 0)
         {
-            connection.Dispose();
-            return true;
+            return AsyncQueue<QuicConnection>.EnqueueStatus.Closed;
         }
-        return _acceptQueue.TryEnqueue(connection);
+        return _acceptQueue.TryEnqueueDetailed(connection);
     }
 
     internal void OnClosed()
@@ -753,6 +763,7 @@ public sealed class QuicConnection : IDisposable
         QuicStream stream;
         lock (_runtime.RegistrationGate)
         {
+            _runtime.ThrowIfPumpFailed();
             var rc = NativeMethods.StreamOpen(_runtime.Handle, _connectionId, bidirectional ? 1 : 0, out var streamId);
             if (rc != NativeMethods.Ok || streamId == 0)
             {
@@ -863,19 +874,24 @@ public sealed class QuicConnection : IDisposable
 
     internal void OnDatagramReceived(byte[] payload) => _datagramQueue.EnqueueDropOldest(payload);
 
-    internal bool TryOnStreamOpened(QuicStream stream)
+    internal AsyncQueue<QuicStream>.EnqueueStatus TryOnStreamOpened(QuicStream stream)
     {
         if (Volatile.Read(ref _closed) != 0)
         {
-            return false;
+            return AsyncQueue<QuicStream>.EnqueueStatus.Closed;
         }
         _childStreams[stream.StreamId] = stream;
-        if (!_inboundStreamQueue.TryEnqueue(stream))
+        if (Volatile.Read(ref _closed) != 0)
         {
             _childStreams.TryRemove(stream.StreamId, out _);
-            return false;
+            return AsyncQueue<QuicStream>.EnqueueStatus.Closed;
         }
-        return true;
+        var status = _inboundStreamQueue.TryEnqueueDetailed(stream);
+        if (status != AsyncQueue<QuicStream>.EnqueueStatus.Enqueued)
+        {
+            _childStreams.TryRemove(stream.StreamId, out _);
+        }
+        return status;
     }
 
     internal void UnregisterChildStream(ulong streamId) => _childStreams.TryRemove(streamId, out _);

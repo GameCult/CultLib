@@ -691,3 +691,102 @@ fn quic_saturated_events_queue_does_not_drop_disconnect_or_deadlock_send_and_rej
     assert!(saw_disconnected, "Disconnected event must never be dropped when events_queue is full");
     Ok(())
 }
+
+#[test]
+fn quic_multi_peer_concurrent_reliable_schema_under_saturated_queue_delivers_all_frames_and_disconnects() -> Result<()> {
+    const PEER_COUNT: usize = 4;
+    const FRAMES_PER_PEER: usize = 600; // 2400 total > 1024 BOUNDED_INBOUND_QUEUE
+
+    let mut hub_opts = CultNetQuicServerHubOptions::new("multi-peer-sat-hub");
+    hub_opts.client_trust = Some(TrustPolicy::allow_any_rpk_insecure_opt_in());
+    let mut hub = CultNetQuicServerHub::new(hub_opts)?;
+    let endpoint_uri = hub.endpoint_uri().to_string();
+
+    // Connect all peers first and capture their session generations.
+    let mut clients = Vec::with_capacity(PEER_COUNT);
+    for peer_idx in 0..PEER_COUNT {
+        let client = CultNetQuicTransportConnection::connect_endpoint_str(
+            format!("sat-peer-{peer_idx}"),
+            &endpoint_uri,
+            CultNetQuicClientOptions::default(),
+        )?;
+        let session = wait_for_hub_connected(&mut hub)?;
+        clients.push((peer_idx, session.session_generation, client));
+    }
+
+    // Blast reliable "schema" frames concurrently from all 4 peers while hub does not poll
+    // initially, forcing BOUNDED_INBOUND_QUEUE (1024) saturation + multi-peer try_push_data races
+    // + peer exit drain on flush_reliable + disconnect.
+    let mut handles = Vec::with_capacity(PEER_COUNT);
+    for (peer_idx, generation, mut client) in clients {
+        handles.push(std::thread::spawn(move || -> Result<(usize, u64)> {
+            for seq in 0..FRAMES_PER_PEER {
+                let mut payload = Vec::with_capacity(8);
+                payload.extend_from_slice(&(peer_idx as u32).to_be_bytes());
+                payload.extend_from_slice(&(seq as u32).to_be_bytes());
+                client.send("schema", payload)?;
+            }
+            client.flush_reliable(Duration::from_secs(10))?;
+            client.disconnect(b"peer-done".to_vec())?;
+            Ok((peer_idx, generation))
+        }));
+    }
+
+    // Let peers saturate the queue before beginning to drain.
+    std::thread::sleep(Duration::from_millis(120));
+
+    let mut received_per_peer: Vec<Vec<u32>> = vec![Vec::new(); PEER_COUNT];
+    let mut disconnected_after_frames = std::collections::BTreeSet::new();
+    let mut gen_to_peer = std::collections::BTreeMap::new();
+    let mut total_frames = 0usize;
+
+    // Wait for sender threads? No, drain concurrently because flush_reliable waits on peer drain!
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline
+        && (total_frames < PEER_COUNT * FRAMES_PER_PEER
+            || disconnected_after_frames.len() < PEER_COUNT)
+    {
+        match hub.receive_event_timeout(Duration::from_millis(25))? {
+            Some(CultNetQuicServerEvent::Frame { session, frame }) => {
+                assert_eq!(frame.channel_id, "schema");
+                assert_eq!(frame.payload.len(), 8);
+                let peer_idx = u32::from_be_bytes(frame.payload[0..4].try_into().unwrap()) as usize;
+                let seq = u32::from_be_bytes(frame.payload[4..8].try_into().unwrap());
+                assert!(
+                    !disconnected_after_frames.contains(&session.session_generation),
+                    "received frame after Disconnected for session {}",
+                    session.session_generation
+                );
+                gen_to_peer.insert(session.session_generation, peer_idx);
+                received_per_peer[peer_idx].push(seq);
+                total_frames += 1;
+            }
+            Some(CultNetQuicServerEvent::Disconnected { session, .. }) => {
+                disconnected_after_frames.insert(session.session_generation);
+            }
+            Some(CultNetQuicServerEvent::Connected { .. }) => {}
+            None => {}
+        }
+    }
+
+    for handle in handles {
+        let (_peer_idx, generation) = handle.join().map_err(|_| anyhow!("sender thread panicked"))??;
+        assert!(
+            disconnected_after_frames.contains(&generation),
+            "missing Disconnected event for session {generation}"
+        );
+    }
+
+    assert_eq!(
+        total_frames,
+        PEER_COUNT * FRAMES_PER_PEER,
+        "expected 100% of sent reliable schema frames with 0 drops"
+    );
+    assert_eq!(hub.stats().frames_received, (PEER_COUNT * FRAMES_PER_PEER) as u64);
+    assert_eq!(hub.stats().packets_dropped, 0);
+    for (peer_idx, seqs) in received_per_peer.iter().enumerate() {
+        let expected: Vec<u32> = (0..FRAMES_PER_PEER as u32).collect();
+        assert_eq!(seqs, &expected, "peer {peer_idx} lost or reordered frames");
+    }
+    Ok(())
+}
