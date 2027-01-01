@@ -189,7 +189,7 @@ namespace GameCult.Einherjar
         /// <summary>Creates a cooldown decorator over <paramref name="child"/>.</summary>
         public BtCooldown(float cooldownSec, BtNode<TBlackboard> child)
         {
-            _cooldownSec = cooldownSec;
+            _cooldownSec = float.IsFinite(cooldownSec) && cooldownSec > 0f ? cooldownSec : 0f;
             _child = child ?? throw new ArgumentNullException(nameof(child));
         }
 
@@ -198,11 +198,12 @@ namespace GameCult.Einherjar
         {
             if (_remaining > 0f)
             {
-                _remaining = MathF.Max(0f, _remaining - bb.Dt);
+                float dt = float.IsFinite(bb.Dt) && bb.Dt > 0f ? bb.Dt : 0f;
+                _remaining = MathF.Max(0f, _remaining - dt);
                 return BtStatus.Failure;
             }
             BtStatus st = _child.Tick(bb);
-            if (st == BtStatus.Success)
+            if (st == BtStatus.Success && _cooldownSec > 0f)
             {
                 _remaining = _cooldownSec;
             }

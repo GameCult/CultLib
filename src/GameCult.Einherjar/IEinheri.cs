@@ -352,8 +352,7 @@ namespace GameCult.Einherjar
                     {
                         return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.UnsupportedCapability);
                     }
-                    float confidence = UtilityCurves.Clamp01(1f - MathF.Min(0.75f, reach.RiskCost * 0.5f));
-                    return EinheriAffordanceEstimate.Of(confidence, EinheriFailureReason.None);
+                    return EinheriAffordanceEstimate.Of(ComputeReachConfidence(reach.RiskCost), EinheriFailureReason.None);
                 }
 
                 case TacticalIntentKind.EngageTarget:
@@ -382,7 +381,7 @@ namespace GameCult.Einherjar
                         return EinheriAffordanceEstimate.Of(0.25f, EinheriFailureReason.InsufficientResource);
                     }
 
-                    float maxRange = MathF.Max(1f, obs.Self.MaxWeaponRange);
+                    float maxRange = float.IsFinite(obs.Self.MaxWeaponRange) ? MathF.Max(1f, obs.Self.MaxWeaponRange) : 1f;
                     if (dist > maxRange * 1.6f && intent.Kind != TacticalIntentKind.OrbitOrFlank)
                     {
                         return EinheriAffordanceEstimate.Of(0.35f, EinheriFailureReason.OutOfRange);
@@ -440,6 +439,10 @@ namespace GameCult.Einherjar
                         {
                             return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unreachable);
                         }
+                        if (reach.UsesDiscontinuousJump && (capabilities & EinheriCapabilities.DiscontinuousJump) == 0)
+                        {
+                            return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.UnsupportedCapability);
+                        }
 
                         float dist = Vector3.Distance(obs.Self.Position, contact.Position);
                         if (!float.IsFinite(dist))
@@ -451,7 +454,7 @@ namespace GameCult.Einherjar
                             return EinheriAffordanceEstimate.Of(0.35f, EinheriFailureReason.OutOfRange);
                         }
 
-                        return EinheriAffordanceEstimate.Of(UtilityCurves.Clamp01(1f - MathF.Min(0.75f, reach.RiskCost * 0.5f)));
+                        return EinheriAffordanceEstimate.Of(ComputeReachConfidence(reach.RiskCost));
                     }
 
                     return intent.TargetHandle == 0 && intent.Kind == TacticalIntentKind.LootNearest
@@ -462,6 +465,12 @@ namespace GameCult.Einherjar
                 default:
                     return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unknown);
             }
+        }
+
+        private static float ComputeReachConfidence(float riskCost)
+        {
+            float safeRisk = float.IsFinite(riskCost) ? MathF.Max(0f, riskCost) : 1.5f;
+            return UtilityCurves.Clamp01(1f - MathF.Min(0.75f, safeRisk * 0.5f));
         }
 
         private static bool HasRequiredCapability(EinheriCapabilities capabilities, TacticalIntentKind kind)

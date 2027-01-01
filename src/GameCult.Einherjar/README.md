@@ -74,8 +74,8 @@ Einherjar is the minimum shared contract that eliminates those four failure mode
 5. **Tactical building blocks**
    - `EinherjarSpatialTactics`: EQS/TPS-style candidate generation and scoring around a target (range error, threat-cone avoidance, safe-zone margin, LOS, reachability time/risk, 2D or 3D).
    - `EinherjarCoordinator`: Deterministic, `simTime`-driven TTL claims (`TryClaim`, `ReleaseClaim`, `GetClaimOwner`) and bounded concurrency pools (`TryAcquireToken`) so squads don't dogpile one target or loot pod.
-   - `GoapPlanner`, `UtilityCurves` (IAUS compensation + hysteresis), `BehaviorTreeNodes`, `EinherjarRng`, and typed `EinherjarRegistry.Default` (`EinherjarBrains.Goap`, `EinherjarBrains.Utility`, `EinherjarBrains.BehaviorTree`).
-   - `GameCult.Einherjar.Policy`: zero-allocation priority-branch reactive policy VM & `EinherjarPolicyBrain` (`EinherjarBrains.Policy`) for boss phases, NPC scripts, and ad-hoc tactical behaviors.
+   - `GoapPlanner`, `UtilityCurves` (IAUS compensation + hysteresis), `BehaviorTreeNodes`, `EinherjarRng`, and `EinherjarRegistry` (`EinherjarRegistry.Default` / `EinherjarRegistry.CreateDefault()`, pre-populated with `EinherjarBrains.Goap`, `EinherjarBrains.Utility`, and `EinherjarBrains.BehaviorTree`; `EinherjarBrains.Policy` is a registered key identity that requires a `CompiledPolicy` and must be instantiated directly via `new EinherjarPolicyBrain(compiled)`).
+   - `GameCult.Einherjar.Policy`: zero-allocation priority-branch reactive policy VM, `PythonicPolicyParser` (indentation-scoped Pythonic policy DSL lowered to `EinherjarPolicySpec`), and `EinherjarPolicyBrain` (`EinherjarBrains.Policy`) for boss phases, NPC scripts, and ad-hoc tactical behaviors.
 
 ---
 
@@ -161,7 +161,7 @@ public sealed class ShipEinheriAdapter : IEinheri
 GoapEinherjarBrain brain = EinherjarRegistry.Default.Create(EinherjarBrains.Goap);
 brain.Reset(matchSeed: sim.Seed, actorId: shipId, teamId: teamId);
 
-// Register a custom brain with a typed BrainKey<TBrain> (wire name auto-derived as snake_case):
+// Register a custom brain on a fresh default-populated registry (wire name auto-derived as snake_case):
 var registry = EinherjarRegistry.CreateDefault();
 BrainKey<MyScoutBrain> scoutKey = registry.Register(() => new MyScoutBrain());
 MyScoutBrain scout = registry.Create(scoutKey);
@@ -254,6 +254,22 @@ if (EinherjarPolicyCompiler.TryCompile(spec, out CompiledPolicy compiled, out Po
     var policyBrain = new EinherjarPolicyBrain(compiled);
     policyBrain.Reset(sim.Seed, actorId, teamId);
     TacticalIntent intent = policyBrain.Decide(in obs);
+}
+
+// Or author policies in the indentation-scoped Pythonic DSL via PythonicPolicyParser:
+const string policySource = """
+    policy "boss_escort":
+        var danger = threats_within(60) + (1 - self.health)
+        if self.health < 0.25:
+            retreat_and_repair(0, 0, 0)
+        elif danger > 0.2:
+            orbit_or_flank(nearest_enemy, desired_range=45)
+        else:
+            move_to(0, 0, 120)
+    """;
+if (PythonicPolicyParser.TryCompile(policySource, out CompiledPolicy pyCompiled, out PolicyCompileError pyErr, ontology))
+{
+    var pyBrain = new EinherjarPolicyBrain(pyCompiled);
 }
 ```
 

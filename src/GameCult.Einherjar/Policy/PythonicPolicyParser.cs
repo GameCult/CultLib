@@ -2260,12 +2260,13 @@ namespace GameCult.Einherjar.Policy
                         Math.Clamp(_strafe + _steer, -1f, 1f),
                         Math.Clamp(_vertical, -1f, 1f),
                         Math.Clamp(_throttle, -1f, 1f));
-                float primaryFire = (_seen & BitPrimaryFire) != 0 ? _primaryFire : (_fireFlag ? 1f : 0f);
+                float primaryFire = Math.Clamp((_seen & BitPrimaryFire) != 0 ? _primaryFire : (_fireFlag ? 1f : 0f), 0f, 1f);
+                float secondaryFire = Math.Clamp(_secondaryFire, 0f, 1f);
                 uint mask = _actionMask | (_boostFlag ? 1u : 0u);
                 bool hasAim = (_seen & BitHasAim) != 0
                     ? _hasAimVal
                     : ((_seen & BitAimDir) != 0 && _aim.LengthSquared() > 1e-6f);
-                return new EinheriRawInput(moveAxis, _aim, primaryFire, _secondaryFire, mask, hasAim);
+                return new EinheriRawInput(moveAxis, _aim, primaryFire, secondaryFire, mask, hasAim);
             }
         }
 

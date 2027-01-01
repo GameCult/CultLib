@@ -113,15 +113,16 @@ namespace GameCult.Einherjar.BuiltinBrains
                     new BtAction<Blackboard>(bb =>
                     {
                         var obs = bb.AsObservation(in _currentTick, in _currentFeedback);
-                        Vector3 safePos = bb.Sensed.HasRepair
-                            ? bb.Sensed.Repair.Position
-                            : (bb.Zone.HasActiveZone ? bb.Zone.SafeCenter : BuiltinBrainHelpers.ComputeZoneEscapeGoal(in obs));
+                        Vector3 safePos = BuiltinBrainHelpers.ComputeRetreatGoal(in obs, in bb.Sensed, bb.PatrolAngle);
                         ulong handle = bb.Sensed.HasRepair ? bb.Sensed.Repair.HandleId : 0;
+                        EinheriFirePolicy firePolicy = !float.IsFinite(bb.Self.HeatOrResourceLoad) || bb.Self.HeatOrResourceLoad >= 0.90f
+                            ? EinheriFirePolicy.HoldFire
+                            : BuiltinBrainHelpers.SelectFirePolicy(in bb.Self, opportunistic: true);
                         bb.Result = TacticalIntent.RetreatAndRepair(
                             safePos,
                             repairHandle: handle,
                             speedScale: 1f,
-                            firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in bb.Self, opportunistic: true),
+                            firePolicy: firePolicy,
                             reasonCode: 103);
                         return BtStatus.Success;
                     })),

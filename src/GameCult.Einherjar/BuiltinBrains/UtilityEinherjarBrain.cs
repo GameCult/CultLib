@@ -100,10 +100,11 @@ namespace GameCult.Einherjar.BuiltinBrains
             // 1. Escape contracting zone.
             if (obs.Zone.HasActiveZone)
             {
-                float edgeRisk = obs.Zone.SignedDistanceToEdge <= 0f
+                float edgeRisk = !float.IsFinite(obs.Zone.SignedDistanceToEdge) || obs.Zone.SignedDistanceToEdge <= 0f
                     ? 1f
                     : UtilityCurves.Inverse(obs.Zone.SignedDistanceToEdge / 25f);
-                float score = UtilityCurves.Compensate(MathF.Max(obs.Zone.Urgency, edgeRisk), 2) * 1.15f;
+                float urgency = float.IsFinite(obs.Zone.Urgency) ? UtilityCurves.Clamp01(obs.Zone.Urgency) : 0f;
+                float score = UtilityCurves.Compensate(MathF.Max(urgency, edgeRisk), 2) * 1.15f;
                 score += CommitmentBonus(ActionKind.EscapeZone, 0);
                 if (score > bestScore)
                 {
@@ -265,15 +266,16 @@ namespace GameCult.Einherjar.BuiltinBrains
 
                 case ActionKind.RetreatAndRepair:
                 {
-                    Vector3 safePos = sensed.HasRepair
-                        ? sensed.Repair.Position
-                        : (obs.Zone.HasActiveZone ? obs.Zone.SafeCenter : BuiltinBrainHelpers.ComputeZoneEscapeGoal(in obs));
+                    Vector3 safePos = BuiltinBrainHelpers.ComputeRetreatGoal(in obs, in sensed, _patrolAngle);
                     ulong handle = sensed.HasRepair ? sensed.Repair.HandleId : 0;
+                    EinheriFirePolicy firePolicy = !float.IsFinite(obs.Self.HeatOrResourceLoad) || obs.Self.HeatOrResourceLoad >= 0.85f
+                        ? EinheriFirePolicy.HoldFire
+                        : BuiltinBrainHelpers.SelectFirePolicy(in obs.Self, opportunistic: true);
                     return TacticalIntent.RetreatAndRepair(
                         safePos,
                         repairHandle: handle,
                         speedScale: 1f,
-                        firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in obs.Self, opportunistic: true),
+                        firePolicy: firePolicy,
                         reasonCode: (uint)ActionKind.RetreatAndRepair);
                 }
 

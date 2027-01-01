@@ -1848,6 +1848,159 @@ namespace GameCult.Einherjar.Tests
             after5.TargetHandle.Should().Be(2UL, "soonest-expiring handle 2 should be evicted before long-suppressed handle 4");
         }
 
+        [Test]
+        public void Round2Fixes_LowHullLoot_RetreatAwayFromThreat_HighHeatHoldFire_NaNGuards_AndCausalDepth()
+        {
+            // 1. GoapEinherjarBrain: low hull (< 0.32f) retreats instead of chasing loot (FactHealthyHull required on ActLootNearest),
+            //    retreats away from nearest hostile threat instead of (0, 0, 0), and holds fire when heat >= 0.85f.
+            var goap = new GoapEinherjarBrain();
+            goap.Reset(1, 1, 1);
+            var selfPos = new Vector3(100f, 0f, 100f);
+            var enemyPos = new Vector3(120f, 0f, 100f);
+            var lootPos = new Vector3(105f, 0f, 100f);
+            var contacts = new[]
+            {
+                new EinheriContact(10UL, EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                    enemyPos, threatScore: 1f, isLiveSensed: true),
+                new EinheriContact(20UL, EinheriContactKind.LootDrop, EinheriContactFlags.Visible, lootPos, valueScore: 1f)
+            };
+            var lowHullSelf = new EinheriSelfState(
+                selfPos, Vector3.Zero, Vector3.UnitX,
+                healthRatio: 0.2f, shieldOrArmorRatio: 0f, heatOrResourceLoad: 0.88f,
+                maxSpeed: 20f, is3D: false, canFire: true);
+            var lowHullObs = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), lowHullSelf, contacts);
+            TacticalIntent goapIntent = goap.Decide(in lowHullObs);
+            goapIntent.Kind.Should().Be(TacticalIntentKind.RetreatAndRepair);
+            goapIntent.TargetPosition.X.Should().BeLessThan(selfPos.X, "must retreat away from enemy at +X, not toward (0,0,0)");
+            goapIntent.FirePolicy.Should().Be(EinheriFirePolicy.HoldFire, "high heat >= 0.85f during GOAP retreat must hold fire");
+
+            // 2. BehaviorTreeEinherjarBrain: retreats away from threat and holds fire when heat >= 0.90f.
+            var bt = new BehaviorTreeEinherjarBrain();
+            bt.Reset(1, 1, 1);
+            var hotSelf = new EinheriSelfState(
+                selfPos, Vector3.Zero, Vector3.UnitX,
+                healthRatio: 0.9f, shieldOrArmorRatio: 1f, heatOrResourceLoad: 0.91f,
+                maxSpeed: 20f, is3D: false, canFire: true);
+            var hotObs = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), hotSelf, contacts);
+            TacticalIntent btIntent = bt.Decide(in hotObs);
+            btIntent.Kind.Should().Be(TacticalIntentKind.RetreatAndRepair);
+            btIntent.TargetPosition.X.Should().BeLessThan(selfPos.X);
+            btIntent.FirePolicy.Should().Be(EinheriFirePolicy.HoldFire);
+
+            // 3. UtilityEinherjarBrain: retreats away from threat instead of (0, 0, 0) and sanitizes NaN Zone.Urgency.
+            var utility = new UtilityEinherjarBrain();
+            utility.Reset(1, 1, 1);
+            var critHullSelf = new EinheriSelfState(
+                selfPos, Vector3.Zero, Vector3.UnitX,
+                healthRatio: 0.05f, shieldOrArmorRatio: 0f, heatOrResourceLoad: 0.88f,
+                maxSpeed: 20f, is3D: false, canFire: true);
+            var critHullObs = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), critHullSelf, contacts);
+            TacticalIntent utilRetreat = utility.Decide(in critHullObs);
+            utilRetreat.Kind.Should().Be(TacticalIntentKind.RetreatAndRepair);
+            utilRetreat.TargetPosition.X.Should().BeLessThan(selfPos.X);
+
+            var nanUrgencyZone = new EinheriZonePressure(
+                true, new Vector3(0f, 0f, 0f), safeRadius: 50f, signedDistanceToEdge: -10f, urgency: float.NaN);
+            var zoneObs = new EinheriObservation(
+                new EinheriTickContext(2, 1f / 60f, 0.1f, 1, 1, 1),
+                new EinheriSelfState(new Vector3(100f, 0f, 0f), Vector3.Zero, Vector3.UnitX, healthRatio: 1f),
+                ReadOnlySpan<EinheriContact>.Empty,
+                nanUrgencyZone);
+            TacticalIntent utilZone = utility.Decide(in zoneObs);
+            utilZone.Kind.Should().Be(TacticalIntentKind.MoveTo, "NaN Zone.Urgency must not poison edgeRisk to 0");
+
+            // 4. KinematicMotionModel: NaN currentVelocity / currentForward must not produce NaN EstimatedTimeSec.
+            var nanVelSelf = new EinheriSelfState(
+                Vector3.Zero,
+                new Vector3(float.NaN, 0f, 0f),
+                new Vector3(float.NaN, 0f, 1f),
+                maxSpeed: 20f,
+                maxAccel: 40f);
+            EinheriReachEstimate reach = KinematicMotionModel.FromSelf(in nanVelSelf).EstimateReach(Vector3.Zero, new Vector3(40f, 0f, 0f));
+            reach.IsReachable.Should().BeTrue();
+            float.IsFinite(reach.EstimatedTimeSec).Should().BeTrue();
+
+            // 5. EinheriAffordance: enforces UsesDiscontinuousJump on LootNearest & InteractObjective, and guards NaN MaxWeaponRange / RiskCost.
+            var jumpMotion = new FixedReachMotionModel(EinheriReachEstimate.Reachable(1f, float.NaN, usesDiscontinuousJump: true));
+            var lootContact = new EinheriContact(30UL, EinheriContactKind.LootDrop, EinheriContactFlags.Visible, new Vector3(10f, 0f, 0f));
+            var objContact = new EinheriContact(40UL, EinheriContactKind.Objective, EinheriContactFlags.Visible, new Vector3(10f, 0f, 0f));
+            var enemyFar = new EinheriContact(50UL, EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                new Vector3(500f, 0f, 0f), isLiveSensed: true);
+            var nanRangeSelf = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, maxWeaponRange: float.NaN);
+            var affObs = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                nanRangeSelf,
+                new[] { lootContact, objContact, enemyFar },
+                motion: jumpMotion);
+
+            EinheriAffordance.Estimate(EinheriCapabilities.StandardGround, TacticalIntent.LootNearest(preferredHandle: 30UL), in affObs)
+                .Reason.Should().Be(EinheriFailureReason.UnsupportedCapability);
+            EinheriAffordance.Estimate(EinheriCapabilities.StandardGround, TacticalIntent.InteractObjective(40UL, objContact.Position), in affObs)
+                .Reason.Should().Be(EinheriFailureReason.UnsupportedCapability);
+            EinheriAffordanceEstimate jumpAllowed = EinheriAffordance.Estimate(
+                EinheriCapabilities.StandardGround | EinheriCapabilities.DiscontinuousJump,
+                TacticalIntent.LootNearest(preferredHandle: 30UL),
+                in affObs);
+            jumpAllowed.IsExecutable.Should().BeTrue();
+            float.IsFinite(jumpAllowed.Confidence).Should().BeTrue();
+            EinheriAffordance.Estimate(EinheriCapabilities.StandardGround, TacticalIntent.EngageTarget(50UL, enemyFar.Position, enemyFar.Position), in affObs)
+                .Reason.Should().Be(EinheriFailureReason.OutOfRange);
+
+            // 6. BtCooldown: NaN or negative Dt must not permanently disable cooldown.
+            int childCalls = 0;
+            var cd = new BtCooldown<TestBlackboard>(1.0f, new BtAction<TestBlackboard>(_ => { childCalls++; return BtStatus.Success; }));
+            var bb = new TestBlackboard { Dt = 0.25f };
+            cd.Tick(bb).Should().Be(BtStatus.Success);
+            bb.Dt = float.NaN;
+            cd.Tick(bb).Should().Be(BtStatus.Failure);
+            bb.Dt = -5.0f;
+            cd.Tick(bb).Should().Be(BtStatus.Failure);
+            bb.Dt = 0.5f;
+            cd.Tick(bb).Should().Be(BtStatus.Failure, "remaining cooldown (1.0 - 0.5 = 0.5) must still be active");
+            childCalls.Should().Be(1);
+
+            // 7. SmartObjectOntology.TryPlanClearEffect: cheaper deeper path to intermediate state must NOT clobber shallower path needed within maxDepth.
+            var ontBuilder = new SmartObjectOntologyBuilder();
+            var gateArch = ontBuilder.DefineArchetype<PlanTestVerb>(interactionRange: 4f);
+            var stepVar = gateArch.AddStateVar<PlanTestState>();
+            gateArch.When(stepVar.Is(PlanTestState.A), SmartObjectWorldEffects.BlocksNavigation);
+            gateArch.When(stepVar.Is(PlanTestState.B), SmartObjectWorldEffects.BlocksNavigation);
+            gateArch.When(stepVar.Is(PlanTestState.C), SmartObjectWorldEffects.BlocksNavigation);
+            var aToC = gateArch.AddAffordance(PlanTestVerb.DirectToC, when: stepVar.Is(PlanTestState.A), then: stepVar.Set(PlanTestState.C), cost: 5f);
+            var aToB = gateArch.AddAffordance(PlanTestVerb.StepB, when: stepVar.Is(PlanTestState.A), then: stepVar.Set(PlanTestState.B), cost: 0.5f);
+            var bToC = gateArch.AddAffordance(PlanTestVerb.StepC, when: stepVar.Is(PlanTestState.B), then: stepVar.Set(PlanTestState.C), cost: 0.5f);
+            var cToClear = gateArch.AddAffordance(PlanTestVerb.ClearFromC, when: stepVar.Is(PlanTestState.C), then: stepVar.Set(PlanTestState.Clear), cost: 1f);
+            SmartObjectOntology ont = ontBuilder.Build();
+            SmartObjectSnapshot startSnap = gateArch.Snapshot(stepVar.Set(PlanTestState.A));
+            Span<AffordanceHandle> planBuf = stackalloc AffordanceHandle[2];
+            // Path A->B->C->Clear has depth 3 (exceeds outPlan.Length 2), while A->C->Clear has depth 2!
+            // B->C reaches C at depth 2 with lower cost (1.0 < 5.0), so depth-keying must keep A->C (depth 1) alive to reach Clear at depth 2.
+            bool planned = ont.TryPlanClearEffect(
+                startSnap,
+                SmartObjectWorldEffects.BlocksNavigation,
+                EinheriCapabilities.StandardGround,
+                default,
+                planBuf,
+                out int planLen);
+            planned.Should().BeTrue("depth-2 plan (DirectToC -> ClearFromC) must remain discoverable despite cheaper depth-2 detour to C");
+            planLen.Should().Be(2);
+            planBuf[0].Should().Be((AffordanceHandle)aToC);
+            planBuf[1].Should().Be((AffordanceHandle)cToClear);
+        }
+
+        private enum PlanTestState { A, B, C, Clear }
+        private enum PlanTestVerb { DirectToC, StepB, StepC, ClearFromC }
+
+        private sealed class FixedReachMotionModel : IEinheriMotionModel
+        {
+            private readonly EinheriReachEstimate _reach;
+            public FixedReachMotionModel(EinheriReachEstimate reach) => _reach = reach;
+            public EinheriReachEstimate EstimateReach(Vector3 from, Vector3 to) => _reach;
+            public bool HasLineOfSight(Vector3 from, Vector3 to) => true;
+        }
+
         private sealed class TestBlackboard : IBtBlackboard
         {
             public float Dt { get; set; }

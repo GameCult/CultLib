@@ -1636,14 +1636,29 @@ namespace GameCult.Einherjar
                     bool goalReached = (EvaluateWorldEffects(arch, nextBits) & effectToClear) == 0;
                     float nextF = nextG + (goalReached ? 0f : minEligibleCost);
 
+                    byte nextDepth = (byte)(cur.Depth + 1);
+                    bool dominated = false;
                     int existingIdx = -1;
                     for (int n = 0; n < count; n++)
                     {
                         if (nodes[n].StateBits == nextBits)
                         {
-                            existingIdx = n;
-                            break;
+                            if (nodes[n].Depth == nextDepth)
+                            {
+                                existingIdx = n;
+                                break;
+                            }
+                            if (nodes[n].Depth < nextDepth && nodes[n].G <= nextG)
+                            {
+                                dominated = true;
+                                break;
+                            }
                         }
+                    }
+
+                    if (dominated)
+                    {
+                        continue;
                     }
 
                     if (existingIdx >= 0)
@@ -1656,7 +1671,6 @@ namespace GameCult.Einherjar
                         nodes[existingIdx].F = nextF;
                         nodes[existingIdx].ParentIndex = curIdx;
                         nodes[existingIdx].AffordanceIndex = aff.Handle.AffordanceIndex;
-                        nodes[existingIdx].Depth = (byte)(cur.Depth + 1);
                         nodes[existingIdx].Closed = false;
                     }
                     else if (count < MaxPlanNodes)
@@ -1668,7 +1682,7 @@ namespace GameCult.Einherjar
                             F = nextF,
                             ParentIndex = curIdx,
                             AffordanceIndex = aff.Handle.AffordanceIndex,
-                            Depth = (byte)(cur.Depth + 1),
+                            Depth = nextDepth,
                             Closed = false
                         };
                     }

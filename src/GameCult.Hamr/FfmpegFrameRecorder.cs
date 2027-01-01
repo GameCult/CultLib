@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace GameCult.Hamr
 {
@@ -95,7 +96,9 @@ namespace GameCult.Hamr
         {
             double clampedFps = double.IsFinite(fps) ? Math.Clamp(fps, 1.0, 120.0) : 10.0;
             string fpsStr = clampedFps.ToString("0.###", CultureInfo.InvariantCulture);
-            string inputPattern = Path.Combine(framesDir, "f_%04d.png");
+            bool hasPercentInDir = !string.IsNullOrEmpty(framesDir) && framesDir.IndexOf('%') >= 0;
+            string inputPattern = hasPercentInDir ? "f_%04d.png" : Path.Combine(framesDir, "f_%04d.png");
+            string resolvedOutClipPath = hasPercentInDir ? Path.GetFullPath(outClipPath) : outClipPath;
 
             var psi = new ProcessStartInfo
             {
@@ -105,6 +108,10 @@ namespace GameCult.Hamr
                 RedirectStandardError = true,
                 CreateNoWindow = true
             };
+            if (hasPercentInDir)
+            {
+                psi.WorkingDirectory = Path.GetFullPath(framesDir);
+            }
             psi.ArgumentList.Add("-y");
             psi.ArgumentList.Add("-loglevel");
             psi.ArgumentList.Add("warning");
@@ -122,7 +129,7 @@ namespace GameCult.Hamr
             psi.ArgumentList.Add("26");
             psi.ArgumentList.Add("-movflags");
             psi.ArgumentList.Add("+faststart");
-            psi.ArgumentList.Add(outClipPath);
+            psi.ArgumentList.Add(resolvedOutClipPath);
             return psi;
         }
 
@@ -134,7 +141,7 @@ namespace GameCult.Hamr
         public bool TryMuxFramesToMp4(string framesDir, double fps, string outClipPath, out string? error)
         {
             error = null;
-            if (!IsAvailable)
+            if (!EnsureProbed())
             {
                 return false;
             }
@@ -210,16 +217,34 @@ namespace GameCult.Hamr
                     return false;
                 }
 
-                if (File.Exists(outClipPath))
+                const int maxAttempts = 6;
+                for (int attempt = 0; attempt < maxAttempts; attempt++)
                 {
-                    File.Replace(tmpClipPath, outClipPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                    try
+                    {
+                        if (File.Exists(outClipPath))
+                        {
+                            File.Replace(tmpClipPath, outClipPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                        }
+                        else
+                        {
+                            try
+                            {
+                                File.Move(tmpClipPath, outClipPath);
+                            }
+                            catch (IOException) when (File.Exists(outClipPath))
+                            {
+                                File.Replace(tmpClipPath, outClipPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                            }
+                        }
+                        return true;
+                    }
+                    catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt + 1 < maxAttempts)
+                    {
+                        Thread.Sleep(10);
+                    }
                 }
-                else
-                {
-                    File.Move(tmpClipPath, outClipPath);
-                }
-
-                return true;
+                return false;
             }
             catch (Exception ex)
             {

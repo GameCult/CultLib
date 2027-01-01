@@ -2884,7 +2884,11 @@ namespace GameCult.Hamr
                 ulong mask = 0;
                 foreach (TEnum v in Enum.GetValues(typeof(TEnum)))
                 {
-                    mask |= Convert.ToUInt64(v, CultureInfo.InvariantCulture);
+                    ulong bits = Convert.ToUInt64(v, CultureInfo.InvariantCulture);
+                    if (bits != 0UL && (bits & (bits - 1UL)) == 0UL)
+                    {
+                        mask |= bits;
+                    }
                 }
                 return mask;
             }
@@ -2893,6 +2897,10 @@ namespace GameCult.Hamr
             {
                 if (IsFlags)
                 {
+                    if (Enum.IsDefined(typeof(TEnum), candidate))
+                    {
+                        return true;
+                    }
                     ulong bits = Convert.ToUInt64(candidate, CultureInfo.InvariantCulture);
                     return (bits & ~AllDefinedFlagsMask) == 0UL;
                 }
@@ -3019,7 +3027,7 @@ namespace GameCult.Hamr
                         combined |= Convert.ToUInt64(part, CultureInfo.InvariantCulture);
                     }
                     value = (TEnum)Enum.ToObject(typeof(TEnum), combined);
-                    return true;
+                    return IsValidDefinedValue(value);
                 }
 
                 value = default;

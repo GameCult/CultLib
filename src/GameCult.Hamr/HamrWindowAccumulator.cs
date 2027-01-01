@@ -157,7 +157,11 @@ namespace GameCult.Hamr
                     float stepDist = Vector3.Distance(_prevPos, self.Position);
                     if (float.IsFinite(stepDist) && stepDist > 0f)
                     {
-                        _pathDistanceM += stepDist;
+                        float nextPathDist = _pathDistanceM + stepDist;
+                        if (float.IsFinite(nextPathDist))
+                        {
+                            _pathDistanceM = nextPathDist;
+                        }
                     }
                     _prevPos = self.Position;
                     _endPos = self.Position;
@@ -375,20 +379,23 @@ namespace GameCult.Hamr
             }
         }
 
+        private static float SafeRound4(float value) => float.IsFinite(value) ? MathF.Round(value, 4) : 0f;
+
         /// <summary>
         /// Materializes a serializable <see cref="HamrWindowDigestDto"/> snapshot at window finalize.
         /// </summary>
         public HamrWindowDigestDto BuildDigest(CompiledPolicy? policy = null)
         {
-            float netDisp = _hasFirstTick ? Vector3.Distance(_startPos, _endPos) : 0f;
+            float netDisp = _hasFirstTick && _hasValidPos ? Vector3.Distance(_startPos, _endPos) : 0f;
             if (!float.IsFinite(netDisp)) netDisp = 0f;
-            float avgSpeed = _simDurationS > 1e-6 ? (float)(_pathDistanceM / _simDurationS) : 0f;
+            float pathDist = float.IsFinite(_pathDistanceM) ? _pathDistanceM : 0f;
+            float avgSpeed = _simDurationS > 1e-6 ? (float)(pathDist / _simDurationS) : 0f;
             if (!float.IsFinite(avgSpeed)) avgSpeed = 0f;
 
             var branchDwell = new Dictionary<string, float>(StringComparer.Ordinal);
             for (int i = 0; i < _branchDwellSec.Length; i++)
             {
-                if (_branchDwellSec[i] > 0f)
+                if (_branchDwellSec[i] > 0f && float.IsFinite(_branchDwellSec[i]))
                 {
                     string name = policy != null && i < policy.Branches.Length
                         ? policy.Branches[i].Name
@@ -397,32 +404,35 @@ namespace GameCult.Hamr
                 }
             }
 
+            float healthDelta = _hasValidHealth ? (_healthEnd - _healthStart) : 0f;
+            float heatDelta = _hasValidHeat ? (_heatEnd - _heatStart) : 0f;
+
             return new HamrWindowDigestDto
             {
-                SimDurationS = Math.Round(_simDurationS, 4),
+                SimDurationS = double.IsFinite(_simDurationS) ? Math.Round(_simDurationS, 4) : 0.0,
                 Ticks = _ticks,
-                NetDisplacementM = MathF.Round(netDisp, 4),
-                PathDistanceM = MathF.Round(_pathDistanceM, 4),
-                AvgSpeed = MathF.Round(avgSpeed, 4),
+                NetDisplacementM = SafeRound4(netDisp),
+                PathDistanceM = SafeRound4(pathDist),
+                AvgSpeed = SafeRound4(avgSpeed),
                 Health = new HamrScalarRangeDto
                 {
-                    Start = MathF.Round(_healthStart, 4),
-                    Min = MathF.Round(_healthMin, 4),
-                    Max = MathF.Round(_healthMax, 4),
-                    End = MathF.Round(_healthEnd, 4),
-                    Delta = MathF.Round(_healthEnd - _healthStart, 4)
+                    Start = SafeRound4(_healthStart),
+                    Min = SafeRound4(_healthMin),
+                    Max = SafeRound4(_healthMax),
+                    End = SafeRound4(_healthEnd),
+                    Delta = SafeRound4(healthDelta)
                 },
                 HeatOrResource = new HamrScalarRangeDto
                 {
-                    Start = MathF.Round(_heatStart, 4),
-                    Min = MathF.Round(_heatMin, 4),
-                    Max = MathF.Round(_heatMax, 4),
-                    End = MathF.Round(_heatEnd, 4),
-                    Delta = MathF.Round(_heatEnd - _heatStart, 4)
+                    Start = SafeRound4(_heatStart),
+                    Min = SafeRound4(_heatMin),
+                    Max = SafeRound4(_heatMax),
+                    End = SafeRound4(_heatEnd),
+                    Delta = SafeRound4(heatDelta)
                 },
                 PeakHostileCount = _peakHostileCount,
-                MinHostileDistM = _hasHostileDist ? MathF.Round(_minHostileDistM, 4) : (float?)null,
-                BlockedTimeS = MathF.Round(_blockedTimeS, 4),
+                MinHostileDistM = _hasHostileDist && float.IsFinite(_minHostileDistM) ? MathF.Round(_minHostileDistM, 4) : (float?)null,
+                BlockedTimeS = SafeRound4(_blockedTimeS),
                 BranchDwellS = branchDwell,
                 NotableEvents = new List<HamrDigestEventDto>(_events),
                 EventsDropped = _eventsDropped

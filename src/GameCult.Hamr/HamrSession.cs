@@ -219,6 +219,7 @@ namespace GameCult.Hamr
             public readonly bool IsPrivileged;
 
             public HamrSeatStatus Status = HamrSeatStatus.Active;
+            public bool NeedsTerminalSnapshot;
             public int NextStepIndex = 1;
             public int CmdReadErrorCount;
             public long CmdIoErrorStartTicks;
@@ -654,6 +655,7 @@ namespace GameCult.Hamr
                     int awaitingCommandCount = 0;
                     int submittedCount = 0;
                     int holdingCount = 0;
+                    bool anyNewlyFailedCommand = false;
                     for (int i = 0; i < _seats.Count; i++)
                     {
                         SeatRuntime seat = _seats[i];
@@ -666,20 +668,31 @@ namespace GameCult.Hamr
                             holdingCount++;
                             continue;
                         }
-                        awaitingCommandCount++;
 
                         if (!seat.SubmittedThisStep)
                         {
                             string cmdPath = Path.Combine(seat.SeatDir, $"cmd_{seat.NextStepIndex:D4}.json");
                             if (File.Exists(cmdPath) &&
-                                TryLoadCommand(seat, cmdPath, out HamrStepCommand cmd, out string? loadError))
+                                TryLoadCommand(seat, cmdPath, out HamrStepCommand? cmd, out string? loadError, out bool commandLoadFailed))
                             {
+                                if (commandLoadFailed)
+                                {
+                                    seat.Status = HamrSeatStatus.Forfeited;
+                                    seat.NeedsTerminalSnapshot = true;
+                                    seat.PendingCommand = null;
+                                    seat.PendingLoadError = loadError;
+                                    seat.SubmittedThisStep = false;
+                                    anyNewlyFailedCommand = true;
+                                    _host.OnSeatStatusChanged(seat.SeatId, HamrSeatStatus.Forfeited);
+                                    continue;
+                                }
                                 seat.PendingCommand = cmd;
                                 seat.PendingLoadError = loadError;
                                 seat.SubmittedThisStep = true;
                             }
                         }
 
+                        awaitingCommandCount++;
                         if (seat.SubmittedThisStep)
                         {
                             submittedCount++;
@@ -688,9 +701,20 @@ namespace GameCult.Hamr
 
                     if (awaitingCommandCount == 0 && holdingCount == 0)
                     {
+                        if (anyNewlyFailedCommand)
+                        {
+                            _sessionQuitAfterWindow = true;
+                            FinalizePendingTerminalSnapshots();
+                            _nextStepIndex++;
+                        }
                         Phase = HamrSessionPhase.Done;
                         _host.RequestQuit(0);
                         return;
+                    }
+
+                    if (anyNewlyFailedCommand)
+                    {
+                        FinalizePendingTerminalSnapshots();
                     }
 
                     if (submittedCount == awaitingCommandCount)
@@ -708,6 +732,7 @@ namespace GameCult.Hamr
                         if (_barrierWaitElapsedSec >= _options.SeatCommandTimeoutSec)
                         {
                             int remainingActive = 0;
+                            bool anyNewlyForfeited = false;
                             for (int i = 0; i < _seats.Count; i++)
                             {
                                 SeatRuntime seat = _seats[i];
@@ -738,16 +763,24 @@ namespace GameCult.Hamr
                                 else
                                 {
                                     seat.Status = HamrSeatStatus.Forfeited;
+                                    seat.NeedsTerminalSnapshot = true;
                                     seat.PendingCommand = null;
                                     seat.PendingLoadError = null;
                                     seat.PendingTimeoutMessage =
                                         $"Seat '{seat.SeatId}' command timeout ({_options.SeatCommandTimeoutSec:F1}s); forfeited.";
+                                    anyNewlyForfeited = true;
                                     _host.OnSeatStatusChanged(seat.SeatId, HamrSeatStatus.Forfeited);
                                 }
                             }
 
                             if (remainingActive == 0)
                             {
+                                if (anyNewlyForfeited)
+                                {
+                                    _sessionQuitAfterWindow = true;
+                                    FinalizePendingTerminalSnapshots();
+                                    _nextStepIndex++;
+                                }
                                 Phase = HamrSessionPhase.Done;
                                 _host.RequestQuit(0);
                                 return;
@@ -764,6 +797,10 @@ namespace GameCult.Hamr
                     for (int i = 0; i < _seats.Count; i++)
                     {
                         SeatRuntime seat = _seats[i];
+                        if (seat.Status == HamrSeatStatus.Forfeited || seat.Status == HamrSeatStatus.Quit)
+                        {
+                            continue;
+                        }
                         seat.WindowRenderFrames++;
                         if (seat.ActiveCaptureMode == HamrCaptureMode.VideoAndFrame &&
                             seat.WindowSimElapsedSec >= seat.WindowNextCaptureSimSec)
@@ -816,6 +853,13 @@ namespace GameCult.Hamr
             for (int i = 0; i < _seats.Count; i++)
             {
                 SeatRuntime seat = _seats[i];
+                if (seat.Status == HamrSeatStatus.Forfeited || seat.Status == HamrSeatStatus.Quit)
+                {
+                    TacticalIntent holdIntent = TacticalIntent.Hold();
+                    seat.ActiveIntentKind = holdIntent.Kind;
+                    seat.HostSeat.Actor.Execute(in holdIntent);
+                    continue;
+                }
                 EinheriObservation preObs = seat.HostSeat.Actor.Observe();
                 RefreshObservationMetadata(seat, in preObs);
 
@@ -896,6 +940,11 @@ namespace GameCult.Hamr
             {
                 SeatRuntime seat = _seats[i];
                 seat.TriggeredThisTick = false;
+
+                if (seat.Status == HamrSeatStatus.Forfeited || seat.Status == HamrSeatStatus.Quit)
+                {
+                    continue;
+                }
 
                 seat.HostSeat.DrainCollisions(seat.WindowCollisions);
                 seat.HostSeat.DrainEvents(seat.WindowEvents);
@@ -1008,6 +1057,24 @@ namespace GameCult.Hamr
                     if (seat.TriggeredThisTick)
                     {
                         seat.WakeAtWindowEnd = true;
+                        seat.IsHoldingCadence = false;
+                    }
+                    else if (seat.Status == HamrSeatStatus.Forfeited || seat.Status == HamrSeatStatus.Quit)
+                    {
+                        if (seat.NeedsTerminalSnapshot)
+                        {
+                            seat.WindowEndReason = anyEarlyTrigger
+                                ? HamrWindowEndReason.PeerWindowEnded
+                                : HamrWindowEndReason.DurationElapsed;
+                            seat.BreakRuleTriggered = null;
+                            seat.InterruptBranch = null;
+                            seat.AlertTriggered = null;
+                            seat.WakeAtWindowEnd = true;
+                        }
+                        else
+                        {
+                            seat.WakeAtWindowEnd = false;
+                        }
                         seat.IsHoldingCadence = false;
                     }
                     else if (seat.Status != HamrSeatStatus.Active)
@@ -1300,9 +1367,15 @@ namespace GameCult.Hamr
             };
         }
 
-        private static bool TryLoadCommand(SeatRuntime seat, string cmdPath, out HamrStepCommand cmd, out string? loadError)
+        private static bool TryLoadCommand(
+            SeatRuntime seat,
+            string cmdPath,
+            out HamrStepCommand? cmd,
+            out string? loadError,
+            out bool commandLoadFailed)
         {
             loadError = null;
+            commandLoadFailed = false;
             try
             {
                 string raw;
@@ -1328,10 +1401,11 @@ namespace GameCult.Hamr
                 if (elapsedSec >= CmdIoErrorTimeoutSec)
                 {
                     loadError = $"Failed reading '{cmdPath}': {ex.Message}";
-                    cmd = new HamrStepCommand { Quit = true, DurationS = 0.0 };
+                    cmd = null;
+                    commandLoadFailed = true;
                     return true;
                 }
-                cmd = null!;
+                cmd = null;
                 return false;
             }
             catch (JsonException ex)
@@ -1341,11 +1415,45 @@ namespace GameCult.Hamr
                 if (seat.CmdReadErrorCount >= 15)
                 {
                     loadError = $"Failed reading '{cmdPath}': {ex.Message}";
-                    cmd = new HamrStepCommand { Quit = true, DurationS = 0.0 };
+                    cmd = null;
+                    commandLoadFailed = true;
                     return true;
                 }
-                cmd = null!;
+                cmd = null;
                 return false;
+            }
+        }
+
+        private void FinalizePendingTerminalSnapshots()
+        {
+            for (int i = 0; i < _seats.Count; i++)
+            {
+                SeatRuntime seat = _seats[i];
+                if (!seat.NeedsTerminalSnapshot)
+                {
+                    continue;
+                }
+
+                seat.WindowCollisions.Clear();
+                seat.WindowEvents.Clear();
+                if (!string.IsNullOrEmpty(seat.PendingLoadError))
+                {
+                    seat.WindowEvents.Add(seat.PendingLoadError!);
+                }
+                if (!string.IsNullOrEmpty(seat.PendingTimeoutMessage))
+                {
+                    seat.WindowEvents.Add(seat.PendingTimeoutMessage!);
+                }
+                seat.WindowEndReason = HamrWindowEndReason.ZeroDuration;
+                seat.BreakRuleTriggered = null;
+                seat.InterruptBranch = null;
+                seat.AlertTriggered = null;
+
+                FinalizeWakingSeat(
+                    seat,
+                    allowCaptureAndMux: false,
+                    includeWindowDigest: false,
+                    drainTrailingEvents: false);
             }
         }
 
@@ -1576,6 +1684,12 @@ namespace GameCult.Hamr
                     for (int i = 0; i < seatCount; i++)
                     {
                         SeatRuntime seat = _seats[i];
+                        if ((seat.Status == HamrSeatStatus.Forfeited || seat.Status == HamrSeatStatus.Quit) &&
+                            !seat.NeedsTerminalSnapshot)
+                        {
+                            seat.ClearBarrierSubmissionState();
+                            continue;
+                        }
                         if (seat.IsHoldingCadence)
                         {
                             bool hadTicks = seat.WindowAccumulator.Ticks > 0;
@@ -1806,9 +1920,14 @@ namespace GameCult.Hamr
                     {
                         continue;
                     }
-                    if (op.Reset && !seat.IsPrivileged)
+                    if (!seat.IsPrivileged)
                     {
-                        seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for global dev_op 'reset'.");
+                        string opKind = op.Reset
+                            ? "reset"
+                            : (op.Teleport != null ? "teleport"
+                                : (!string.IsNullOrWhiteSpace(op.SwapArchetype) ? "swap_archetype"
+                                    : (!string.IsNullOrWhiteSpace(op.CustomOp) ? "custom_op" : "dev_ops")));
+                        seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for dev_op '{opKind}'.");
                         continue;
                     }
                     seat.HostSeat.ApplyDevOp(op);
@@ -1921,7 +2040,11 @@ namespace GameCult.Hamr
                     seat.WindowExtraCameraClips = null;
                     if (cmd?.ExtraCameras != null && cmd.ExtraCameras.Count > 0)
                     {
-                        if (_cameraHost == null)
+                        if (!seat.IsPrivileged)
+                        {
+                            seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'extra_cameras'.");
+                        }
+                        else if (_cameraHost == null)
                         {
                             seat.WindowEvents.Add("Unsupported: host does not implement IHamrCameraHost for 'extra_cameras'.");
                         }
@@ -1956,6 +2079,10 @@ namespace GameCult.Hamr
             for (int i = 0; i < seatCount; i++)
             {
                 SeatRuntime seat = _seats[i];
+                if (seat.Status == HamrSeatStatus.Forfeited || seat.Status == HamrSeatStatus.Quit)
+                {
+                    continue;
+                }
                 EinheriObservation preObs = seat.HostSeat.Actor.Observe();
                 RefreshObservationMetadata(seat, in preObs);
 
@@ -1999,9 +2126,10 @@ namespace GameCult.Hamr
                     seat.WindowWallTicks = 0L;
                     seat.AlertTriggered = null;
 
+                    double defaultFps = double.IsFinite(_options.DefaultCaptureFps) ? _options.DefaultCaptureFps : 10.0;
                     double requestedFps = cmd.CaptureFps.HasValue && double.IsFinite(cmd.CaptureFps.Value)
                         ? cmd.CaptureFps.Value
-                        : _options.DefaultCaptureFps;
+                        : defaultFps;
                     seat.WindowCaptureFps = Math.Clamp(requestedFps, 1.0, 120.0);
                     seat.WindowCaptureIntervalSec = 1.0 / seat.WindowCaptureFps;
                     seat.WindowNextCaptureSimSec = 0.0;
@@ -2068,6 +2196,12 @@ namespace GameCult.Hamr
                 for (int i = 0; i < seatCount; i++)
                 {
                     SeatRuntime seat = _seats[i];
+                    if ((seat.Status == HamrSeatStatus.Forfeited || seat.Status == HamrSeatStatus.Quit) &&
+                        !seat.NeedsTerminalSnapshot)
+                    {
+                        seat.ClearBarrierSubmissionState();
+                        continue;
+                    }
                     if (seat.Status == HamrSeatStatus.Active &&
                         seat.HoldAcrossPeerWindows &&
                         seat.RemainingDurationS > DurationEpsilon &&
@@ -2294,6 +2428,14 @@ namespace GameCult.Hamr
             string? compileErrorOverride = null,
             bool suppressPolicyTelemetry = false)
         {
+            if ((seat.Status == HamrSeatStatus.Forfeited || seat.Status == HamrSeatStatus.Quit) &&
+                !seat.NeedsTerminalSnapshot)
+            {
+                seat.ClearCompletedWindowState();
+                seat.ClearBarrierSubmissionState();
+                return;
+            }
+
             int seatStepIdx = seat.NextStepIndex;
             bool hadAccumulatedTicks = seat.WindowAccumulator.Ticks > 0;
             double wallSec = seat.WindowWallTicks / (double)Stopwatch.Frequency;
@@ -2364,9 +2506,16 @@ namespace GameCult.Hamr
                 _host.OnSeatStatusChanged(seat.SeatId, HamrSeatStatus.Quit);
             }
 
-            if (_rewindHost != null && !string.IsNullOrWhiteSpace(seat.WindowBookmark))
+            if (!string.IsNullOrWhiteSpace(seat.WindowBookmark))
             {
-                _rewindHost.RecordBookmark(seat.WindowBookmark!);
+                if (!seat.IsPrivileged)
+                {
+                    seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'bookmark'.");
+                }
+                else if (_rewindHost != null)
+                {
+                    _rewindHost.RecordBookmark(seat.WindowBookmark!);
+                }
             }
 
             bool seatQuit = _sessionQuitAfterWindow || seat.RequestedQuitThisStep;
@@ -2383,6 +2532,7 @@ namespace GameCult.Hamr
                 includeWindowDigest: includeWindowDigest || hadAccumulatedTicks);
             WriteJsonAtomic(statePath, stateObj);
 
+            seat.NeedsTerminalSnapshot = false;
             seat.NextStepIndex++;
             if (seat.Status == HamrSeatStatus.TimedOutHold)
             {
@@ -2394,42 +2544,54 @@ namespace GameCult.Hamr
 
         private void FinalizeWindow()
         {
-            for (int i = 0; i < _seats.Count; i++)
+            try
             {
-                SeatRuntime seat = _seats[i];
-                if (!seat.WakeAtWindowEnd)
+                for (int i = 0; i < _seats.Count; i++)
                 {
-                    seat.HostSeat.DrainCollisions(seat.WindowCollisions);
-                    seat.HostSeat.DrainEvents(seat.WindowEvents);
-                    seat.ClearBarrierSubmissionState();
-                    continue;
+                    SeatRuntime seat = _seats[i];
+                    if ((seat.Status == HamrSeatStatus.Forfeited || seat.Status == HamrSeatStatus.Quit) &&
+                        !seat.NeedsTerminalSnapshot)
+                    {
+                        seat.ClearBarrierSubmissionState();
+                        continue;
+                    }
+                    if (!seat.WakeAtWindowEnd)
+                    {
+                        seat.HostSeat.DrainCollisions(seat.WindowCollisions);
+                        seat.HostSeat.DrainEvents(seat.WindowEvents);
+                        seat.ClearBarrierSubmissionState();
+                        continue;
+                    }
+
+                    FinalizeWakingSeat(
+                        seat,
+                        allowCaptureAndMux: true,
+                        includeWindowDigest: true,
+                        drainTrailingEvents: true);
                 }
-
-                FinalizeWakingSeat(
-                    seat,
-                    allowCaptureAndMux: true,
-                    includeWindowDigest: true,
-                    drainTrailingEvents: true);
             }
-
-            _nextStepIndex++;
-            _idleElapsedSec = 0.0;
-            _barrierWaitElapsedSec = 0.0;
-
-            if (_sessionQuitAfterWindow)
+            finally
             {
-                Phase = HamrSessionPhase.Done;
-                _host.RequestQuit(0);
-                return;
-            }
+                _nextStepIndex++;
+                _idleElapsedSec = 0.0;
+                _barrierWaitElapsedSec = 0.0;
 
-            Phase = HamrSessionPhase.IdleWaitingForCommand;
+                if (_sessionQuitAfterWindow)
+                {
+                    Phase = HamrSessionPhase.Done;
+                    _host.RequestQuit(0);
+                }
+                else
+                {
+                    Phase = HamrSessionPhase.IdleWaitingForCommand;
+                }
+            }
         }
 
         private static void RefreshObservationMetadata(SeatRuntime seat, in EinheriObservation obs)
         {
             seat.LatestSummary = obs.ToSummary();
-            seat.LatestSimTimeS = obs.Tick.ElapsedTimeSec;
+            seat.LatestSimTimeS = double.IsFinite(obs.Tick.ElapsedTimeSec) ? obs.Tick.ElapsedTimeSec : 0.0;
             seat.LatestTickIndex = obs.Tick.Tick;
         }
 
@@ -2488,11 +2650,11 @@ namespace GameCult.Hamr
                         Active = bt.IsActive,
                         Latched = bt.HysteresisLatched,
                         Activations = bt.Activations,
-                        ActiveTimeS = MathF.Round(bt.ActiveTimeSec, 4),
+                        ActiveTimeS = float.IsFinite(bt.ActiveTimeSec) ? MathF.Round(bt.ActiveTimeSec, 4) : 0f,
                         WindowActivations = bt.WindowActivations,
-                        WindowActiveTimeS = MathF.Round(bt.WindowActiveTimeSec, 4),
-                        DwellRemainingS = MathF.Round(bt.DwellRemainingSec, 4),
-                        CooldownRemainingS = MathF.Round(bt.CooldownRemainingSec, 4)
+                        WindowActiveTimeS = float.IsFinite(bt.WindowActiveTimeSec) ? MathF.Round(bt.WindowActiveTimeSec, 4) : 0f,
+                        DwellRemainingS = float.IsFinite(bt.DwellRemainingSec) ? MathF.Round(bt.DwellRemainingSec, 4) : 0f,
+                        CooldownRemainingS = float.IsFinite(bt.CooldownRemainingSec) ? MathF.Round(bt.CooldownRemainingSec, 4) : 0f
                     });
                 }
 
@@ -2521,9 +2683,9 @@ namespace GameCult.Hamr
                 ? seat.WindowAccumulator.BuildDigest(seat.ActiveMode == HamrMode.Policy ? seat.ActivePolicyBrain?.Policy : null)
                 : null;
 
-            string? takeId = _rewindHost?.ActiveTakeId;
+            string? takeId = seat.IsPrivileged ? _rewindHost?.ActiveTakeId : null;
             List<HamrBookmarkDto>? bookmarks = null;
-            if (_rewindHost != null)
+            if (seat.IsPrivileged && _rewindHost != null)
             {
                 IReadOnlyList<HamrBookmarkDto> hostBookmarks = _rewindHost.Bookmarks;
                 if (hostBookmarks != null && hostBookmarks.Count > 0)

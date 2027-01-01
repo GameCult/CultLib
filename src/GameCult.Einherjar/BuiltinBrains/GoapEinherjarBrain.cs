@@ -65,7 +65,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                 cost: 0.7f),
             new GoapOperator(
                 ActLootNearest,
-                requiredTrue: FactInsideSafeZone | FactOrdnanceSafe | FactThermalReady | FactHasLoot,
+                requiredTrue: FactInsideSafeZone | FactOrdnanceSafe | FactHealthyHull | FactThermalReady | FactHasLoot,
                 requiredFalse: 0u,
                 addFacts: FactMissionComplete,
                 removeFacts: FactHasLoot,
@@ -420,15 +420,16 @@ namespace GameCult.Einherjar.BuiltinBrains
 
                 case ActRetreatRepair:
                 {
-                    Vector3 safePos = sensed.HasRepair
-                        ? sensed.Repair.Position
-                        : (obs.Zone.HasActiveZone ? obs.Zone.SafeCenter : BuiltinBrainHelpers.ComputeZoneEscapeGoal(in obs));
+                    Vector3 safePos = BuiltinBrainHelpers.ComputeRetreatGoal(in obs, in sensed, _patrolAngle);
                     ulong handle = sensed.HasRepair ? sensed.Repair.HandleId : 0;
+                    EinheriFirePolicy firePolicy = !float.IsFinite(obs.Self.HeatOrResourceLoad) || obs.Self.HeatOrResourceLoad >= 0.85f
+                        ? EinheriFirePolicy.HoldFire
+                        : BuiltinBrainHelpers.SelectFirePolicy(in obs.Self, opportunistic: true);
                     return TacticalIntent.RetreatAndRepair(
                         safePos,
                         repairHandle: handle,
                         speedScale: 1f,
-                        firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in obs.Self, opportunistic: true),
+                        firePolicy: firePolicy,
                         reasonCode: ActRetreatRepair);
                 }
 
