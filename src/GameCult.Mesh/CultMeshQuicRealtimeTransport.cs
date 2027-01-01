@@ -1259,12 +1259,26 @@ namespace GameCult.Mesh
             }
             catch (Exception error)
             {
-                if (Volatile.Read(ref _disposed) == 0)
-                {
-                    _received.Complete(error);
-                }
-                CancelShutdown();
+                FaultTransport(error);
             }
+        }
+
+        private void FaultTransport(Exception error)
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                _received.Complete(error);
+            }
+
+            try
+            {
+                _connection.Close(1, "transport faulted");
+            }
+            catch
+            {
+            }
+
+            CancelShutdown();
         }
 
         private async Task SendReliableOutboundFramesAsync(CancellationToken cancellationToken)
@@ -1286,11 +1300,7 @@ namespace GameCult.Mesh
             }
             catch (Exception error)
             {
-                if (Volatile.Read(ref _disposed) == 0)
-                {
-                    _received.Complete(error);
-                }
-                CancelShutdown();
+                FaultTransport(error);
             }
         }
 
@@ -1337,6 +1347,17 @@ namespace GameCult.Mesh
                     acceptError ??= error;
                 }
 
+                if (acceptError != null)
+                {
+                    try
+                    {
+                        _connection.Close(1, "transport faulted");
+                    }
+                    catch
+                    {
+                    }
+                }
+
                 if (acceptError == null && Volatile.Read(ref _disposed) == 0 && _connection.IsClosed)
                 {
                     acceptError = CreateConnectionClosedException();
@@ -1372,8 +1393,7 @@ namespace GameCult.Mesh
             }
             catch (Exception error)
             {
-                _received.Complete(error);
-                CancelShutdown();
+                FaultTransport(error);
             }
         }
 
@@ -1393,8 +1413,7 @@ namespace GameCult.Mesh
                     return;
                 }
 
-                _received.Complete(error);
-                CancelShutdown();
+                FaultTransport(error);
             }
             finally
             {
