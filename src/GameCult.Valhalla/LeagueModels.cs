@@ -633,6 +633,9 @@ namespace GameCult.Valhalla
         /// <summary>Mean host-reported numeric metrics across appearances.</summary>
         public IReadOnlyDictionary<string, double> Metrics { get; }
 
+        /// <summary>Optional canonical ontology schema digest associated with this competitor.</summary>
+        public string? OntologyDigest { get; }
+
         /// <summary>
         /// Initializes a <see cref="LeaderboardEntry"/>.
         /// </summary>
@@ -657,7 +660,8 @@ namespace GameCult.Valhalla
             double mu,
             double sigma,
             IReadOnlyDictionary<string, int> roleCounts,
-            IReadOnlyDictionary<string, double> metrics)
+            IReadOnlyDictionary<string, double> metrics,
+            string? ontologyDigest = null)
         {
             BotId = botId ?? string.Empty;
             ArchitectureId = architectureId ?? string.Empty;
@@ -680,6 +684,7 @@ namespace GameCult.Valhalla
             Sigma = sigma;
             RoleCounts = roleCounts ?? throw new ArgumentNullException(nameof(roleCounts));
             Metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
+            OntologyDigest = string.IsNullOrWhiteSpace(ontologyDigest) ? null : ontologyDigest;
         }
     }
 
@@ -787,6 +792,12 @@ namespace GameCult.Valhalla
         /// <summary>Mirror count configured for scheduling.</summary>
         public int Mirrors { get; }
 
+        /// <summary>Number of initial decision calls per side excluded from CPU budget enforcement.</summary>
+        public int CpuWarmupCalls { get; }
+
+        /// <summary>Consecutive over-budget decision calls required to trigger CPU budget enforcement.</summary>
+        public int CpuConsecutiveViolationsToForfeit { get; }
+
         /// <summary>
         /// Initializes a <see cref="BenchmarkRunMetadata"/>.
         /// </summary>
@@ -807,7 +818,9 @@ namespace GameCult.Valhalla
             string? anchorBotId,
             int fixtureCount,
             int seedCount,
-            int mirrors)
+            int mirrors,
+            int cpuWarmupCalls = 0,
+            int cpuConsecutiveViolationsToForfeit = 1)
         {
             if (string.IsNullOrWhiteSpace(runId)) throw new ArgumentException("RunId cannot be null or whitespace.", nameof(runId));
             if (!Enum.IsDefined(typeof(BenchmarkTrack), track)) throw new ArgumentOutOfRangeException(nameof(track));
@@ -817,6 +830,8 @@ namespace GameCult.Valhalla
             if (!double.IsFinite(cpuBudgetMs) || cpuBudgetMs < 0.0) throw new ArgumentOutOfRangeException(nameof(cpuBudgetMs), "CpuBudgetMs must be finite and >= 0.");
             if (!Enum.IsDefined(typeof(CpuBudgetPolicy), cpuPolicy)) throw new ArgumentOutOfRangeException(nameof(cpuPolicy), "Invalid CpuBudgetPolicy.");
             if (roster == null) throw new ArgumentNullException(nameof(roster));
+            if (cpuWarmupCalls < 0) throw new ArgumentOutOfRangeException(nameof(cpuWarmupCalls), "CpuWarmupCalls must be >= 0.");
+            if (cpuConsecutiveViolationsToForfeit < 1) throw new ArgumentOutOfRangeException(nameof(cpuConsecutiveViolationsToForfeit), "CpuConsecutiveViolationsToForfeit must be >= 1.");
 
             RunId = runId;
             TimestampUtc = timestampUtc;
@@ -835,6 +850,8 @@ namespace GameCult.Valhalla
             FixtureCount = fixtureCount;
             SeedCount = seedCount;
             Mirrors = mirrors;
+            CpuWarmupCalls = cpuWarmupCalls;
+            CpuConsecutiveViolationsToForfeit = cpuConsecutiveViolationsToForfeit;
         }
     }
 

@@ -195,7 +195,7 @@ namespace GameCult.Valhalla.Tests
                 var hc = HostDeterminismClass.Parse("net10-win-x64");
                 string dsl = "rule a:\n  hold()\n";
                 s.SeedChampion(new ChampionSlot("v1", "duelist", "arch", "strat", "b0", hc, 1, "c1", "k1", Sha("ont"), Sha("b0"), pinned, "", 0.0, 1200.0, 25.0, 8.0));
-                s.SaveCandidate(new BotCandidateSpec("c1", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, BotEntryMeta.ComputePolicyDslHash(dsl), pinned, dsl, "note"));
+                s.SaveCandidate(new BotCandidateSpec("c1", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, BotEntryMeta.ComputePolicyDslHash(dsl), pinned, dsl, "note", ontologyDigest: Sha("ont")));
                 s.AppendHypothesis(new HypothesisRecord("h0", "v1", "duelist", pinned, "init", "sum", "c1"));
                 BenchmarkRunResult run = CreateSampleRun("v1", "duelist", "run-det", pinned, withReplay: true);
                 s.SaveRun(run);
@@ -415,6 +415,51 @@ namespace GameCult.Valhalla.Tests
             Assert.Throws<InvalidOperationException>(() =>
                 writer.SaveReplay("v1", "l1", "run-1", 0, CreateSampleReplay("v1", "l1", 99)));
             writer.GetReplay("v1", "l1", "run-1", 0)!.Seed.Should().Be(10);
+        }
+
+        [Test]
+        public void SoulW1C_TryPromoteChampionOntologyGuards_AndRunMetadataRoundTrip()
+        {
+            string dir = NewStoreDir("soul-w1c");
+            var ts = new DateTimeOffset(2026, 12, 23, 5, 0, 0, TimeSpan.Zero);
+            var hc = HostDeterminismClass.Current();
+            using var store = new CultCacheValhallaStore(dir, readOnly: false, clock: () => ts);
+
+            store.SeedChampion(new ChampionSlot("v1", "duelist", "arch", "strat", "b0", hc, 1, "c1", "k1", Sha("ont"), Sha("b0"), ts, "", 0.0, 1200.0, 25.0, 8.0));
+            string dsl = "rule a:\n  hold()\n";
+            string dslHash = BotEntryMeta.ComputePolicyDslHash(dsl);
+
+            // Empty PolicyDsl BotCandidateSpec.OntologyDigest rejected by TryPromoteChampion
+            store.SaveCandidate(new BotCandidateSpec("c_empty", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, dslHash, ts, dsl, "empty-ont"));
+            store.SaveCandidate(new BotCandidateSpec("c_mismatch", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, dslHash, ts, dsl, "mismatch-ont", ontologyDigest: Sha("wrong-ont")));
+            BenchmarkRunResult evalRun = CreateSampleRun("v1", "duelist", "run-ont-check", ts, withReplay: false);
+            store.SaveRun(evalRun);
+
+            var champEmpty = new ChampionSlot("v1", "duelist", "arch", "strat", "c_empty", hc, 1, "c1", "k1", evalRun.Metadata.OntologyDigest, dslHash, ts, "run-ont-check", 5.0, 1300.0, 28.0, 6.0);
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", champEmpty, "b0",
+                    new HypothesisRecord("h-empty", "v1", "duelist", ts, "t", "s", "c_empty", "b0", "run-ont-check", true, "ok")));
+
+            // Mismatched PolicyDsl BotCandidateSpec.OntologyDigest vs ChampionSlot/evalRun rejected
+            var champMismatch = new ChampionSlot("v1", "duelist", "arch", "strat", "c_mismatch", hc, 1, "c1", "k1", evalRun.Metadata.OntologyDigest, dslHash, ts, "run-ont-check", 5.0, 1300.0, 28.0, 6.0);
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", champMismatch, "b0",
+                    new HypothesisRecord("h-mis", "v1", "duelist", ts, "t", "s", "c_mismatch", "b0", "run-ont-check", true, "ok")));
+
+            // Run metadata & leaderboard round-trip check
+            BenchmarkRunResult? loaded = store.GetRun("v1", "duelist", "run-ont-check");
+            loaded.Should().NotBeNull();
+            loaded!.Metadata.CpuWarmupCalls.Should().Be(evalRun.Metadata.CpuWarmupCalls);
+            loaded.Metadata.CpuConsecutiveViolationsToForfeit.Should().Be(evalRun.Metadata.CpuConsecutiveViolationsToForfeit);
+            loaded.Leaderboard.Select(e => e.OntologyDigest).Should().Equal(evalRun.Leaderboard.Select(e => e.OntologyDigest));
+            for (int i = 0; i < loaded.Fixtures.Count; i++)
+            {
+                for (int s = 0; s < loaded.Fixtures[i].SideResults.Count; s++)
+                {
+                    loaded.Fixtures[i].SideResults[s].PostWarmupDecisionCalls.Should().Be(evalRun.Fixtures[i].SideResults[s].PostWarmupDecisionCalls);
+                    loaded.Fixtures[i].SideResults[s].PostWarmupDecisionStopwatchTicks.Should().Be(evalRun.Fixtures[i].SideResults[s].PostWarmupDecisionStopwatchTicks);
+                }
+            }
         }
     }
 }

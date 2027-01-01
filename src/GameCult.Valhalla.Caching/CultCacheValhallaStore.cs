@@ -190,6 +190,9 @@ namespace GameCult.Valhalla.Caching
             var champKey = new CultRecordKey(ValhallaKeyEncoding.ChampionKey(verseId, leagueId, architectureId, strategyId));
             var hypKey = new CultRecordKey(ValhallaKeyEncoding.HypothesisKey(verseId, leagueId, hypothesis.HypothesisId));
             var candKey = new CultRecordKey(ValhallaKeyEncoding.CandidateKey(verseId, leagueId, nextChampion.BotId));
+            CultRecordKey? runKey = !string.IsNullOrWhiteSpace(nextChampion.EvalRunId)
+                ? new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey(verseId, leagueId, nextChampion.EvalRunId))
+                : (CultRecordKey?)null;
 
             lock (_commitLock)
             {
@@ -198,6 +201,9 @@ namespace GameCult.Valhalla.Caching
                     ValhallaChampionDocument? currentChamp = _cache.Get<ValhallaChampionDocument>(champKey);
                     ValhallaHypothesisDocument? currentHyp = _cache.Get<ValhallaHypothesisDocument>(hypKey);
                     ValhallaCandidateDocument? currentCand = _cache.Get<ValhallaCandidateDocument>(candKey);
+                    ValhallaRunSummaryDocument? evalRun = runKey.HasValue
+                        ? _cache.Get<ValhallaRunSummaryDocument>(runKey.Value)
+                        : null;
 
                     if (string.IsNullOrWhiteSpace(expectedIncumbentBotId))
                     {
@@ -218,6 +224,43 @@ namespace GameCult.Valhalla.Caching
                     {
                         throw new InvalidOperationException(
                             $"Hypothesis '{hypothesis.HypothesisId}' already exists in ({verseId}, {leagueId}); refusing to overwrite.");
+                    }
+
+                    if (currentCand != null)
+                    {
+                        bool isPolicyDsl = (SubmissionKind)currentCand.SourceKind == SubmissionKind.PolicyDsl;
+                        if (isPolicyDsl && string.IsNullOrWhiteSpace(currentCand.OntologyDigest))
+                        {
+                            throw new InvalidOperationException(
+                                $"Candidate '{nextChampion.BotId}' (PolicyDsl) has empty OntologyDigest; refusing promotion.");
+                        }
+                        if (isPolicyDsl && string.IsNullOrWhiteSpace(nextChampion.OntologyDigest))
+                        {
+                            throw new InvalidOperationException(
+                                $"ChampionSlot for PolicyDsl candidate '{nextChampion.BotId}' must specify a non-empty OntologyDigest.");
+                        }
+                        if (!string.IsNullOrWhiteSpace(currentCand.OntologyDigest) &&
+                            !string.Equals(currentCand.OntologyDigest, nextChampion.OntologyDigest, StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException(
+                                $"Candidate '{nextChampion.BotId}' OntologyDigest '{currentCand.OntologyDigest}' != nextChampion OntologyDigest '{nextChampion.OntologyDigest}'.");
+                        }
+                    }
+
+                    if (evalRun != null)
+                    {
+                        if (!string.Equals(evalRun.OntologyDigest, nextChampion.OntologyDigest, StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException(
+                                $"EvalRun '{nextChampion.EvalRunId}' OntologyDigest '{evalRun.OntologyDigest}' != nextChampion OntologyDigest '{nextChampion.OntologyDigest}'.");
+                        }
+                        if (currentCand != null &&
+                            !string.IsNullOrWhiteSpace(currentCand.OntologyDigest) &&
+                            !string.Equals(currentCand.OntologyDigest, evalRun.OntologyDigest, StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException(
+                                $"Candidate '{nextChampion.BotId}' OntologyDigest '{currentCand.OntologyDigest}' != EvalRun '{nextChampion.EvalRunId}' OntologyDigest '{evalRun.OntologyDigest}'.");
+                        }
                     }
 
                     List<ValhallaChampionHistoryDto> mergedHistory = MergeChampionHistory(currentChamp, nextChampion);
@@ -581,7 +624,9 @@ namespace GameCult.Valhalla.Caching
                         decisionStopwatchTicks: slotDto.DecisionStopwatchTicks,
                         decisionCalls: slotDto.DecisionCalls,
                         maxDecisionMs: slotDto.MaxDecisionMs,
-                        metrics: metrics);
+                        metrics: metrics,
+                        postWarmupDecisionStopwatchTicks: slotDto.PostWarmupDecisionStopwatchTicks ?? slotDto.DecisionStopwatchTicks,
+                        postWarmupDecisionCalls: slotDto.PostWarmupDecisionCalls ?? slotDto.DecisionCalls);
                 }
 
                 var fixture = new MatchFixture(
@@ -1132,7 +1177,8 @@ namespace GameCult.Valhalla.Caching
             Mu = e.Mu,
             Sigma = e.Sigma,
             RoleCounts = MapSortedRoleCounts(e.RoleCounts),
-            Metrics = MapSortedMetrics(e.Metrics)
+            Metrics = MapSortedMetrics(e.Metrics),
+            OntologyDigest = e.OntologyDigest
         };
 
         private static LeaderboardEntry MapDocToLeaderboardEntry(ValhallaLeaderboardEntryDto d)
@@ -1168,7 +1214,8 @@ namespace GameCult.Valhalla.Caching
                 mu: d.Mu,
                 sigma: d.Sigma,
                 roleCounts: roles,
-                metrics: metrics);
+                metrics: metrics,
+                ontologyDigest: d.OntologyDigest);
         }
 
         private static ValhallaRunSummaryDocument MapRunSummaryToDoc(BenchmarkRunResult result)
@@ -1244,7 +1291,9 @@ namespace GameCult.Valhalla.Caching
                 Mirrors = m.Mirrors,
                 Leaderboard = lb,
                 SubmissionHashes = hashes,
-                Warnings = warnings
+                Warnings = warnings,
+                CpuWarmupCalls = m.CpuWarmupCalls,
+                CpuConsecutiveViolationsToForfeit = m.CpuConsecutiveViolationsToForfeit
             };
         }
 
@@ -1272,7 +1321,9 @@ namespace GameCult.Valhalla.Caching
                 anchorBotId: doc.AnchorBotId,
                 fixtureCount: doc.FixtureCount,
                 seedCount: doc.SeedCount,
-                mirrors: doc.Mirrors);
+                mirrors: doc.Mirrors,
+                cpuWarmupCalls: doc.CpuWarmupCalls,
+                cpuConsecutiveViolationsToForfeit: doc.CpuConsecutiveViolationsToForfeit ?? 1);
         }
 
         private static ValhallaRunTelemetryDocument MapRunTelemetryToDoc(BenchmarkRunResult result)
@@ -1306,7 +1357,9 @@ namespace GameCult.Valhalla.Caching
                         DecisionStopwatchTicks = sr.DecisionStopwatchTicks,
                         DecisionCalls = sr.DecisionCalls,
                         MaxDecisionMs = sr.MaxDecisionMs,
-                        Metrics = MapSortedMetrics(sr.Metrics)
+                        Metrics = MapSortedMetrics(sr.Metrics),
+                        PostWarmupDecisionStopwatchTicks = sr.PostWarmupDecisionStopwatchTicks,
+                        PostWarmupDecisionCalls = sr.PostWarmupDecisionCalls
                     });
                 }
 

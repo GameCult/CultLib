@@ -22,7 +22,9 @@ namespace GameCult.Valhalla
             double minCompletionRate = 0.8,
             int minMatchesPerRole = 1,
             IReadOnlyList<string>? requiredScenarioIds = null,
-            bool allowBaselineBootstrap = false)
+            bool allowBaselineBootstrap = false,
+            int maxCpuWarmupCalls = 0,
+            int maxCpuConsecutiveViolationsToForfeit = 1)
         {
             if (runResult == null) throw new ArgumentNullException(nameof(runResult));
             if (string.IsNullOrWhiteSpace(candidateBotId))
@@ -45,6 +47,14 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentOutOfRangeException(nameof(minMatchesPerRole), "MinMatchesPerRole must be >= 0.");
             }
+            if (maxCpuWarmupCalls < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxCpuWarmupCalls), "MaxCpuWarmupCalls must be >= 0.");
+            }
+            if (maxCpuConsecutiveViolationsToForfeit < 1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxCpuConsecutiveViolationsToForfeit), "MaxCpuConsecutiveViolationsToForfeit must be >= 1.");
+            }
 
             var reasons = new List<string>();
             BenchmarkRunMetadata meta = runResult.Metadata;
@@ -60,6 +70,14 @@ namespace GameCult.Valhalla
             if (!double.IsFinite(meta.CpuBudgetMs) || meta.CpuBudgetMs <= 0.0)
             {
                 reasons.Add($"CpuBudgetMs must be finite and > 0 for promotion (actual {meta.CpuBudgetMs}).");
+            }
+            if (meta.CpuWarmupCalls > maxCpuWarmupCalls)
+            {
+                reasons.Add($"CpuWarmupCalls {meta.CpuWarmupCalls} exceeds gate maximum {maxCpuWarmupCalls}.");
+            }
+            if (meta.CpuConsecutiveViolationsToForfeit > maxCpuConsecutiveViolationsToForfeit)
+            {
+                reasons.Add($"CpuConsecutiveViolationsToForfeit {meta.CpuConsecutiveViolationsToForfeit} exceeds gate maximum {maxCpuConsecutiveViolationsToForfeit}.");
             }
             if (runResult.Fixtures.Count == 0)
             {
@@ -124,6 +142,7 @@ namespace GameCult.Valhalla
                     if (sr.Disqualified) d.Disqualified++;
                     if (sr.Faulted) d.Faulted++;
                     d.DecisionCalls += sr.DecisionCalls;
+                    d.PostWarmupDecisionCalls += sr.PostWarmupDecisionCalls;
                     d.RoleCounts.TryGetValue(sr.RoleId, out int rc);
                     d.RoleCounts[sr.RoleId] = rc + 1;
 
@@ -163,11 +182,7 @@ namespace GameCult.Valhalla
             {
                 ValidateEntryAgainstDerived(candEntry, "Candidate", derived, minMatches, reasons);
                 ValidateSubmissionHash(candEntry, runResult.SubmissionHashesByBotId, "Candidate", reasons);
-
-                if (candEntry.SourceKind == SubmissionKind.PolicyDsl && string.IsNullOrWhiteSpace(meta.OntologyDigest))
-                {
-                    reasons.Add("OntologyDigest must be non-empty when evaluating SubmissionKind.PolicyDsl.");
-                }
+                ValidateEntryOntologyDigest(candEntry, "Candidate", meta, reasons);
 
                 if (!meta.Roster.IsSymmetric)
                 {
@@ -286,12 +301,7 @@ namespace GameCult.Valhalla
                 {
                     ValidateEntryAgainstDerived(incEntry, "Incumbent", derived, minMatches, reasons);
                     ValidateSubmissionHash(incEntry, runResult.SubmissionHashesByBotId, "Incumbent", reasons);
-                    if (incEntry.SourceKind == SubmissionKind.PolicyDsl &&
-                        (candEntry == null || candEntry.SourceKind != SubmissionKind.PolicyDsl) &&
-                        string.IsNullOrWhiteSpace(meta.OntologyDigest))
-                    {
-                        reasons.Add("OntologyDigest must be non-empty when evaluating SubmissionKind.PolicyDsl.");
-                    }
+                    ValidateEntryOntologyDigest(incEntry, "Incumbent", meta, reasons);
                     if (!string.Equals(incEntry.SourceSha256, incumbent.SourceSha256, StringComparison.Ordinal))
                     {
                         reasons.Add($"Incumbent Leaderboard SourceSha256 '{incEntry.SourceSha256}' != ChampionSlot SourceSha256 '{incumbent.SourceSha256}'.");
@@ -383,6 +393,39 @@ namespace GameCult.Valhalla
             {
                 reasons.Add($"{label} '{entry.BotId}' had 0 DecisionCalls in a completed/timeout non-forfeited fixture with TickCount > 0.");
             }
+            if (derived.PostWarmupDecisionCalls <= 0)
+            {
+                reasons.Add($"{label} '{entry.BotId}' had 0 post-warmup DecisionCalls (cannot verify CPU compliance).");
+            }
+        }
+
+        private static void ValidateEntryOntologyDigest(
+            LeaderboardEntry entry,
+            string label,
+            BenchmarkRunMetadata meta,
+            List<string> reasons)
+        {
+            if (entry.SourceKind == SubmissionKind.PolicyDsl)
+            {
+                if (string.IsNullOrWhiteSpace(meta.OntologyDigest))
+                {
+                    reasons.Add("OntologyDigest must be non-empty when evaluating SubmissionKind.PolicyDsl.");
+                }
+                if (string.IsNullOrWhiteSpace(entry.OntologyDigest))
+                {
+                    reasons.Add($"{label} '{entry.BotId}' (PolicyDsl) is missing BotEntryMeta.OntologyDigest.");
+                }
+                else if (!string.IsNullOrWhiteSpace(meta.OntologyDigest) &&
+                         !string.Equals(entry.OntologyDigest, meta.OntologyDigest, StringComparison.Ordinal))
+                {
+                    reasons.Add($"{label} '{entry.BotId}' OntologyDigest '{entry.OntologyDigest}' != run OntologyDigest '{meta.OntologyDigest}'.");
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(entry.OntologyDigest) &&
+                     !string.Equals(entry.OntologyDigest, meta.OntologyDigest, StringComparison.Ordinal))
+            {
+                reasons.Add($"{label} '{entry.BotId}' OntologyDigest '{entry.OntologyDigest}' != run OntologyDigest '{meta.OntologyDigest}'.");
+            }
         }
 
         private static void CheckParticipantCompletionRate(
@@ -449,6 +492,7 @@ namespace GameCult.Valhalla
             public int Disqualified;
             public int Faulted;
             public long DecisionCalls;
+            public long PostWarmupDecisionCalls;
             public bool HasZeroDecisionCompletedFixture;
             public readonly Dictionary<string, int> RoleCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             public readonly Dictionary<string, int> ScenarioTotals = new Dictionary<string, int>(StringComparer.Ordinal);

@@ -267,8 +267,8 @@ namespace GameCult.Valhalla.Tests
             var bots = new[] { "inc", "cand" };
             var meta = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
             {
-                ["inc"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("inc")),
-                ["cand"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("cand"))
+                ["inc"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("inc"), Sha("ont2")),
+                ["cand"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("cand"), Sha("ont2"))
             };
             var ts = new DateTimeOffset(2026, 12, 23, 2, 0, 0, TimeSpan.Zero);
 
@@ -546,7 +546,7 @@ namespace GameCult.Valhalla.Tests
             isolatedRun.Fixtures.Should().HaveCount(6);
             isolatedRun.Fixtures.Should().OnlyContain(f => f.EndReason == MatchEndReason.Faulted);
 
-            // Dedicated 2-bot Dispose isolation: throwing brain[0].Dispose() still disposes brain[1] and never masks OperationCanceledException
+            // Dedicated 2-bot Dispose isolation: throwing brain[0].Dispose() still disposes brain[1] and maintains Replay.EndReason consistency
             int okBDisposedCount = 0;
             var disposePair = new[] { "bad_dispose", "ok_b" };
             var disposeMeta = disposePair.ToDictionary(b => b, b => new BotEntryMeta("a", "s", SubmissionKind.BuiltIn, Sha(b)), StringComparer.Ordinal);
@@ -562,10 +562,11 @@ namespace GameCult.Valhalla.Tests
                     ? new TestBrain(id, 0, (t, s) => new[] { (byte)t }, () => throw new InvalidOperationException("dispose boom"))
                     : new TestBrain(id, 0, (t, s) => new[] { (byte)t }, () => Interlocked.Increment(ref okBDisposedCount)),
                 ts,
-                mirrors: 2);
+                mirrors: 2,
+                captureReplays: true);
             disposeRun.Fixtures.Should().HaveCount(2);
             okBDisposedCount.Should().Be(2);
-            disposeRun.Fixtures.Should().OnlyContain(f => f.EndReason == MatchEndReason.Faulted);
+            disposeRun.Fixtures.Should().OnlyContain(f => f.EndReason == MatchEndReason.Faulted && f.Replay != null && f.Replay.EndReason == MatchEndReason.Faulted);
 
             using (var cancelWithThrowDisposeCts = new CancellationTokenSource())
             {
@@ -787,8 +788,8 @@ namespace GameCult.Valhalla.Tests
                 new BenchmarkRunMetadata("nd", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 3, 3, 1),
                 new[]
                 {
-                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, 0.1, 0.1, 4.0, 1250.0, 28.0, 8.0, roleC, emptyM),
-                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, 0.1, 0.1, 1.0, 1200.0, 25.0, 8.0, roleC, emptyM)
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, 0.1, 0.1, 4.0, 1250.0, 28.0, 8.0, roleC, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, 0.1, 0.1, 1.0, 1200.0, 25.0, 8.0, roleC, emptyM, Sha("ont"))
                 },
                 new[]
                 {
@@ -836,6 +837,191 @@ namespace GameCult.Valhalla.Tests
             {
                 if (Directory.Exists(tempOut)) Directory.Delete(tempOut, recursive: true);
             }
+        }
+
+        [Test]
+        public void SoulW1C_Regressions_WarmupGating_OntologyMeta_ParallelOce_Markdown_AndCombinedWarning()
+        {
+            var hc = HostDeterminismClass.Current();
+            var roster = VerseRosterSpec.Asymmetric(new SideSpec("convoy", 1), new SideSpec("raider", 1));
+            var seeds = new[] { new ScenarioSeedSpec("s1", 1), new ScenarioSeedSpec("s2", 2) };
+            var bots = new[] { "inc", "cand" };
+            var ts = new DateTimeOffset(2026, 12, 23, 6, 0, 0, TimeSpan.Zero);
+
+            // 1. P3: Replay envelope persists CpuWarmupCalls & CpuConsecutiveViolationsToForfeit and Verifier rejects mismatches
+            var cfgWarm = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 2, cpuConsecutiveViolationsToForfeit: 3);
+            var cfgDefault = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 0, cpuConsecutiveViolationsToForfeit: 1);
+            var fx1 = new MatchFixture(0, "s1", 1, "m0", roster.Sides.ToArray(), new[] { "inc", "cand" });
+            MatchFixtureResult mrWarm = ValhallaMatchRunner.Run(new PipelineTestHost(cfgWarm, 3, "cand"), fx1,
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
+                captureReplay: true);
+            MatchFixtureResult mrDefault = ValhallaMatchRunner.Run(new PipelineTestHost(cfgDefault, 3, "cand"), fx1,
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
+                captureReplay: true);
+
+            byte[] warmBytes = mrWarm.Replay!.ToBytes();
+            ValhallaReplayEnvelope decodedWarm = ValhallaReplayEnvelope.Read(warmBytes);
+            decodedWarm.CpuWarmupCalls.Should().Be(2);
+            decodedWarm.CpuConsecutiveViolationsToForfeit.Should().Be(3);
+
+            ValhallaReplayVerifier.Verify(decodedWarm, mrWarm.Replay!).IsMatch.Should().BeTrue();
+            ValhallaReplayVerifier.Verify(mrWarm.Replay, mrDefault.Replay!).IsMatch.Should().BeFalse();
+            ValhallaReplayVerifier.Verify(mrWarm.Replay, new PipelineTestHost(cfgDefault, 3, "cand"), fx1,
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) })
+                .IsMatch.Should().BeFalse();
+
+            var cfgWarmConsecDiff = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 2, cpuConsecutiveViolationsToForfeit: 1);
+            MatchFixtureResult mrConsecDiff = ValhallaMatchRunner.Run(new PipelineTestHost(cfgWarmConsecDiff, 3, "cand"), fx1,
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
+                captureReplay: true);
+            ValhallaReplayVerifier.Verify(mrWarm.Replay, mrConsecDiff.Replay!).IsMatch.Should().BeFalse();
+            ValhallaReplayVerifier.Verify(mrWarm.Replay, new PipelineTestHost(cfgWarmConsecDiff, 3, "cand"), fx1,
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) })
+                .IsMatch.Should().BeFalse();
+
+            // 2. P3d & P3b: Warmup within budget finishes Ok & passes gate; exceeding gate limits or 0 post-warmup calls fails
+            var metaDslOk = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("inc"), Sha("ont2")),
+                ["cand"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("cand"), Sha("ont2"))
+            };
+            var slowWarmupCfg = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 5.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 1, cpuConsecutiveViolationsToForfeit: 1);
+            BenchmarkRunResult warmupOkRun = ValhallaTournamentRunner.Run(
+                "warmup-ok", BenchmarkTrack.Eval, slowWarmupCfg, new[] { seeds[0] }, bots, metaDslOk,
+                () => new PipelineTestHost(slowWarmupCfg, completeAtTick: 4, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) =>
+                {
+                    if (id == "cand" && t == 1) Thread.Sleep(35); // warmup JIT pause covered by cpuWarmupCalls=1
+                    return new[] { (byte)t };
+                }),
+                ts, mirrors: 2);
+
+            LeaderboardEntry candEntry = warmupOkRun.Leaderboard.Single(e => e.BotId == "cand");
+            candEntry.Status.Should().Be(CompetitorStatus.Ok);
+            candEntry.Disqualified.Should().Be(0);
+            candEntry.AvgCpuMs.Should().BeGreaterThan(5.0); // raw avg exceeds budget, post-warmup does not
+            candEntry.OntologyDigest.Should().Be(Sha("ont2"));
+
+            var bootstrapSlot = new ChampionSlot(
+                "escort", "escort", "dsl", "escort", "inc", hc,
+                verseRev: 1, codeRev: "code1", catalogRev: "cat1", ontologyDigest: Sha("ont1"),
+                sourceSha256: Sha("inc"), promotedUtc: ts, evalRunId: "",
+                conservativeScore: 0.0, elo: 1200.0, mu: 25.0, sigma: 25.0 / 3.0);
+
+            // Default maxCpuWarmupCalls=0 rejects warmupOkRun, while maxCpuWarmupCalls=1 accepts it
+            PromotionGate.Evaluate(warmupOkRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true)
+                .Accepted.Should().BeFalse();
+            PromotionGate.Evaluate(warmupOkRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true,
+                maxCpuWarmupCalls: 1, maxCpuConsecutiveViolationsToForfeit: 1).Accepted.Should().BeTrue();
+
+            // P3d: Disqualified if maxCpuConsecutiveViolationsToForfeit exceeded
+            var relaxedConsecCfg = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 0, cpuConsecutiveViolationsToForfeit: 3);
+            BenchmarkRunResult consecRun = ValhallaTournamentRunner.Run(
+                "consec-exceed", BenchmarkTrack.Eval, relaxedConsecCfg, new[] { seeds[0] }, bots, metaDslOk,
+                () => new PipelineTestHost(relaxedConsecCfg, completeAtTick: 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }), ts, mirrors: 2);
+            PromotionGate.Evaluate(consecRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true,
+                maxCpuWarmupCalls: 0, maxCpuConsecutiveViolationsToForfeit: 1).Accepted.Should().BeFalse();
+
+            // P3d: Zero post-warmup decisions rejected even when maxCpuWarmupCalls matches config
+            var allWarmupCfg = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
+                cpuWarmupCalls: 5, cpuConsecutiveViolationsToForfeit: 1);
+            BenchmarkRunResult zeroPostWarmRun = ValhallaTournamentRunner.Run(
+                "zero-post-warm", BenchmarkTrack.Eval, allWarmupCfg, new[] { seeds[0] }, bots, metaDslOk,
+                () => new PipelineTestHost(allWarmupCfg, completeAtTick: 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }), ts, mirrors: 2);
+            PromotionGate.Evaluate(zeroPostWarmRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true,
+                maxCpuWarmupCalls: 5, maxCpuConsecutiveViolationsToForfeit: 1).Accepted.Should().BeFalse();
+
+            // 3. Finding 3: PolicyDsl BotEntryMeta.OntologyDigest missing or mismatched fails PromotionGate
+            var metaEmptyOnt = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("inc"), Sha("ont2")),
+                ["cand"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("cand"), null)
+            };
+            BenchmarkRunResult emptyBotOntRun = ValhallaTournamentRunner.Run(
+                "empty-bot-ont", BenchmarkTrack.Eval, cfgDefault, new[] { seeds[0] }, bots, metaEmptyOnt,
+                () => new PipelineTestHost(cfgDefault, completeAtTick: 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }), ts, mirrors: 2);
+            PromotionGate.Evaluate(emptyBotOntRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true)
+                .Accepted.Should().BeFalse();
+
+            var metaMismatchOnt = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("inc"), Sha("ont2")),
+                ["cand"] = new BotEntryMeta("dsl", "escort", SubmissionKind.PolicyDsl, Sha("cand"), Sha("wrong-ont"))
+            };
+            BenchmarkRunResult mismatchBotOntRun = ValhallaTournamentRunner.Run(
+                "mismatch-bot-ont", BenchmarkTrack.Eval, cfgDefault, new[] { seeds[0] }, bots, metaMismatchOnt,
+                () => new PipelineTestHost(cfgDefault, completeAtTick: 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }), ts, mirrors: 2);
+            PromotionGate.Evaluate(mismatchBotOntRun, "cand", bootstrapSlot, minLift: 0.0, minMatches: 1, minMatchesPerRole: 1, allowBaselineBootstrap: true)
+                .Accepted.Should().BeFalse();
+
+            // 4. Finding 4: Parallel.For unwraps non-matching OperationCanceledException instead of wrapping in AggregateException
+            using var outerCts = new CancellationTokenSource();
+            using var innerCts = new CancellationTokenSource();
+            innerCts.Cancel();
+            Assert.Throws<OperationCanceledException>(() =>
+                ValhallaTournamentRunner.Run(
+                    "par-oce", BenchmarkTrack.Dev, cfgDefault, seeds, bots, metaDslOk,
+                    () => new PipelineTestHost(cfgDefault, 3),
+                    id => new TestBrain(id, 0, (t, s) => throw new OperationCanceledException(innerCts.Token)),
+                    ts, mirrors: 2, maxParallelism: 2, cancellationToken: outerCts.Token));
+
+            // 5. Finding 5: BenchmarkReportWriter escapes backslashes before pipes, backticks, newlines & SubmissionCardMarkdown
+            var strangeMetrics = new Dictionary<string, double>(StringComparer.Ordinal) { ["k`1|2\\3\n4"] = 1.5 };
+            var roleC = new Dictionary<string, int>(StringComparer.Ordinal) { ["convoy"] = 1 };
+            var strangeLb = new[]
+            {
+                new LeaderboardEntry(@"a\|b", "arch`x", "strat|y", SubmissionKind.PolicyDsl, Sha("x"), CompetitorStatus.Ok,
+                    1, 1, 0, 0, 0, 0, 1, 0.1, 0.1, 1.0, 1200.0, 25.0, 8.0, roleC, strangeMetrics, Sha("ont2"))
+            };
+            var strangeRun = new BenchmarkRunResult(warmupOkRun.Metadata, strangeLb, warmupOkRun.Fixtures, warmupOkRun.SubmissionHashesByBotId, warmupOkRun.Warnings);
+            string mdOut = BenchmarkReportWriter.FormatMarkdown(strangeRun);
+            mdOut.Should().Contain(@"a\\\|b");
+            mdOut.Should().Contain(@"k\`1\|2\\3 4");
+
+            var subReport = new BenchmarkSubmissionReport(
+                "sub|1", "eval|1", ts, BenchmarkTrack.Eval, "escort", "escort", hc,
+                "cand`1|a\\b", "inc", Sha("c"), Sha("inc"),
+                new PromotionVerdict(true, new[] { "ok|reason`1\nline2" }, 1.0, null, null, "cand`1|a\\b", "inc"),
+                mdOut);
+            string cardMd = BenchmarkReportWriter.FormatSubmissionCardMarkdown(subReport);
+            cardMd.Should().Contain(@"sub\|1");
+            cardMd.Should().Contain("``cand`1|a\\b``");
+            cardMd.Should().Contain(@"ok\|reason\`1 line2");
+
+            // 6. Finding 7: Fixture with BOTH CPU forfeit and Faulted emits both reasons in warning
+            var bothCfg = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 1.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"));
+            var builtInMeta = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("a", "s", SubmissionKind.BuiltIn, Sha("inc")),
+                ["cand"] = new BotEntryMeta("a", "s", SubmissionKind.BuiltIn, Sha("cand"))
+            };
+            BenchmarkRunResult combinedRun = ValhallaTournamentRunner.Run(
+                "forfeit-and-fault", BenchmarkTrack.Dev, bothCfg, new[] { seeds[0] }, bots, builtInMeta,
+                () => new PipelineTestHost(bothCfg, completeAtTick: 3),
+                id => new TestBrain(id, 0, (t, s) =>
+                {
+                    if (id == "cand" && t == 1) Thread.Sleep(15); // triggers CPU forfeit on tick 1
+                    if (id == "inc" && t == 2) throw new InvalidOperationException("crash after forfeit"); // faults fixture on tick 2
+                    return new[] { (byte)t };
+                }),
+                ts, mirrors: 1);
+            combinedRun.Warnings.Should().Contain(w => w.Contains("CPU-forfeited") && w.Contains("Faulted"));
         }
 
         private sealed class StallHost : IVerseHost<TestBrain>

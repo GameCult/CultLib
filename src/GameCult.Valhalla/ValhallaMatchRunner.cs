@@ -30,6 +30,8 @@ namespace GameCult.Valhalla
     {
         private readonly long[] _stopwatchTicks;
         private readonly long[] _calls;
+        private readonly long[] _postWarmupStopwatchTicks;
+        private readonly long[] _postWarmupCalls;
         private readonly double[] _maxDecisionMs;
         private readonly int[] _consecutiveViolations;
         private readonly bool[] _disqualified;
@@ -74,6 +76,8 @@ namespace GameCult.Valhalla
             }
             _stopwatchTicks = new long[sideCount];
             _calls = new long[sideCount];
+            _postWarmupStopwatchTicks = new long[sideCount];
+            _postWarmupCalls = new long[sideCount];
             _maxDecisionMs = new double[sideCount];
             _consecutiveViolations = new int[sideCount];
             _disqualified = new bool[sideCount];
@@ -154,19 +158,24 @@ namespace GameCult.Valhalla
                 _maxDecisionMs[sideId] = elapsedMs;
             }
 
-            if (_cpuPolicy != CpuBudgetPolicy.Advisory && _cpuBudgetMs > 0.0 && _calls[sideId] > _warmupCalls)
+            if (_calls[sideId] > _warmupCalls)
             {
-                if (elapsedMs > _cpuBudgetMs)
+                _postWarmupStopwatchTicks[sideId] += elapsed;
+                _postWarmupCalls[sideId]++;
+                if (_cpuPolicy != CpuBudgetPolicy.Advisory && _cpuBudgetMs > 0.0)
                 {
-                    _consecutiveViolations[sideId]++;
-                    if (_consecutiveViolations[sideId] >= _consecutiveViolationsToForfeit)
+                    if (elapsedMs > _cpuBudgetMs)
                     {
-                        _disqualified[sideId] = true;
+                        _consecutiveViolations[sideId]++;
+                        if (_consecutiveViolations[sideId] >= _consecutiveViolationsToForfeit)
+                        {
+                            _disqualified[sideId] = true;
+                        }
                     }
-                }
-                else
-                {
-                    _consecutiveViolations[sideId] = 0;
+                    else
+                    {
+                        _consecutiveViolations[sideId] = 0;
+                    }
                 }
             }
         }
@@ -220,6 +229,20 @@ namespace GameCult.Valhalla
         {
             ValidateSide(sideId);
             return _calls[sideId];
+        }
+
+        /// <summary>Cumulative <see cref="Stopwatch"/> ticks recorded after warmup calls for <paramref name="sideId"/>.</summary>
+        public long GetPostWarmupTicks(int sideId)
+        {
+            ValidateSide(sideId);
+            return _postWarmupStopwatchTicks[sideId];
+        }
+
+        /// <summary>Total metered decision calls recorded after warmup calls for <paramref name="sideId"/>.</summary>
+        public long GetPostWarmupCalls(int sideId)
+        {
+            ValidateSide(sideId);
+            return _postWarmupCalls[sideId];
         }
 
         /// <summary>Maximum single-decision duration in milliseconds for <paramref name="sideId"/>.</summary>
@@ -286,6 +309,12 @@ namespace GameCult.Valhalla
         /// <summary>Generic host-reported numeric metrics for this side.</summary>
         public IReadOnlyDictionary<string, double> Metrics { get; }
 
+        /// <summary>Cumulative <see cref="Stopwatch"/> ticks spent inside post-warmup brain decisions for this side.</summary>
+        public long PostWarmupDecisionStopwatchTicks { get; }
+
+        /// <summary>Total number of post-warmup metered brain decision calls for this side.</summary>
+        public long PostWarmupDecisionCalls { get; }
+
         /// <summary>
         /// Initializes a <see cref="SideMatchResult"/>.
         /// </summary>
@@ -301,7 +330,9 @@ namespace GameCult.Valhalla
             long decisionStopwatchTicks,
             long decisionCalls,
             double maxDecisionMs,
-            IReadOnlyDictionary<string, double> metrics)
+            IReadOnlyDictionary<string, double> metrics,
+            long postWarmupDecisionStopwatchTicks = -1L,
+            long postWarmupDecisionCalls = -1L)
         {
             SideId = sideId;
             RoleId = roleId ?? string.Empty;
@@ -315,6 +346,8 @@ namespace GameCult.Valhalla
             DecisionCalls = decisionCalls;
             MaxDecisionMs = maxDecisionMs;
             Metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
+            PostWarmupDecisionStopwatchTicks = postWarmupDecisionStopwatchTicks < 0L ? decisionStopwatchTicks : postWarmupDecisionStopwatchTicks;
+            PostWarmupDecisionCalls = postWarmupDecisionCalls < 0L ? decisionCalls : postWarmupDecisionCalls;
         }
     }
 
@@ -704,7 +737,9 @@ namespace GameCult.Valhalla
                     decisionStopwatchTicks: meter.GetTicks(s),
                     decisionCalls: meter.GetCalls(s),
                     maxDecisionMs: meter.GetMaxMs(s),
-                    metrics: copiedMetrics);
+                    metrics: copiedMetrics,
+                    postWarmupDecisionStopwatchTicks: meter.GetPostWarmupTicks(s),
+                    postWarmupDecisionCalls: meter.GetPostWarmupCalls(s));
             }
 
             double simTime = 0.0;
@@ -754,7 +789,9 @@ namespace GameCult.Valhalla
                     commandFrames: commandFrames!.ToArray(),
                     digestFrames: digestFrames!.ToArray(),
                     systemEvents: systemEvents!.ToArray(),
-                    finalDigest: finalDigest);
+                    finalDigest: finalDigest,
+                    cpuWarmupCalls: config.CpuWarmupCalls,
+                    cpuConsecutiveViolationsToForfeit: config.CpuConsecutiveViolationsToForfeit);
             }
 
             return new MatchFixtureResult(
