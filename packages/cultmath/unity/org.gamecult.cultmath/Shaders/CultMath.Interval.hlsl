@@ -42,6 +42,11 @@ float2 cultmath_iv_max(float2 a, float2 b) { return float2(max(a.x, b.x), max(a.
 
 float2 cultmath_iv_sqr(float2 a)
 {
+    if ((asuint(a.x) & 0x7fffffffu) > 0x7f800000u || (asuint(a.y) & 0x7fffffffu) > 0x7f800000u)
+    {
+        return float2(asfloat(0x7fc00000u), asfloat(0x7fc00000u));
+    }
+
     float l = a.x * a.x;
     float h = a.y * a.y;
     if (a.x >= 0.0)
@@ -85,6 +90,11 @@ float2 cultmath_iv_lerp(float2 a, float2 b, float amount) { return cultmath_iv_a
 // [n - L r, n + L r] intersected with [-1, 1], n = cultmath_snoise(centre). One snoise, value only.
 float2 cultmath_iv_snoise_ball(float3 centre, float radius)
 {
+    if (radius < 0.0)
+    {
+        radius = 0.0;
+    }
+
     float n = cultmath_snoise(centre);
     float e = CULTMATH_SNOISE_LIPSCHITZ * radius;
     return float2(max(n - e, -1.0), min(n + e, 1.0));
@@ -93,6 +103,11 @@ float2 cultmath_iv_snoise_ball(float3 centre, float radius)
 // The 2D overload: [n - L2 r, n + L2 r] intersected with [-1, 1], n = cultmath_snoise(centre). One snoise, value only.
 float2 cultmath_iv_snoise_ball(float2 centre, float radius)
 {
+    if (radius < 0.0)
+    {
+        radius = 0.0;
+    }
+
     float n = cultmath_snoise(centre);
     float e = CULTMATH_SNOISE2_LIPSCHITZ * radius;
     return float2(max(n - e, -1.0), min(n + e, 1.0));

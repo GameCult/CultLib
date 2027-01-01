@@ -80,6 +80,21 @@ public static partial class math
     /// </summary>
     public static float cycles_modulo(float a, float b)
     {
+        if (b == 0.0f)
+        {
+            return 0.0f;
+        }
+
+        if (!float.IsFinite(a) || float.IsNaN(b))
+        {
+            return float.NaN;
+        }
+
+        if (float.IsInfinity(b))
+        {
+            return a == 0.0f ? 0.0f : a;
+        }
+
         var remainder = abs(a);
         var divisor = abs(b);
         for (var steps = 0; steps < 300 && remainder >= divisor && divisor > 0.0f; steps++)
@@ -90,7 +105,7 @@ public static partial class math
             remainder = remainder - multiple;
         }
 
-        return b != 0.0f ? (a < 0.0f ? -remainder : remainder) : 0.0f;
+        return a < 0.0f ? -remainder : remainder;
     }
 
     /// <summary>Math node Floored Modulo (safe_floored_modulo): a - floor(a / b) b, or 0 when b is 0, with one IEEE single
@@ -389,6 +404,11 @@ public static partial class math
     /// </summary>
     public static float2 cycles_ramp_index(float t, int size)
     {
+        if (size <= 0)
+        {
+            return new float2(0.0f, 0.0f);
+        }
+
         var f = (t > 0.0f ? (t < 1.0f ? t : 1.0f) : 0.0f) * (float)(size - 1);
         var index = clamp((int)f, 0, size - 1);
         var lower = (float)index;

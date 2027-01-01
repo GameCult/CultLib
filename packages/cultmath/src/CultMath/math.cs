@@ -226,6 +226,11 @@ public static partial class math
     // overflows: any nonzero finite quaternion keeps its direction. Zero returns identity.
     public static quaternion normalize(quaternion value)
     {
+        if (float.IsNaN(value.x) || float.IsNaN(value.y) || float.IsNaN(value.z) || float.IsNaN(value.w))
+        {
+            return new quaternion(float.NaN, float.NaN, float.NaN, float.NaN);
+        }
+
         var m = max(max(abs(value.x), abs(value.y)), max(abs(value.z), abs(value.w)));
         if (m <= 0.0f)
         {
@@ -268,42 +273,73 @@ public static partial class math
 
     public static float first_order_intercept_time(float shotSpeed, float3 targetRelativePosition, float3 targetRelativeVelocity)
     {
-        var velocitySquared = lengthsq(targetRelativeVelocity);
-        if (velocitySquared < 0.001f)
+        if (!(shotSpeed > 0.0f) || !float.IsFinite(shotSpeed) ||
+            !float.IsFinite(targetRelativePosition.x) || !float.IsFinite(targetRelativePosition.y) || !float.IsFinite(targetRelativePosition.z) ||
+            !float.IsFinite(targetRelativeVelocity.x) || !float.IsFinite(targetRelativeVelocity.y) || !float.IsFinite(targetRelativeVelocity.z))
         {
             return 0.0f;
         }
 
-        var a = velocitySquared - shotSpeed * shotSpeed;
-        if (abs(a) < 0.001f)
+        var velocitySquared = (double)targetRelativeVelocity.x * targetRelativeVelocity.x +
+                              (double)targetRelativeVelocity.y * targetRelativeVelocity.y +
+                              (double)targetRelativeVelocity.z * targetRelativeVelocity.z;
+        if (velocitySquared < 0.001)
         {
-            var time = -lengthsq(targetRelativePosition) / (2.0f * dot(targetRelativeVelocity, targetRelativePosition));
-            return max(time, 0.0f);
+            return 0.0f;
         }
 
-        var b = 2.0f * dot(targetRelativeVelocity, targetRelativePosition);
-        var c = lengthsq(targetRelativePosition);
-        var determinant = b * b - 4.0f * a * c;
+        var c = (double)targetRelativePosition.x * targetRelativePosition.x +
+                (double)targetRelativePosition.y * targetRelativePosition.y +
+                (double)targetRelativePosition.z * targetRelativePosition.z;
+        var relDot = (double)targetRelativeVelocity.x * targetRelativePosition.x +
+                     (double)targetRelativeVelocity.y * targetRelativePosition.y +
+                     (double)targetRelativeVelocity.z * targetRelativePosition.z;
 
-        if (determinant > 0.0f)
+        var a = velocitySquared - (double)shotSpeed * shotSpeed;
+        if (Math.Abs(a) < 0.001)
         {
-            var root = sqrt(determinant);
-            var t1 = (-b + root) / (2.0f * a);
-            var t2 = (-b - root) / (2.0f * a);
-            if (t1 > 0.0f)
+            var denominator = 2.0 * relDot;
+            if (denominator == 0.0)
             {
-                return t2 > 0.0f ? min(t1, t2) : t1;
+                return 0.0f;
             }
 
-            return max(t2, 0.0f);
+            var time = -c / denominator;
+            return time > 0.0 && double.IsFinite(time) ? (float)time : 0.0f;
         }
 
-        if (determinant < 0.0f)
+        var b = 2.0 * relDot;
+        var determinant = b * b - 4.0 * a * c;
+        if (determinant < 0.0 || !double.IsFinite(determinant))
         {
             return 0.0f;
         }
 
-        return max(-b / (2.0f * a), 0.0f);
+        var root = Math.Sqrt(determinant);
+        var q = -0.5 * (b + (b >= 0.0 ? root : -root));
+        if (q == 0.0)
+        {
+            var tFallback = -b / (2.0 * a);
+            return tFallback > 0.0 && double.IsFinite(tFallback) ? (float)tFallback : 0.0f;
+        }
+
+        var t1 = q / a;
+        var t2 = c / q;
+        var best = 0.0;
+        if (t1 > 0.0 && t2 > 0.0)
+        {
+            best = t1 < t2 ? t1 : t2;
+        }
+        else if (t1 > 0.0)
+        {
+            best = t1;
+        }
+        else if (t2 > 0.0)
+        {
+            best = t2;
+        }
+
+        return best > 0.0 && double.IsFinite(best) ? (float)best : 0.0f;
     }
 
     public static float3 first_order_intercept(
@@ -895,6 +931,11 @@ public static partial class math
     // F1 = F2 seam needs one).
     public static float4 smin_grad(float4 a, float4 b, float k)
     {
+        if (k <= 0.0f)
+        {
+            return a.w < b.w ? a : b;
+        }
+
         var h = saturate(0.5f + 0.5f * (b.w - a.w) / k);
         var value = lerp(b.w, a.w, h) - k * h * (1.0f - h);
         var gradient = lerp(new float3(b.x, b.y, b.z), new float3(a.x, a.y, a.z), h);

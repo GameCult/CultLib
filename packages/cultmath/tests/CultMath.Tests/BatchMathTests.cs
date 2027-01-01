@@ -424,4 +424,96 @@ public sealed class BatchMathTests
         Assert.Equal(new float2(5.0f, 7.0f), acceleration[0]);
         Assert.Equal(new float2(6.0f, 8.0f), acceleration[1]);
     }
+
+    [Fact]
+    public void BatchMathVectorPathsAreZeroAllocation()
+    {
+        var count = BatchMath.LaneCount * 4 + 3;
+        var mask = new float[count];
+        var px = new float[count];
+        var py = new float[count];
+        var vx = new float[count];
+        var vy = new float[count];
+        var ax = new float[count];
+        var ay = new float[count];
+        for (var i = 0; i < count; i++)
+        {
+            mask[i] = 1.0f;
+            px[i] = i * 0.25f;
+            py[i] = i * -0.15f;
+        }
+
+        // Warmup JIT
+        BatchMath.AddRadialFalloffAcceleration2D(px, py, 1.0f, 1.0f, 2.0f, 10.0f, ax, ay);
+        BatchMath.IntegrateSemiImplicitEuler2D(0.016f, mask, px, py, vx, vy, ax, ay);
+
+        var beforeFalloff = GC.GetAllocatedBytesForCurrentThread();
+        BatchMath.AddRadialFalloffAcceleration2D(px, py, 1.0f, 1.0f, 2.0f, 10.0f, ax, ay);
+        var falloffAlloc = GC.GetAllocatedBytesForCurrentThread() - beforeFalloff;
+
+        var beforeEuler = GC.GetAllocatedBytesForCurrentThread();
+        BatchMath.IntegrateSemiImplicitEuler2D(0.016f, mask, px, py, vx, vy, ax, ay);
+        var eulerAlloc = GC.GetAllocatedBytesForCurrentThread() - beforeEuler;
+
+        Assert.Equal(0, falloffAlloc);
+        Assert.Equal(0, eulerAlloc);
+    }
+
+    [Theory]
+    [InlineData(0.0f)]
+    [InlineData(-1.0f)]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    [InlineData(float.NegativeInfinity)]
+    public void BatchMathRejectsNonPositiveAndNonFiniteRadiusAndDeltaTime(float invalid)
+    {
+        var count = BatchMath.LaneCount + 1;
+        var mask = new float[count];
+        var px = new float[count];
+        var py = new float[count];
+        var vx = new float[count];
+        var vy = new float[count];
+        var ax = new float[count];
+        var ay = new float[count];
+        Array.Fill(ax, 3.0f);
+        Array.Fill(ay, -4.0f);
+
+        BatchMath.AddRadialFalloffAcceleration2D(px, py, 1.0f, 1.0f, 5.0f, invalid, ax, ay);
+        Assert.All(ax, v => Assert.Equal(3.0f, v));
+        Assert.All(ay, v => Assert.Equal(-4.0f, v));
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            BatchMath.IntegrateSemiImplicitEuler2D(invalid, mask, px, py, vx, vy, ax, ay));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            BatchMath.IntegrateSemiImplicitEuler2D(invalid, mask, new float2[1], new float2[1], new float2[1]));
+    }
+
+    [Fact]
+    public void RadialFalloffSkipsNaNAndInfiniteDistancesIdenticallyInVectorAndScalarTail()
+    {
+        var lanes = BatchMath.LaneCount;
+        var count = lanes + 2; // exercises both vector lane (index 0, 1) and scalar tail (index lanes, lanes+1)
+        var px = new float[count];
+        var py = new float[count];
+        var ax = new float[count];
+        var ay = new float[count];
+        Array.Fill(ax, 7.0f);
+        Array.Fill(ay, -9.0f);
+
+        px[0] = float.NaN;
+        px[1] = 1e25f; // dx*dx overflows to +Inf
+        px[lanes] = float.NaN;
+        px[lanes + 1] = 1e25f;
+
+        BatchMath.AddRadialFalloffAcceleration2D(px, py, 0.0f, 0.0f, 10.0f, 5.0f, ax, ay);
+
+        Assert.Equal(7.0f, ax[0]);
+        Assert.Equal(-9.0f, ay[0]);
+        Assert.Equal(7.0f, ax[1]);
+        Assert.Equal(-9.0f, ay[1]);
+        Assert.Equal(7.0f, ax[lanes]);
+        Assert.Equal(-9.0f, ay[lanes]);
+        Assert.Equal(7.0f, ax[lanes + 1]);
+        Assert.Equal(-9.0f, ay[lanes + 1]);
+    }
 }

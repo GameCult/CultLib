@@ -20,7 +20,7 @@ public static partial class math
     {
         var offset = p - site.xyz;
         var r = length(offset);
-        var gradient = r > 0.0f ? offset / (r * site.w) : new float3(0.0f, 0.0f, 0.0f);
+        var gradient = r > 0.0f ? (offset / r) / site.w : new float3(0.0f, 0.0f, 0.0f);
         return new float4(gradient, r / site.w);
     }
 

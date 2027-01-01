@@ -514,4 +514,17 @@ public sealed class SiteCellsTests
                 Assert.Equal(border.w, result.w);
             }
     }
+
+    [Fact]
+    public void MultiplicativeScoreSequentialDivisionAvoidsProductUnderflow()
+    {
+        // r * site.w = 1e-18 * 1e-28 underflows to 0f, which used to yield +Inf in the gradient.
+        var site = new float4(0.0f, 0.0f, 0.0f, 1e-28f);
+        var p = new float3(1e-18f, 0.0f, 0.0f);
+        var score = multiplicative_score(p, site);
+
+        Assert.True(float.IsFinite(score.x) && float.IsFinite(score.w));
+        Assert.Equal(1e28f, score.x, 1e22f);
+        Assert.Equal(1e10f, score.w, 1e4f);
+    }
 }

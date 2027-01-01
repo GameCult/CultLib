@@ -5,7 +5,9 @@ namespace CultMath;
 
 public static class Voronoi
 {
-    public static bool NativeAvailable { get; private set; } = true;
+    private static volatile bool nativeAvailable = true;
+
+    public static bool NativeAvailable => nativeAvailable;
 
     public static Color32 SampleTone(float x, float y, float resolutionY, int frameIndex, CultMathTone tone, float span)
     {
@@ -82,11 +84,11 @@ public static class Voronoi
         }
         catch (DllNotFoundException)
         {
-            NativeAvailable = false;
+            nativeAvailable = false;
         }
         catch (EntryPointNotFoundException)
         {
-            NativeAvailable = false;
+            nativeAvailable = false;
         }
 
         return false;
@@ -99,13 +101,13 @@ public static class Voronoi
         if (tone == CultMathTone.Header)
         {
             var glow = 0.62f + luminance * 0.38f;
-            return new Color32((byte)(255 * glow), (byte)(96 * glow), (byte)(14 * glow));
+            return new Color32(ClampByte(255.0f * glow), ClampByte(96.0f * glow), ClampByte(14.0f * glow));
         }
 
         if (tone == CultMathTone.Body)
         {
             var glow = 0.68f + luminance * 0.32f;
-            return new Color32((byte)(245 * glow), (byte)(248 * glow), (byte)(252 * glow));
+            return new Color32(ClampByte(245.0f * glow), ClampByte(248.0f * glow), ClampByte(252.0f * glow));
         }
 
         var gain = tone switch
@@ -121,10 +123,13 @@ public static class Voronoi
             _ => 4.0f,
         };
         return new Color32(
-            (byte)Math.Clamp(lift + sample.x * 255.0f * gain, 0, 255),
-            (byte)Math.Clamp(lift + sample.y * 255.0f * gain, 0, 255),
-            (byte)Math.Clamp(lift + sample.z * 255.0f * gain, 0, 255));
+            ClampByte(lift + sample.x * 255.0f * gain),
+            ClampByte(lift + sample.y * 255.0f * gain),
+            ClampByte(lift + sample.z * 255.0f * gain));
     }
+
+    private static byte ClampByte(float value) =>
+        float.IsNaN(value) ? (byte)0 : (byte)Math.Clamp(value, 0.0f, 255.0f);
 
     private static float3 StableSample(float x, float y, float resolutionY, int frameIndex, CultMathTone tone, float span)
     {
@@ -162,7 +167,7 @@ public static class Voronoi
             }
         }
 
-        return math.max(float3.zero, color * (1.0f - 0.1f * math.smoothstep(0.04f, 0.05f, distance)));
+        return math.saturate(color * (1.0f - 0.1f * math.smoothstep(0.04f, 0.05f, distance)));
     }
 
     private static float Hash1(float value) => math.frac(math.sin(value) * 43758.5453f);

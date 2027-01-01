@@ -11,7 +11,14 @@ public struct Random
         state = seed == 0 ? DefaultSeed : seed;
     }
 
-    public static Random CreateFromIndex(uint index) => new(index + DefaultSeed);
+    public static Random CreateFromIndex(uint index)
+    {
+        var z = unchecked(index + 0x9E3779B9u);
+        z = unchecked((z ^ (z >> 16)) * 0x85EBCA6Bu);
+        z = unchecked((z ^ (z >> 13)) * 0xC2B2AE35u);
+        z ^= z >> 16;
+        return new(z == 0 ? DefaultSeed : z);
+    }
 
     public void InitState(uint seed)
     {

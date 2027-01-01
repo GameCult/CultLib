@@ -542,6 +542,11 @@ int4 cultmath_pcg4d(float4 value) { return cultmath_pcg4d(int4((int)asuint(value
 // math.smin_grad's comment (math.cs) for why the gradient blend is exact, not an approximation.
 float4 cultmath_smin_grad(float4 a, float4 b, float k)
 {
+    if (k <= 0.0)
+    {
+        return a.w < b.w ? a : b;
+    }
+
     float h = saturate(0.5 + 0.5 * (b.w - a.w) / k);
     float value = lerp(b.w, a.w, h) - k * h * (1.0 - h);
     float3 gradient = lerp(b.xyz, a.xyz, h);
@@ -646,7 +651,7 @@ float4 cultmath_multiplicative_score(float3 p, float4 site)
 {
     float3 offset = p - site.xyz;
     float r = length(offset);
-    float3 gradient = r > 0.0 ? offset / (r * site.w) : float3(0.0, 0.0, 0.0);
+    float3 gradient = r > 0.0 ? (offset / r) / site.w : float3(0.0, 0.0, 0.0);
     return float4(gradient, r / site.w);
 }
 

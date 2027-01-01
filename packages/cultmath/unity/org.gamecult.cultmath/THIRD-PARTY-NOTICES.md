@@ -69,4 +69,4 @@ gradient and the exact pruning are new here.
   `shaders/CultMath.Phacelle.hlsl` and the Unity copy of that include. Each
   carries the MPL-2.0 header and this attribution. The rest of CultMath is MIT,
   so the `GameCult.Math` NuGet package and the `org.gamecult.cultmath` Unity
-  package both declare `MIT AND MPL-2.0` and ship this file.
+  package both declare `MIT AND MPL-2.0 AND Apache-2.0` and ship this file.

@@ -112,6 +112,33 @@ public sealed class ExprBuilder
             if (pair.Value.ResultCount != 1) throw new ExprGraphException("bare-multi-result");
         }
 
+        for (var i = 0; i < graph.Nodes.Count; i++)
+        {
+            var node = graph.Nodes[i];
+            if (node.Kind == ExprNodeKind.Param)
+            {
+                var name = graph.ParamNames[node.Payload];
+                var bits = graph.ParamDefaultBits[node.Payload];
+                var port = paramNames.IndexOf(name);
+                if (port < 0)
+                {
+                    ExprGraph.CheckPortName(name);
+                }
+                else if (paramDefaultBits[port] != bits)
+                {
+                    throw new ExprGraphException("port-conflict");
+                }
+            }
+            else if (node.Kind == ExprNodeKind.Input)
+            {
+                var input = graph.InputNames[node.Payload];
+                if (!replacements.ContainsKey(input) && inputNames.IndexOf(input) < 0)
+                {
+                    ExprGraph.CheckPortName(input);
+                }
+            }
+        }
+
         var mapped = new ExprValue[graph.Nodes.Count];
         for (var i = 0; i < mapped.Length; i++)
         {

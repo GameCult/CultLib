@@ -1,5 +1,7 @@
 using System;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace CultMath;
 
@@ -25,7 +27,7 @@ public static class BatchMath
     {
         ValidateEqualLengths(positionX.Length, positionY.Length, accelerationX.Length, accelerationY.Length);
 
-        if (radius <= 0.0f || strength == 0.0f || positionX.Length == 0)
+        if (!(radius > 0.0f) || !float.IsFinite(radius) || strength == 0.0f || positionX.Length == 0)
         {
             return;
         }
@@ -40,33 +42,27 @@ public static class BatchMath
 
         var i = 0;
         var lanes = Vector<float>.Count;
-        var pxBuffer = new float[lanes];
-        var pyBuffer = new float[lanes];
-        var axBuffer = new float[lanes];
-        var ayBuffer = new float[lanes];
         for (; i <= positionX.Length - lanes; i += lanes)
         {
-            CopySpanToArray(positionX.Slice(i, lanes), pxBuffer);
-            CopySpanToArray(positionY.Slice(i, lanes), pyBuffer);
-            CopySpanToArray(accelerationX.Slice(i, lanes), axBuffer);
-            CopySpanToArray(accelerationY.Slice(i, lanes), ayBuffer);
-
-            var px = new Vector<float>(pxBuffer);
-            var py = new Vector<float>(pyBuffer);
+            var px = LoadVector(positionX.Slice(i, lanes));
+            var py = LoadVector(positionY.Slice(i, lanes));
             var dx = centerXVector - px;
             var dy = centerYVector - py;
-            var distanceSquared = Vector.Max(dx * dx + dy * dy, minimumDistanceSquared);
+            var distanceSquaredRaw = dx * dx + dy * dy;
+            var distanceSquared = Vector.Max(distanceSquaredRaw, minimumDistanceSquared);
             var distance = Vector.SquareRoot(distanceSquared);
-            var inRange = Vector.LessThanOrEqual(distance, radiusVector);
+            var inRange = Vector.BitwiseAnd(
+                Vector.LessThanOrEqual(distance, radiusVector),
+                Vector.Equals(distanceSquaredRaw, distanceSquaredRaw));
             var falloff = Vector.Max(zero, one - distance / radiusVector);
             var magnitude = strengthVector * falloff;
             var ax = Vector.ConditionalSelect(inRange, dx / distance * magnitude, zero);
             var ay = Vector.ConditionalSelect(inRange, dy / distance * magnitude, zero);
 
-            (new Vector<float>(axBuffer) + ax).CopyTo(axBuffer);
-            (new Vector<float>(ayBuffer) + ay).CopyTo(ayBuffer);
-            CopyArrayToSpan(axBuffer, accelerationX.Slice(i, lanes));
-            CopyArrayToSpan(ayBuffer, accelerationY.Slice(i, lanes));
+            var accXSlice = accelerationX.Slice(i, lanes);
+            var accYSlice = accelerationY.Slice(i, lanes);
+            StoreVector(accXSlice, LoadVector(accXSlice) + ax);
+            StoreVector(accYSlice, LoadVector(accYSlice) + ay);
         }
 
         for (; i < positionX.Length; i++)
@@ -75,7 +71,7 @@ public static class BatchMath
             var dy = centerY - positionY[i];
             var distanceSquared = MathF.Max(dx * dx + dy * dy, MinimumDistanceSquared);
             var distance = MathF.Sqrt(distanceSquared);
-            if (distance > radius)
+            if (!(distance <= radius))
             {
                 continue;
             }
@@ -96,7 +92,7 @@ public static class BatchMath
     {
         ValidateEqualLengths(positions.Length, acceleration.Length);
 
-        if (radius <= 0.0f || strength == 0.0f || positions.Length == 0)
+        if (!(radius > 0.0f) || !float.IsFinite(radius) || strength == 0.0f || positions.Length == 0)
         {
             return;
         }
@@ -106,7 +102,7 @@ public static class BatchMath
             var delta = center - positions[i];
             var distanceSquared = MathF.Max(delta.x * delta.x + delta.y * delta.y, MinimumDistanceSquared);
             var distance = MathF.Sqrt(distanceSquared);
-            if (distance > radius)
+            if (!(distance <= radius))
             {
                 continue;
             }
@@ -126,9 +122,9 @@ public static class BatchMath
         ReadOnlySpan<float> accelerationX,
         ReadOnlySpan<float> accelerationY)
     {
-        if (deltaTime <= 0.0f)
+        if (!(deltaTime > 0.0f) || !float.IsFinite(deltaTime))
         {
-            throw new ArgumentOutOfRangeException(nameof(deltaTime), "Delta time must be positive.");
+            throw new ArgumentOutOfRangeException(nameof(deltaTime), "Delta time must be finite and positive.");
         }
 
         ValidateEqualLengths(
@@ -143,44 +139,29 @@ public static class BatchMath
         var delta = new Vector<float>(deltaTime);
         var i = 0;
         var lanes = Vector<float>.Count;
-        var maskBuffer = new float[lanes];
-        var pxBuffer = new float[lanes];
-        var pyBuffer = new float[lanes];
-        var vxBuffer = new float[lanes];
-        var vyBuffer = new float[lanes];
-        var axBuffer = new float[lanes];
-        var ayBuffer = new float[lanes];
         for (; i <= positionX.Length - lanes; i += lanes)
         {
-            CopySpanToArray(dynamicMask.Slice(i, lanes), maskBuffer);
-            CopySpanToArray(velocityX.Slice(i, lanes), vxBuffer);
-            CopySpanToArray(velocityY.Slice(i, lanes), vyBuffer);
-            CopySpanToArray(positionX.Slice(i, lanes), pxBuffer);
-            CopySpanToArray(positionY.Slice(i, lanes), pyBuffer);
-            CopySpanToArray(accelerationX.Slice(i, lanes), axBuffer);
-            CopySpanToArray(accelerationY.Slice(i, lanes), ayBuffer);
-
-            var mask = new Vector<float>(maskBuffer);
-            var vx = new Vector<float>(vxBuffer);
-            var vy = new Vector<float>(vyBuffer);
-            var px = new Vector<float>(pxBuffer);
-            var py = new Vector<float>(pyBuffer);
-            var ax = new Vector<float>(axBuffer);
-            var ay = new Vector<float>(ayBuffer);
+            var mask = LoadVector(dynamicMask.Slice(i, lanes));
+            var vxSlice = velocityX.Slice(i, lanes);
+            var vySlice = velocityY.Slice(i, lanes);
+            var pxSlice = positionX.Slice(i, lanes);
+            var pySlice = positionY.Slice(i, lanes);
+            var vx = LoadVector(vxSlice);
+            var vy = LoadVector(vySlice);
+            var px = LoadVector(pxSlice);
+            var py = LoadVector(pySlice);
+            var ax = LoadVector(accelerationX.Slice(i, lanes));
+            var ay = LoadVector(accelerationY.Slice(i, lanes));
 
             vx += ax * delta * mask;
             vy += ay * delta * mask;
             px += vx * delta * mask;
             py += vy * delta * mask;
 
-            vx.CopyTo(vxBuffer);
-            vy.CopyTo(vyBuffer);
-            px.CopyTo(pxBuffer);
-            py.CopyTo(pyBuffer);
-            CopyArrayToSpan(vxBuffer, velocityX.Slice(i, lanes));
-            CopyArrayToSpan(vyBuffer, velocityY.Slice(i, lanes));
-            CopyArrayToSpan(pxBuffer, positionX.Slice(i, lanes));
-            CopyArrayToSpan(pyBuffer, positionY.Slice(i, lanes));
+            StoreVector(vxSlice, vx);
+            StoreVector(vySlice, vy);
+            StoreVector(pxSlice, px);
+            StoreVector(pySlice, py);
         }
 
         for (; i < positionX.Length; i++)
@@ -200,9 +181,9 @@ public static class BatchMath
         Span<float2> velocity,
         ReadOnlySpan<float2> acceleration)
     {
-        if (deltaTime <= 0.0f)
+        if (!(deltaTime > 0.0f) || !float.IsFinite(deltaTime))
         {
-            throw new ArgumentOutOfRangeException(nameof(deltaTime), "Delta time must be positive.");
+            throw new ArgumentOutOfRangeException(nameof(deltaTime), "Delta time must be finite and positive.");
         }
 
         ValidateEqualLengths(dynamicMask.Length, position.Length, velocity.Length, acceleration.Length);
@@ -215,31 +196,57 @@ public static class BatchMath
         }
     }
 
-    private static void ValidateEqualLengths(params int[] lengths)
+    private static void ValidateEqualLengths(int length0, int length1)
     {
-        var length = lengths[0];
-        for (var i = 1; i < lengths.Length; i++)
+        if (length1 != length0)
         {
-            if (lengths[i] != length)
-            {
-                throw new ArgumentException("CultMath batch spans must have equal length.");
-            }
+            throw new ArgumentException("CultMath batch spans must have equal length.");
         }
     }
 
-    private static void CopySpanToArray(ReadOnlySpan<float> source, float[] destination)
+    private static void ValidateEqualLengths(int length0, int length1, int length2, int length3)
     {
-        for (var i = 0; i < source.Length; i++)
+        if (length1 != length0 || length2 != length0 || length3 != length0)
         {
-            destination[i] = source[i];
+            throw new ArgumentException("CultMath batch spans must have equal length.");
         }
     }
 
-    private static void CopyArrayToSpan(float[] source, Span<float> destination)
+    private static void ValidateEqualLengths(
+        int length0,
+        int length1,
+        int length2,
+        int length3,
+        int length4,
+        int length5,
+        int length6)
     {
-        for (var i = 0; i < destination.Length; i++)
+        if (length1 != length0 ||
+            length2 != length0 ||
+            length3 != length0 ||
+            length4 != length0 ||
+            length5 != length0 ||
+            length6 != length0)
         {
-            destination[i] = source[i];
+            throw new ArgumentException("CultMath batch spans must have equal length.");
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector<float> LoadVector(ReadOnlySpan<float> source) =>
+#if NET8_0_OR_GREATER
+        new(source);
+#else
+        MemoryMarshal.Read<Vector<float>>(MemoryMarshal.AsBytes(source));
+#endif
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreVector(Span<float> destination, Vector<float> value)
+    {
+#if NET8_0_OR_GREATER
+        value.CopyTo(destination);
+#else
+        MemoryMarshal.Write(MemoryMarshal.AsBytes(destination), ref value);
+#endif
     }
 }
