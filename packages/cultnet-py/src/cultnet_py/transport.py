@@ -358,9 +358,11 @@ class CultNetRudpSessionOptions:
     # object reused for several must not give them one sequence.
     initial_sequence: int | None = None
     resend_delay_ms: int = 250
-    max_pending_reliable_packets: int | None = None
+    max_pending_reliable_packets: int | None = 256
     max_ordered_buffered_frames: int = 256
     max_ordered_buffered_bytes: int = 1024 * 1024
+    max_fragments_per_set: int = 256
+    max_pending_fragment_bytes: int = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -388,7 +390,7 @@ class CultNetRudpSocketTransportOptions:
     transport_id: str = "rudp"
     max_payload_bytes: int | None = None
     max_fragment_bytes: int | None = None
-    max_pending_reliable_packets: int | None = None
+    max_pending_reliable_packets: int | None = 256
     reconnect_policy: CultNetReconnectPolicy | dict[str, Any] | None = None
 
 
@@ -505,8 +507,11 @@ class CultNetRudpSession:
     RECEIVED_SEQUENCE_WINDOW = 4_096
     MAX_TRACKED_CHANNELS = 64
     RECEIVE_AHEAD_WINDOW = 1_024
+    DEFAULT_MAX_PENDING_RELIABLE_PACKETS = 256
     MAX_ORDERED_BUFFERED_FRAMES = 256
     MAX_ORDERED_BUFFERED_BYTES = 1024 * 1024
+    MAX_FRAGMENTS_PER_SET = 256
+    MAX_PENDING_FRAGMENT_BYTES = 4 * 1024 * 1024
     MAX_ACCEPT_RESENDS = 8
     # Flow window: a reliable packet is admitted only while its sequence is at most FLOW_WINDOW_SEQUENCES above the
     # lowest unacked one and the payload above that sequence stays within FLOW_WINDOW_BYTES.
@@ -522,9 +527,19 @@ class CultNetRudpSession:
             raise ValueError("RUDP max_ordered_buffered_frames must be greater than zero")
         if options.max_ordered_buffered_bytes <= 0:
             raise ValueError("RUDP max_ordered_buffered_bytes must be greater than zero")
-        self.max_pending_reliable_packets = options.max_pending_reliable_packets
+        if options.max_fragments_per_set <= 0:
+            raise ValueError("RUDP max_fragments_per_set must be greater than zero")
+        if options.max_pending_fragment_bytes <= 0:
+            raise ValueError("RUDP max_pending_fragment_bytes must be greater than zero")
+        self.max_pending_reliable_packets = (
+            self.DEFAULT_MAX_PENDING_RELIABLE_PACKETS
+            if options.max_pending_reliable_packets is None
+            else options.max_pending_reliable_packets
+        )
         self._max_ordered_buffered_frames = options.max_ordered_buffered_frames
         self._max_ordered_buffered_bytes = options.max_ordered_buffered_bytes
+        self._max_fragments_per_set = options.max_fragments_per_set
+        self._max_pending_fragment_bytes = options.max_pending_fragment_bytes
         self._next_sequence = _uint32(
             _draw_sequence() if options.initial_sequence is None else options.initial_sequence,
             "initial_sequence",
@@ -576,6 +591,7 @@ class CultNetRudpSession:
         # fragment is never completed; without a bound it is kept for the life
         # of the session and the map grows under any loss on a fragmenting channel.
         self._max_pending_fragment_sets = 64
+        self._pending_fragment_bytes = 0
         self._fragment_sets_evicted = 0
 
     @property
@@ -593,7 +609,10 @@ class CultNetRudpSession:
 
     @property
     def pending_reliable_sequences(self) -> tuple[int, ...]:
-        return tuple(sorted(self._pending_reliable))
+        lowest = self._lowest_pending_sequence()
+        if lowest is None:
+            return ()
+        return tuple(sorted(self._pending_reliable, key=lambda seq: _seq_diff(seq, lowest)))
 
     @property
     def queued_reliable_packet_count(self) -> int:
@@ -637,7 +656,12 @@ class CultNetRudpSession:
         self._received_through = None
         self._ordered_held.clear()
         self._fragment_buffers.clear()
+        self._pending_fragment_bytes = 0
         self._fragment_sets_evicted = 0
+
+    @property
+    def pending_fragment_bytes(self) -> int:
+        return self._pending_fragment_bytes
 
     @property
     def next_sequence(self) -> int:
@@ -647,9 +671,9 @@ class CultNetRudpSession:
         """Undoes a send that never reached the wire: every packet it created at or after
         `first_sequence`, pending or queued, leaves no trace and its sequences are reissued,
         so the peer never sees a gap. Only valid while nothing else has been sent since."""
-        for sequence in [s for s in self._pending_reliable if s >= first_sequence]:
+        for sequence in [s for s in self._pending_reliable if _seq_diff(s, first_sequence) < 0x80000000]:
             del self._pending_reliable[sequence]
-        kept = [p for p in self._queued_reliable if p.sequence < first_sequence]
+        kept = [p for p in self._queued_reliable if _seq_before(p.sequence, first_sequence)]
         self._queued_reliable.clear()
         self._queued_reliable.extend(kept)
         self._next_sequence = first_sequence
@@ -733,9 +757,13 @@ class CultNetRudpSession:
                 self._apply_acknowledgements(packet)
                 self._remember_received(packet.sequence)
                 self._last_received_at_ms = now_ms
-            for pending in self._pending_reliable.values():
+            for sequence, pending in list(self._pending_reliable.items()):
                 if pending.packet.packet_type == CultNetRudpPacketType.ACCEPT:
+                    if pending.resend_count >= self.MAX_ACCEPT_RESENDS:
+                        del self._pending_reliable[sequence]
+                        return self.create_ack()
                     pending.last_sent_at_ms = now_ms
+                    pending.resend_count += 1
                     return pending.packet
             return self.create_ack()
         self.reset_peer_state()
@@ -875,11 +903,18 @@ class CultNetRudpSession:
         if packet.reliable and self._received_through is None:
             return CultNetRudpReceiveResult(ready_to_send=ready_to_send)
 
+        # Reject sequences outside the forward receive-ahead window, including
+        # the exact RFC 1982 2^31 antipode (_seq_diff == 0x80000000).
+        ahead = (
+            _seq_diff(packet.sequence, self._highest_received_sequence)
+            if self._highest_received_sequence is not None
+            else 0
+        )
         far_ahead = (
             packet.reliable
             and self._highest_received_sequence is not None
-            and _seq_after(packet.sequence, self._highest_received_sequence)
-            and _seq_diff(packet.sequence, self._highest_received_sequence) > self.RECEIVE_AHEAD_WINDOW
+            and ahead > self.RECEIVE_AHEAD_WINDOW
+            and ahead <= 0x80000000
         )
         if far_ahead:
             return CultNetRudpReceiveResult(ready_to_send=ready_to_send)
@@ -1193,33 +1228,54 @@ class CultNetRudpSession:
             )
         if packet.fragment_id == 0:
             raise ValueError("RUDP fragmented packet must have a non-zero fragment id")
+        if packet.fragment_count > self._max_fragments_per_set:
+            raise ValueError("RUDP fragment count exceeds maximum fragments per set")
         if packet.fragment_index >= packet.fragment_count:
             raise ValueError("RUDP fragment index must be lower than fragment count")
 
+        incoming_payload = bytes(packet.payload)
+        if len(incoming_payload) > self._max_pending_fragment_bytes:
+            raise ValueError("RUDP fragment payload exceeds maximum pending fragment bytes")
+
         key = (packet.channel_id, packet.fragment_id)
-        if key not in self._fragment_buffers and len(self._fragment_buffers) >= self._max_pending_fragment_sets:
-            # Evict the oldest stranded set rather than refusing the payload; dicts
-            # iterate in insertion order, so the first key is the oldest.
-            del self._fragment_buffers[next(iter(self._fragment_buffers))]
-            self._fragment_sets_evicted += 1
-        buffer = self._fragment_buffers.setdefault(
-            key,
-            {
+        if key not in self._fragment_buffers:
+            while len(self._fragment_buffers) >= self._max_pending_fragment_sets:
+                if not self._evict_oldest_fragment_set(None):
+                    break
+            buffer = {
                 "fragment_count": packet.fragment_count,
                 "ordered": packet.ordered,
                 "payloads": {},
                 "sequences": {},
-            },
-        )
+                "total_bytes": 0,
+            }
+            self._fragment_buffers[key] = buffer
+        else:
+            # Refresh LRU insertion order on touch.
+            buffer = self._fragment_buffers.pop(key)
+            self._fragment_buffers[key] = buffer
+
         if buffer["fragment_count"] != packet.fragment_count or buffer["ordered"] != packet.ordered:
             raise ValueError("RUDP fragment metadata changed within a fragment set")
-        buffer["payloads"][packet.fragment_index] = bytes(packet.payload)
+
+        prev_chunk = buffer["payloads"].get(packet.fragment_index)
+        delta_bytes = len(incoming_payload) - (len(prev_chunk) if prev_chunk is not None else 0)
+        while delta_bytes > 0 and self._pending_fragment_bytes + delta_bytes > self._max_pending_fragment_bytes:
+            if not self._evict_oldest_fragment_set(key):
+                if not buffer["payloads"] and buffer["total_bytes"] == 0:
+                    self._fragment_buffers.pop(key, None)
+                raise ValueError("RUDP pending fragment byte buffer is full")
+
+        buffer["payloads"][packet.fragment_index] = incoming_payload
         buffer["sequences"][packet.fragment_index] = packet.sequence
+        buffer["total_bytes"] += delta_bytes
+        self._pending_fragment_bytes += delta_bytes
         if len(buffer["payloads"]) < packet.fragment_count:
             return None
 
         payload = b"".join(buffer["payloads"][index] for index in range(packet.fragment_count))
         sequences = [buffer["sequences"][index] for index in range(packet.fragment_count)]
+        self._pending_fragment_bytes -= buffer["total_bytes"]
         del self._fragment_buffers[key]
         min_seq = sequences[0]
         max_seq = sequences[0]
@@ -1233,6 +1289,16 @@ class CultNetRudpSession:
             bool(buffer["ordered"]),
             (max_seq + 1) & 0xFFFFFFFF,
         )
+
+    def _evict_oldest_fragment_set(self, exclude_key: tuple[str, int] | None) -> bool:
+        for candidate_key, candidate_buffer in list(self._fragment_buffers.items()):
+            if exclude_key is not None and candidate_key == exclude_key:
+                continue
+            self._pending_fragment_bytes -= candidate_buffer["total_bytes"]
+            del self._fragment_buffers[candidate_key]
+            self._fragment_sets_evicted += 1
+            return True
+        return False
 
     def _drain_ordered(self) -> list[CultNetRudpDeliveredFrame]:
         """Delivers, in sequence order, every held ordered frame whose first

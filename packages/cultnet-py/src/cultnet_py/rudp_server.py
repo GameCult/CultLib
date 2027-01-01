@@ -42,7 +42,7 @@ class CultNetRudpSocketServerOptions:
     transport_id: str = "rudp"
     max_payload_bytes: int | None = None
     max_fragment_bytes: int | None = None
-    max_pending_reliable_packets: int | None = None
+    max_pending_reliable_packets: int | None = 256
     reconnect_policy: CultNetReconnectPolicy | None = None
     accept_payload: bytes = b""
     max_peers: int = 1024

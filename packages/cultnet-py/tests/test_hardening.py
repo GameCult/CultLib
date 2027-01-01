@@ -177,6 +177,107 @@ class HardeningTests(unittest.TestCase):
             c2.close()
             server.close()
 
+    def test_rudp_antipode_duplicate_connect_cap_fragment_bounds_withdraw_wrap_and_default_cap(self) -> None:
+        # 1. Default max_pending_reliable_packets is 256.
+        cap_sender = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=201, initial_sequence=1))
+        cap_receiver = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=201, initial_sequence=10))
+        cap_sender.receive(cap_receiver.accept_connect(cap_sender.create_connect(0), 0), 0)
+        cap_sender.send_many("schema", bytes(256), CultNetRudpSendOptions(reliable=True, ordered=True, now_ms=1), max_fragment_bytes=1)
+        self.assertEqual(cap_sender.outstanding_reliable_packet_count, 256)
+        with self.assertRaisesRegex(ValueError, "reliable send queue is full"):
+            cap_sender.send_many("schema", b"\x01", CultNetRudpSendOptions(reliable=True, ordered=True, now_ms=1))
+
+        # 2. RFC 1982 antipode (highest = 1, incoming = 0x80000001).
+        anti_client = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=202, initial_sequence=1))
+        anti_server = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=202, initial_sequence=10))
+        anti_client.receive(anti_server.accept_connect(anti_client.create_connect(0), 0), 0)
+        for ordered in (False, True):
+            res = anti_server.receive(
+                CultNetRudpPacket(
+                    packet_type=CultNetRudpPacketType.DATA,
+                    connection_id=202,
+                    sequence=0x80000001,
+                    ack=0,
+                    ack_mask=0,
+                    channel_id="schema",
+                    reliable=True,
+                    ordered=ordered,
+                    payload=b"\x42",
+                ),
+                1,
+            )
+            self.assertEqual(res.delivered, ())
+        self.assertNotEqual(anti_server.create_ack().ack, 0x80000001)
+
+        # 3. Duplicate CONNECT -> ACCEPT capped at 8 resends, 9th returns ACK.
+        dup_client = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=203, initial_sequence=10))
+        dup_server = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=203, initial_sequence=20))
+        dup_connect = dup_client.create_connect(0)
+        self.assertEqual(dup_server.accept_connect(dup_connect, 0).packet_type, CultNetRudpPacketType.ACCEPT)
+        for i in range(8):
+            self.assertEqual(dup_server.accept_connect(dup_connect, i + 1).packet_type, CultNetRudpPacketType.ACCEPT)
+        self.assertEqual(dup_server.accept_connect(dup_connect, 10).packet_type, CultNetRudpPacketType.ACK)
+
+        # 4. Fragment count/byte bounds and LRU eviction.
+        with self.assertRaises(ValueError):
+            anti_server.receive(
+                CultNetRudpPacket(
+                    packet_type=CultNetRudpPacketType.DATA,
+                    connection_id=202,
+                    sequence=2,
+                    ack=0,
+                    ack_mask=0,
+                    channel_id="realtime",
+                    fragment_id=1,
+                    fragment_index=0,
+                    fragment_count=257,
+                    payload=b"\x01",
+                ),
+                2,
+            )
+        byte_server = CultNetRudpSession(
+            CultNetRudpSessionOptions(connection_id=204, initial_sequence=1, max_pending_fragment_bytes=10)
+        )
+        byte_server.accept_connect(CultNetRudpSession(CultNetRudpSessionOptions(connection_id=204, initial_sequence=1)).create_connect(0), 0)
+        byte_server.receive(
+            CultNetRudpPacket(CultNetRudpPacketType.DATA, 204, 2, 0, 0, "realtime", fragment_id=1, fragment_index=0, fragment_count=2, payload=b"a" * 6),
+            1,
+        )
+        byte_server.receive(
+            CultNetRudpPacket(CultNetRudpPacketType.DATA, 204, 3, 0, 0, "realtime", fragment_id=2, fragment_index=0, fragment_count=2, payload=b"b" * 4),
+            1,
+        )
+        # Touch fragment_id=1 so fragment_id=2 is LRU and gets evicted by fragment_id=3.
+        byte_server.receive(
+            CultNetRudpPacket(CultNetRudpPacketType.DATA, 204, 4, 0, 0, "realtime", fragment_id=1, fragment_index=0, fragment_count=2, payload=b"a" * 6),
+            2,
+        )
+        byte_server.receive(
+            CultNetRudpPacket(CultNetRudpPacketType.DATA, 204, 5, 0, 0, "realtime", fragment_id=3, fragment_index=0, fragment_count=2, payload=b"c" * 4),
+            3,
+        )
+        self.assertEqual(byte_server.pending_fragment_bytes, 10)
+        self.assertEqual(byte_server.fragment_sets_evicted, 1)
+        with self.assertRaises(ValueError):
+            byte_server.receive(
+                CultNetRudpPacket(CultNetRudpPacketType.DATA, 204, 6, 0, 0, "realtime", fragment_id=4, fragment_index=0, fragment_count=2, payload=b"d" * 11),
+                4,
+            )
+
+        # 5. withdraw_send wraparound across 0xFFFFFFFF -> 0 -> 1.
+        wrap_sender = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=205, initial_sequence=0xFFFFFFFE))
+        wrap_receiver = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=205, initial_sequence=1))
+        wrap_connect = wrap_sender.create_connect(0)
+        wrap_sender.receive(wrap_receiver.accept_connect(wrap_connect, 0), 0)
+        self.assertEqual(wrap_sender.outstanding_reliable_packet_count, 0)
+        sent = wrap_sender.send_many("schema", b"xyz", CultNetRudpSendOptions(reliable=True, ordered=True), max_fragment_bytes=1)
+        self.assertEqual([p.sequence for p in sent], [0xFFFFFFFF, 0, 1])
+        wrap_sender.withdraw_send(0xFFFFFFFF)
+        self.assertEqual(wrap_sender.outstanding_reliable_packet_count, 0)
+        self.assertEqual(wrap_sender.next_sequence, 0xFFFFFFFF)
+        reissued = wrap_sender.send("schema", b"\x07", CultNetRudpSendOptions(reliable=True, ordered=True))
+        self.assertEqual(reissued.sequence, 0xFFFFFFFF)
+
 
 if __name__ == "__main__":
     unittest.main()
