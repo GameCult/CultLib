@@ -75,6 +75,12 @@ public static class Voronoi
             fixed (float* spanPtr = spans)
             fixed (Color32* colorPtr = colors)
             {
+                // cultmath-core requires 4-byte alignment for f32 slices; fall back to managed parity for unaligned spans.
+                if ((((nuint)xPtr | (nuint)yPtr | (nuint)spanPtr) & 3u) != 0)
+                {
+                    return false;
+                }
+
                 var result = Native.cultmath_apollonian_voronoi_tones(
                     xPtr,
                     yPtr,
@@ -234,7 +240,14 @@ public static class Voronoi
 
     private static unsafe partial class Native
     {
-        [DllImport("cultmath_core", CallingConvention = CallingConvention.Cdecl)]
+        private const string LibraryName =
+#if (UNITY_IOS || UNITY_WEBGL) && !UNITY_EDITOR
+            "__Internal";
+#else
+            "cultmath_core";
+#endif
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int cultmath_apollonian_voronoi_tones(
             float* xs,
             float* ys,
