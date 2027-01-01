@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use crate::emit::{GeneratedFile, domain_map, normalize_lf};
+use crate::emit::{GeneratedFile, IntBoundCheck, domain_map, int_max_bound, int_min_bound, normalize_lf};
 use crate::ir::{
     ConstructorMode, DefaultValue, DomainBase, DomainDef, DomainRule, NormalizedDocument,
     NormalizedIr, NormalizedSlot, TypeRef, to_camel_case, to_pascal_case,
@@ -131,10 +131,10 @@ fn cs_public_ctor_type(ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>) -> St
 }
 
 fn format_cs_double(v: f64) -> String {
-    if v.fract() == 0.0 {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() <= 9_007_199_254_740_991.0 {
         format!("{v:.1}")
     } else {
-        format!("{v}")
+        format!("{v:?}")
     }
 }
 
@@ -460,12 +460,19 @@ fn emit_cs_domain_validator(buf: &mut String, domain: &DomainDef, ex: &str) {
                             "            if (!(value >= {lit})) throw new {ex}(\"{name}\", \"min\");"
                         );
                     } else {
-                        let bound = (*m).ceil() as i64;
-                        if !(is_byte && bound <= 0) {
-                            let _ = writeln!(
-                                buf,
-                                "            if (value < {bound}) throw new {ex}(\"{name}\", \"min\");"
-                            );
+                        match int_min_bound(*m) {
+                            IntBoundCheck::AlwaysPasses => {}
+                            IntBoundCheck::AlwaysFails => {
+                                let _ = writeln!(buf, "            throw new {ex}(\"{name}\", \"min\");");
+                            }
+                            IntBoundCheck::Compare(bound) => {
+                                if !(is_byte && bound <= 0) {
+                                    let _ = writeln!(
+                                        buf,
+                                        "            if (value < {bound}) throw new {ex}(\"{name}\", \"min\");"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -477,12 +484,19 @@ fn emit_cs_domain_validator(buf: &mut String, domain: &DomainDef, ex: &str) {
                             "            if (!(value <= {lit})) throw new {ex}(\"{name}\", \"max\");"
                         );
                     } else {
-                        let bound = (*m).floor() as i64;
-                        if !(is_byte && bound >= 255) {
-                            let _ = writeln!(
-                                buf,
-                                "            if (value > {bound}) throw new {ex}(\"{name}\", \"max\");"
-                            );
+                        match int_max_bound(*m) {
+                            IntBoundCheck::AlwaysPasses => {}
+                            IntBoundCheck::AlwaysFails => {
+                                let _ = writeln!(buf, "            throw new {ex}(\"{name}\", \"max\");");
+                            }
+                            IntBoundCheck::Compare(bound) => {
+                                if !(is_byte && bound >= 255) {
+                                    let _ = writeln!(
+                                        buf,
+                                        "            if (value > {bound}) throw new {ex}(\"{name}\", \"max\");"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -495,36 +509,67 @@ fn emit_cs_domain_validator(buf: &mut String, domain: &DomainDef, ex: &str) {
                             "            if (!(value >= {lo} && value <= {hi})) throw new {ex}(\"{name}\", \"range\");"
                         );
                     } else {
-                        let lo = (*min).ceil() as i64;
-                        let hi = (*max).floor() as i64;
-                        let lo_check = if is_byte && lo <= 0 {
-                            None
-                        } else {
-                            Some(format!("value < {lo}"))
+                        let lo_check = match int_min_bound(*min) {
+                            IntBoundCheck::AlwaysPasses => None,
+                            IntBoundCheck::AlwaysFails => Some("true".to_string()),
+                            IntBoundCheck::Compare(lo) => {
+                                if is_byte && lo <= 0 {
+                                    None
+                                } else {
+                                    Some(format!("value < {lo}"))
+                                }
+                            }
                         };
-                        let hi_check = if is_byte && hi >= 255 {
-                            None
-                        } else {
-                            Some(format!("value > {hi}"))
+                        let hi_check = match int_max_bound(*max) {
+                            IntBoundCheck::AlwaysPasses => None,
+                            IntBoundCheck::AlwaysFails => Some("true".to_string()),
+                            IntBoundCheck::Compare(hi) => {
+                                if is_byte && hi >= 255 {
+                                    None
+                                } else {
+                                    Some(format!("value > {hi}"))
+                                }
+                            }
                         };
                         match (lo_check, hi_check) {
                             (Some(a), Some(b)) => {
-                                let _ = writeln!(
-                                    buf,
-                                    "            if ({a} || {b}) throw new {ex}(\"{name}\", \"range\");"
-                                );
+                                if a == "true" || b == "true" {
+                                    let _ = writeln!(
+                                        buf,
+                                        "            throw new {ex}(\"{name}\", \"range\");"
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        buf,
+                                        "            if ({a} || {b}) throw new {ex}(\"{name}\", \"range\");"
+                                    );
+                                }
                             }
                             (Some(a), None) => {
-                                let _ = writeln!(
-                                    buf,
-                                    "            if ({a}) throw new {ex}(\"{name}\", \"range\");"
-                                );
+                                if a == "true" {
+                                    let _ = writeln!(
+                                        buf,
+                                        "            throw new {ex}(\"{name}\", \"range\");"
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        buf,
+                                        "            if ({a}) throw new {ex}(\"{name}\", \"range\");"
+                                    );
+                                }
                             }
                             (None, Some(b)) => {
-                                let _ = writeln!(
-                                    buf,
-                                    "            if ({b}) throw new {ex}(\"{name}\", \"range\");"
-                                );
+                                if b == "true" {
+                                    let _ = writeln!(
+                                        buf,
+                                        "            throw new {ex}(\"{name}\", \"range\");"
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        buf,
+                                        "            if ({b}) throw new {ex}(\"{name}\", \"range\");"
+                                    );
+                                }
                             }
                             (None, None) => {}
                         }
@@ -569,6 +614,7 @@ fn emit_slot_validation_expr(
     ty: &TypeRef,
     domains: &BTreeMap<&str, &DomainDef>,
 ) -> String {
+    let raw_var = var.strip_prefix('@').unwrap_or(var);
     match ty {
         TypeRef::String | TypeRef::Ref(_) => {
             format!("__CultgenDomain.Present({var}, \"{pascal_slot}\")")
@@ -587,27 +633,27 @@ fn emit_slot_validation_expr(
             }
         }
         TypeRef::Option(inner) => match inner.as_ref() {
-            TypeRef::Bytes => format!("{var} is {{ }} __b_{var} ? __b_{var}.ToArray() : (ReadOnlyMemory<byte>?)null"),
+            TypeRef::Bytes => format!("{var} is {{ }} __b_{raw_var} ? __b_{raw_var}.ToArray() : (ReadOnlyMemory<byte>?)null"),
             TypeRef::Named(n) if domains.contains_key(n.as_str()) => {
                 let d = domains[n.as_str()];
                 if matches!(d.base, DomainBase::String | DomainBase::CharScalar) {
                     format!("{var} is null ? null : __CultgenDomain.Validate{n}({var})")
                 } else {
-                    format!("{var} is {{ }} __v_{var} ? __CultgenDomain.Validate{n}(__v_{var}) : ({}?)null", cs_domain_prim(d.base))
+                    format!("{var} is {{ }} __v_{raw_var} ? __CultgenDomain.Validate{n}(__v_{raw_var}) : ({}?)null", cs_domain_prim(d.base))
                 }
             }
             TypeRef::List(elem) => {
                 let check = emit_list_items_check(
-                    &format!("__l_{var}"),
+                    &format!("__l_{raw_var}"),
                     pascal_slot,
                     elem,
                     domains,
                     false,
                 );
-                format!("{var} is {{ }} __l_{var} ? {check} : null")
+                format!("{var} is {{ }} __l_{raw_var} ? {check} : null")
             }
             TypeRef::ImmutableArray(elem) => {
-                let present = format!("__CultgenDomain.PresentImmutableArray(__l_{var}, \"{pascal_slot}\")");
+                let present = format!("__CultgenDomain.PresentImmutableArray(__l_{raw_var}, \"{pascal_slot}\")");
                 let check = emit_list_items_check(
                     &present,
                     pascal_slot,
@@ -615,7 +661,7 @@ fn emit_slot_validation_expr(
                     domains,
                     true,
                 );
-                format!("{var} is {{ }} __l_{var} ? {check} : ({}?)null", cs_type(inner, domains))
+                format!("{var} is {{ }} __l_{raw_var} ? {check} : ({}?)null", cs_type(inner, domains))
             }
             _ => var.to_string(),
         },
@@ -695,15 +741,16 @@ fn emit_list_domain_loop(
     }
 
     let len_prop = if is_imm { "Length" } else { "Count" };
+    let raw_prop = prop_expr.strip_prefix('@').unwrap_or(prop_expr);
     if is_opt {
-        let _ = writeln!(buf, "{indent}if ({prop_expr} is {{ }} __arr_{prop_expr})");
+        let _ = writeln!(buf, "{indent}if ({prop_expr} is {{ }} __arr_{raw_prop})");
         let _ = writeln!(buf, "{indent}{{");
-        let _ = writeln!(buf, "{indent}    for (var i = 0; i < __arr_{prop_expr}.{len_prop}; i++)");
+        let _ = writeln!(buf, "{indent}    for (var i = 0; i < __arr_{raw_prop}.{len_prop}; i++)");
         let _ = writeln!(buf, "{indent}    {{");
         if elem_opt {
-            let _ = writeln!(buf, "{indent}        if (__arr_{prop_expr}[i] is {{ }} __item) __CultgenDomain.Validate{dname}(__item);");
+            let _ = writeln!(buf, "{indent}        if (__arr_{raw_prop}[i] is {{ }} __item) __CultgenDomain.Validate{dname}(__item);");
         } else {
-            let _ = writeln!(buf, "{indent}        __CultgenDomain.Validate{dname}(__arr_{prop_expr}[i]);");
+            let _ = writeln!(buf, "{indent}        __CultgenDomain.Validate{dname}(__arr_{raw_prop}[i]);");
         }
         let _ = writeln!(buf, "{indent}    }}");
         let _ = writeln!(buf, "{indent}}}");
@@ -1558,6 +1605,8 @@ fn emit_factory_param_expr(
 }
 
 fn emit_types_cs(ir: &NormalizedIr, domains: &BTreeMap<&str, &DomainDef>) -> String {
+    let rec_map: BTreeMap<&str, &crate::ir::NormalizedRecord> =
+        ir.records.iter().map(|r| (r.name.as_str(), r)).collect();
     let mut buf = String::new();
     buf.push_str("// <auto-generated by cultgen/>\n");
     buf.push_str("#nullable enable\n");
@@ -1643,12 +1692,17 @@ fn emit_types_cs(ir: &NormalizedIr, domains: &BTreeMap<&str, &DomainDef>) -> Str
                 .cs_type_name
                 .clone()
                 .unwrap_or_else(|| format!("{}{}", union.name, arm.variant_name));
+            let arm_validate = arm
+                .payload_record
+                .as_deref()
+                .and_then(|name| rec_map.get(name))
+                .is_some_and(|rec| rec.validate);
             let spec = CsClassSpec {
                 name: &cs_name,
                 base_class: Some(&union.name),
                 doc: &arm.doc,
                 slots: &arm.flattened_slots,
-                validate: false,
+                validate: arm_validate,
                 doc_meta: None,
             };
             emit_cs_class(&mut buf, &spec, ir, domains);

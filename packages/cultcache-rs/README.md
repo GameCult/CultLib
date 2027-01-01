@@ -440,8 +440,7 @@ A store whose elements hold an id is marked `cultcache.store.v3` by the C# runti
    - `#[cultcache(type = "...")]`
    - `#[cultcache(key = N)]` on every persisted field
    - tuple/array formatter generation landed
-   - optional `#[cultcache(name)]`, `#[cultcache(index)]`, and
-     `#[cultcache(global)]` are still future work
+   - `#[cultcache(name)]`, `#[cultcache(index = "...")]`, and `#[cultcache(global)]` landed (`get_by_name`, `get_by_index`, `get_global`)
 
 2. **Generated registry**
    - a `CultCacheRegistry` trait

@@ -766,7 +766,7 @@ def _record_codec(
                     except ValueError as error:
                         raise ValueError(f"{type} slot {field.key} ({field.name}): {error}") from None
                 elif field.default is MISSING:
-                    values[field.name] = None
+                    raise ValueError(f"{type} slot {field.key} ({field.name}): the slot is missing and declares no default")
                 else:
                     values[field.name] = field.default() if callable(field.default) else field.default
         finally:

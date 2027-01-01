@@ -9,6 +9,7 @@ using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -4826,9 +4827,14 @@ namespace GameCult.Caching
             if (IsDirty)
                 return;
 
-            var durable = ReadSnapshot();
+            var durable = ReadSnapshot(waitAbsent: true);
             if (durable == null)
             {
+                var absentDropped = Entries.Values.ToArray();
+                if (absentDropped.Length > 0)
+                    Loaded?.Invoke(Array.Empty<CultStoredDocument>(), absentDropped);
+                foreach (var stored in absentDropped)
+                    Entries.TryRemove(stored.Key.Value, out _);
                 ReadAllVersions(Array.Empty<KeyValuePair<string, string>>());
                 SetLastSchemaMigrationReports(Array.Empty<CultSchemaMigrationReport>());
                 SetForeignRecords(Array.Empty<CultForeignRecord>());
@@ -5284,7 +5290,7 @@ namespace GameCult.Caching
         }
 
         // Update's read: the durable record at the key, decoded afresh, stamped with the version CommitBatch compares.
-        internal override CultStoredDocument? ReadDurable(string key) => Held(() => DurableAt(ReadSnapshot(), key));
+        internal override CultStoredDocument? ReadDurable(string key) => Held(() => DurableAt(ReadSnapshot(waitAbsent: true), key));
 
         // The file now holds every record written, under the id and at the storedAt the write gave it, and the version of those bytes:
         // the store's entries and the cache's say so. A copied record is on disk as the file had it, so nothing learns anything new about it: in particular the
@@ -5306,9 +5312,9 @@ namespace GameCult.Caching
 
         // Open, flush and commit read the file through this one call, so they agree on which files are stores. A file that is
         // gone is an empty store: nothing to read, nothing to lose. A zero-byte file is not a store; it is refused.
-        private Durable? ReadSnapshot()
+        private Durable? ReadSnapshot(bool waitAbsent = false)
         {
-            var bytes = ReadDisk();
+            var bytes = ReadDisk(waitAbsent);
             if (bytes == null)
                 return null;
             try
@@ -5327,34 +5333,83 @@ namespace GameCult.Caching
         /// CultMesh's single-file document reads are built on this, so they share the store's one reader and its stamp rule.
         /// </summary>
         /// <exception cref="CultStoreUnreadableException">The file is empty, truncated, or stamped with a format this runtime does not read.</exception>
-        public CultPersistedStoreSnapshot? ReadStoreSnapshot() => Held(() => ReadSnapshot()?.Snapshot);
+        public CultPersistedStoreSnapshot? ReadStoreSnapshot() => Held(() => ReadSnapshot(waitAbsent: true)?.Snapshot);
 
-        private byte[]? ReadDisk()
+        private byte[]? ReadDisk(bool waitAbsent)
         {
-            FileInfo.Refresh();
-            // Only nothing at the path is an empty store: a path with nothing at it reports no attributes at all (-1). A link whose
-            // target is gone is a store that cannot be reached, and a directory is not a store file.
-            var attributes = FileInfo.Attributes;
-            if ((int)attributes == -1)
-                return null;
-            if ((attributes & FileAttributes.Directory) != 0 && Directory.Exists(FileInfo.FullName))
-                throw new IOException("The store path is a directory, not a store file.");
+            var lockPath = FileInfo.FullName + ".lock";
+            var canWaitAbsent = waitAbsent && RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+            Stopwatch? started = null;
+            while (true)
+            {
+                FileInfo.Refresh();
+                // Only nothing at the path is an empty store: a path with nothing at it reports no attributes at all (-1). A link whose
+                // target is gone is a store that cannot be reached, and a directory is not a store file.
+                var attributes = FileInfo.Attributes;
+                if ((int)attributes == -1)
+                {
+                    if (canWaitAbsent && IsLockHeld(lockPath))
+                    {
+                        started ??= Stopwatch.StartNew();
+                        if (started.Elapsed < TimeSpan.FromMilliseconds(50))
+                        {
+                            Thread.Sleep(5);
+                            continue;
+                        }
+                    }
+                    return null;
+                }
+                if ((attributes & FileAttributes.Directory) != 0 && Directory.Exists(FileInfo.FullName))
+                    throw new IOException("The store path is a directory, not a store file.");
+                try
+                {
+                    return ReadAllBytesShared(FileInfo.FullName);
+                }
+                catch (FileNotFoundException ex) when (PathIsALink())
+                {
+                    throw new IOException("The store path is a link whose target cannot be reached.", ex);
+                }
+                // A Windows junction is a directory, not a file, so opening one that dangles fails with an access error, not a missing file.
+                catch (UnauthorizedAccessException ex) when (PathIsALink() && (FileInfo.Attributes & FileAttributes.Directory) != 0)
+                {
+                    throw new IOException("The store path is a link whose target cannot be reached.", ex);
+                }
+                catch (FileNotFoundException)
+                {
+                    if (canWaitAbsent && IsLockHeld(lockPath))
+                    {
+                        started ??= Stopwatch.StartNew();
+                        if (started.Elapsed < TimeSpan.FromMilliseconds(50))
+                        {
+                            Thread.Sleep(5);
+                            continue;
+                        }
+                    }
+                    return null;
+                }
+            }
+        }
+
+        private static bool IsLockHeld(string lockPath)
+        {
+            if (!File.Exists(lockPath))
+                return false;
             try
             {
-                return ReadAllBytesShared(FileInfo.FullName);
-            }
-            catch (FileNotFoundException ex) when (PathIsALink())
-            {
-                throw new IOException("The store path is a link whose target cannot be reached.", ex);
-            }
-            // A Windows junction is a directory, not a file, so opening one that dangles fails with an access error, not a missing file.
-            catch (UnauthorizedAccessException ex) when (PathIsALink() && (FileInfo.Attributes & FileAttributes.Directory) != 0)
-            {
-                throw new IOException("The store path is a link whose target cannot be reached.", ex);
+                using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                return false;
             }
             catch (FileNotFoundException)
             {
-                return null;
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return false;
+            }
+            catch (IOException)
+            {
+                return true;
             }
         }
 

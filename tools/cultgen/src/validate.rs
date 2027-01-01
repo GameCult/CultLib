@@ -28,7 +28,14 @@ fn check_non_empty_str(val: &str, path: &str, label: &str, out: &mut Vec<Diagnos
     }
 }
 
+fn is_rust_unraw_keyword(s: &str) -> bool {
+    matches!(s, "self" | "Self" | "super" | "crate")
+}
+
 fn is_valid_ident(s: &str) -> bool {
+    if is_rust_unraw_keyword(s) {
+        return false;
+    }
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -408,6 +415,11 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
                             path: rpath,
                             message: "Min bound must be finite".to_string(),
                         });
+                    } else if domain.base == DomainBase::I64 && v.abs() > 9_007_199_254_740_992.0 {
+                        out.push(Diagnostic {
+                            path: rpath,
+                            message: format!("Min bound ({v}) for I64 domain exceeds exact 53-bit f64 integer precision"),
+                        });
                     } else {
                         min_val = Some(min_val.map_or(*v, |cur| cur.max(*v)));
                     }
@@ -424,6 +436,11 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
                             path: rpath,
                             message: "Max bound must be finite".to_string(),
                         });
+                    } else if domain.base == DomainBase::I64 && v.abs() > 9_007_199_254_740_992.0 {
+                        out.push(Diagnostic {
+                            path: rpath,
+                            message: format!("Max bound ({v}) for I64 domain exceeds exact 53-bit f64 integer precision"),
+                        });
                     } else {
                         max_val = Some(max_val.map_or(*v, |cur| cur.min(*v)));
                     }
@@ -439,6 +456,13 @@ pub fn validate_pre_monomorph(schema: &Schema, out: &mut Vec<Diagnostic>) {
                         out.push(Diagnostic {
                             path: rpath,
                             message: "Range bounds must be finite".to_string(),
+                        });
+                    } else if domain.base == DomainBase::I64
+                        && (min.abs() > 9_007_199_254_740_992.0 || max.abs() > 9_007_199_254_740_992.0)
+                    {
+                        out.push(Diagnostic {
+                            path: rpath,
+                            message: format!("Range bounds ({min}..={max}) for I64 domain exceed exact 53-bit f64 integer precision"),
                         });
                     } else if min > max {
                         out.push(Diagnostic {

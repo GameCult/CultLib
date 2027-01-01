@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use crate::emit::{GeneratedFile, csharp_catalog_type_name, domain_map, normalize_lf, to_snake_case};
+use crate::emit::{GeneratedFile, IntBoundCheck, csharp_catalog_type_name, domain_map, int_max_bound, int_min_bound, normalize_lf, to_snake_case};
 use crate::ir::{
     ConstructorMode, DomainBase, DomainDef, DomainRule, NormalizedDocument, NormalizedIr,
     NormalizedRecord, NormalizedSlot, NormalizedUnion, TypeRef,
@@ -127,11 +127,25 @@ fn emit_domain_rs(ir: &NormalizedIr) -> String {
     normalize_lf(buf)
 }
 
+fn rs_ident(name: &str) -> String {
+    match name {
+        "as" | "async" | "await" | "break" | "const" | "continue" | "dyn" | "else" | "enum"
+        | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop"
+        | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "static"
+        | "struct" | "trait" | "true" | "try" | "type" | "unsafe" | "use" | "where"
+        | "while" | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override"
+        | "priv" | "typeof" | "unsized" | "virtual" | "yield" | "gen" => {
+            format!("r#{name}")
+        }
+        _ => name.to_string(),
+    }
+}
+
 fn format_float_lit(v: f64) -> String {
-    if v.fract() == 0.0 {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() <= 9_007_199_254_740_991.0 {
         format!("{v:.1}")
     } else {
-        format!("{v}")
+        format!("{v:?}")
     }
 }
 
@@ -277,45 +291,127 @@ fn emit_one_domain(buf: &mut String, domain: &DomainDef, err_ty: &str) {
                     if domain.base == DomainBase::F64 {
                         let lit = format_float_lit(*m);
                         let _ = writeln!(buf, "        if !(value >= {lit}) {{");
+                        let _ = writeln!(
+                            buf,
+                            "            return Err({err_ty}::new({name:?}, \"min\", \"below minimum {m}\"));"
+                        );
+                        let _ = writeln!(buf, "        }}");
                     } else {
-                        let bound = (*m).ceil() as i64;
-                        let _ = writeln!(buf, "        if (value as i64) < {bound} {{");
+                        match int_min_bound(*m) {
+                            IntBoundCheck::AlwaysPasses => {}
+                            IntBoundCheck::AlwaysFails => {
+                                let _ = writeln!(
+                                    buf,
+                                    "        return Err({err_ty}::new({name:?}, \"min\", \"below minimum {m}\"));"
+                                );
+                            }
+                            IntBoundCheck::Compare(bound) => {
+                                let _ = writeln!(buf, "        if (value as i64) < {bound} {{");
+                                let _ = writeln!(
+                                    buf,
+                                    "            return Err({err_ty}::new({name:?}, \"min\", \"below minimum {m}\"));"
+                                );
+                                let _ = writeln!(buf, "        }}");
+                            }
+                        }
                     }
-                    let _ = writeln!(
-                        buf,
-                        "            return Err({err_ty}::new({name:?}, \"min\", \"below minimum {m}\"));"
-                    );
-                    let _ = writeln!(buf, "        }}");
                 }
                 DomainRule::Max(m) => {
                     if domain.base == DomainBase::F64 {
                         let lit = format_float_lit(*m);
                         let _ = writeln!(buf, "        if !(value <= {lit}) {{");
+                        let _ = writeln!(
+                            buf,
+                            "            return Err({err_ty}::new({name:?}, \"max\", \"exceeds maximum {m}\"));"
+                        );
+                        let _ = writeln!(buf, "        }}");
                     } else {
-                        let bound = (*m).floor() as i64;
-                        let _ = writeln!(buf, "        if (value as i64) > {bound} {{");
+                        match int_max_bound(*m) {
+                            IntBoundCheck::AlwaysPasses => {}
+                            IntBoundCheck::AlwaysFails => {
+                                let _ = writeln!(
+                                    buf,
+                                    "        return Err({err_ty}::new({name:?}, \"max\", \"exceeds maximum {m}\"));"
+                                );
+                            }
+                            IntBoundCheck::Compare(bound) => {
+                                let _ = writeln!(buf, "        if (value as i64) > {bound} {{");
+                                let _ = writeln!(
+                                    buf,
+                                    "            return Err({err_ty}::new({name:?}, \"max\", \"exceeds maximum {m}\"));"
+                                );
+                                let _ = writeln!(buf, "        }}");
+                            }
+                        }
                     }
-                    let _ = writeln!(
-                        buf,
-                        "            return Err({err_ty}::new({name:?}, \"max\", \"exceeds maximum {m}\"));"
-                    );
-                    let _ = writeln!(buf, "        }}");
                 }
                 DomainRule::Range { min, max } => {
                     if domain.base == DomainBase::F64 {
                         let lo = format_float_lit(*min);
                         let hi = format_float_lit(*max);
                         let _ = writeln!(buf, "        if !(value >= {lo} && value <= {hi}) {{");
+                        let _ = writeln!(
+                            buf,
+                            "            return Err({err_ty}::new({name:?}, \"range\", \"outside range {min}..={max}\"));"
+                        );
+                        let _ = writeln!(buf, "        }}");
                     } else {
-                        let lo = (*min).ceil() as i64;
-                        let hi = (*max).floor() as i64;
-                        let _ = writeln!(buf, "        if (value as i64) < {lo} || (value as i64) > {hi} {{");
+                        let lo_check = match int_min_bound(*min) {
+                            IntBoundCheck::AlwaysPasses => None,
+                            IntBoundCheck::AlwaysFails => Some("true".to_string()),
+                            IntBoundCheck::Compare(lo) => Some(format!("(value as i64) < {lo}")),
+                        };
+                        let hi_check = match int_max_bound(*max) {
+                            IntBoundCheck::AlwaysPasses => None,
+                            IntBoundCheck::AlwaysFails => Some("true".to_string()),
+                            IntBoundCheck::Compare(hi) => Some(format!("(value as i64) > {hi}")),
+                        };
+                        match (lo_check, hi_check) {
+                            (Some(a), Some(b)) if a == "true" || b == "true" => {
+                                let _ = writeln!(
+                                    buf,
+                                    "        return Err({err_ty}::new({name:?}, \"range\", \"outside range {min}..={max}\"));"
+                                );
+                            }
+                            (Some(a), None) if a == "true" => {
+                                let _ = writeln!(
+                                    buf,
+                                    "        return Err({err_ty}::new({name:?}, \"range\", \"outside range {min}..={max}\"));"
+                                );
+                            }
+                            (None, Some(b)) if b == "true" => {
+                                let _ = writeln!(
+                                    buf,
+                                    "        return Err({err_ty}::new({name:?}, \"range\", \"outside range {min}..={max}\"));"
+                                );
+                            }
+                            (Some(a), Some(b)) => {
+                                let _ = writeln!(buf, "        if {a} || {b} {{");
+                                let _ = writeln!(
+                                    buf,
+                                    "            return Err({err_ty}::new({name:?}, \"range\", \"outside range {min}..={max}\"));"
+                                );
+                                let _ = writeln!(buf, "        }}");
+                            }
+                            (Some(a), None) => {
+                                let _ = writeln!(buf, "        if {a} {{");
+                                let _ = writeln!(
+                                    buf,
+                                    "            return Err({err_ty}::new({name:?}, \"range\", \"outside range {min}..={max}\"));"
+                                );
+                                let _ = writeln!(buf, "        }}");
+                            }
+                            (None, Some(b)) => {
+                                let _ = writeln!(buf, "        if {b} {{");
+                                let _ = writeln!(
+                                    buf,
+                                    "            return Err({err_ty}::new({name:?}, \"range\", \"outside range {min}..={max}\"));"
+                                );
+                                let _ = writeln!(buf, "        }}");
+                            }
+                            (None, None) => {}
+                        }
                     }
-                    let _ = writeln!(
-                        buf,
-                        "            return Err({err_ty}::new({name:?}, \"range\", \"outside range {min}..={max}\"));"
-                    );
-                    let _ = writeln!(buf, "        }}");
                 }
                 _ => {}
             }
@@ -809,7 +905,7 @@ fn emit_getter(
     domains: &BTreeMap<&str, &DomainDef>,
     doc_map: &BTreeMap<&str, &NormalizedDocument>,
 ) {
-    let fname = &slot.name;
+    let fname = rs_ident(&slot.name);
     match &slot.ty {
         TypeRef::Bool | TypeRef::I32 | TypeRef::I64 | TypeRef::I64Bits | TypeRef::F64 => {
             let rty = rust_type_with_domains(&slot.ty, domains, doc_map);
@@ -894,7 +990,7 @@ fn emit_validated_new(
     let mut params = Vec::new();
     let mut assigns = Vec::new();
     for slot in slots {
-        let fname = &slot.name;
+        let fname = rs_ident(&slot.name);
         match &slot.ty {
             TypeRef::String => {
                 params.push(format!("{fname}: impl Into<::std::string::String>"));
@@ -911,7 +1007,7 @@ fn emit_validated_new(
             _ => {
                 let fty = rust_field_ty(slot, domains, doc_map);
                 params.push(format!("{fname}: {fty}"));
-                assigns.push(fname.clone());
+                assigns.push(fname);
             }
         }
     }
@@ -965,7 +1061,8 @@ fn emit_types_rs(
             push_doc_comments(&mut buf, "    ", &slot.doc);
             emit_slot_attrs(&mut buf, &rec.name, slot, false, ir, domains);
             let fty = rust_field_ty(slot, domains, doc_map);
-            let _ = writeln!(buf, "    {field_vis}{}: {fty},", slot.name);
+            let rname = rs_ident(&slot.name);
+            let _ = writeln!(buf, "    {field_vis}{rname}: {fty},");
         }
         let _ = writeln!(buf, "}}\n");
         emit_default_helper_fns(&mut buf, &rec.name, &rec.slots, domains, doc_map);
@@ -1063,7 +1160,8 @@ fn emit_documents_rs(
             push_doc_comments(&mut buf, "    ", &slot.doc);
             emit_slot_attrs(&mut buf, &doc.name, slot, true, ir, domains);
             let fty = rust_field_ty(slot, domains, doc_map);
-            let _ = writeln!(buf, "    {field_vis}{}: {fty},", slot.name);
+            let rname = rs_ident(&slot.name);
+            let _ = writeln!(buf, "    {field_vis}{rname}: {fty},");
         }
         let _ = writeln!(buf, "}}\n");
         emit_default_helper_fns(&mut buf, &doc.name, &doc.slots, domains, doc_map);
@@ -1085,9 +1183,10 @@ fn emit_documents_rs(
 
                 for p in &factory.params {
                     param_map.insert(p.name.as_str(), p);
+                    let pname = rs_ident(&p.name);
                     if !p.copy_to.is_empty() {
                         let ref_ty = rust_type_with_domains(&p.ty, domains, doc_map);
-                        fparams.push(format!("{}: &{ref_ty}", p.name));
+                        fparams.push(format!("{pname}: &{ref_ty}"));
                         for copy in &p.copy_to {
                             let source_slots = match &p.ty {
                                 TypeRef::Named(n) | TypeRef::Ref(n) => rec_map
@@ -1101,41 +1200,41 @@ fn emit_documents_rs(
                             let is_copy = field_slot.is_some_and(|sl| {
                                 is_copy_rust(&sl.ty, domains, sl.boxed_in_rust)
                             });
+                            let copy_field = rs_ident(&copy.field);
                             let expr = if is_copy {
-                                format!("{}.{}", p.name, copy.field)
+                                format!("{pname}.{copy_field}")
                             } else {
-                                format!("{}.{}.clone()", p.name, copy.field)
+                                format!("{pname}.{copy_field}.clone()")
                             };
                             slot_exprs.insert(copy.slot as u16, expr);
                         }
                     } else {
                         match &p.ty {
                             TypeRef::String => {
-                                fparams.push(format!("{}: impl Into<::std::string::String>", p.name));
+                                fparams.push(format!("{pname}: impl Into<::std::string::String>"));
                                 if doc.slots.iter().any(|s| s.name == p.name) {
                                     slot_exprs.insert(
                                         doc.slots.iter().find(|s| s.name == p.name).unwrap().key,
-                                        format!("{}.into()", p.name),
+                                        format!("{pname}.into()"),
                                     );
                                 }
                             }
                             TypeRef::Option(inner) if matches!(inner.as_ref(), TypeRef::Bytes) => {
                                 fparams.push(format!(
-                                    "{}: ::std::option::Option<::std::vec::Vec<u8>>",
-                                    p.name
+                                    "{pname}: ::std::option::Option<::std::vec::Vec<u8>>"
                                 ));
                                 if let Some(s) = doc.slots.iter().find(|s| s.name == p.name) {
                                     slot_exprs.insert(
                                         s.key,
-                                        format!("{}.map(::cultcache_rs::BinBytes::from)", p.name),
+                                        format!("{pname}.map(::cultcache_rs::BinBytes::from)"),
                                     );
                                 }
                             }
                             _ => {
                                 let pty = rust_type_with_domains(&p.ty, domains, doc_map);
-                                fparams.push(format!("{}: {pty}", p.name));
+                                fparams.push(format!("{pname}: {pty}"));
                                 if let Some(s) = doc.slots.iter().find(|s| s.name == p.name) {
-                                    slot_exprs.insert(s.key, p.name.clone());
+                                    slot_exprs.insert(s.key, pname);
                                 }
                             }
                         }
@@ -1154,19 +1253,20 @@ fn emit_documents_rs(
                     for (arg_name, arm_slot) in factory.arm.args.iter().zip(arm.flattened_slots.iter())
                     {
                         let p = param_map[arg_name.as_str()];
+                        let rarg = rs_ident(arg_name);
                         let val_expr = match &p.ty {
-                            TypeRef::String => format!("{arg_name}.into()"),
+                            TypeRef::String => format!("{rarg}.into()"),
                             TypeRef::Option(inner) if matches!(inner.as_ref(), TypeRef::Bytes) => {
-                                format!("{arg_name}.map(::cultcache_rs::BinBytes::from)")
+                                format!("{rarg}.map(::cultcache_rs::BinBytes::from)")
                             }
-                            _ => arg_name.clone(),
+                            _ => rarg,
                         };
                         let boxed_wrap = if arm_slot.boxed_in_rust {
                             format!("::std::boxed::Box::new({val_expr})")
                         } else {
                             val_expr
                         };
-                        arm_fields.push(format!("{}: {boxed_wrap}", arm_slot.name));
+                        arm_fields.push(format!("{}: {boxed_wrap}", rs_ident(&arm_slot.name)));
                     }
                     format!(
                         "super::types::{}::{}(super::types::{payload_name} {{ {} }})",
@@ -1188,7 +1288,7 @@ fn emit_documents_rs(
                         } else {
                             expr.clone()
                         };
-                        struct_fields.push(format!("{}: {wrapped}", slot.name));
+                        struct_fields.push(format!("{}: {wrapped}", rs_ident(&slot.name)));
                     }
                     format!("Self {{ {} }}", struct_fields.join(", "))
                 };
@@ -1221,10 +1321,11 @@ fn emit_documents_rs(
                     if arm_slots.contains(&slot.key) {
                         continue;
                     }
+                    let rname = rs_ident(&slot.name);
                     if is_copy_rust(&slot.ty, domains, slot.boxed_in_rust) {
-                        key_args.push(format!("self.{}", slot.name));
+                        key_args.push(format!("self.{rname}"));
                     } else {
-                        key_args.push(format!("&self.{}", slot.name));
+                        key_args.push(format!("&self.{rname}"));
                     }
                 }
                 let _ = writeln!(

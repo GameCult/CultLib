@@ -62,7 +62,46 @@ namespace GameCult.Caching
             {
                 File.Move(staged, destination);
             }
+
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                SyncParentDirectory(Path.GetDirectoryName(Path.GetFullPath(destination)));
+            }
         }
+
+        private static void SyncParentDirectory(string? directory)
+        {
+            if (string.IsNullOrEmpty(directory))
+                return;
+            try
+            {
+                const int openReadOnly = 0;
+                var fd = PosixOpen(directory, openReadOnly);
+                if (fd < 0)
+                    return;
+                try
+                {
+                    _ = PosixFsync(fd);
+                }
+                finally
+                {
+                    _ = PosixClose(fd);
+                }
+            }
+            catch (Exception ex) when (ex is DllNotFoundException || ex is EntryPointNotFoundException)
+            {
+                // Best-effort directory durability on POSIX hosts.
+            }
+        }
+
+        [DllImport("libc", EntryPoint = "open", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern int PosixOpen(string path, int flags);
+
+        [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+        private static extern int PosixFsync(int fd);
+
+        [DllImport("libc", EntryPoint = "close", SetLastError = true)]
+        private static extern int PosixClose(int fd);
 
         private static bool Unresolved(Exception ex) => ex is DllNotFoundException || ex is EntryPointNotFoundException;
 

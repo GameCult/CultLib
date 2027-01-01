@@ -571,6 +571,8 @@ class CultCache:
     @_mutating
     def put_envelopes(self, document: DocumentDefinition[T], envelopes: list[CultCacheEnvelope]) -> list[T]:
         self._assert_registered(document)
+        if not envelopes:
+            return []
         values: list[T] = []
         stamped: list[CultCacheEnvelope] = []
         unread: dict[str, UnreadSlots | None] = {}

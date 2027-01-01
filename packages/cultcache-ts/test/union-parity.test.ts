@@ -640,7 +640,8 @@ test("a bytes slot reads a MessagePack str as its bytes and writes bin, and refu
   const read = record.decode(readWire(fromHex("91a3616263")));
   assert.equal(hex(read.b), "616263");
   assert.equal(hex(writeWire(record.encode(read))), "91c403616263");
-  assert.throws(() => record.decode(readWire(fromHex("91a2c328"))), { message: "b (slot 0): expected bytes, found a string that is not valid UTF-8" });
+  assert.throws(() => record.decode(readWire(fromHex("91a2c328"))), (error: unknown) => error instanceof TypeError && /utf-8/i.test(error.message));
+  assert.throws(() => record.decode(["\uFFFD"]), { message: "b (slot 0): expected bytes, found a string that is not valid UTF-8" });
   assert.throws(() => record.decode([5]), { message: "b (slot 0): expected bytes, found number" });
 });
 

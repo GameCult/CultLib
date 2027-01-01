@@ -108,9 +108,12 @@ class PayloadMarkTests(unittest.TestCase):
 
     def test_a_clean_payload_and_a_short_one_carry_no_mark(self) -> None:
         self.assertEqual(surface_document.decode_payload_marked(_vector("union-surface.msgpack")), (_surface_value(), None))
-        slots = msgpack.unpackb(_vector("union-surface.msgpack"), raw=False)
-        slots[2] = [1, ["only-id"]]  # a Text arm with a missing trailing slot: defaults, no mark
-        _, mark = surface_document.decode_payload_marked(msgpack.packb(slots, use_bin_type=True))
+        short_doc = define_database_entry_type(
+            "tests.short_default",
+            [database_entry_field("id", 0, codec=t.string), database_entry_field("content", 1, default="fallback", codec=t.string)],
+        )
+        value, mark = short_doc.decode_payload_marked(msgpack.packb(["only-id"], use_bin_type=True))
+        self.assertEqual(value, {"id": "only-id", "content": "fallback"})
         self.assertIsNone(mark)
 
     def test_a_retired_slot_below_the_highest_key_does_not_mark(self) -> None:

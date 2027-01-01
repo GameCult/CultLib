@@ -1,0 +1,267 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using GameCult.Caching.MessagePack;
+using GameCult.Logging;
+using MessagePack;
+using NUnit.Framework;
+
+namespace GameCult.Caching.Tests
+{
+    public class StoreDosAndPullTests
+    {
+        private string _directory = string.Empty;
+
+        [SetUp]
+        public void SetUp()
+        {
+            _directory = Path.Combine(Path.GetTempPath(), "cultcache-dos-pull-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(_directory);
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            if (!Directory.Exists(_directory))
+                return;
+            foreach (var entry in Directory.EnumerateFileSystemEntries(_directory))
+            {
+                var info = new FileInfo(entry);
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    if ((info.Attributes & FileAttributes.Directory) != 0)
+                        Directory.Delete(entry, false);
+                    else
+                        File.Delete(entry);
+                }
+            }
+            Directory.Delete(_directory, true);
+        }
+
+        [Test]
+        public void HugeArray32HeaderCountsAreRejectedCleanlyWithoutOom()
+        {
+            // Crafted 10-byte store payloads declaring array32(0x7fffffff) in catalogCount or recordCount.
+            // array(3) -> "cultcache.store.v1" (or "v1") -> array32(0x7fffffff) -> array(0)
+            var hugeHeader = new byte[] { 0xdd, 0x7f, 0xff, 0xff, 0xff };
+
+            // [ "v1", array32(0x7fffffff), [] ]
+            var hugeCatalog = new List<byte> { 0x93, 0xa2, (byte)'v', (byte)'1' };
+            hugeCatalog.AddRange(hugeHeader);
+            hugeCatalog.Add(0x90);
+
+            var catalogError = Assert.Throws<CultStoreUnreadableException>(() =>
+                CultDocumentMessagePackSerialization.DeserializeSnapshot(hugeCatalog.ToArray()))!;
+            Assert.That(catalogError.InnerException, Is.InstanceOf<InvalidDataException>().Or.InstanceOf<EndOfStreamException>());
+
+            // [ "v1", [], array32(0x7fffffff) ]
+            var hugeRecords = new List<byte> { 0x93, 0xa2, (byte)'v', (byte)'1', 0x90 };
+            hugeRecords.AddRange(hugeHeader);
+
+            var recordsError = Assert.Throws<CultStoreUnreadableException>(() =>
+                CultDocumentMessagePackSerialization.DeserializeSnapshot(hugeRecords.ToArray()))!;
+            Assert.That(recordsError.InnerException, Is.InstanceOf<InvalidDataException>().Or.InstanceOf<EndOfStreamException>());
+
+            // Persisted variant record declaring array32(0x7fffffff) overrides: [ "k", "s", "t", bin(0), [ "base", array32(0x7fffffff) ] ]
+            var hugeVariant = new List<byte>
+            {
+                0x95,
+                0xa1, (byte)'k',
+                0xa1, (byte)'s',
+                0xa1, (byte)'t',
+                0xc4, 0x00,
+                0x92, 0xa4, (byte)'b', (byte)'a', (byte)'s', (byte)'e',
+            };
+            hugeVariant.AddRange(hugeHeader);
+
+            Assert.Throws(
+                Is.InstanceOf<InvalidDataException>().Or.InstanceOf<EndOfStreamException>(),
+                () => CultDocumentMessagePackSerialization.DeserializePersistedRecord(hugeVariant.ToArray()));
+
+            // OverlaySlots declaring array32(0x7fffffff)
+            Assert.Throws(
+                Is.InstanceOf<InvalidDataException>().Or.InstanceOf<EndOfStreamException>(),
+                () => CultDocumentMessagePackSerialization.OverlaySlots(hugeHeader, Array.Empty<KeyValuePair<int, byte[]>>()));
+        }
+
+        [Test]
+        public void DeeplyNestedStoreEnvelopeAbove256IsRejectedCleanlyWithoutStackOverflow()
+        {
+            const int depth = 300;
+            var payload = new byte[depth + 1];
+            Array.Fill(payload, (byte)0x91, 0, depth);
+            payload[depth] = 0xc0; // nil leaf at depth 300
+
+            var ex = Assert.Throws<CultStoreUnreadableException>(() =>
+                CultDocumentMessagePackSerialization.DeserializeSnapshot(payload))!;
+            Assert.That(ex.InnerException, Is.InstanceOf<MessagePackSerializationException>());
+            Assert.That(ex.Message, Does.Contain("256"));
+
+            Assert.Throws<MessagePackSerializationException>(() =>
+                CultDocumentMessagePackSerialization.DeserializePersistedRecord(payload));
+        }
+
+        [Test]
+        public void PullAllCoreClearsEntriesWhenStoreFileDisappears()
+        {
+            var path = Path.Combine(_directory, "vanishing.cc");
+            var registry = CultDocumentRegistry.ForTypes(new[] { typeof(Doc) });
+
+            using (var seed = CultCacheMessagePack.Create(path, new CultCacheOpenOptions { Registry = registry }))
+            {
+                seed.Commit(batch => batch.Upsert(typeof(Doc), new Doc { Name = "alpha" }, new CultRecordKey("a")));
+            }
+
+            using var cache = CultCacheMessagePack.Create(path, new CultCacheOpenOptions
+            {
+                Registry = registry,
+                FlushOnDispose = false,
+                StoreFlushOnDispose = false
+            });
+
+            Assert.That(cache.Get<Doc>(new CultRecordKey("a"))?.Name, Is.EqualTo("alpha"));
+            Assert.That(cache.AllStoredDocuments.Count, Is.EqualTo(1));
+
+            File.Delete(path);
+            cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
+
+            Assert.That(cache.Get<Doc>(new CultRecordKey("a")), Is.Null);
+            Assert.That(cache.AllStoredDocuments, Is.Empty);
+
+            // Also verify directly on SingleFileMessagePackBackingStore that Entries is cleared on the first PullAll after deletion,
+            // so Loaded receives the dropped item once and not on a subsequent PullAll.
+            var storePath = Path.Combine(_directory, "vanishing-store.cc");
+            using (var seed = CultCacheMessagePack.Create(storePath, new CultCacheOpenOptions { Registry = registry }))
+            {
+                seed.Commit(batch => batch.Upsert(typeof(Doc), new Doc { Name = "beta" }, new CultRecordKey("b")));
+            }
+
+            using var store = new SingleFileMessagePackBackingStore(storePath);
+            store.UseRegistry(registry);
+            var droppedHistory = new List<string[]>();
+            store.Loaded = (_, dropped) => droppedHistory.Add(dropped.Select(d => d.Key.Value).ToArray());
+            store.PullAll();
+            Assert.That(droppedHistory.Last(), Is.Empty);
+
+            File.Delete(storePath);
+            store.PullAll();
+            Assert.That(droppedHistory.Count, Is.EqualTo(2));
+            Assert.That(droppedHistory.Last(), Is.EqualTo(new[] { "b" }));
+
+            store.PullAll();
+            Assert.That(droppedHistory.Count, Is.EqualTo(2));
+        }
+
+        [Test]
+        public void DirectoryStoreRejectsDanglingManifestLinkAsIoErrorNotEmptyStore()
+        {
+            var path = Path.Combine(_directory, "dangling-dir-manifest.cc");
+            var missingTarget = Path.Combine(_directory, "missing-target");
+            CreateDanglingLink(path, missingTarget);
+
+            var store = new DirectoryMessagePackBackingStore(path);
+            Assert.That(() => store.PullAll(), Throws.TypeOf<IOException>());
+        }
+
+        [Test]
+        public void PullAllDoesNotSleepWhenLeftoverLockIsUncontended()
+        {
+            var path = Path.Combine(_directory, "leftover-lock.cc");
+            var lockPath = path + ".lock";
+            var registry = CultDocumentRegistry.ForTypes(new[] { typeof(Doc) });
+            File.WriteAllBytes(lockPath, Array.Empty<byte>());
+
+            var store = new SingleFileMessagePackBackingStore(path);
+            store.UseRegistry(registry);
+
+            var sw = Stopwatch.StartNew();
+            for (var i = 0; i < 10; i++)
+                store.PullAll();
+            sw.Stop();
+
+            Assert.That(sw.ElapsedMilliseconds, Is.LessThan(200), "uncontended leftover .lock must not incur 50 ms sleeps per pull");
+        }
+
+        [Test]
+        public void FileLoggerSynchronizesAcrossMultipleInstancesTargetingSamePath()
+        {
+            var logPath = Path.Combine(_directory, "nested", "dir", "shared.log");
+            var loggerA = new FileLogger(logPath, enableDebug: false);
+            var loggerB = new FileLogger(logPath, enableDebug: true);
+
+            loggerA.LogDebug("suppressed");
+            Parallel.For(0, 100, i =>
+            {
+                if ((i & 1) == 0)
+                    loggerA.LogInfo($"msg-{i}");
+                else
+                    loggerB.LogDebug($"msg-{i}");
+            });
+
+            var lines = File.ReadAllLines(logPath);
+            Assert.That(lines.Length, Is.EqualTo(100));
+            Assert.That(lines, Has.None.Contains("suppressed"));
+            Assert.That(lines[0], Does.Match(@"^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+(\+00:00|Z)\] \[(INFO|DEBUG)\] msg-\d+$"));
+        }
+
+        [Test]
+        public void ConsoleLoggerRespectsNoDevEnvironmentVariable()
+        {
+            var previous = Environment.GetEnvironmentVariable("NODEV");
+            var originalOut = Console.Out;
+            try
+            {
+                using var sw1 = new StringWriter();
+                Console.SetOut(sw1);
+                Environment.SetEnvironmentVariable("NODEV", null);
+                new ConsoleLogger().LogDebug("visible-in-dev");
+                Assert.That(sw1.ToString(), Does.Contain("[DEBUG] visible-in-dev"));
+
+                using var sw2 = new StringWriter();
+                Console.SetOut(sw2);
+                Environment.SetEnvironmentVariable("NODEV", "1");
+                new ConsoleLogger().LogDebug("hidden-when-nodev");
+                Assert.That(sw2.ToString(), Is.Empty);
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+                Environment.SetEnvironmentVariable("NODEV", previous);
+            }
+        }
+
+        private static void CreateDanglingLink(string linkPath, string targetPath)
+        {
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                var process = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkPath}\" \"{targetPath}\"")
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                })!;
+                process.WaitForExit();
+                if (process.ExitCode != 0)
+                    Assert.Ignore("Unable to create directory junction in this environment.");
+            }
+            else
+            {
+                File.CreateSymbolicLink(linkPath, targetPath);
+            }
+        }
+
+        [CultDocument("dos.pull.doc", "dos.pull.doc.v1")]
+        [MessagePackObject]
+        public sealed class Doc
+        {
+            [Key(0)]
+            public string Name { get; set; } = string.Empty;
+        }
+    }
+}

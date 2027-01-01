@@ -465,8 +465,8 @@ namespace GameCult.Caching
         {
             var shape = DictionaryShape(dictionaryType);
             var keyType = shape.KeyType!;
-            var candidates = ShapeOf(keyType).Kind == CultInspectorValueKind.RecordRef
-                ? RecordCandidates(keyType, records).Select(record => CreateRecordRef(keyType, record.Key.Value))
+            IEnumerable<object?> candidates = ShapeOf(keyType).Kind == CultInspectorValueKind.RecordRef
+                ? RecordCandidates(keyType, records).Select(record => (object?)CreateRecordRef(keyType, record.Key.Value))
                 : new[] { CreateDefault(keyType) };
             try
             {

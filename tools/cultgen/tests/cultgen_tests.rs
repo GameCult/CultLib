@@ -1989,7 +1989,9 @@ fn no_control_domain_rule_and_ts_integer_assertions() {
 
     let count_start = domain_ts.find("export function assertCount(").unwrap();
     let count_end = domain_ts[count_start..].find("export const countCodec").unwrap() + count_start;
-    assert!(domain_ts[count_start..count_end].contains("typeof value !== \"bigint\" && (typeof value !== \"number\" || !Number.isInteger(value))"));
+    assert!(domain_ts[count_start..count_end].contains("!Number.isSafeInteger(value)"));
+    assert!(domain_ts[count_start..count_end].contains("-9223372036854775808n"));
+    assert!(domain_ts[count_start..count_end].contains("9223372036854775807n"));
 
     // Validation rejects NoControl on numeric domain and control chars in default literal (0x1f, 0x7f, 0x85).
     let mut bad_num = schema.clone();
@@ -2022,6 +2024,352 @@ fn no_control_domain_rule_and_ts_integer_assertions() {
 
     let errs = check_and_update_lock(&ir, &lock_without).unwrap_err();
     assert!(errs.iter().any(|e| e.message.contains("tightened with NoControl")));
+}
+
+#[test]
+fn wave1d_union_arm_validation_bounds_keywords_direct_parse_and_wipe_guard() {
+    // 1. Union-arm validation (arm payload record with validate: true, NOT used standalone).
+    let mut arm_schema = base_schema();
+    arm_schema.records.push(RecordDef {
+        name: "CheckedArmPayload".to_string(),
+        doc: None,
+        cs_type_name: None,
+        validate: true,
+        validate_fn: None,
+        reserved_slots: vec![],
+        breaking_version: false,
+        slots: vec![SlotDef {
+            key: 0,
+            name: "amount".to_string(),
+            ty: TypeRef::I32,
+            default: None,
+            convenience_default: None,
+            type_name: None,
+            doc: None,
+        }],
+    });
+    arm_schema.unions[0].arms.push(ArmDef {
+        key: 99,
+        variant_name: "Checked".to_string(),
+        payload: Some(ArmPayload::Ref("CheckedArmPayload".to_string())),
+        cs_type_name: None,
+        doc: None,
+    });
+
+    let arm_ir = normalize_schema(&arm_schema).expect("union arm validate schema valid");
+    let arm_cs = cultgen::emit::cs::emit_cs(&arm_ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect::<BTreeMap<_, _>>();
+    let arm_ts = cultgen::emit::ts::emit_ts(&arm_ir, &cultgen::emit::EmitConfig::default())
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect::<BTreeMap<_, _>>();
+    let arm_rs = cultgen::emit::rs::emit_rs(&arm_ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect::<BTreeMap<_, _>>();
+
+    let arm_cs_start = arm_cs["Types.g.cs"].find("class CheckedArmPayload").unwrap();
+    let arm_cs_slice = &arm_cs["Types.g.cs"][arm_cs_start..];
+    assert!(arm_cs_slice.contains("Validate();"), "C# union arm must call Validate()");
+    assert!(arm_cs_slice.contains("partial void Validate();"), "C# union arm must declare partial void Validate()");
+    assert!(arm_ts["codecs.ts"].contains("validatedArm(codecs.slots("), "TS union arm must wrap with validatedArm");
+    assert!(arm_ts["codecs.ts"].contains("validateCheckedArmPayload"), "TS union arm must call validateCheckedArmPayload");
+    assert!(arm_rs["types.rs"].contains("validate = \"Self::validate\""), "Rust arm record must emit validate");
+
+    // 2. Direct schema.parse in TS documents.ts (no codec.decode(codec.encode(...)) triple pass).
+    let docs_ts = &arm_ts["documents.ts"];
+    assert!(!docs_ts.contains("Codec.decode("), "schema.parse must not decode+encode: {docs_ts}");
+    assert!(!docs_ts.contains("Codec.encode("), "schema.parse must not encode inside parse: {docs_ts}");
+
+    // 3. F64 Min(1e25) and typeof value !== "number" + I64 precision guard.
+    let mut bounds_schema = base_schema();
+    bounds_schema.domains.push(DomainDef {
+        name: "HugeFloat".to_string(),
+        base: DomainBase::F64,
+        rules: vec![DomainRule::Min(1e25)],
+        doc: None,
+    });
+    let bounds_ir = normalize_schema(&bounds_schema).expect("F64 Min(1e25) valid");
+    let bounds_ts = cultgen::emit::ts::emit_ts(&bounds_ir, &cultgen::emit::EmitConfig::default())
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect::<BTreeMap<_, _>>();
+    let domain_ts = &bounds_ts["domain.ts"];
+    let hf_start = domain_ts.find("export function assertHugeFloat(").unwrap();
+    let hf_end = domain_ts[hf_start..].find("export const hugeFloatCodec").unwrap() + hf_start;
+    let hf_body = &domain_ts[hf_start..hf_end];
+    assert!(hf_body.contains("typeof value !== \"number\""), "F64 assertion must check typeof number: {hf_body}");
+    assert!(hf_body.contains("1e25"), "F64 Min(1e25) must format as 1e25, not i64::MAX: {hf_body}");
+    assert!(!hf_body.contains("9223372036854775807"), "F64 Min(1e25) must never saturate to i64::MAX: {hf_body}");
+
+    // I64 Min(1e25) is rejected cleanly by validator without silent f64/i64 corruption.
+    let mut bad_i64 = base_schema();
+    bad_i64.domains.push(DomainDef {
+        name: "BadHugeI64".to_string(),
+        base: DomainBase::I64,
+        rules: vec![DomainRule::Min(1e25)],
+        doc: None,
+    });
+    assert_fails_with(&bad_i64, "exact 53-bit f64 integer precision");
+
+    // Even if emitters are invoked directly on an unvalidated I64 Min(1e25), they never emit i64::MAX saturation.
+    let mut direct_ir = bounds_ir.clone();
+    direct_ir.domains.push(DomainDef {
+        name: "DirectI64".to_string(),
+        base: DomainBase::I64,
+        rules: vec![DomainRule::Min(1e25)],
+        doc: None,
+    });
+    let direct_ts = cultgen::emit::ts::emit_ts(&direct_ir, &cultgen::emit::EmitConfig::default())
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect::<BTreeMap<_, _>>();
+    assert!(!direct_ts["domain.ts"].contains("v < 9223372036854775807n"));
+    assert!(direct_ts["domain.ts"].contains("throw new Error(\"DirectI64: below minimum "));
+
+    // 4. Keyword escaping across C# (@default temp vars __b_default), Rust (r#type, r#match, r#ref, r#move, r#mod),
+    //    and TS (_default, _class, _return, _function, _var, _delete).
+    let mut kw_schema = base_schema();
+    kw_schema.records.push(RecordDef {
+        name: "KeywordHolder".to_string(),
+        doc: None,
+        cs_type_name: None,
+        validate: false,
+        validate_fn: None,
+        reserved_slots: vec![],
+        breaking_version: false,
+        slots: vec![
+            SlotDef {
+                key: 0,
+                name: "default".to_string(),
+                ty: TypeRef::Option(Box::new(TypeRef::Bytes)),
+                default: None,
+                convenience_default: None,
+                type_name: None,
+                doc: None,
+            },
+            SlotDef {
+                key: 1,
+                name: "type".to_string(),
+                ty: TypeRef::Option(Box::new(TypeRef::Named("Seq".to_string()))),
+                default: None,
+                convenience_default: None,
+                type_name: None,
+                doc: None,
+            },
+            SlotDef {
+                key: 2,
+                name: "match".to_string(),
+                ty: TypeRef::Option(Box::new(TypeRef::List(Box::new(TypeRef::String)))),
+                default: None,
+                convenience_default: None,
+                type_name: None,
+                doc: None,
+            },
+            SlotDef {
+                key: 3,
+                name: "ref".to_string(),
+                ty: TypeRef::String,
+                default: None,
+                convenience_default: None,
+                type_name: None,
+                doc: None,
+            },
+            SlotDef {
+                key: 4,
+                name: "move".to_string(),
+                ty: TypeRef::String,
+                default: None,
+                convenience_default: None,
+                type_name: None,
+                doc: None,
+            },
+            SlotDef {
+                key: 5,
+                name: "mod".to_string(),
+                ty: TypeRef::String,
+                default: None,
+                convenience_default: None,
+                type_name: None,
+                doc: None,
+            },
+        ],
+    });
+    // Also add TS keywords as factory params on CommandResult!
+    let kw_doc = DocumentDef {
+        name: "KwDoc".to_string(),
+        type_id: "gamecult.thing.kw".to_string(),
+        schema: "gamecult.thing.kw.v1".to_string(),
+        version: "gamecult.thing.kw.v1".to_string(),
+        global: false,
+        validate: false,
+        validate_fn: None,
+        reserved_slots: vec![],
+        breaking_version: false,
+        doc: None,
+        constructor: ConstructorMode::FactoryOnly(FactoryOnlyDef {
+            key_helper: None,
+            cs_keys_class: None,
+            factories: vec![FactoryDef {
+                name: "make".to_string(),
+                cs_name: "Make".to_string(),
+                doc: None,
+                params: vec![
+                    FactoryParamDef { name: "default".to_string(), ty: TypeRef::String, copy_to: vec![] },
+                    FactoryParamDef { name: "class".to_string(), ty: TypeRef::String, copy_to: vec![] },
+                    FactoryParamDef { name: "return".to_string(), ty: TypeRef::String, copy_to: vec![] },
+                    FactoryParamDef { name: "function".to_string(), ty: TypeRef::String, copy_to: vec![] },
+                    FactoryParamDef { name: "var".to_string(), ty: TypeRef::String, copy_to: vec![] },
+                    FactoryParamDef { name: "delete".to_string(), ty: TypeRef::String, copy_to: vec![] },
+                ],
+                arm: FactoryArmDef {
+                    slot: 6,
+                    union: "Outcome".to_string(),
+                    variant: "Pending".to_string(),
+                    args: vec!["default".to_string()],
+                },
+            }],
+        }),
+        slots: vec![
+            SlotDef { key: 0, name: "default".to_string(), ty: TypeRef::String, default: None, convenience_default: None, type_name: None, doc: None },
+            SlotDef { key: 1, name: "class".to_string(), ty: TypeRef::String, default: None, convenience_default: None, type_name: None, doc: None },
+            SlotDef { key: 2, name: "return".to_string(), ty: TypeRef::String, default: None, convenience_default: None, type_name: None, doc: None },
+            SlotDef { key: 3, name: "function".to_string(), ty: TypeRef::String, default: None, convenience_default: None, type_name: None, doc: None },
+            SlotDef { key: 4, name: "var".to_string(), ty: TypeRef::String, default: None, convenience_default: None, type_name: None, doc: None },
+            SlotDef { key: 5, name: "delete".to_string(), ty: TypeRef::String, default: None, convenience_default: None, type_name: None, doc: None },
+            SlotDef { key: 6, name: "outcome".to_string(), ty: TypeRef::Named("Outcome".to_string()), default: None, convenience_default: None, type_name: None, doc: None },
+        ],
+    };
+    kw_schema.documents.push(kw_doc);
+
+    let kw_ir = normalize_schema(&kw_schema).expect("keyword schema valid");
+    let kw_cs = cultgen::emit::cs::emit_cs(&kw_ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect::<BTreeMap<_, _>>();
+    let kw_rs = cultgen::emit::rs::emit_rs(&kw_ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect::<BTreeMap<_, _>>();
+    let kw_ts = cultgen::emit::ts::emit_ts(&kw_ir, &cultgen::emit::EmitConfig::default())
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect::<BTreeMap<_, _>>();
+
+    // C# temp vars strip @: __b_default, __v_type, __l_match; never __b_@ or __v_@ or __l_@!
+    assert!(!kw_cs["Types.g.cs"].contains("__b_@"), "invalid C# temp var __b_@");
+    assert!(!kw_cs["Types.g.cs"].contains("__v_@"), "invalid C# temp var __v_@");
+    assert!(!kw_cs["Types.g.cs"].contains("__l_@"), "invalid C# temp var __l_@");
+    assert!(kw_cs["Types.g.cs"].contains("__b_default"));
+    assert!(kw_cs["Types.g.cs"].contains("__v_type"));
+    assert!(kw_cs["Types.g.cs"].contains("__l_match"));
+
+    // Rust raw idents
+    assert!(kw_rs["types.rs"].contains("pub r#type:"));
+    assert!(kw_rs["types.rs"].contains("pub r#match:"));
+    assert!(kw_rs["types.rs"].contains("pub r#ref:"));
+    assert!(kw_rs["types.rs"].contains("pub r#move:"));
+    assert!(kw_rs["types.rs"].contains("pub r#mod:"));
+
+    // TS factory param escaping
+    let kw_doc_ts = &kw_ts["kw_doc.ts"];
+    assert!(kw_doc_ts.contains("static make(_default: string, _class: string, _return: string, _function: string, _var: string, _delete: string)"));
+    assert!(kw_doc_ts.contains("default: _default"));
+
+    // 5. Output-dir wipe guard: refuses to delete handwritten files AND non-cultgen <auto-generated> files,
+    //    while cleaning stale cultgen-generated files.
+    let dir = tempfile_dir("cultgen_wipe_guard");
+    let handwritten = dir.join("handwritten.rs");
+    std::fs::write(&handwritten, "pub fn user_code() {}\n").unwrap();
+    let rs_out = cultgen::emit::rs::emit_rs(&kw_ir);
+    let err = cultgen::emit::write_generated_dir(&dir, &rs_out).unwrap_err();
+    assert!(err.contains("refusing to remove non-generated file"), "unexpected err: {err}");
+    assert!(handwritten.exists(), "handwritten file must never be deleted");
+    std::fs::remove_file(&handwritten).unwrap();
+
+    // Non-cultgen `// <auto-generated>` (e.g. Roslyn / EF Core / T4) must NOT be deleted either.
+    let roslyn_gen = dir.join("Roslyn.g.cs");
+    std::fs::write(&roslyn_gen, "// <auto-generated>\n// Generated by Roslyn\n").unwrap();
+    let err2 = cultgen::emit::write_generated_dir(&dir, &rs_out).unwrap_err();
+    assert!(err2.contains("refusing to remove non-generated file"), "unexpected err2: {err2}");
+    assert!(roslyn_gen.exists(), "non-cultgen <auto-generated> file must never be deleted");
+    std::fs::remove_file(&roslyn_gen).unwrap();
+
+    // Stale cultgen-generated file IS removed cleanly.
+    let stale_gen = dir.join("stale_old.rs");
+    std::fs::write(&stale_gen, "// Generated by cultgen. Do not edit manually.\n").unwrap();
+    cultgen::emit::write_generated_dir(&dir, &rs_out).expect("stale generated file should be removed");
+    assert!(!stale_gen.exists(), "stale generated file should have been cleaned up");
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 6. DomainBase::I64 safe-integer & signed-64 range checks + hasOwnProperty slot checks in generated TS.
+    let mut i64_schema = base_schema();
+    i64_schema.domains.push(DomainDef {
+        name: "BigCount".to_string(),
+        base: DomainBase::I64,
+        rules: vec![],
+        doc: None,
+    });
+    i64_schema.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "count".to_string(),
+        ty: TypeRef::Named("BigCount".to_string()),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    let i64_ir = normalize_schema(&i64_schema).expect("i64 schema valid");
+    let i64_ts = cultgen::emit::ts::emit_ts(&i64_ir, &cultgen::emit::EmitConfig::default())
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect::<BTreeMap<_, _>>();
+    assert!(i64_ts["codecs.ts"].contains("Object.prototype.hasOwnProperty.call(__r,"));
+    assert!(i64_ts["codecs.ts"].contains("Object.prototype.hasOwnProperty.call(__u,"));
+    assert!(i64_ts["documents.ts"].contains("Object.prototype.hasOwnProperty.call(__doc,"));
+
+    // Verify generated assertBigCount behavior at runtime using node (if available) or static assertions.
+    let big_start = i64_ts["domain.ts"].find("export function assertBigCount(").unwrap();
+    let big_end = i64_ts["domain.ts"][big_start..].find("export const bigCountCodec").unwrap() + big_start;
+    let big_fn = &i64_ts["domain.ts"][big_start..big_end];
+    assert!(big_fn.contains("Number.isSafeInteger(value)"));
+    assert!(big_fn.contains("-9223372036854775808n"));
+    assert!(big_fn.contains("9223372036854775807n"));
+    if let Ok(status) = Command::new("node")
+        .arg("-e")
+        .arg(format!(
+            "const assert = require('node:assert/strict');\n\
+             {}\n\
+             assert.equal(assertBigCount(-9223372036854775808n), -9223372036854775808n);\n\
+             assert.equal(assertBigCount(9223372036854775807n), 9223372036854775807n);\n\
+             assert.throws(() => assertBigCount(2 ** 60), RangeError);\n\
+             assert.throws(() => assertBigCount(2n ** 100n), RangeError);\n\
+             assert.throws(() => assertBigCount(-9223372036854775809n), RangeError);\n",
+            big_fn
+                .replace("export function assertBigCount(value: number | bigint): BigCount", "function assertBigCount(value)")
+        ))
+        .status()
+    {
+        assert!(status.success(), "node runtime check for assertBigCount failed");
+    }
+
+    // 7. Rust non-raw keywords (self, Self, super, crate) are rejected by validate.rs.
+    for kw in ["self", "Self", "super", "crate"] {
+        let mut bad_kw = base_schema();
+        bad_kw.documents[1].slots.push(SlotDef {
+            key: 2,
+            name: kw.to_string(),
+            ty: TypeRef::String,
+            default: None,
+            convenience_default: None,
+            type_name: None,
+            doc: None,
+        });
+        assert_fails_with(&bad_kw, "must be a valid identifier");
+    }
 }
 
 fn tempfile_dir(prefix: &str) -> std::path::PathBuf {

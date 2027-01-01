@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using MessagePack;
 using MessagePack.Formatters;
 using MessagePack.Resolvers;
@@ -87,8 +88,21 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
             if (!peek.TryReadNil() && peek.NextMessagePackType == MessagePackType.Array)
             {
                 var count = peek.ReadArrayHeader();
-                if (declared == NotMeasured) declared = Measure(options);
-                if (count > declared) scope.Note(typeof(T).Name, count, declared);
+                var expectedSlots = Volatile.Read(ref declared);
+                if (expectedSlots == NotMeasured)
+                {
+                    if (Measure(options) is { } measured)
+                    {
+                        Interlocked.CompareExchange(ref declared, measured, NotMeasured);
+                        expectedSlots = Volatile.Read(ref declared);
+                    }
+                    else
+                    {
+                        // A single construction failure must not disable slot guarding globally.
+                        expectedSlots = Unguarded;
+                    }
+                }
+                if (count > expectedSlots) scope.Note(typeof(T).Name, count, expectedSlots);
             }
 
             scope.Depth++;
@@ -103,11 +117,11 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
         }
 
         // The uninitialized instance, else one from a parameterless constructor (public or not) when that write throws.
-        private int Measure(MessagePackSerializerOptions options)
+        private int? Measure(MessagePackSerializerOptions options)
         {
             if (Written(() => (T)RuntimeHelpers.GetUninitializedObject(typeof(T)), options) is { } slots) return slots;
             var constructor = typeof(T).GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
-            return constructor != null && Written(() => (T)constructor.Invoke(null), options) is { } constructed ? constructed : Unguarded;
+            return constructor != null && Written(() => (T)constructor.Invoke(null), options) is { } constructed ? constructed : null;
         }
 
         private int? Written(Func<T> instance, MessagePackSerializerOptions options)

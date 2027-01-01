@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace GameCult.Logging
 {
@@ -8,20 +10,61 @@ namespace GameCult.Logging
     /// </summary>
     public class FileLogger : ILogger
     {
+        private static readonly ConcurrentDictionary<string, object> PathGates = new(
+            RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                ? StringComparer.OrdinalIgnoreCase
+                : StringComparer.Ordinal);
+
         private readonly string _logPath;
+        private readonly string? _directory;
+        private readonly bool _enableDebug;
+        private readonly object _gate;
+        private bool _directoryEnsured;
 
         /// <summary>
         /// Initializes a new file-backed logger.
         /// </summary>
         /// <param name="logPath">The path to the log file to append to.</param>
-        public FileLogger(string logPath = "server.log")
+        /// <param name="enableDebug">Whether <see cref="LogDebug"/> entries are written.</param>
+        public FileLogger(string logPath = "server.log", bool enableDebug = false)
         {
             _logPath = logPath;
+            _enableDebug = enableDebug;
+            var fullPath = Path.GetFullPath(logPath);
+            _directory = Path.GetDirectoryName(fullPath);
+            _gate = PathGates.GetOrAdd(fullPath, static _ => new object());
+            EnsureParentDirectory();
+        }
+
+        private void EnsureParentDirectory()
+        {
+            if (!string.IsNullOrEmpty(_directory))
+            {
+                Directory.CreateDirectory(_directory);
+            }
+            _directoryEnsured = true;
         }
 
         private void Append(string level, string message)
         {
-            File.AppendAllText(_logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{level}] {message}\n");
+            var line = $"[{DateTimeOffset.UtcNow:O}] [{level}] {message}\n";
+            lock (_gate)
+            {
+                if (!_directoryEnsured)
+                {
+                    EnsureParentDirectory();
+                }
+
+                try
+                {
+                    File.AppendAllText(_logPath, line);
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    EnsureParentDirectory();
+                    File.AppendAllText(_logPath, line);
+                }
+            }
         }
 
         /// <inheritdoc />
@@ -34,6 +77,12 @@ namespace GameCult.Logging
         public void LogError(string message) => Append("ERROR", message);
 
         /// <inheritdoc />
-        public void LogDebug(string message) => Append("DEBUG", message);
+        public void LogDebug(string message)
+        {
+            if (_enableDebug)
+            {
+                Append("DEBUG", message);
+            }
+        }
     }
 }

@@ -350,11 +350,17 @@ export function slots<TValue extends object>(spec: SlotsSpec<TValue>, typeName?:
         if (!present && !field.hasDefault) {
           throw new Error(`${field.name} (slot ${field.key}): the slot is missing and declares no default.`);
         }
-        out[field.name] = !present
+        const value = !present
           ? defaultOf(field)
           : input[field.key] === null && !field.codec.valueType
             ? null
             : at(`${field.name} (slot ${field.key})`, () => nested(() => field.codec.decode(input[field.key])));
+        Object.defineProperty(out, field.name, {
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       return out as TValue;
     },

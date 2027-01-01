@@ -598,7 +598,35 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
 
     private (CultPersistedStoreSnapshot Snapshot, Dictionary<CultSchemaCatalogEntry, byte[]> CatalogBytes) ReadManifest() => ParseManifest(ReadManifestBytes());
 
-    private byte[]? ReadManifestBytes() => File.Exists(_manifestFile.FullName) ? ReadAllBytesShared(_manifestFile.FullName) : null;
+    private byte[]? ReadManifestBytes()
+    {
+        _manifestFile.Refresh();
+        var attributes = _manifestFile.Attributes;
+        if ((int)attributes == -1)
+        {
+            if (CultStoreLinks.IsLink(_manifestFile.FullName))
+                throw new IOException("The store path is a link whose target cannot be reached.");
+            return null;
+        }
+        if ((attributes & FileAttributes.Directory) != 0 && Directory.Exists(_manifestFile.FullName))
+            throw new IOException("The store path is a directory, not a store file.");
+        try
+        {
+            return ReadAllBytesShared(_manifestFile.FullName);
+        }
+        catch (FileNotFoundException ex) when (CultStoreLinks.IsLink(_manifestFile.FullName))
+        {
+            throw new IOException("The store path is a link whose target cannot be reached.", ex);
+        }
+        catch (UnauthorizedAccessException ex) when (CultStoreLinks.IsLink(_manifestFile.FullName) && (_manifestFile.Attributes & FileAttributes.Directory) != 0)
+        {
+            throw new IOException("The store path is a link whose target cannot be reached.", ex);
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
+        }
+    }
 
     // A manifest that cannot be re-read (a writer mid-replace) has moved.
     private bool ManifestMoved(byte[]? read)
