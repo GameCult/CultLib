@@ -270,6 +270,14 @@ namespace GameCult.Mesh
                     completion.TrySetResult(response);
                 }
             });
+            client.OnCultNet<CultNetErrorV1Message>(error =>
+            {
+                if (string.IsNullOrWhiteSpace(error.MessageId) ||
+                    string.Equals(error.MessageId, messageId, StringComparison.Ordinal))
+                {
+                    completion.TrySetException(new InvalidOperationException(error.Error));
+                }
+            });
             client.OnCultNet<CultNetErrorMessage>(error =>
                 completion.TrySetException(new InvalidOperationException(error.Error)));
 

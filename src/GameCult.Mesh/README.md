@@ -231,9 +231,13 @@ await exchangeClient.DiscoverAsync(
 ## Client-Side Prediction
 
 CultMesh lets a runtime declare which input documents it may author
-optimistically. The local cache updates immediately, game simulation can proceed
-against that predicted state, and the authoritative shard log later reconciles
-the record.
+optimistically via `CultNetDatabaseOptions.ClientAuthorityScopes`.
+If no `ClientAuthorityScope` covers the runtime id, schema, and record key,
+`SubmitPredictionAsync(...)` throws `NotSupportedException` because
+`CanSubmitPrediction` is false; register a matching scope when configuring the
+node's `DatabaseOptions`. The local cache updates immediately, game simulation
+can proceed against that predicted state, and the authoritative shard log later
+reconciles the record.
 
 ```csharp
 var db = node.Database;
@@ -334,8 +338,13 @@ await player.ReplaceAsync(new PlayerTransform
     Health = 100
 });
 
-player.Value!.Health = 90;
-await player.CommitAsync();
+var latestPlayer = await player.LatestAsync();
+await player.ReplaceAsync(new PlayerTransform
+{
+    Name = latestPlayer.Name,
+    PositionX = latestPlayer.PositionX,
+    Health = 90
+});
 ```
 
 Remote publications use the same document handle shape:
@@ -488,7 +497,7 @@ streams.Declare(new CultMeshStreamDescriptor(
     new CultMeshStreamClock("mimir:clock", "leap"),
     new[] { CultMeshStreamBodyTransport.SharedMemory }));
 
-using var ring = streams.CreateSharedMemoryRing("mimir:leap:depth", slotCount: 4, slotByteLength: 640 * 480 * 2);
+using var ring = streams.CreateSharedMemoryRing("mimir:leap:depth", slotCount: 3, slotByteLength: 640 * 480 * 2);
 
 if (ring.TryAcquireWriteSlot(out var write))
 {

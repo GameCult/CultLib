@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using GameCult.Networking;
 using R3;
 
@@ -291,6 +292,7 @@ namespace GameCult.Mesh
     /// </summary>
     public sealed class CultMeshVerseCatalog : IDisposable
     {
+        private readonly object _gate = new();
         private readonly Dictionary<string, CultMeshVerseDescriptor> _verses = new(StringComparer.Ordinal);
         private readonly Subject<CultMeshVerseDescriptor> _updates = new();
         private bool _disposed;
@@ -298,7 +300,16 @@ namespace GameCult.Mesh
         /// <summary>
         /// Gets all known Verses.
         /// </summary>
-        public IReadOnlyList<CultMeshVerseDescriptor> Verses => _verses.Values.OrderBy(verse => verse.VerseId, StringComparer.Ordinal).ToArray();
+        public IReadOnlyList<CultMeshVerseDescriptor> Verses
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _verses.Values.OrderBy(verse => verse.VerseId, StringComparer.Ordinal).ToArray();
+                }
+            }
+        }
 
         /// <summary>
         /// Watches Verse discovery updates.
@@ -314,10 +325,19 @@ namespace GameCult.Mesh
         /// </summary>
         public void Upsert(CultMeshVerseDescriptor verse)
         {
-            ThrowIfDisposed();
             if (verse == null) throw new ArgumentNullException(nameof(verse));
-            _verses[verse.VerseId] = verse;
-            _updates.OnNext(verse);
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                _verses[verse.VerseId] = verse;
+            }
+            try
+            {
+                _updates.OnNext(verse);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         /// <summary>
@@ -338,9 +358,12 @@ namespace GameCult.Mesh
         /// </summary>
         public CultMeshVerseDescriptor? Get(string verseId)
         {
-            ThrowIfDisposed();
             if (string.IsNullOrWhiteSpace(verseId)) throw new ArgumentException("Value must be non-empty.", nameof(verseId));
-            return _verses.TryGetValue(verseId, out var verse) ? verse : null;
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                return _verses.TryGetValue(verseId, out var verse) ? verse : null;
+            }
         }
 
         /// <summary>
@@ -348,31 +371,38 @@ namespace GameCult.Mesh
         /// </summary>
         public IReadOnlyList<CultMeshVerseDescriptor> FindTransferTargets(CultMeshVerseDescriptor source)
         {
-            ThrowIfDisposed();
             if (source == null) throw new ArgumentNullException(nameof(source));
-            return _verses.Values
-                .Where(verse => !string.Equals(verse.VerseId, source.VerseId, StringComparison.Ordinal) &&
-                                verse.CanTransferFrom(source))
-                .OrderBy(verse => verse.VerseId, StringComparer.Ordinal)
-                .ToArray();
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                return _verses.Values
+                    .Where(verse => !string.Equals(verse.VerseId, source.VerseId, StringComparison.Ordinal) &&
+                                    verse.CanTransferFrom(source))
+                    .OrderBy(verse => verse.VerseId, StringComparer.Ordinal)
+                    .ToArray();
+            }
         }
 
         /// <inheritdoc />
         public void Dispose()
         {
-            if (_disposed)
+            lock (_gate)
             {
-                return;
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                _verses.Clear();
             }
 
-            _disposed = true;
             _updates.Dispose();
-            _verses.Clear();
         }
 
         private void ThrowIfDisposed()
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed))
             {
                 throw new ObjectDisposedException(nameof(CultMeshVerseCatalog));
             }

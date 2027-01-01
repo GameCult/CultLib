@@ -241,13 +241,33 @@ namespace GameCult.Mesh
 
     public sealed class CultMeshAuthorityLeaseCatalog : ICultMeshAuthorityLeaseSource
     {
+        private readonly object _gate = new();
         private readonly Dictionary<string, CultMeshAuthorityLease> _leases = new(StringComparer.Ordinal);
-        public IReadOnlyList<CultMeshAuthorityLease> Leases => _leases.Values.OrderBy(lease => lease.LeaseId, StringComparer.Ordinal).ToArray();
-        public void Upsert(CultMeshAuthorityLease lease) { if (lease == null) throw new ArgumentNullException(nameof(lease)); _leases[lease.LeaseId] = lease; }
+        public IReadOnlyList<CultMeshAuthorityLease> Leases
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _leases.Values.OrderBy(lease => lease.LeaseId, StringComparer.Ordinal).ToArray();
+                }
+            }
+        }
+        public void Upsert(CultMeshAuthorityLease lease)
+        {
+            if (lease == null) throw new ArgumentNullException(nameof(lease));
+            lock (_gate)
+            {
+                _leases[lease.LeaseId] = lease;
+            }
+        }
         public CultMeshAuthorityLease? Get(string leaseId)
         {
             if (string.IsNullOrWhiteSpace(leaseId)) throw new ArgumentException("Value must be non-empty.", nameof(leaseId));
-            return _leases.TryGetValue(leaseId, out var lease) ? lease : null;
+            lock (_gate)
+            {
+                return _leases.TryGetValue(leaseId, out var lease) ? lease : null;
+            }
         }
 
         [Obsolete("Authority decisions belong to CultMeshAuthorityResolver. This compatibility path denies unsigned and unverifiable leases.")]
