@@ -23,6 +23,8 @@ namespace GameCult.Mesh
         public const string ReadReplica = "read-replica";
         /// <summary>Peer can observe simulation facts.</summary>
         public const string SimulationObserver = "simulation-observer";
+        /// <summary>Peer can submit client-predicted input documents.</summary>
+        public const string ClientPredictor = "client-predictor";
     }
 
     /// <summary>
@@ -145,12 +147,33 @@ namespace GameCult.Mesh
     /// </summary>
     public sealed class CultMeshPeerCatalog : IDisposable
     {
+        private readonly object _gate = new();
         private readonly Dictionary<string, CultMeshPeerCard> _peers = new(StringComparer.Ordinal);
         private readonly Subject<CultMeshPeerCard> _updates = new();
         private bool _disposed;
 
         /// <summary>Gets all known peers.</summary>
-        public IReadOnlyList<CultMeshPeerCard> Peers => _peers.Values.OrderBy(peer => peer.PeerId, StringComparer.Ordinal).ToArray();
+        public IReadOnlyList<CultMeshPeerCard> Peers
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _peers.Values.OrderBy(peer => peer.PeerId, StringComparer.Ordinal).ToArray();
+                }
+            }
+        }
+
+        /// <summary>Gets a peer card by peer id, if present.</summary>
+        public CultMeshPeerCard? Get(string peerId)
+        {
+            if (string.IsNullOrWhiteSpace(peerId)) throw new ArgumentException("Value must be non-empty.", nameof(peerId));
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                return _peers.TryGetValue(peerId, out var card) ? card : null;
+            }
+        }
 
         /// <summary>Watches peer card updates.</summary>
         public Observable<CultMeshPeerCard> Watch()
@@ -162,10 +185,19 @@ namespace GameCult.Mesh
         /// <summary>Adds or replaces a peer card.</summary>
         public void Upsert(CultMeshPeerCard card)
         {
-            ThrowIfDisposed();
             if (card == null) throw new ArgumentNullException(nameof(card));
-            _peers[card.PeerId] = card;
-            _updates.OnNext(card);
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                _peers[card.PeerId] = card;
+            }
+            try
+            {
+                _updates.OnNext(card);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         /// <summary>Adds or replaces peer cards from a wire response.</summary>
@@ -182,13 +214,16 @@ namespace GameCult.Mesh
         /// <summary>Finds peers by Verse and optional role.</summary>
         public IReadOnlyList<CultMeshPeerCard> Find(string verseId, string? role = null)
         {
-            ThrowIfDisposed();
             if (string.IsNullOrWhiteSpace(verseId)) throw new ArgumentException("Value must be non-empty.", nameof(verseId));
-            return _peers.Values
-                .Where(peer => string.Equals(peer.VerseId, verseId, StringComparison.Ordinal))
-                .Where(peer => string.IsNullOrWhiteSpace(role) || peer.HasRole(role!))
-                .OrderBy(peer => peer.PeerId, StringComparer.Ordinal)
-                .ToArray();
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                return _peers.Values
+                    .Where(peer => string.Equals(peer.VerseId, verseId, StringComparison.Ordinal))
+                    .Where(peer => string.IsNullOrWhiteSpace(role) || peer.HasRole(role!))
+                    .OrderBy(peer => peer.PeerId, StringComparer.Ordinal)
+                    .ToArray();
+            }
         }
 
         /// <summary>Finds peers that advertise a Verse role and are authorized by the supplied lease catalog.</summary>
@@ -251,19 +286,23 @@ namespace GameCult.Mesh
         /// <inheritdoc />
         public void Dispose()
         {
-            if (_disposed)
+            lock (_gate)
             {
-                return;
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                _peers.Clear();
             }
 
-            _disposed = true;
             _updates.Dispose();
-            _peers.Clear();
         }
 
         private void ThrowIfDisposed()
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed))
             {
                 throw new ObjectDisposedException(nameof(CultMeshPeerCatalog));
             }
@@ -282,6 +321,7 @@ namespace GameCult.Mesh
     /// </summary>
     public sealed class CultMeshPeerExchangeServer : IDisposable
     {
+        private const int MaxPeerExchangeLimit = 256;
         private readonly Server _server;
         private readonly CultMeshPeerCatalog _catalog;
         private readonly Func<CultMeshPeerExchangeRequestMessage, CultNetServerPeer, Task> _requestHandler;
@@ -315,10 +355,11 @@ namespace GameCult.Mesh
             var roles = request.Roles == null || request.Roles.Length == 0
                 ? null
                 : new HashSet<string>(request.Roles, StringComparer.Ordinal);
+            var limit = Math.Max(0, Math.Min(MaxPeerExchangeLimit, request.Limit ?? MaxPeerExchangeLimit));
             var peers = _catalog.Find(request.VerseId)
                 .Where(peer => known == null || !known.Contains(peer.PeerId))
                 .Where(peer => roles == null || peer.Roles.Any(role => roles.Contains(role)))
-                .Take(request.Limit ?? int.MaxValue)
+                .Take(limit)
                 .Select(peer => peer.ToMessage())
                 .ToArray();
 
@@ -345,8 +386,34 @@ namespace GameCult.Mesh
 
         private Task HandleRequestAsync(CultMeshPeerExchangeRequestMessage request, CultNetServerPeer peer)
         {
-            peer.SendCultNet(CreateResponse(request));
+            try
+            {
+                if (request == null || string.IsNullOrWhiteSpace(request.VerseId))
+                {
+                    SendError(peer, CultNetErrorMessage.ForMessageInvalid("verseId", "Peer exchange requires a verseId."), request?.MessageId);
+                    return Task.CompletedTask;
+                }
+
+                peer.SendCultNet(CreateResponse(request));
+            }
+            catch (Exception error)
+            {
+                SendError(peer, CultNetErrorMessage.ForMessageInvalid("request", error.Message), request?.MessageId);
+            }
+
             return Task.CompletedTask;
+        }
+
+        private static void SendError(CultNetServerPeer peer, CultNetErrorMessage error, string? messageId)
+        {
+            if (!string.IsNullOrWhiteSpace(messageId))
+            {
+                peer.SendCultNet(CultNetErrorV1Message.From(error, messageId));
+            }
+            else
+            {
+                peer.SendCultNet(error);
+            }
         }
     }
 
@@ -427,6 +494,14 @@ namespace GameCult.Mesh
                     completion.TrySetResult(response);
                 }
             });
+            client.OnCultNet<CultNetErrorV1Message>(error =>
+            {
+                if (string.IsNullOrWhiteSpace(error.MessageId) ||
+                    string.Equals(error.MessageId, messageId, StringComparison.Ordinal))
+                {
+                    completion.TrySetException(new InvalidOperationException(error.Error));
+                }
+            });
             client.OnCultNet<CultNetErrorMessage>(error =>
                 completion.TrySetException(new InvalidOperationException(error.Error)));
 
@@ -463,6 +538,14 @@ namespace GameCult.Mesh
             {
                 if (string.Equals(response.MessageId, messageId, StringComparison.Ordinal)) completion.TrySetResult(response);
             });
+            using var errorV1Subscription = session.OnCultNet<CultNetErrorV1Message>(error =>
+            {
+                if (string.IsNullOrWhiteSpace(error.MessageId) ||
+                    string.Equals(error.MessageId, messageId, StringComparison.Ordinal))
+                {
+                    completion.TrySetException(new InvalidOperationException(error.Error));
+                }
+            });
             using var errorSubscription = session.OnCultNet<CultNetErrorMessage>(error =>
                 completion.TrySetException(new InvalidOperationException(error.Error)));
             session.SendCultNet(new CultMeshPeerExchangeRequestMessage
@@ -491,17 +574,37 @@ namespace GameCult.Mesh
             if (string.IsNullOrWhiteSpace(verseId)) throw new ArgumentException("Value must be non-empty.", nameof(verseId));
 
             var count = 0;
+            var succeeded = false;
+            var errors = new List<Exception>();
             foreach (var endpoint in endpoints.Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.Ordinal))
             {
-                var response = await FetchAsync(endpoint, new CultMeshPeerExchangeRequestMessage
+                try
                 {
-                    VerseId = verseId,
-                    Roles = roles?.Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.Ordinal).ToArray(),
-                    KnownPeerIds = catalog.Find(verseId).Select(peer => peer.PeerId).ToArray(),
-                    Limit = limit
-                }).ConfigureAwait(false);
-                catalog.Upsert(response);
-                count += response.Peers.Length;
+                    var response = await FetchAsync(endpoint, new CultMeshPeerExchangeRequestMessage
+                    {
+                        VerseId = verseId,
+                        Roles = roles?.Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.Ordinal).ToArray(),
+                        KnownPeerIds = catalog.Find(verseId).Select(peer => peer.PeerId).ToArray(),
+                        Limit = limit
+                    }).ConfigureAwait(false);
+                    catalog.Upsert(response);
+                    count += response.Peers.Length;
+                    succeeded = true;
+                }
+                catch (Exception error)
+                {
+                    errors.Add(error);
+                }
+            }
+
+            if (!succeeded && errors.Count > 0)
+            {
+                if (errors.Count == 1)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(errors[0]).Throw();
+                }
+
+                throw new AggregateException("All peer exchange discovery endpoints failed.", errors);
             }
 
             return count;

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using GameCult.Caching;
 using GameCult.Networking;
@@ -53,6 +54,21 @@ namespace GameCult.Mesh
         /// Gets or sets whether the node should answer peer exchange requests from the session peer catalog.
         /// </summary>
         public bool ServePeerExchange { get; set; } = true;
+
+        /// <summary>
+        /// Gets or sets the Verse identity used when constructing local authority requests.
+        /// </summary>
+        public string VerseId { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Gets or sets the local peer card used for prediction and commit authority checks.
+        /// </summary>
+        public CultMeshPeerCard? LocalPeer { get; set; }
+
+        /// <summary>
+        /// Gets or sets an explicit authority epoch override for local session operations.
+        /// </summary>
+        public long? AuthorityEpoch { get; set; }
     }
 
     /// <summary>
@@ -60,8 +76,14 @@ namespace GameCult.Mesh
     /// </summary>
     public sealed class CultMeshGameSession : IDisposable
     {
+        private const int MaxCommittedFactIds = 65_536;
         private readonly List<IDisposable> _owned = new();
         private readonly HashSet<string> _committedFactIds = new(StringComparer.Ordinal);
+        private readonly Queue<string> _committedFactOrder = new();
+        private readonly SemaphoreSlim _commitGate = new(1, 1);
+        private readonly string _verseId;
+        private readonly CultMeshPeerCard? _localPeer;
+        private readonly long? _authorityEpoch;
         private bool _disposed;
 
         /// <summary>
@@ -71,12 +93,22 @@ namespace GameCult.Mesh
         {
             Node = node ?? throw new ArgumentNullException(nameof(node));
             options ??= new CultMeshGameSessionOptions();
+            if (options.AuthorityEpoch < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(options), "Authority epoch must be non-negative.");
+            }
+
             VerseCatalog = options.VerseCatalog ?? new CultMeshVerseCatalog();
             PeerCatalog = options.PeerCatalog ?? new CultMeshPeerCatalog();
             AuthorityLeases = options.AuthorityLeases ?? new CultMeshAuthorityLeaseCatalog();
             AuthorityResolver = options.AuthorityResolver ?? CultMeshAuthorityResolver.CreateDenyByDefault(AuthorityLeases);
             ObservationHub = new CultNetSimulationObservationHub(options.ConsensusOptions);
             FactCommitter = new CultMeshSimulationFactCommitter(Node.Database);
+            _localPeer = options.LocalPeer;
+            _authorityEpoch = options.AuthorityEpoch;
+            _verseId = !string.IsNullOrWhiteSpace(options.VerseId)
+                ? options.VerseId.Trim()
+                : _localPeer?.VerseId ?? "default";
 
             if (options.VerseCatalog == null)
             {
@@ -161,6 +193,10 @@ namespace GameCult.Mesh
         public Task<CultRecordHandle<T>> PredictAsync<T>(CultRecordKey key, T document) where T : class
         {
             ThrowIfDisposed();
+            var localPeer = ResolveLocalPeer();
+            var shard = ResolveShardForKey(key);
+            var epoch = _authorityEpoch ?? shard?.Epoch ?? 0;
+            Authorize(localPeer, CultMeshPeerRoles.ClientPredictor, shard?.ShardId, epoch, nameof(PredictAsync));
             return Node.Database.PutPredictedAsync(key, document);
         }
 
@@ -171,6 +207,19 @@ namespace GameCult.Mesh
             CultNetSimulationObservation observation)
         {
             ThrowIfDisposed();
+            if (observation == null) throw new ArgumentNullException(nameof(observation));
+            if (observation.ShardEpoch < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(observation), "Shard epoch must be non-negative.");
+            }
+
+            var witnessPeer = ResolveWitnessPeer(observation.WitnessRuntimeId);
+            Authorize(
+                witnessPeer,
+                CultMeshPeerRoles.SimulationObserver,
+                observation.ShardId,
+                observation.ShardEpoch,
+                nameof(SubmitObservation));
             return ObservationHub.Submit(observation);
         }
 
@@ -181,7 +230,7 @@ namespace GameCult.Mesh
             CultNetSimulationObservation observation)
         {
             ThrowIfDisposed();
-            var candidates = ObservationHub.Submit(observation);
+            var candidates = SubmitObservation(observation);
             return await CommitQuorumCandidatesAsync(candidates).ConfigureAwait(false);
         }
 
@@ -194,22 +243,74 @@ namespace GameCult.Mesh
             ThrowIfDisposed();
             if (candidates == null) throw new ArgumentNullException(nameof(candidates));
 
-            var handles = new List<CultRecordHandle<CultMeshSimulationFact>>();
-            foreach (var candidate in candidates.Where(candidate => candidate.HasQuorum))
+            var candidateList = candidates.ToArray();
+            var quorumCandidates = candidateList.Where(candidate => candidate != null && candidate.HasQuorum).ToArray();
+            var localPeer = ResolveLocalPeer();
+            if (quorumCandidates.Length == 0)
             {
-                var factId = CultMeshSimulationFact.ComputeFactId(candidate);
-                if (!_committedFactIds.Add(factId))
+                var defaultShard = Node.Database.Shards.FirstOrDefault(shard => shard.IsPrimary)
+                    ?? Node.Database.Shards.FirstOrDefault();
+                Authorize(
+                    localPeer,
+                    CultMeshPeerRoles.ShardPrimary,
+                    defaultShard?.ShardId,
+                    _authorityEpoch ?? defaultShard?.Epoch ?? 0,
+                    nameof(CommitQuorumCandidatesAsync));
+                return Array.Empty<CultRecordHandle<CultMeshSimulationFact>>();
+            }
+
+            foreach (var scope in quorumCandidates
+                         .Select(candidate => (candidate.ShardId, candidate.ShardEpoch))
+                         .Distinct())
+            {
+                if (scope.ShardEpoch < 0)
                 {
-                    continue;
+                    throw new ArgumentOutOfRangeException(nameof(candidates), "Candidate shard epoch must be non-negative.");
                 }
 
-                var key = CultMeshSimulationFact.CreateRecordKey(candidate);
-                if (await Node.Database.GetAsync<CultMeshSimulationFact>(key).ConfigureAwait(false) != null)
-                {
-                    continue;
-                }
+                Authorize(
+                    localPeer,
+                    CultMeshPeerRoles.ShardPrimary,
+                    scope.ShardId,
+                    scope.ShardEpoch,
+                    nameof(CommitQuorumCandidatesAsync));
+            }
 
-                handles.Add(await FactCommitter.CommitAsync(candidate).ConfigureAwait(false));
+            var handles = new List<CultRecordHandle<CultMeshSimulationFact>>();
+            await _commitGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                ThrowIfDisposed();
+                foreach (var candidate in quorumCandidates)
+                {
+                    var factId = CultMeshSimulationFact.ComputeFactId(candidate);
+                    var key = CultMeshSimulationFact.CreateRecordKey(candidate);
+                    var existing = await Node.Database.GetAsync<CultMeshSimulationFact>(key).ConfigureAwait(false);
+                    if (existing != null)
+                    {
+                        if (!string.Equals(existing.ClaimHash, candidate.ClaimHash, StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException(
+                                $"Simulation fact slot '{key.Value}' is already committed with claim hash '{existing.ClaimHash}' (cannot overwrite with '{candidate.ClaimHash}').");
+                        }
+
+                        TrackCommittedFactId(factId);
+                        continue;
+                    }
+
+                    if (_committedFactIds.Contains(factId))
+                    {
+                        continue;
+                    }
+
+                    var handle = await FactCommitter.CommitAsync(candidate).ConfigureAwait(false);
+                    TrackCommittedFactId(factId);
+                    handles.Add(handle);
+                }
+            }
+            finally
+            {
+                _commitGate.Release();
             }
 
             return handles;
@@ -231,6 +332,81 @@ namespace GameCult.Mesh
 
             ObservationHub.Dispose();
             _owned.Clear();
+        }
+
+        private CultMeshPeerCard ResolveLocalPeer()
+        {
+            if (_localPeer != null)
+            {
+                return _localPeer;
+            }
+
+            var runtimeId = Node.Database.Shards.FirstOrDefault()?.OwnerRuntimeId ?? "local";
+            return PeerCatalog.Get(runtimeId)
+                ?? new CultMeshPeerCard(runtimeId, _verseId, Array.Empty<string>(), authorityLeaseId: null);
+        }
+
+        private CultMeshPeerCard ResolveWitnessPeer(string witnessRuntimeId)
+        {
+            if (string.IsNullOrWhiteSpace(witnessRuntimeId))
+            {
+                throw new ArgumentException("Witness runtime id must be non-empty.", nameof(witnessRuntimeId));
+            }
+
+            var existing = PeerCatalog.Get(witnessRuntimeId);
+            if (existing != null)
+            {
+                return existing;
+            }
+
+            if (_localPeer != null && string.Equals(_localPeer.PeerId, witnessRuntimeId, StringComparison.Ordinal))
+            {
+                return _localPeer;
+            }
+
+            return new CultMeshPeerCard(witnessRuntimeId, _verseId, Array.Empty<string>(), authorityLeaseId: null);
+        }
+
+        private CultNetShardDescriptor? ResolveShardForKey(CultRecordKey key)
+        {
+            return Node.Database.Shards.FirstOrDefault(shard =>
+                       !string.IsNullOrEmpty(shard.KeyPrefix) &&
+                       key.Value.StartsWith(shard.KeyPrefix!, StringComparison.Ordinal))
+                ?? Node.Database.Shards.FirstOrDefault(shard => shard.IsPrimary)
+                ?? Node.Database.Shards.FirstOrDefault();
+        }
+
+        private void Authorize(
+            CultMeshPeerCard peer,
+            string role,
+            string? shardId,
+            long authorityEpoch,
+            string operation)
+        {
+            var decision = AuthorityResolver.Resolve(
+                new CultMeshAuthorityRequest(peer, role, shardId, authorityEpoch));
+            if (!decision.IsAuthorized)
+            {
+                throw new UnauthorizedAccessException(
+                    $"CultMesh game session denied '{operation}' for peer '{peer.PeerId}' (role '{role}', reason '{decision.DenialReason}').");
+            }
+        }
+
+        private void TrackCommittedFactId(string factId)
+        {
+            if (_committedFactIds.Contains(factId))
+            {
+                return;
+            }
+
+            while (_committedFactOrder.Count >= MaxCommittedFactIds)
+            {
+                var oldest = _committedFactOrder.Dequeue();
+                _committedFactIds.Remove(oldest);
+            }
+
+            _committedFactOrder.Enqueue(factId);
+            _committedFactIds.Add(factId);
         }
 
         private void ThrowIfDisposed()

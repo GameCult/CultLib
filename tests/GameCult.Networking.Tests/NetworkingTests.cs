@@ -7016,8 +7016,60 @@ namespace GameCult.Networking.Tests
                     ]
                 }
             });
+            var leases = new CultMeshAuthorityLeaseCatalog();
+            var peers = new CultMeshPeerCatalog();
+            var now = DateTimeOffset.UtcNow;
+            leases.Upsert(new CultMeshAuthorityLease(
+                "lease:runtime-a",
+                "arena-verse",
+                "runtime-a",
+                [CultMeshPeerRoles.ShardPrimary, CultMeshPeerRoles.SimulationObserver, CultMeshPeerRoles.ClientPredictor],
+                ["arena"],
+                "odin",
+                now.AddMinutes(-1),
+                now.AddMinutes(10),
+                signature: "test-sig",
+                authorityEpoch: 4));
+            leases.Upsert(new CultMeshAuthorityLease(
+                "lease:watcher-1",
+                "arena-verse",
+                "watcher-1",
+                [CultMeshPeerRoles.SimulationObserver],
+                ["arena"],
+                "odin",
+                now.AddMinutes(-1),
+                now.AddMinutes(10),
+                signature: "test-sig",
+                authorityEpoch: 4));
+            leases.Upsert(new CultMeshAuthorityLease(
+                "lease:watcher-2",
+                "arena-verse",
+                "watcher-2",
+                [CultMeshPeerRoles.SimulationObserver],
+                ["arena"],
+                "odin",
+                now.AddMinutes(-1),
+                now.AddMinutes(10),
+                signature: "test-sig",
+                authorityEpoch: 4));
+            peers.Upsert(new CultMeshPeerCard("runtime-a", "arena-verse", Array.Empty<string>(),
+                [CultMeshPeerRoles.ShardPrimary], ["arena"], authorityLeaseId: "lease:runtime-a"));
+            peers.Upsert(new CultMeshPeerCard("watcher-1", "arena-verse", Array.Empty<string>(),
+                [CultMeshPeerRoles.SimulationObserver], ["arena"], authorityLeaseId: "lease:watcher-1"));
+            peers.Upsert(new CultMeshPeerCard("watcher-2", "arena-verse", Array.Empty<string>(),
+                [CultMeshPeerRoles.SimulationObserver], ["arena"], authorityLeaseId: "lease:watcher-2"));
+            var resolver = new CultMeshAuthorityResolver(
+                leases,
+                new TestAllowSignatureVerifier(),
+                new TestNoRevocations(),
+                CultMeshSystemClock.Instance);
+
             using var session = CultMesh.CreateGameSession(node, new CultMeshGameSessionOptions
             {
+                VerseId = "arena-verse",
+                AuthorityLeases = leases,
+                PeerCatalog = peers,
+                AuthorityResolver = resolver,
                 ConsensusOptions = new CultNetSimulationConsensusOptions
                 {
                     MinimumWitnesses = 2,
@@ -7095,6 +7147,145 @@ namespace GameCult.Networking.Tests
             Assert.That(
                 async () => await committer.CommitAsync(candidate),
                 Throws.TypeOf<InvalidOperationException>().With.Message.Contains("before quorum"));
+        }
+
+        [Test]
+        public void CultNetSimulationConsensus_RejectsNonFiniteWeights_AndDuplicateWeightInflation()
+        {
+            var originalHash = CultNetSimulationObservation.ComputeClaimHash("original");
+            var forgedHash = CultNetSimulationObservation.ComputeClaimHash("forged");
+            var consensus = new CultNetSimulationConsensus(new CultNetSimulationConsensusOptions
+            {
+                MinimumWitnesses = 1,
+                MinimumWeight = 1d,
+                QuorumRatio = 0.5d
+            });
+
+            var candidates = consensus.BuildCandidates(
+            [
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-1",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 10,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = originalHash,
+                    Weight = 1d
+                },
+                // Duplicate witness with inflated weight must NOT override earlier claim.
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-1",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 10,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = forgedHash,
+                    Weight = 100d
+                },
+                // Non-finite weights (+Infinity, NaN) must be rejected.
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-inf",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 10,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = forgedHash,
+                    Weight = double.PositiveInfinity
+                },
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-nan",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 10,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = forgedHash,
+                    Weight = double.NaN
+                }
+            ]);
+
+            Assert.That(candidates, Has.Count.EqualTo(1));
+            Assert.That(candidates[0].ClaimHash, Is.EqualTo(originalHash));
+            Assert.That(candidates[0].WitnessCount, Is.EqualTo(1));
+            Assert.That(candidates[0].TotalWeight, Is.EqualTo(1d));
+        }
+
+        [Test]
+        public void CultNetSimulationConsensus_EscapesDelimiterInjectionInKeys()
+        {
+            var claimA = CultNetSimulationObservation.ComputeClaimHash("a");
+            var claimB = CultNetSimulationObservation.ComputeClaimHash("b");
+            var consensus = new CultNetSimulationConsensus();
+
+            // Crafted '|' inside fields must not collide across ShardId / SubjectId / WitnessRuntimeId boundaries.
+            var candidates = consensus.BuildCandidates(
+            [
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "w",
+                    ShardId = "a|1",
+                    ShardEpoch = 2,
+                    Frame = 3,
+                    SubjectId = "b",
+                    ClaimKind = "hit",
+                    ClaimHash = claimA
+                },
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "w",
+                    ShardId = "a",
+                    ShardEpoch = 1,
+                    Frame = 2,
+                    SubjectId = "3|b",
+                    ClaimKind = "hit",
+                    ClaimHash = claimB
+                }
+            ]);
+
+            Assert.That(candidates, Has.Count.EqualTo(2));
+        }
+
+        [Test]
+        public void CultNetSimulationObservationHub_EvictsOldestBeyondMaxObservations()
+        {
+            using var hub = new CultNetSimulationObservationHub(new CultNetSimulationConsensusOptions
+            {
+                MaxObservations = 3
+            });
+
+            for (var frame = 1; frame <= 5; frame++)
+            {
+                hub.Submit(new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "w-" + frame,
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = frame,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", frame.ToString())
+                });
+            }
+
+            Assert.That(hub.Observations, Has.Count.EqualTo(3));
+            Assert.That(hub.Observations.Select(o => o.Frame).ToArray(), Is.EqualTo(new[] { 3L, 4L, 5L }));
+        }
+
+        private sealed class TestAllowSignatureVerifier : ICultMeshAuthoritySignatureVerifier
+        {
+            public bool Verify(CultMeshAuthorityLease lease) => !string.IsNullOrWhiteSpace(lease.Signature);
+        }
+
+        private sealed class TestNoRevocations : ICultMeshAuthorityRevocationSource
+        {
+            public bool IsRevoked(string leaseId, long authorityEpoch) => false;
         }
 
         [Test]

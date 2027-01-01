@@ -1119,8 +1119,37 @@ namespace GameCult.Networking.Tests
                 StartServer = false,
                 DatabaseOptions = ClientOptions()
             });
+            var now = DateTimeOffset.UtcNow;
+            var leases = new GameCult.Mesh.CultMeshAuthorityLeaseCatalog();
+            leases.Upsert(new GameCult.Mesh.CultMeshAuthorityLease(
+                "lease:journal-predict",
+                "journal-verse",
+                "local",
+                [GameCult.Mesh.CultMeshPeerRoles.ClientPredictor],
+                null,
+                "odin",
+                now.AddMinutes(-1),
+                now.AddMinutes(10),
+                signature: "test-sig",
+                authorityEpoch: 1));
+            var peers = new GameCult.Mesh.CultMeshPeerCatalog();
+            peers.Upsert(new GameCult.Mesh.CultMeshPeerCard(
+                "local",
+                "journal-verse",
+                Array.Empty<string>(),
+                [GameCult.Mesh.CultMeshPeerRoles.ClientPredictor],
+                null,
+                authorityLeaseId: "lease:journal-predict"));
             using var session = GameCult.Mesh.CultMesh.CreateGameSession(node, new GameCult.Mesh.CultMeshGameSessionOptions
             {
+                VerseId = "journal-verse",
+                AuthorityLeases = leases,
+                PeerCatalog = peers,
+                AuthorityResolver = new GameCult.Mesh.CultMeshAuthorityResolver(
+                    leases,
+                    new JournalAllowSignatureVerifier(),
+                    new JournalNoRevocations(),
+                    GameCult.Mesh.CultMeshSystemClock.Instance),
                 ServeSimulationObservations = false,
                 ServeVerseDiscovery = false,
                 ServePeerExchange = false
@@ -1194,6 +1223,16 @@ namespace GameCult.Networking.Tests
 
             Assert.That(replica.GetMutationLog(ShardId).Select(entry => entry.Sequence), Is.EqualTo(Enumerable.Range(1, rounds).Select(i => (long)i)),
                 "a replica's log holds every entry of the primary's, whoever removed the key first");
+        }
+
+        private sealed class JournalAllowSignatureVerifier : GameCult.Mesh.ICultMeshAuthoritySignatureVerifier
+        {
+            public bool Verify(GameCult.Mesh.CultMeshAuthorityLease lease) => !string.IsNullOrWhiteSpace(lease.Signature);
+        }
+
+        private sealed class JournalNoRevocations : GameCult.Mesh.ICultMeshAuthorityRevocationSource
+        {
+            public bool IsRevoked(string leaseId, long authorityEpoch) => false;
         }
     }
 }

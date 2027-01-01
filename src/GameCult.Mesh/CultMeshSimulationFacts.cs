@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using GameCult.Caching;
 using GameCult.Networking;
@@ -109,7 +110,12 @@ namespace GameCult.Mesh
         }
 
         /// <summary>
-        /// Builds a stable fact id for a consensus candidate.
+        /// Builds the deterministic slot key for a consensus candidate over
+        /// <c>(ShardId, ShardEpoch, Frame, SubjectId, ClaimKind)</c>.
+        /// <see cref="CultNetSimulationConsensusCandidate.ClaimHash"/> is intentionally excluded because
+        /// only one fact may commit per subject/frame slot across C#, Python, and TypeScript interop;
+        /// conflicting claims for an already-committed slot are rejected by
+        /// <see cref="CultMeshSimulationFactCommitter.CommitAsync"/>.
         /// </summary>
         public static string ComputeFactId(CultNetSimulationConsensusCandidate candidate)
         {
@@ -160,6 +166,7 @@ namespace GameCult.Mesh
     public sealed class CultMeshSimulationFactCommitter
     {
         private readonly CultNetDatabase _database;
+        private readonly SemaphoreSlim _commitGate = new(1, 1);
 
         /// <summary>
         /// Creates a simulation fact committer.
@@ -170,7 +177,8 @@ namespace GameCult.Mesh
         }
 
         /// <summary>
-        /// Commits a quorum candidate as a simulation fact document.
+        /// Commits a quorum candidate as a simulation fact document. Rejects conflicting claims
+        /// targeting an already-committed slot and treats identical re-commits as idempotent.
         /// </summary>
         public async Task<CultRecordHandle<CultMeshSimulationFact>> CommitAsync(
             CultNetSimulationConsensusCandidate candidate)
@@ -181,9 +189,29 @@ namespace GameCult.Mesh
                 throw new InvalidOperationException("Simulation candidate cannot be committed before quorum.");
             }
 
-            var fact = CultMeshSimulationFact.FromCandidate(candidate);
-            return await _database.PutAsync(CultMeshSimulationFact.CreateRecordKey(candidate), fact)
-                .ConfigureAwait(false);
+            var key = CultMeshSimulationFact.CreateRecordKey(candidate);
+            await _commitGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var existing = await _database.GetAsync<CultMeshSimulationFact>(key).ConfigureAwait(false);
+                if (existing != null)
+                {
+                    if (!string.Equals(existing.ClaimHash, candidate.ClaimHash, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(
+                            $"Simulation fact slot '{key.Value}' is already committed with claim hash '{existing.ClaimHash}' (cannot overwrite with '{candidate.ClaimHash}').");
+                    }
+
+                    return new CultRecordHandle<CultMeshSimulationFact>(key);
+                }
+
+                var fact = CultMeshSimulationFact.FromCandidate(candidate);
+                return await _database.PutAsync(key, fact).ConfigureAwait(false);
+            }
+            finally
+            {
+                _commitGate.Release();
+            }
         }
     }
 }
