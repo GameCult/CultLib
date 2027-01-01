@@ -32,6 +32,17 @@ from .transport import (
 )
 
 
+from .framing import DEFAULT_MAX_PAYLOAD_BYTES
+
+_MSGPACK_UNPACK_LIMITS = {
+    "max_str_len": DEFAULT_MAX_PAYLOAD_BYTES,
+    "max_bin_len": DEFAULT_MAX_PAYLOAD_BYTES,
+    "max_array_len": 1_048_576,
+    "max_map_len": 262_144,
+    "max_ext_len": 1_048_576,
+}
+
+
 class CultNetSchemaTransport(Protocol):
     def __enter__(self) -> "CultNetSchemaTransport": ...
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None: ...
@@ -67,7 +78,7 @@ class CultNetRawClient:
         wire = message.to_wire() if isinstance(message, CultNetMessage) else message
         with self.open_transport() as transport:
             transport.send("schema", msgpack.packb(wire, use_bin_type=True))
-            response = msgpack.unpackb(transport.receive().payload, raw=False)
+            response = msgpack.unpackb(transport.receive().payload, raw=False, **_MSGPACK_UNPACK_LIMITS)
         if not isinstance(response, dict):
             raise ValueError("CultNet response must be a MessagePack map")
         schema_version = response.get("schemaVersion")
@@ -329,7 +340,7 @@ class CultNetDatabaseSubscription:
     def read_next(self) -> dict[str, Any]:
         if self._transport is None:
             raise RuntimeError("CultNet database subscription is not open")
-        response = msgpack.unpackb(self._transport.receive().payload, raw=False)
+        response = msgpack.unpackb(self._transport.receive().payload, raw=False, **_MSGPACK_UNPACK_LIMITS)
         if not isinstance(response, dict):
             raise ValueError("CultNet subscription response must be a MessagePack map")
         schema_version = response.get("schemaVersion")
