@@ -797,5 +797,68 @@ namespace GameCult.Geometry.Tests
             net.Values.Should().OnlyContain(value => value == 0,
                 "every shared undirected edge should be traversed in opposite directions by its quads");
         }
+
+        [Test]
+        public void Extract_stays_within_tight_allocation_budget_without_per_cell_or_quad_heap_objects()
+        {
+            var samples = Sphere(32);
+
+            // Warmup JIT
+            _ = CultGeometrySurfaceNets.Extract(samples);
+
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            var mesh = CultGeometrySurfaceNets.Extract(samples);
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+            // Old implementation allocated 7.3M+ small objects (int[], Dictionary entries, uint[4], tuples).
+            // Flat vertex-index array (31^3 * 4 = 119 KB) + Lists + output arrays should stay well under 2 MB.
+            mesh.QuadCount.Should().BeGreaterThan(0);
+            allocated.Should().BeLessThan(2_000_000);
+        }
+
+        [Test]
+        public void Extract_interpolates_without_overflow_across_extreme_float_values()
+        {
+            var samples = new float[2, 2, 2];
+            for (var x = 0; x < 2; x++)
+            for (var y = 0; y < 2; y++)
+            for (var z = 0; z < 2; z++)
+            {
+                samples[x, y, z] = float.MaxValue;
+            }
+
+            samples[0, 0, 0] = -float.MaxValue;
+
+            var mesh = CultGeometrySurfaceNets.Extract(samples, isoValue: 0f);
+
+            mesh.VertexCount.Should().Be(1);
+            mesh.Positions.Should().OnlyContain(value => float.IsFinite(value));
+            mesh.Positions[0].Should().BeApproximately(0.5f / 3f, 1e-6f);
+            mesh.Positions[1].Should().BeApproximately(0.5f / 3f, 1e-6f);
+            mesh.Positions[2].Should().BeApproximately(0.5f / 3f, 1e-6f);
+        }
+
+        [Test]
+        public void Extract_preserves_subcell_interpolation_precision_at_large_origin()
+        {
+            var samples = new float[2, 2, 2];
+            for (var x = 0; x < 2; x++)
+            for (var y = 0; y < 2; y++)
+            for (var z = 0; z < 2; z++)
+            {
+                samples[x, y, z] = 3f;
+            }
+
+            samples[0, 0, 0] = -1f; // crossing at 0.25 along x, y, z => local mean = 0.25 / 3
+
+            const float originCoord = 1e4f;
+            const float cellSize = 0.02f;
+            var mesh = CultGeometrySurfaceNets.Extract(samples, origin: new float3(originCoord, originCoord, originCoord), cellSize: cellSize);
+
+            mesh.VertexCount.Should().Be(1);
+            var expected = (float)(originCoord + (0.25d / 3d) * cellSize);
+            mesh.Positions[0].Should().BeApproximately(expected, 1e-3f);
+            mesh.Positions[0].Should().NotBe(originCoord);
+        }
     }
 }

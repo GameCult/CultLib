@@ -38,6 +38,95 @@ namespace GameCult.Geometry.Tests
         }
 
         [Test]
+        public void GeometryPrimitives_RejectInvalidCenterAndRadiusAndAvoidContainsOverflow()
+        {
+            Action badCircleRadius = () => _ = new CultCircle(float2.zero, float.NaN);
+            badCircleRadius.Should().Throw<ArgumentOutOfRangeException>();
+            Action infCircleRadius = () => _ = new CultCircle(float2.zero, float.PositiveInfinity);
+            infCircleRadius.Should().Throw<ArgumentOutOfRangeException>();
+            Action badCircleCenter = () => _ = new CultCircle(new float2(float.NaN, 0f), 1f);
+            badCircleCenter.Should().Throw<ArgumentException>();
+
+            Action badSphereRadius = () => _ = new CultSphere(float3.zero, float.NaN);
+            badSphereRadius.Should().Throw<ArgumentOutOfRangeException>();
+            Action infSphereRadius = () => _ = new CultSphere(float3.zero, float.PositiveInfinity);
+            infSphereRadius.Should().Throw<ArgumentOutOfRangeException>();
+            Action badSphereCenter = () => _ = new CultSphere(new float3(0f, float.PositiveInfinity, 0f), 1f);
+            badSphereCenter.Should().Throw<ArgumentException>();
+
+            // Radius * Radius overflows float.MaxValue at 1e20f; Contains must still evaluate accurately.
+            var hugeCircle = new CultCircle(float2.zero, 1e20f);
+            hugeCircle.Contains(new float2(1e30f, 0f)).Should().BeFalse();
+            hugeCircle.Contains(new float2(0.5e20f, 0.5e20f)).Should().BeTrue();
+
+            var hugeSphere = new CultSphere(float3.zero, 1e20f);
+            hugeSphere.Contains(new float3(1e30f, 0f, 0f)).Should().BeFalse();
+            hugeSphere.Contains(new float3(0.5e20f, 0.5e20f, 0.5e20f)).Should().BeTrue();
+        }
+
+        [Test]
+        public void GeometryDocuments_HandleNullArraysAndNormalizeNegativeZero()
+        {
+            var domain = new CultGeometryDomainDocument
+            {
+                RootKey = null!,
+                SourceRuntime = null!,
+                Root = new CultGeometryDomainNode
+                {
+                    Name = null!,
+                    Kind = null!,
+                    Translation = null!,
+                    RotationXyzw = null!,
+                    Claims = null!,
+                    Children = null!,
+                },
+            };
+            Action domainKey = () => _ = CultGeometryDomainDocument.CreateRecordKey(domain);
+            domainKey.Should().NotThrow();
+
+            var request = new CultGeometryBuildRequest
+            {
+                WorkerGroup = null!,
+                CameraPosition = null!,
+                FrustumMin = null!,
+                FrustumMax = null!,
+                SemanticFilter = null!,
+                RequestedChunkKeys = null!,
+                DirtyDomainKeys = null!,
+            };
+            Action requestKey = () => _ = CultGeometryBuildRequest.CreateRecordKey(request);
+            requestKey.Should().NotThrow();
+
+            var cut = new CultGeometrySelectedCutManifest
+            {
+                CutId = null!,
+                SelectedNodes = null!,
+                DeferredChildRequests = null!,
+                ParentFallbackNodes = null!,
+            };
+            Action cutKey = () => _ = CultGeometrySelectedCutManifest.CreateRecordKey(cut);
+            cutKey.Should().NotThrow();
+
+            var chunkPos = SampleChunk();
+            chunkPos.RenderMesh.Positions = [0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f];
+            var chunkNeg = SampleChunk();
+            chunkNeg.RenderMesh.Positions = [-0f, -0f, -0f, 1f, -0f, 0f, -0f, 1f, -0f];
+            CultGeometryChunkArtifact.CreateRecordKey(chunkNeg)
+                .Should().Be(CultGeometryChunkArtifact.CreateRecordKey(chunkPos));
+
+            var nullChunk = new CultGeometryChunkArtifact
+            {
+                ChunkId = null!,
+                SelectedCutId = null!,
+                SourceDomainKeys = null!,
+                SourceClaimKeys = null!,
+                RenderMesh = null!,
+            };
+            Action chunkKey = () => _ = CultGeometryChunkArtifact.CreateRecordKey(nullChunk);
+            chunkKey.Should().NotThrow();
+        }
+
+        [Test]
         public void GeometryPrimitives_PreserveWholeVectorsForSoaAndPhysicsQueries()
         {
             var sphere = new CultSphere(new float3(1f, 2f, 3f), 5f);

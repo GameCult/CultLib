@@ -15,9 +15,14 @@ namespace GameCult.Geometry
         [JsonConstructor]
         public CultCircle(float2 center, float radius)
         {
-            if (radius < 0f)
+            if (!float.IsFinite(center.x) || !float.IsFinite(center.y))
             {
-                throw new ArgumentOutOfRangeException(nameof(radius), "Radius cannot be negative.");
+                throw new ArgumentException("Center coordinates must be finite.", nameof(center));
+            }
+
+            if (!(radius >= 0f) || !float.IsFinite(radius))
+            {
+                throw new ArgumentOutOfRangeException(nameof(radius), "Radius must be finite and non-negative.");
             }
 
             Center = center;
@@ -45,14 +50,14 @@ namespace GameCult.Geometry
         public bool Contains(float2 point)
         {
             var delta = point - Center;
-            return math.lengthsq(delta) <= Radius * Radius;
+            return (float)Math.Sqrt((double)delta.x * delta.x + (double)delta.y * delta.y) <= Radius;
         }
 
         /// <summary>Returns whether this circle intersects a rectangle.</summary>
         public bool Intersects(rect rect)
         {
-            var clampedX = Math.Max(rect.min.x, Math.Min(Center.x, rect.max.x));
-            var clampedY = Math.Max(rect.min.y, Math.Min(Center.y, rect.max.y));
+            var clampedX = math.max(rect.min.x, math.min(Center.x, rect.max.x));
+            var clampedY = math.max(rect.min.y, math.min(Center.y, rect.max.y));
             return Contains(new float2(clampedX, clampedY));
         }
 
@@ -79,9 +84,14 @@ namespace GameCult.Geometry
         [JsonConstructor]
         public CultSphere(float3 center, float radius)
         {
-            if (radius < 0f)
+            if (!float.IsFinite(center.x) || !float.IsFinite(center.y) || !float.IsFinite(center.z))
             {
-                throw new ArgumentOutOfRangeException(nameof(radius), "Radius cannot be negative.");
+                throw new ArgumentException("Center coordinates must be finite.", nameof(center));
+            }
+
+            if (!(radius >= 0f) || !float.IsFinite(radius))
+            {
+                throw new ArgumentOutOfRangeException(nameof(radius), "Radius must be finite and non-negative.");
             }
 
             Center = center;
@@ -105,7 +115,7 @@ namespace GameCult.Geometry
         public bool Contains(float3 point)
         {
             var delta = point - Center;
-            return math.lengthsq(delta) <= Radius * Radius;
+            return (float)Math.Sqrt((double)delta.x * delta.x + (double)delta.y * delta.y + (double)delta.z * delta.z) <= Radius;
         }
 
         /// <summary>Returns whether this sphere is equal to another sphere.</summary>
