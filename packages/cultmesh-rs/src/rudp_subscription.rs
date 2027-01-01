@@ -49,7 +49,7 @@ impl CultMeshRudpSubscriptionOptions {
             idle_timeout: Duration::from_secs(10),
             resend_delay_ms: 50,
             connection_id: None,
-            max_undrained: 1_000_000,
+            max_undrained: 4_096,
             catalog_timeout: Duration::from_secs(5),
         }
     }

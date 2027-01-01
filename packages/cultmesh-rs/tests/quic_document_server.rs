@@ -8,12 +8,12 @@ use cultmesh_rs::{
     CultMeshSnapshotSource, CultMeshSystemClock, cultmesh_documents,
     publish_cultnet_message_to_quic_catalog, request_raw_snapshot_from_quic_catalog,
 };
-use cultnet_quic::TrustPolicy;
+use cultnet_quic::{RpkIdentity, TrustPolicy};
 use cultnet_rs::{
-    CultNetErrorCode, CultNetMessage, CultNetQuicClientOptions, CultNetQuicTransportConnection,
-    CultNetRawDocumentRecord, CultNetRawPayloadEncoding, CultNetWireContract,
-    GameCultProviderHealthIdentity, IdunnServiceIdentity, decode_cultnet_message_from_slice,
-    enroll_service_identity_at,
+    CultNetErrorCode, CultNetMessage, CultNetQuicClientOptions, CultNetQuicSocketOptions,
+    CultNetQuicTransportConnection, CultNetRawDocumentRecord, CultNetRawPayloadEncoding,
+    CultNetWireContract, GameCultProviderHealthIdentity, IdunnServiceIdentity,
+    decode_cultnet_message_from_slice, enroll_service_identity_at,
 };
 use pretty_assertions::assert_eq;
 use std::sync::{Arc, Mutex};
@@ -148,20 +148,29 @@ fn recv_message(client: &mut CultNetQuicTransportConnection) -> Result<CultNetMe
 #[test]
 fn quic_document_server_enforces_write_receipts_idempotency_stored_at_and_unreliable_channel()
 -> Result<()> {
+    let client_identity = Arc::new(RpkIdentity::generate()?);
     let sink = TestSink::denying(&["denied-key"]);
     let source = TestSource::default();
+    let mut server_opts = CultMeshQuicDocumentServerOptions::default();
+    server_opts.client_trust = Some(TrustPolicy::allow_list([client_identity.peer_id()]));
     let mut server = CultMeshQuicDocumentServer::new(
         sink.clone(),
         source,
         CultMeshSystemClock::default(),
-        CultMeshQuicDocumentServerOptions::default(),
+        server_opts,
     )?;
     let endpoint = server.endpoint_uri().to_string();
 
     let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
         "receipt-client",
         &endpoint,
-        CultNetQuicClientOptions::default(),
+        CultNetQuicClientOptions {
+            socket_options: CultNetQuicSocketOptions {
+                identity: Some(client_identity),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
     )?;
     assert!(matches!(poll_until_handled(&mut server)?, CultMeshQuicPollOutcome::Handled));
 
@@ -503,10 +512,13 @@ fn quic_catalog_and_subscription_resolve_cultmesh_uri_with_explicit_trust_policy
     const ENV_KEY: &str = "CULTMESH_URI_QUIC_TRUST_POLICY_PROBE_4A_QUIC";
     const CULTMESH_URI: &str = "cultmesh://quic-trust-policy-probe-4a";
 
+    let client_identity = Arc::new(RpkIdentity::generate()?);
     let store: Arc<Mutex<Vec<CultNetRawDocumentRecord>>> = Arc::default();
     let sink_store = Arc::clone(&store);
     let source_store = Arc::clone(&store);
 
+    let mut server_opts = CultMeshQuicDocumentServerOptions::default();
+    server_opts.client_trust = Some(TrustPolicy::allow_list([client_identity.peer_id()]));
     let server = Arc::new(Mutex::new(CultMeshQuicDocumentServer::new(
         move |receipt: CultMeshQuicRawDocumentReceipt| {
             sink_store.lock().unwrap().push(receipt.document);
@@ -526,7 +538,7 @@ fn quic_catalog_and_subscription_resolve_cultmesh_uri_with_explicit_trust_policy
                 .collect())
         },
         CultMeshSystemClock::default(),
-        CultMeshQuicDocumentServerOptions::default(),
+        server_opts,
     )?));
     let pinned_endpoint = server.lock().unwrap().endpoint_uri().to_string();
     let unpinned_endpoint = pinned_endpoint
@@ -552,11 +564,13 @@ fn quic_catalog_and_subscription_resolve_cultmesh_uri_with_explicit_trust_policy
             document: raw_doc("k-alias-1", "2026-12-16T00:00:00Z", vec![0x81, 0xa1, 0x61, 0x01]),
         };
         let mut pub_opts = CultMeshQuicDocumentPublishOptions::odin(CULTMESH_URI, "alias-pub");
+        pub_opts.identity = Some(Arc::clone(&client_identity));
         pub_opts.trust_policy = Some(TrustPolicy::AllowAnyRpk);
         publish_cultnet_message_to_quic_catalog(&msg, pub_opts)?;
 
         let mut snap_opts = CultMeshQuicSnapshotOptions::odin(CULTMESH_URI, "alias-snap");
         snap_opts.message_id = "alias-snap-1".into();
+        snap_opts.identity = Some(Arc::clone(&client_identity));
         snap_opts.trust_policy = Some(TrustPolicy::AllowAnyRpk);
         let snap = request_raw_snapshot_from_quic_catalog(snap_opts)?;
         let CultNetMessage::SnapshotResponseRaw { documents, .. } = snap else {
@@ -566,6 +580,7 @@ fn quic_catalog_and_subscription_resolve_cultmesh_uri_with_explicit_trust_policy
         assert_eq!(documents[0].record_key, "k-alias-1");
 
         let mut sub_opts = CultMeshQuicSubscriptionOptions::new(CULTMESH_URI, "alias-sub");
+        sub_opts.identity = Some(Arc::clone(&client_identity));
         sub_opts.trust_policy = Some(TrustPolicy::AllowAnyRpk);
         let sub = CultMeshQuicSubscriptionClient::connect(sub_opts)?;
         assert!(sub.close());
@@ -578,19 +593,142 @@ fn quic_catalog_and_subscription_resolve_cultmesh_uri_with_explicit_trust_policy
             message_id: "alias-unpinned-1".into(),
             document: raw_doc("k-alias-2", "2026-12-16T00:00:00Z", vec![0x81, 0xa1, 0x61, 0x02]),
         };
-        assert!(
-            publish_cultnet_message_to_quic_catalog(
-                &msg,
-                CultMeshQuicDocumentPublishOptions::odin(CULTMESH_URI, "alias-pub-fail"),
-            )
-            .is_err()
-        );
+        let mut fail_opts =
+            CultMeshQuicDocumentPublishOptions::odin(CULTMESH_URI, "alias-pub-fail");
+        fail_opts.identity = Some(Arc::clone(&client_identity));
+        assert!(publish_cultnet_message_to_quic_catalog(&msg, fail_opts).is_err());
+
         let mut pub_opts = CultMeshQuicDocumentPublishOptions::odin(CULTMESH_URI, "alias-pub-allow");
+        pub_opts.identity = Some(Arc::clone(&client_identity));
         pub_opts.trust_policy = Some(TrustPolicy::AllowAnyRpk);
         publish_cultnet_message_to_quic_catalog(&msg, pub_opts)?;
     }
 
     running.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = bg.join();
+    Ok(())
+}
+
+#[test]
+fn quic_document_server_fails_closed_by_default_and_transfers_over_5_mib_sequentially() -> Result<()> {
+    // 1. Default options (`client_trust: None`) must fail closed and reject unknown client PeerIds.
+    let default_server = Arc::new(Mutex::new(CultMeshQuicDocumentServer::new(
+        TestSink::default(),
+        TestSource::default(),
+        CultMeshSystemClock::default(),
+        CultMeshQuicDocumentServerOptions::default(),
+    )?));
+    let default_endpoint = default_server.lock().unwrap().endpoint_uri().to_string();
+    let default_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let bg_default_running = Arc::clone(&default_running);
+    let bg_default_server = Arc::clone(&default_server);
+    let bg_default = thread::spawn(move || {
+        while bg_default_running.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = bg_default_server.lock().unwrap().poll_once();
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let unknown_client_rpk = Arc::new(RpkIdentity::generate()?);
+    let mut unauth_pub = CultMeshQuicDocumentPublishOptions::odin(&default_endpoint, "unknown-pub");
+    unauth_pub.identity = Some(unknown_client_rpk);
+    unauth_pub.connect_timeout = Duration::from_millis(600);
+    unauth_pub.result_window = Duration::from_millis(200);
+    let probe_msg = CultNetMessage::DocumentPutRaw {
+        message_id: "unauth-1".into(),
+        document: raw_doc("k-unauth", "2026-12-16T00:00:00Z", vec![0x81, 0xa1, 0x61, 0x01]),
+    };
+    assert!(publish_cultnet_message_to_quic_catalog(&probe_msg, unauth_pub).is_err());
+    assert_eq!(default_server.lock().unwrap().session_count(), 0);
+    default_running.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = bg_default.join();
+
+    // 2. A healthy session transferring > 5 MiB across sequential writes & snapshot reads stays alive
+    //    even with the default 4 MiB per-session in-flight cap (B5 regression).
+    let client_rpk = Arc::new(RpkIdentity::generate()?);
+    let client_peer_id = client_rpk.peer_id();
+    let latest_doc: Arc<Mutex<Option<CultNetRawDocumentRecord>>> = Arc::new(Mutex::new(None));
+    let sink_doc = Arc::clone(&latest_doc);
+    let source_doc = Arc::clone(&latest_doc);
+
+    let mut server_opts = CultMeshQuicDocumentServerOptions::default();
+    server_opts.client_trust = Some(TrustPolicy::allow_list([client_peer_id]));
+    assert_eq!(server_opts.max_admitted_payload_bytes_per_session, 4 * 1024 * 1024);
+
+    let mut server = CultMeshQuicDocumentServer::new(
+        move |receipt: CultMeshQuicRawDocumentReceipt| {
+            *sink_doc.lock().unwrap() = Some(receipt.document);
+            Ok(())
+        },
+        move |_query: &CultMeshQuicSnapshotQuery| {
+            Ok(source_doc.lock().unwrap().iter().cloned().collect())
+        },
+        CultMeshSystemClock::default(),
+        server_opts,
+    )?;
+    let endpoint = server.endpoint_uri().to_string();
+
+    let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
+        "stream-5mib-client",
+        &endpoint,
+        CultNetQuicClientOptions {
+            socket_options: CultNetQuicSocketOptions {
+                identity: Some(client_rpk),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )?;
+    assert!(matches!(poll_until_handled(&mut server)?, CultMeshQuicPollOutcome::Handled));
+
+    client.send_schema_message(&CultNetMessage::Hello {
+        runtime_id: "stream-5mib-client".into(),
+        runtime_kind: "rust".into(),
+        agent_id: None,
+        role: None,
+        display_name: None,
+        supported_document_types: None,
+        supported_mutation_contracts: None,
+        supported_message_versions: Some(vec![
+            "cultnet.write_admitted.v0".into(),
+            "cultnet.error.v1".into(),
+        ]),
+        transport_profiles: None,
+        supports_schema_catalog: None,
+    })?;
+    assert!(matches!(poll_until_handled(&mut server)?, CultMeshQuicPollOutcome::Handled));
+    assert!(matches!(recv_message(&mut client)?, CultNetMessage::Hello { .. }));
+
+    let chunk_payload = vec![0xab_u8; 256 * 1024];
+    let iterations = 24usize; // 24 * 256 KiB write + 24 * 256 KiB snapshot read = > 12 MiB total
+    for idx in 0..iterations {
+        let msg_id = format!("stream-put-{idx}");
+        let snap_id = format!("stream-snap-{idx}");
+        client.send_schema_message(&CultNetMessage::DocumentPutRaw {
+            message_id: msg_id.clone(),
+            document: raw_doc("stream-key", "2026-12-16T00:00:00Z", chunk_payload.clone()),
+        })?;
+        assert!(matches!(poll_until_handled(&mut server)?, CultMeshQuicPollOutcome::Handled));
+        assert!(matches!(
+            recv_message(&mut client)?,
+            CultNetMessage::WriteAdmitted { message_id, .. } if message_id == msg_id
+        ));
+
+        client.send_schema_message(&CultNetMessage::SnapshotRequest {
+            message_id: snap_id.clone(),
+            schema_ids: None,
+            record_keys: Some(vec!["stream-key".into()]),
+        })?;
+        assert!(matches!(poll_until_handled(&mut server)?, CultMeshQuicPollOutcome::Handled));
+        match recv_message(&mut client)? {
+            CultNetMessage::SnapshotResponseRaw { message_id, documents } => {
+                assert_eq!(message_id, snap_id);
+                assert_eq!(documents.len(), 1);
+                assert_eq!(documents[0].payload.len(), chunk_payload.len());
+            }
+            other => panic!("expected SnapshotResponseRaw, got {other:?}"),
+        }
+    }
+    assert_eq!(server.session_count(), 1);
     Ok(())
 }

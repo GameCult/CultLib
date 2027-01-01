@@ -47,6 +47,7 @@ pub struct CultMeshQuicDocumentServerOptions {
     pub bind_host: Option<String>,
     pub bind_port: u16,
     pub identity: Option<Arc<RpkIdentity>>,
+    /// Client RPK trust policy. `None` fails closed (`TrustPolicy::new()` empty allowlist).
     pub client_trust: Option<TrustPolicy>,
     pub alpn: Option<Vec<u8>>,
     pub max_sessions: usize,
@@ -89,10 +90,13 @@ pub struct CultMeshQuicMaintenance {
     pub sessions_expired: usize,
 }
 
+const REFUSAL_CLOSE_GRACE_MILLIS: u64 = 10;
+
 struct QuicSessionEntry {
     hub_session: CultNetQuicServerSessionContext,
     created_at_monotonic_millis: u64,
     last_activity_monotonic_millis: u64,
+    ending_deadline_monotonic_millis: Option<u64>,
     admitted_payload_bytes: usize,
     tracker: SessionWriteTracker,
 }
@@ -122,12 +126,13 @@ where
         options: CultMeshQuicDocumentServerOptions,
     ) -> Result<Self> {
         validate_quic_options(&options)?;
+        let client_trust = options.client_trust.clone().unwrap_or_else(TrustPolicy::new);
         let hub_options = CultNetQuicServerHubOptions {
             runtime_id: options.runtime_id.clone(),
             bind_host: options.bind_host.clone(),
             bind_port: options.bind_port,
             identity: options.identity.clone(),
-            client_trust: options.client_trust.clone(),
+            client_trust: Some(client_trust),
             alpn: options.alpn.clone(),
             max_peers: options.max_sessions,
             max_frame_bytes: options.max_admitted_payload_bytes_per_session.max(options.max_snapshot_response_bytes),
@@ -187,6 +192,7 @@ where
                         hub_session: session,
                         created_at_monotonic_millis: now_monotonic,
                         last_activity_monotonic_millis: now_monotonic,
+                        ending_deadline_monotonic_millis: None,
                         admitted_payload_bytes: 0,
                         tracker: SessionWriteTracker::new(),
                     },
@@ -199,12 +205,13 @@ where
             }
             CultNetQuicServerEvent::Frame { session, frame } => {
                 let key = session_key(&session);
-                if !self.sessions.contains_key(&key) {
+                let Some(entry) = self.sessions.get_mut(&key) else {
+                    return Ok(CultMeshQuicPollOutcome::Handled);
+                };
+                if entry.ending_deadline_monotonic_millis.is_some() {
                     return Ok(CultMeshQuicPollOutcome::Handled);
                 }
-                if let Some(entry) = self.sessions.get_mut(&key) {
-                    entry.last_activity_monotonic_millis = now_monotonic;
-                }
+                entry.last_activity_monotonic_millis = now_monotonic;
                 if frame.channel_id != "schema" {
                     return self.refuse_unreliable_write(key, &frame.payload);
                 }
@@ -234,17 +241,17 @@ where
                     .get_mut(&key)
                     .map(|entry| entry.tracker.record_frame_streak(is_unreadable, is_delete));
 
-                let rejection = match decoded {
-                    Ok(message) => {
-                        self.deliver_application_message(key, message, now_unix)?
-                    }
-                    Err(error) => Some(rejection_for_unreadable(
+                let deliver_result = match decoded {
+                    Ok(message) => self.deliver_application_message(key, message, now_unix),
+                    Err(error) => Ok(Some(rejection_for_unreadable(
                         key,
                         &frame.payload,
                         error,
                         receipt_session,
-                    )),
+                    ))),
                 };
+                self.release_payload_budget(key, charge);
+                let rejection = deliver_result?;
 
                 if let Some(rejection) = rejection {
                     if (is_unreadable || is_delete)
@@ -277,9 +284,14 @@ where
                         CultMeshQuicRejectionReason::ResponseSendFailed(_)
                     ) {
                         let refusal = rejection.refusal_message(self.receipts(key));
-                        let _ = self.send_reliable_schema(key, &refusal);
-                        std::thread::sleep(Duration::from_millis(10));
-                        self.close_session(key, b"session-refused");
+                        if self.send_reliable_schema(key, &refusal) {
+                            if let Some(entry) = self.sessions.get_mut(&key) {
+                                entry.ending_deadline_monotonic_millis =
+                                    Some(now_monotonic.saturating_add(REFUSAL_CLOSE_GRACE_MILLIS));
+                            }
+                        } else {
+                            self.close_session(key, b"session-refused");
+                        }
                     }
                     return Ok(CultMeshQuicPollOutcome::ApplicationRejected(rejection));
                 }
@@ -293,18 +305,26 @@ where
         let now = self.clock.now_monotonic_millis();
         let idle_timeout_ms = duration_millis(self.options.session_idle_timeout);
         let lifetime_ms = duration_millis(self.options.session_max_lifetime);
-        let expired_keys: Vec<CultMeshQuicSessionKey> = self
-            .sessions
-            .iter()
-            .filter(|(_, entry)| {
-                now.saturating_sub(entry.last_activity_monotonic_millis) > idle_timeout_ms
-                    || now.saturating_sub(entry.created_at_monotonic_millis) > lifetime_ms
-            })
-            .map(|(key, _)| *key)
-            .collect();
+        let mut expired_keys = Vec::new();
+        let mut refused_keys = Vec::new();
+        for (key, entry) in &self.sessions {
+            if entry
+                .ending_deadline_monotonic_millis
+                .is_some_and(|deadline| now >= deadline)
+            {
+                refused_keys.push(*key);
+            } else if now.saturating_sub(entry.last_activity_monotonic_millis) > idle_timeout_ms
+                || now.saturating_sub(entry.created_at_monotonic_millis) > lifetime_ms
+            {
+                expired_keys.push(*key);
+            }
+        }
         let sessions_expired = expired_keys.len();
         for key in expired_keys {
             self.close_session(key, b"session-expired");
+        }
+        for key in refused_keys {
+            self.close_session(key, b"session-refused");
         }
         Ok(CultMeshQuicMaintenance { sessions_expired })
     }
@@ -476,12 +496,15 @@ where
                     }));
                 }
                 let payload_bytes = payload.len();
-                let hub_session = self
-                    .sessions
-                    .get(&key)
-                    .ok_or_else(|| anyhow!("CultMesh QUIC session disappeared before response"))?
-                    .hub_session
-                    .clone();
+                let hub_session = {
+                    let entry = self
+                        .sessions
+                        .get_mut(&key)
+                        .ok_or_else(|| anyhow!("CultMesh QUIC session disappeared before response"))?;
+                    entry.admitted_payload_bytes =
+                        entry.admitted_payload_bytes.saturating_add(payload_bytes);
+                    entry.hub_session.clone()
+                };
                 if let Err(_) = self.hub.send(&hub_session, "schema", payload) {
                     self.close_session(key, b"snapshot-send-failed");
                     return Ok(Some(CultMeshQuicApplicationRejection {
@@ -492,10 +515,7 @@ where
                         reason: CultMeshQuicRejectionReason::ResponseSendFailed("send_failed"),
                     }));
                 }
-                if let Some(entry) = self.sessions.get_mut(&key) {
-                    entry.admitted_payload_bytes =
-                        entry.admitted_payload_bytes.saturating_add(payload_bytes);
-                }
+                self.release_payload_budget(key, payload_bytes);
             }
             CultNetMessage::DocumentDelete {
                 message_id,
@@ -630,6 +650,12 @@ where
             .is_some_and(|entry| entry.tracker.receipts)
     }
 
+    fn release_payload_budget(&mut self, key: CultMeshQuicSessionKey, bytes: usize) {
+        if let Some(entry) = self.sessions.get_mut(&key) {
+            entry.admitted_payload_bytes = entry.admitted_payload_bytes.saturating_sub(bytes);
+        }
+    }
+
     fn payload_budget_allows(&self, key: CultMeshQuicSessionKey, bytes: usize) -> bool {
         let Some(session_bytes) = self
             .sessions
@@ -746,7 +772,7 @@ impl CultMeshQuicSubscriptionOptions {
             poll_interval: Duration::from_millis(5),
             keepalive_interval: Duration::from_secs(2),
             idle_timeout: Duration::from_secs(10),
-            max_undrained: 1_000_000,
+            max_undrained: 4_096,
             catalog_timeout: Duration::from_secs(5),
         }
     }

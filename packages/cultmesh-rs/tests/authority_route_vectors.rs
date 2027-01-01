@@ -259,3 +259,58 @@ fn session_proof_rejects_replay_wrong_key_and_forgery() {
     let expires = v.certificate().expires_at_unix_milliseconds;
     assert!(verify_session_proof(&v.request, &v.accepted, &v.verse_id, &v.route, &v.trust, expires).is_err());
 }
+
+#[test]
+fn protected_endpoint_uses_exact_scheme_allowlist_and_cultmesh_facade_wires_authority() {
+    use cultmesh_rs::{CultMesh, is_protected_endpoint};
+
+    for allowed in [
+        "wss://host:443/mesh",
+        "https://host:443/mesh",
+        "quic://host:9000",
+        "cultnet-quic://host:9000",
+        "cultnet+quic://host:9000",
+        "cultmesh-state+quic://host:9000",
+    ] {
+        assert!(is_protected_endpoint(allowed), "expected protected: {allowed}");
+    }
+    for rejected in [
+        "ws://host:80/mesh",
+        "http://host:80/mesh",
+        "evil-quic://host:9000",
+        "http+quic://host:9000",
+        "quic-fake://host:9000",
+        "myquic://host:9000",
+    ] {
+        assert!(!is_protected_endpoint(rejected), "expected unprotected: {rejected}");
+    }
+
+    let v = load("authority-route-vectors.json");
+    assert!(CultMesh::verify_authority_route(&v.verse_id, &v.route, &v.trust, v.now).is_ok());
+    assert!(
+        CultMesh::verify_authority_session_proof(
+            &v.request,
+            &v.accepted,
+            &v.verse_id,
+            &v.route,
+            &v.trust,
+            v.now,
+        )
+        .unwrap()
+    );
+    let protocols: Vec<&str> = v.route.protocol_ids.iter().map(String::as_str).collect();
+    let quic_route = AuthorityRoute::new(
+        &v.route.authority_runtime_id,
+        "cultnet+quic://127.0.0.1:9999",
+        &protocols,
+        v.route.priority,
+        Some(&v.route.generation),
+        v.route.certificate.clone(),
+    )
+    .unwrap();
+    // Fails route certificate signature check because endpoint changed, proving verification runs before QUIC parse.
+    assert!(
+        CultMesh::resolve_verified_quic_endpoint(&v.verse_id, &quic_route, &v.trust, v.now, true)
+            .is_err()
+    );
+}

@@ -1004,29 +1004,51 @@ fn payload_and_snapshot_output_budgets_fail_closed() -> Result<()> {
         message_id: "budget-exact".into(),
         document: document("budget", vec![7; 64]),
     };
-    let encoded = encode_cultnet_message_to_vec(&message, CultNetWireContract::CultNetSchemaV0)?;
+    let _encoded = encode_cultnet_message_to_vec(&message, CultNetWireContract::CultNetSchemaV0)?;
     // The put's frame is exactly both budgets, so the first put is admitted only
     // if a charge equal to a limit fits it.
-    let budget = encoded.len();
-    assert!(
-        served_alone_bytes(&document("budget", vec![7; 64]))? <= budget,
-        "fixture: the snapshot limit must admit the put"
-    );
+    let snap_req = CultNetMessage::SnapshotRequest {
+        message_id: "0".into(),
+        schema_ids: None,
+        record_keys: Some(vec!["budget".into()]),
+    };
+    let snap_req_bytes =
+        encode_cultnet_message_to_vec(&snap_req, CultNetWireContract::CultNetSchemaV0)?.len();
+    let snap_doc = document("budget", vec![7; 64]);
+    let snap_bytes = served_alone_bytes(&snap_doc)?;
+    let budget = snap_bytes + snap_req_bytes;
     let options = CultMeshRudpDocumentServerOptions {
         max_admitted_payload_bytes: budget,
         max_admitted_payload_bytes_per_session: budget,
-        max_snapshot_response_bytes: budget,
+        max_snapshot_response_bytes: snap_bytes,
         ..Default::default()
     };
-    let mut budget_server = server(options, clock, sink.clone(), Source::default())?;
+    let mut budget_server = server(
+        options,
+        clock,
+        sink.clone(),
+        Source::documents(vec![snap_doc]),
+    )?;
     let target = budget_server.local_addr()?;
     let mut first = client(target, 111)?;
     let mut second = client(target, 112)?;
     connect(&mut budget_server, &mut [&mut first, &mut second])?;
-    send(&mut first, &message)?;
-    budget_server.poll_once()?;
+    while !matches!(budget_server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    // First holds an unacknowledged snapshot reply (`snap_bytes`) in flight.
+    send(&mut first, &snap_req)?;
+    while !matches!(budget_server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    // While first's snapshot reply (`snap_bytes`) is unacknowledged, second's put (`encoded.len() > snap_req_bytes`)
+    // exceeds `max_admitted_payload_bytes`.
     send(&mut second, &message)?;
-    budget_server.poll_once()?;
+    while !matches!(budget_server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    assert_eq!(sink.0.lock().unwrap().receipts.len(), 0);
+    // Once first receives & acknowledges the snapshot reply, the in-flight budget frees up.
+    while first.receive_once()?.is_some() {}
+    first.ping(Vec::new())?;
+    while !matches!(budget_server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    thread::sleep(Duration::from_millis(60));
+    second.poll_resends()?;
+    while !matches!(budget_server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
     assert_eq!(sink.0.lock().unwrap().receipts.len(), 1);
 
     let oversized = Source::documents(vec![document("oversized", vec![8; 512])]);
@@ -2397,9 +2419,7 @@ fn a_receipt_session_that_runs_out_of_payload_budget_is_ended_not_left_silent() 
     let mut peer = client(server.local_addr()?, 214)?;
     connect(&mut server, &mut [&mut peer])?;
     send_reliable(&mut peer, &receipt_hello())?;
-    for index in 0..20 {
-        send_reliable(&mut peer, &put(&format!("w{index}"), &format!("note:{index}"), vec![1; 64]))?;
-    }
+    send_reliable(&mut peer, &put("w-over", "note:over", vec![1; 420]))?;
     frames_after(&mut server, &mut peer, usize::MAX)?;
     assert_eq!(server.session_count(), 0, "the writes the budget dropped were answered by ending the session");
     Ok(())
@@ -3802,5 +3822,85 @@ fn an_ungranted_peer_is_refused_for_authority_before_its_stamp_is_judged() -> Re
         Some(CultMeshRudpRejectionReason::SinkRefused(_))
     ));
     assert!(sink.0.lock().unwrap().receipts.is_empty());
+    Ok(())
+}
+
+/// A healthy RUDP session transferring > 5 MiB across sequential writes and snapshot reads
+/// stays alive under the default 4 MiB per-session in-flight cap (B5 regression).
+#[test]
+fn rudp_document_server_transfers_over_5_mib_sequentially() -> Result<()> {
+    let chunk = vec![0xcd_u8; 32 * 1024];
+    let options = CultMeshRudpDocumentServerOptions::default();
+    assert_eq!(options.max_admitted_payload_bytes_per_session, 4 * 1024 * 1024);
+
+    let sink = Sink::default();
+    let source = Source::documents(vec![document("stream-key", chunk.clone())]);
+    let clock = Clock::new(80_000);
+    let mut server = server(options, clock.clone(), sink.clone(), source)?;
+    let mut peer = client(server.local_addr()?, 955)?;
+    connect(&mut server, &mut [&mut peer])?;
+
+    let drain_until = |server: &mut CultMeshRudpDocumentServer<Sink, Source, Clock>,
+                       peer: &mut CultNetRudpSocketTransportConnection|
+     -> Result<CultNetMessage> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+            peer.poll_resends()?;
+            while let Some(frame) = peer.receive_once()? {
+                if frame.channel_id == "schema" {
+                    return decode_cultnet_message_from_slice(
+                        &frame.payload,
+                        CultNetWireContract::CultNetSchemaV0,
+                    );
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        anyhow::bail!("timed out waiting for RUDP schema message");
+    };
+
+    send_reliable(&mut peer, &receipt_hello())?;
+    let hello_reply = drain_until(&mut server, &mut peer)?;
+    assert!(matches!(hello_reply, CultNetMessage::Hello { .. }));
+
+    let iterations = 90usize; // 90 * 32 KiB write + 90 * 32 KiB snapshot = ~5.76 MiB (> 5 MiB)
+    for idx in 0..iterations {
+        clock.set(80_000 + (idx as u64) * 50);
+        let msg_id = format!("rudp-put-{idx}");
+        let snap_id = format!("rudp-snap-{idx}");
+        send_reliable(
+            &mut peer,
+            &CultNetMessage::DocumentPutRaw {
+                message_id: msg_id.clone(),
+                document: document("stream-key", chunk.clone()),
+            },
+        )?;
+        let ack = drain_until(&mut server, &mut peer)?;
+        assert!(
+            matches!(&ack, CultNetMessage::WriteAdmitted { message_id, .. } if *message_id == msg_id),
+            "expected WriteAdmitted for {msg_id}, got {ack:?}"
+        );
+
+        send_reliable(
+            &mut peer,
+            &CultNetMessage::SnapshotRequest {
+                message_id: snap_id.clone(),
+                schema_ids: None,
+                record_keys: Some(vec!["stream-key".into()]),
+            },
+        )?;
+        match drain_until(&mut server, &mut peer)? {
+            CultNetMessage::SnapshotResponseRaw { message_id, documents } => {
+                assert_eq!(message_id, snap_id);
+                assert_eq!(documents.len(), 1);
+                assert_eq!(documents[0].payload.len(), chunk.len());
+            }
+            other => panic!("expected SnapshotResponseRaw for {snap_id}, got {other:?}"),
+        }
+        while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    }
+    assert_eq!(server.session_count(), 1);
+    assert_eq!(sink.0.lock().unwrap().receipts.len(), iterations);
     Ok(())
 }

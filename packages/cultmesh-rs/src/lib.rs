@@ -32,6 +32,7 @@ mod rudp_document_server;
 mod rudp_subscription;
 mod subscription_core;
 
+pub use authority::*;
 pub use document_admission::{
     CultMeshRawDocumentSink, CultMeshServerClock, CultMeshSnapshotSource, CultMeshSystemClock,
     MAX_CONSECUTIVE_REFUSED_FRAMES,
@@ -489,6 +490,11 @@ impl CultMeshFrameReadLease<'_> {
     }
 }
 
+/// An in-process bounded ring buffer of stream frame payloads (`Vec<u8>` slots).
+///
+/// Despite the name (retained for parity with the cross-language stream catalog API),
+/// this implementation stores frame bytes in local process heap memory rather than
+/// an OS cross-process shared-memory mapping (`shm_open` / `CreateFileMapping`).
 #[derive(Clone, Debug)]
 pub struct CultMeshSharedMemoryFrameRing {
     stream_id: String,
@@ -1483,6 +1489,53 @@ impl CultMesh {
 
     pub fn resolve_quic_endpoint(endpoint: &str) -> Result<CultNetQuicEndpoint> {
         resolve_quic_endpoint_inner(endpoint, false)
+    }
+
+    pub fn create_authority_trust_policy(
+        mode: TrustMode,
+        odin_roots: Vec<P256PublicKey>,
+    ) -> std::result::Result<AuthorityTrustPolicy, String> {
+        AuthorityTrustPolicy::new(mode, odin_roots)
+    }
+
+    pub fn verify_authority_route(
+        verse_id: &str,
+        route: &AuthorityRoute,
+        trust: &AuthorityTrustPolicy,
+        now_unix_milliseconds: i64,
+    ) -> std::result::Result<VerifiedRoute, AuthorityRouteRefusal> {
+        trust.verify(verse_id, route, now_unix_milliseconds)
+    }
+
+    pub fn verify_authority_session_proof(
+        request: &SessionOpen,
+        response: &SessionAccepted,
+        verse_id: &str,
+        route: &AuthorityRoute,
+        trust: &AuthorityTrustPolicy,
+        now_unix_milliseconds: i64,
+    ) -> std::result::Result<bool, AuthorityRouteRefusal> {
+        verify_session_proof(
+            request,
+            response,
+            verse_id,
+            route,
+            trust,
+            now_unix_milliseconds,
+        )
+    }
+
+    pub fn resolve_verified_quic_endpoint(
+        verse_id: &str,
+        route: &AuthorityRoute,
+        trust: &AuthorityTrustPolicy,
+        now_unix_milliseconds: i64,
+        allow_unpinned: bool,
+    ) -> Result<CultNetQuicEndpoint> {
+        let verified = trust
+            .verify(verse_id, route, now_unix_milliseconds)
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+        resolve_quic_endpoint_inner(&verified.route.endpoint, allow_unpinned)
     }
 
     pub fn create_node<D>(
