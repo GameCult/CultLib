@@ -99,6 +99,7 @@ namespace GameCult.Valhalla.Host
     /// </summary>
     public sealed class IsolatedSubmissionHandle<TBrain> : IsolatedSubmissionHandle
     {
+        private readonly object _sync = new object();
         private IsolatedBotLoadContext? _loadContext;
         private Assembly? _loadedAssembly;
         private Type? _resolvedType;
@@ -110,11 +111,14 @@ namespace GameCult.Valhalla.Host
         {
             get
             {
-                if (_disposed || _resolvedType == null)
+                lock (_sync)
                 {
-                    throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                    if (_disposed || _resolvedType == null)
+                    {
+                        throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                    }
+                    return _resolvedType;
                 }
-                return _resolvedType;
             }
         }
 
@@ -123,16 +127,28 @@ namespace GameCult.Valhalla.Host
         {
             get
             {
-                if (_disposed || _loadedAssembly == null)
+                lock (_sync)
                 {
-                    throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                    if (_disposed || _loadedAssembly == null)
+                    {
+                        throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                    }
+                    return _loadedAssembly;
                 }
-                return _loadedAssembly;
             }
         }
 
         /// <inheritdoc />
-        public override bool IsDisposed => _disposed;
+        public override bool IsDisposed
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _disposed;
+                }
+            }
+        }
 
         internal IsolatedSubmissionHandle(
             string sourceSha256,
@@ -155,40 +171,47 @@ namespace GameCult.Valhalla.Host
         /// </summary>
         public TBrain CreateInstance()
         {
-            if (_disposed || _resolvedType == null)
+            lock (_sync)
             {
-                throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                if (_disposed || _resolvedType == null)
+                {
+                    throw new ObjectDisposedException(nameof(IsolatedSubmissionHandle<TBrain>));
+                }
+
+                object? raw = _instanceFactory != null
+                    ? _instanceFactory(_resolvedType)
+                    : Activator.CreateInstance(_resolvedType);
+
+                if (raw is TBrain typed)
+                {
+                    return typed;
+                }
+
+                throw new ValhallaAuditViolationException(
+                    $"Activation of '{_resolvedType.FullName}' produced null or incompatible instance for '{typeof(TBrain).FullName}'.");
             }
-
-            object? raw = _instanceFactory != null
-                ? _instanceFactory(_resolvedType)
-                : Activator.CreateInstance(_resolvedType);
-
-            if (raw is TBrain typed)
-            {
-                return typed;
-            }
-
-            throw new ValhallaAuditViolationException(
-                $"Activation of '{_resolvedType.FullName}' produced null or incompatible instance for '{typeof(TBrain).FullName}'.");
         }
 
         /// <inheritdoc />
         [MethodImpl(MethodImplOptions.NoInlining)]
         public override void Unload()
         {
-            if (_disposed)
+            IsolatedBotLoadContext? alc;
+            lock (_sync)
             {
-                return;
-            }
+                if (_disposed)
+                {
+                    return;
+                }
 
-            _disposed = true;
-            IsolatedBotLoadContext? alc = _loadContext;
-            _loadContext = null;
-            _loadedAssembly = null;
-            _resolvedType = null;
-            _instanceFactory = null;
-            alc?.Unload();
+                _disposed = true;
+                alc = _loadContext;
+                _loadContext = null;
+                _loadedAssembly = null;
+                _resolvedType = null;
+                _instanceFactory = null;
+                alc?.Unload();
+            }
         }
     }
 
@@ -426,6 +449,10 @@ namespace GameCult.Valhalla.Host
         {
             string fullMainPath = Path.GetFullPath(dllPath);
             string baseDir = Path.GetFullPath(Path.GetDirectoryName(fullMainPath) ?? ".");
+            if (File.Exists(fullMainPath) && (File.GetAttributes(fullMainPath) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new ValhallaAuditViolationException($"Main assembly '{Path.GetFileName(fullMainPath)}' cannot be a symlink or reparse point.");
+            }
 
             byte[] mainBytes = ReadFileBounded(fullMainPath, policy.MaxAssemblyBytes);
             BundleAssembly mainAsm = ParseAssembly(mainBytes, expectedExactName: null, pathForError: fullMainPath);
@@ -608,9 +635,13 @@ namespace GameCult.Valhalla.Host
                 throw new ValhallaAuditViolationException($"Sibling assembly name '{refName}' contains invalid characters.");
             }
 
+            StringComparison pathCmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
             string candidate = Path.GetFullPath(Path.Combine(baseDir, refName + ".dll"));
             string candidateDir = Path.GetFullPath(Path.GetDirectoryName(candidate) ?? string.Empty);
-            if (!string.Equals(candidateDir, baseDir, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(candidateDir, baseDir, pathCmp))
             {
                 throw new ValhallaAuditViolationException($"Sibling assembly '{refName}' escaped base directory.");
             }
@@ -630,6 +661,26 @@ namespace GameCult.Valhalla.Host
             {
                 throw new ValhallaAuditViolationException(
                     $"Sibling DLL filename on disk '{matches[0]}.dll' does not match AssemblyReference '{refName}' by exact Ordinal casing.");
+            }
+
+            if (!File.Exists(candidate))
+            {
+                throw new ValhallaAuditViolationException($"Missing sibling assembly '{refName}.dll' in submission directory.");
+            }
+
+            if ((File.GetAttributes(candidate) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new ValhallaAuditViolationException($"Sibling assembly '{refName}.dll' cannot be a symlink or reparse point.");
+            }
+
+            FileSystemInfo? resolvedTarget = File.ResolveLinkTarget(candidate, returnFinalTarget: true);
+            if (resolvedTarget != null)
+            {
+                string targetDir = Path.GetFullPath(Path.GetDirectoryName(resolvedTarget.FullName) ?? string.Empty);
+                if (!string.Equals(targetDir, baseDir, pathCmp))
+                {
+                    throw new ValhallaAuditViolationException($"Sibling assembly '{refName}.dll' symlink escaped base directory.");
+                }
             }
 
             return candidate;
