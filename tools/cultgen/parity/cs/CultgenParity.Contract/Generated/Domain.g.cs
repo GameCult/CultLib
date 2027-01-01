@@ -210,6 +210,8 @@ namespace CultgenParity.Contract
         }
     }
 
+#pragma warning disable MsgPack009
+
     internal sealed class __CultgenStrictBytesFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ReadOnlyMemory<byte>>
     {
         internal static ReadOnlyMemory<byte> ReadStrict(ref global::MessagePack.MessagePackReader reader)
@@ -359,4 +361,32 @@ namespace CultgenParity.Contract
             return __CultgenStrictBytesImmutableArrayFormatter.ReadStrictImmutableArray(ref reader, options);
         }
     }
+
+    internal sealed class __CultgenStrictNullableBytesFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ReadOnlyMemory<byte>?>
+    {
+        internal static ReadOnlyMemory<byte>? ReadStrictNullable(ref global::MessagePack.MessagePackReader reader)
+        {
+            if (reader.TryReadNil())
+            {
+                return null;
+            }
+            return __CultgenStrictBytesFormatter.ReadStrict(ref reader);
+        }
+
+        public void Serialize(ref global::MessagePack.MessagePackWriter writer, ReadOnlyMemory<byte>? value, global::MessagePack.MessagePackSerializerOptions options)
+        {
+            if (!value.HasValue)
+            {
+                writer.WriteNil();
+                return;
+            }
+            writer.Write(value.Value.Span);
+        }
+
+        public ReadOnlyMemory<byte>? Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)
+        {
+            return ReadStrictNullable(ref reader);
+        }
+    }
+#pragma warning restore MsgPack009
 }

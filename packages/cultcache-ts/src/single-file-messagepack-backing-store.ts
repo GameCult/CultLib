@@ -8,8 +8,8 @@ import { z } from "zod";
 
 import { documentPayloadBytes, documentPayloadFromBytes } from "./document";
 import { checkPayloadIsOneValue, safeMsgpackDecodeOptions } from "./payload-depth";
-import { commitStoreFile, withStoreWriteLock } from "./store-file";
-import { STORE_FORMAT_VERSION, SchemaConflictError, type StoreFormat, StoreUnreadableError, isStoreSnapshot, refuseUnreadStoreBytes, requireStoreSlots, requireV1RecordSlots, schemaIdForEnvelope, writtenOwns } from "./store-format";
+import { StoreLinkedError, commitStoreFile, withStoreWriteLock } from "./store-file";
+import { STORE_FORMAT_VERSION, SchemaConflictError, type StoreFormat, StoreUnreadableError, isStoreSnapshot, refuseUnreadStoreBytes, requireStoreSlots, requireUniqueKeys, requireV1RecordSlots, schemaIdForEnvelope, writtenOwns } from "./store-format";
 import type {
   CacheBackingStore,
   CultCacheEnvelope,
@@ -342,28 +342,66 @@ export function readSingleFileStore(path: string): SingleFileStoreRead {
  * thrown with code ENOENT rather than read as an empty store. `lstat` is a seam so a test can stage the second look;
  * this module exports the function for that test, and the package index does not.
  */
-export function readStoreBytes(path: string, lstat: (path: string) => { isSymbolicLink(): boolean } = lstatSync): Uint8Array | undefined {
-  try {
-    return readFileSync(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw error;
-    }
-  }
+const TRANSIENT_ABSENT_WAIT_MS = 500;
+const TRANSIENT_ABSENT_POLL_MS = 10;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
-  let entry: { isSymbolicLink(): boolean };
+function lockFileExistsForRead(storePath: string): boolean {
+  const lockPath = `${storePath}.lock`;
   try {
-    entry = lstat(path);
+    const stat = lstatSync(lockPath);
+    if (stat.isSymbolicLink()) {
+      throw new StoreLinkedError(lockPath);
+    }
+    return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return undefined;
+      return false;
     }
-
     throw error;
   }
+}
 
-  const what = entry.isSymbolicLink() ? "is a symbolic link whose target does not exist" : "appeared while it was being read";
-  throw Object.assign(new Error(`CultCache store ${path} ${what}.`), { code: "ENOENT" });
+export function readStoreBytes(path: string, lstat: (path: string) => { isSymbolicLink(): boolean } = lstatSync): Uint8Array | undefined {
+  let deadline: number | undefined;
+  for (;;) {
+    try {
+      return readFileSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw error;
+      }
+    }
+
+    let entry: { isSymbolicLink(): boolean };
+    try {
+      entry = lstat(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        if (process.platform === "win32" && lockFileExistsForRead(path)) {
+          deadline ??= Date.now() + TRANSIENT_ABSENT_WAIT_MS;
+          if (Date.now() < deadline) {
+            Atomics.wait(SLEEP_BUFFER, 0, 0, TRANSIENT_ABSENT_POLL_MS);
+            continue;
+          }
+        }
+        return undefined;
+      }
+
+      throw error;
+    }
+
+    if (!entry.isSymbolicLink() && lstat === lstatSync && process.platform === "win32" && lockFileExistsForRead(path)) {
+      deadline ??= Date.now() + TRANSIENT_ABSENT_WAIT_MS;
+      if (Date.now() < deadline) {
+        Atomics.wait(SLEEP_BUFFER, 0, 0, TRANSIENT_ABSENT_POLL_MS);
+        continue;
+      }
+    }
+
+    const what = entry.isSymbolicLink() ? "is a symbolic link whose target does not exist" : "appeared while it was being read";
+    throw Object.assign(new Error(`CultCache store ${path} ${what}.`), { code: "ENOENT" });
+  }
 }
 
 type PersistedRecord = {
@@ -626,17 +664,6 @@ function decodeSnapshot(decoded: unknown): DecodedSnapshot | undefined {
   const records = recordsRaw.map(decodeRecord);
   requireUniqueKeys(records);
   return { format: decoded[0], catalogBySchemaId, records };
-}
-
-// A store holds a key once, whatever the type: a repeat is refused in a v1 snapshot and in a legacy envelope array alike.
-function requireUniqueKeys(records: Array<{ key: string }>): void {
-  const seen = new Set<string>();
-  for (const { key } of records) {
-    if (seen.has(key)) {
-      throw new Error(`CultCache record "${key}" appears more than once.`);
-    }
-    seen.add(key);
-  }
 }
 
 function decodeCatalogEntry(value: unknown): CultCacheSchemaCatalogEntry {

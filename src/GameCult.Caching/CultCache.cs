@@ -14,6 +14,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 using MessagePack;
 using R3;
 
@@ -5335,9 +5336,32 @@ namespace GameCult.Caching
         /// <exception cref="CultStoreUnreadableException">The file is empty, truncated, or stamped with a format this runtime does not read.</exception>
         public CultPersistedStoreSnapshot? ReadStoreSnapshot() => Held(() => ReadSnapshot(waitAbsent: true)?.Snapshot);
 
+        private const uint LockFileFailImmediately = 0x1;
+        private const int ErrorLockViolation = 33;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool LockFileEx(
+            SafeFileHandle hFile,
+            uint dwFlags,
+            uint dwReserved,
+            uint nNumberOfBytesToLockLow,
+            uint nNumberOfBytesToLockHigh,
+            ref NativeOverlapped lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnlockFileEx(
+            SafeFileHandle hFile,
+            uint dwReserved,
+            uint nNumberOfBytesToUnlockLow,
+            uint nNumberOfBytesToUnlockHigh,
+            ref NativeOverlapped lpOverlapped);
+
         private byte[]? ReadDisk(bool waitAbsent)
         {
             var lockPath = FileInfo.FullName + ".lock";
+            CultStoreLinks.Refuse(lockPath);
             var canWaitAbsent = waitAbsent && RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
             Stopwatch? started = null;
             while (true)
@@ -5351,9 +5375,9 @@ namespace GameCult.Caching
                     if (canWaitAbsent && IsLockHeld(lockPath))
                     {
                         started ??= Stopwatch.StartNew();
-                        if (started.Elapsed < TimeSpan.FromMilliseconds(50))
+                        if (started.Elapsed < TimeSpan.FromMilliseconds(500))
                         {
-                            Thread.Sleep(5);
+                            Thread.Sleep(20);
                             continue;
                         }
                     }
@@ -5379,9 +5403,9 @@ namespace GameCult.Caching
                     if (canWaitAbsent && IsLockHeld(lockPath))
                     {
                         started ??= Stopwatch.StartNew();
-                        if (started.Elapsed < TimeSpan.FromMilliseconds(50))
+                        if (started.Elapsed < TimeSpan.FromMilliseconds(500))
                         {
-                            Thread.Sleep(5);
+                            Thread.Sleep(20);
                             continue;
                         }
                     }
@@ -5392,11 +5416,21 @@ namespace GameCult.Caching
 
         private static bool IsLockHeld(string lockPath)
         {
+            CultStoreLinks.Refuse(lockPath);
             if (!File.Exists(lockPath))
                 return false;
             try
             {
-                using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.None);
+                using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                {
+                    var overlapped = new NativeOverlapped();
+                    if (!LockFileEx(probe.SafeFileHandle, LockFileFailImmediately, 0, uint.MaxValue, uint.MaxValue, ref overlapped))
+                    {
+                        return Marshal.GetLastWin32Error() == ErrorLockViolation;
+                    }
+                    UnlockFileEx(probe.SafeFileHandle, 0, uint.MaxValue, uint.MaxValue, ref overlapped);
+                }
                 return false;
             }
             catch (FileNotFoundException)
@@ -5430,11 +5464,13 @@ namespace GameCult.Caching
         private FileStream? AcquireLock(bool wait)
         {
             RefuseLinkedStore();
-            Directory.CreateDirectory(FileInfo.DirectoryName!);
             var lockPath = FileInfo.FullName + ".lock";
+            CultStoreLinks.Refuse(lockPath);
+            Directory.CreateDirectory(FileInfo.DirectoryName!);
             var started = Stopwatch.StartNew();
             while (true)
             {
+                CultStoreLinks.Refuse(lockPath);
                 FileStream held;
                 try
                 {
@@ -5452,6 +5488,7 @@ namespace GameCult.Caching
 
                 try
                 {
+                    CultStoreLinks.Refuse(lockPath);
                     RefuseLinkedStore();
                 }
                 catch

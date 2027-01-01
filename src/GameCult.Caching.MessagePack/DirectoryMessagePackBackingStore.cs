@@ -241,6 +241,7 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             var previousDirtyKeys = _dirtyKeys.Keys.ToArray();
             var previousDeletedKeys = _deletedKeys.Keys.ToArray();
             var wasDirty = IsDirty;
+            CultPersistedRecord[] durableRecords;
             try
             {
                 foreach (var entry in request.Deletes)
@@ -256,8 +257,7 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
                     _deletedKeys.TryRemove(entry.Key.Value, out _);
                 }
                 IsDirty = true;
-                WriteGeneration(manifest, catalogBytes);
-                return CultCommitOutcome.Committed;
+                durableRecords = WriteGeneration(manifest, catalogBytes);
             }
             catch
             {
@@ -273,6 +273,9 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
                 IsDirty = wasDirty;
                 throw;
             }
+
+            DeleteUnreferencedRecordPages(durableRecords);
+            return CultCommitOutcome.Committed;
         });
     }
 
@@ -296,7 +299,8 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             if (IsDirty)
             {
                 RefuseWriteIntoMovedManifest(manifest, Array.Empty<CultStoredDocument>(), StagedKeys);
-                WriteGeneration(manifest, catalogBytes);
+                var durableRecords = WriteGeneration(manifest, catalogBytes);
+                DeleteUnreferencedRecordPages(durableRecords);
             }
             else
                 MarkFlushSucceeded();
@@ -402,7 +406,7 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             Unstage);
 
     // Runs under the commit lease: pages first, then the manifest that names them.
-    private void WriteGeneration(CultPersistedStoreSnapshot currentManifest, IReadOnlyDictionary<CultSchemaCatalogEntry, byte[]> catalogBytes)
+    private CultPersistedRecord[] WriteGeneration(CultPersistedStoreSnapshot currentManifest, IReadOnlyDictionary<CultSchemaCatalogEntry, byte[]> catalogBytes)
     {
         Directory.CreateDirectory(_recordDirectory.FullName);
         var currentIndex = currentManifest.Records.ToDictionary(record => record.Key, record => record, StringComparer.Ordinal);
@@ -462,11 +466,10 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             copiedHoldIds: false, // only C# writes a directory store, and it marks by content
             directoryStore: true,
             holdsVariants: false);
-        WriteManifest(targetCatalog, catalogBytes, currentIndex.Values
+        var indexRecords = currentIndex.Values
             .OrderBy(record => record.Key, StringComparer.Ordinal)
-            .ToArray(), header);
-
-        DeleteUnreferencedRecordPages(currentIndex.Values);
+            .ToArray();
+        WriteManifest(targetCatalog, catalogBytes, indexRecords, header);
 
         // The manifest names what this store wrote now: that is what it last read of those keys.
         foreach (var key in _deletedKeys.Keys)
@@ -476,6 +479,8 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
         _dirtyKeys.Clear();
         _deletedKeys.Clear();
         MarkFlushSucceeded();
+
+        return indexRecords;
     }
 
     // The index records are this store's own and are encoded from their fields; a catalog entry the manifest already held is written
@@ -717,22 +722,40 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
         var referenced = durableRecords
             .Select(ContentAddressedRecordPath)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in _recordDirectory.EnumerateFiles("*.msgpack"))
+        IEnumerable<FileInfo> files;
+        try
         {
-            if (referenced.Contains(file.FullName))
-                continue;
-            try
+            files = _recordDirectory.EnumerateFiles("*.msgpack");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Cleanup is best effort and never changes the committed generation.
+            return;
+        }
+
+        try
+        {
+            foreach (var file in files)
             {
-                File.Delete(file.FullName);
+                if (referenced.Contains(file.FullName))
+                    continue;
+                try
+                {
+                    File.Delete(file.FullName);
+                }
+                catch (IOException)
+                {
+                    // An orphan is harmless: no committed manifest references it.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Cleanup is best effort and never changes the committed generation.
+                }
             }
-            catch (IOException)
-            {
-                // An orphan is harmless: no committed manifest references it.
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // Cleanup is best effort and never changes the committed generation.
-            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Enumeration may also throw mid-iteration; never roll back a committed manifest.
         }
     }
 
@@ -826,9 +849,11 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             Directory.CreateDirectory(_recordDirectory.FullName);
         }
         var lockPath = Path.Combine(_recordDirectory.FullName, ".commit.lock");
+        CultStoreLinks.Refuse(lockPath);
         var started = Stopwatch.StartNew();
         while (true)
         {
+            CultStoreLinks.Refuse(lockPath);
             FileStream held;
             try
             {
@@ -869,17 +894,16 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
                 continue;
             }
 
-            if (create)
+            try
             {
-                try
-                {
+                CultStoreLinks.Refuse(lockPath);
+                if (create)
                     CultStoreLinks.Refuse(_manifestFile.FullName);
-                }
-                catch
-                {
-                    held.Dispose();
-                    throw;
-                }
+            }
+            catch
+            {
+                held.Dispose();
+                throw;
             }
 
             return held;

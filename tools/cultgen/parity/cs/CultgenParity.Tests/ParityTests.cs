@@ -449,6 +449,18 @@ namespace CultgenParity.Tests
             Assert.Throws<MessagePackSerializationException>(() =>
                 MessagePackSerializer.Deserialize<ValidatedPayload>(arrayInOpt, ContractOptions));
 
+            // Option<Bytes> 0xc0 (nil) vs 0xc4 0x00 (empty bin): distinct on both decode and encode
+            var optNilPayload = new byte[] { 0x93, 0xa2, (byte)'o', (byte)'k', 0xc4, 0x01, 0x05, 0xc0 };
+            var decodedOptNil = MessagePackSerializer.Deserialize<ValidatedPayload>(optNilPayload, ContractOptions);
+            Assert.That(decodedOptNil.Note, Is.Null);
+            Assert.That(MessagePackSerializer.Serialize(decodedOptNil, ContractOptions), Is.EqualTo(optNilPayload));
+
+            var optEmptyBinPayload = new byte[] { 0x93, 0xa2, (byte)'o', (byte)'k', 0xc4, 0x01, 0x05, 0xc4, 0x00 };
+            var decodedOptEmpty = MessagePackSerializer.Deserialize<ValidatedPayload>(optEmptyBinPayload, ContractOptions);
+            Assert.That(decodedOptEmpty.Note, Is.Not.Null);
+            Assert.That(decodedOptEmpty.Note!.Value.Length, Is.EqualTo(0));
+            Assert.That(MessagePackSerializer.Serialize(decodedOptEmpty, ContractOptions), Is.EqualTo(optEmptyBinPayload));
+
             // Unknown arm key (99)
             var unknownArm = MessagePackSerializer.Serialize(new object[] { 99, new object[] { "x" } }, ContractOptions);
             Assert.Throws<MessagePackSerializationException>(() =>

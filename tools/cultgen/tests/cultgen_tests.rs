@@ -2460,6 +2460,132 @@ fn bytes_catalog_type_name_parity_ts_present_and_cs_empty_bytes() {
     assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictBytesFormatter))]"));
     assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictBytesListFormatter))]"));
     assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictBytesImmutableArrayFormatter))]"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictNullableBytesFormatter"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictNullableBytesFormatter))]"));
+}
+
+#[test]
+fn r3_cultgen_hardening_checks() {
+    // 1. List<Option<Bytes>> and ImmutableArray<Option<Bytes>> wrap strict nullable bytes element formatters.
+    let mut schema = base_schema();
+    schema.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "opt_list".to_string(),
+        ty: TypeRef::List(Box::new(TypeRef::Option(Box::new(TypeRef::Bytes)))),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 3,
+        name: "opt_imm".to_string(),
+        ty: TypeRef::ImmutableArray(Box::new(TypeRef::Option(Box::new(TypeRef::Bytes)))),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 4,
+        name: "opt_opt_list".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::List(Box::new(TypeRef::Option(Box::new(TypeRef::Bytes)))))),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 5,
+        name: "opt_opt_imm".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::ImmutableArray(Box::new(TypeRef::Option(Box::new(TypeRef::Bytes)))))),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    // 2. C# string escaping for \0, \u{2028}, \u{2029}
+    schema.documents[1].slots.push(SlotDef {
+        key: 6,
+        name: "escaped_def".to_string(),
+        ty: TypeRef::String,
+        default: Some(DefaultValue::String("a\0b\u{2028}c\u{2029}d".to_string())),
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    let ir = normalize_schema(&schema).expect("normalized");
+    let cs_files: BTreeMap<String, String> = cultgen::emit::cs::emit_cs(&ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictNullableBytesElemListFormatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictNullableBytesElemNullableListFormatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictNullableBytesElemImmutableArrayFormatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictNullableBytesElemNullableImmutableArrayFormatter"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictNullableBytesElemListFormatter))]"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictNullableBytesElemNullableListFormatter))]"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictNullableBytesElemImmutableArrayFormatter))]"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictNullableBytesElemNullableImmutableArrayFormatter))]"));
+    assert!(cs_files["Documents.g.cs"].contains("\"a\\0b\\u2028c\\u2029d\""));
+
+    // 3. camelCase / PascalCase slot collisions are refused by validate.rs
+    let mut collision = base_schema();
+    collision.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "foo_bar".to_string(),
+        ty: TypeRef::String,
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    collision.documents[1].slots.push(SlotDef {
+        key: 3,
+        name: "fooBar".to_string(),
+        ty: TypeRef::String,
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    assert_fails_with(&collision, "collides with");
+
+    // 4. TS import path backslash escaping & word-boundary import matching (userIdCodec must not import idCodec)
+    let mut ts_schema = base_schema();
+    ts_schema.domains.push(DomainDef {
+        name: "Id".to_string(),
+        base: DomainBase::String,
+        rules: vec![DomainRule::Present],
+        doc: None,
+    });
+    ts_schema.domains.push(DomainDef {
+        name: "UserId".to_string(),
+        base: DomainBase::String,
+        rules: vec![DomainRule::Present],
+        doc: None,
+    });
+    ts_schema.records[0].slots.push(SlotDef {
+        key: 1,
+        name: "uid".to_string(),
+        ty: TypeRef::Named("UserId".to_string()),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    let ts_ir = normalize_schema(&ts_schema).expect("normalized");
+    let cfg = cultgen::emit::EmitConfig {
+        ts_cultcache_import: r"C:\work\cultcache-ts\dist".to_string(),
+    };
+    let ts_files: BTreeMap<String, String> = cultgen::emit::ts::emit_ts(&ts_ir, &cfg)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+    assert!(ts_files["codecs.ts"].contains(r#"from "C:\\work\\cultcache-ts\\dist";"#));
+    assert!(ts_files["codecs.ts"].contains("userIdCodec"));
+    assert!(!ts_files["codecs.ts"].contains("\n  idCodec,"));
+    assert!(!ts_files["codecs.ts"].contains("  idCodec\n"));
 }
 
 fn tempfile_dir(prefix: &str) -> std::path::PathBuf {

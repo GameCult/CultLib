@@ -59,7 +59,7 @@ struct Settings {
 
 let mut cache = CultCache::new();
 cache.register_entry_type::<Settings>()?;
-cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new("cache.cc"));
+cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new("cache.cc"))?;
 cache.pull_all_backing_stores()?;
 
 cache.put("app", &Settings {
@@ -122,9 +122,9 @@ longer needs a hand-written impl: `#[derive(DatabaseEntry)]` declares it beside
 the domain type. `cultcache_registry!` provides the current generated resolver
 surface for a closed entry set.
 
-## Intended Rust Ergonomics
+## Intended Rust Ergonomics (Not Yet Implemented)
 
-The target user-facing shape should be:
+`CultCache::builder()` is not implemented yet (use `CultCache::new()` + `register_registry(...)` / `register_entry_type::<T>()` above). The target user-facing shape is:
 
 ```rust
 #[derive(Clone, DatabaseEntry)]

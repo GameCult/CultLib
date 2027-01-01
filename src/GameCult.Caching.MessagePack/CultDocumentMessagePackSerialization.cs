@@ -627,34 +627,20 @@ public static class CultDocumentMessagePackSerialization
     public static CultPersistedRecord ReadPersistedRecord(ref MessagePackReader reader)
     {
         var fieldCount = reader.ReadArrayHeader();
-        var record = new CultPersistedRecord();
-
-        if (fieldCount > 0)
-        {
-            record.Key = reader.ReadString() ?? string.Empty;
-        }
-
-        if (fieldCount > 1)
-        {
-            record.SchemaId = reader.ReadString() ?? string.Empty;
-        }
-
-        if (fieldCount > 2)
-        {
-            record.StoredAt = reader.ReadString() ?? string.Empty;
-        }
-
-        if (fieldCount > 3)
-        {
-            record.Payload = reader.ReadBytes()?.ToArray() ?? Array.Empty<byte>();
-        }
-
-        if (fieldCount > VariantRecordFieldCount)
+        if (fieldCount != PersistedRecordFieldCount && fieldCount != VariantRecordFieldCount)
         {
             throw new NotSupportedException(
-                $"Record '{record.Key}' (schema '{record.SchemaId}') has {fieldCount} slots; this runtime reads {PersistedRecordFieldCount} " +
+                $"Persisted record has {fieldCount} slots; this runtime reads {PersistedRecordFieldCount} " +
                 $"(or {VariantRecordFieldCount} for a variant).");
         }
+
+        var record = new CultPersistedRecord
+        {
+            Key = reader.ReadString() ?? throw new InvalidDataException("Persisted record key cannot be nil."),
+            SchemaId = reader.ReadString() ?? throw new InvalidDataException("Persisted record schemaId cannot be nil."),
+            StoredAt = reader.ReadString() ?? throw new InvalidDataException("Persisted record storedAt cannot be nil."),
+            Payload = reader.ReadBytes()?.ToArray() ?? throw new InvalidDataException("Persisted record payload cannot be nil."),
+        };
 
         if (fieldCount == VariantRecordFieldCount)
         {

@@ -168,9 +168,21 @@ namespace GameCult.Caching
             private const int FileRenameInfoEx = 22;
             private const uint RenameReplacePosix = 0x3;
 
+            private static string WindowsExtendedPath(string path)
+            {
+                var full = Path.GetFullPath(path);
+                if (full.StartsWith(@"\\?\", StringComparison.Ordinal) || full.StartsWith(@"\\.\", StringComparison.Ordinal))
+                    return full;
+                if (full.StartsWith(@"\\", StringComparison.Ordinal))
+                    return string.Concat(@"\\?\UNC\", full.Substring(2));
+                return string.Concat(@"\\?\", full);
+            }
+
             public int RenamePosix(string staged, string destination)
             {
-                var handle = CreateFileW(staged, DeleteSynchronize, ShareAll, IntPtr.Zero, OpenExisting, FileAttributeNormal, IntPtr.Zero);
+                var extStaged = WindowsExtendedPath(staged);
+                var extDestination = WindowsExtendedPath(destination);
+                var handle = CreateFileW(extStaged, DeleteSynchronize, ShareAll, IntPtr.Zero, OpenExisting, FileAttributeNormal, IntPtr.Zero);
                 if (handle == new IntPtr(-1))
                 {
                     return Marshal.GetLastWin32Error();
@@ -179,7 +191,7 @@ namespace GameCult.Caching
                 try
                 {
                     // FILE_RENAME_INFO: Flags u32 at 0, RootDirectory handle, FileNameLength u32, FileName (UTF-16, offsets for this pointer size).
-                    var name = System.Text.Encoding.Unicode.GetBytes(Path.GetFullPath(destination));
+                    var name = System.Text.Encoding.Unicode.GetBytes(extDestination);
                     var lengthOffset = 2 * IntPtr.Size;
                     var nameOffset = lengthOffset + 4;
                     var size = nameOffset + name.Length + 2;
@@ -198,7 +210,7 @@ namespace GameCult.Caching
             }
 
             public int MoveFileEx(string staged, string destination, uint flags)
-                => MoveFileExW(staged, destination, flags) ? 0 : Marshal.GetLastWin32Error();
+                => MoveFileExW(WindowsExtendedPath(staged), WindowsExtendedPath(destination), flags) ? 0 : Marshal.GetLastWin32Error();
 
             public void Sleep(int milliseconds) => Thread.Sleep(milliseconds);
 

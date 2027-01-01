@@ -193,3 +193,14 @@ export function writtenOwns(written: CultCacheEnvelope, storedId: string): boole
   const entry = written.catalogEntry;
   return entry !== undefined && (entry.schemaId === storedId || (entry.compatibleSchemaIds ?? []).includes(storedId));
 }
+
+/** A store holds a key once, whatever the type: a repeat is refused in a v1 snapshot and in a legacy envelope array alike. */
+export function requireUniqueKeys(records: Array<{ key: string }>): void {
+  const seen = new Set<string>();
+  for (const { key } of records) {
+    if (seen.has(key)) {
+      throw new Error(`CultCache record "${key}" appears more than once.`);
+    }
+    seen.add(key);
+  }
+}

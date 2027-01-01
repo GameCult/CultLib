@@ -8,6 +8,39 @@ use crate::ir::{
     to_pascal_case,
 };
 
+fn contains_ts_ident(haystack: &str, ident: &str) -> bool {
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(ident) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !is_ident_char(bytes[idx - 1]);
+        let after_idx = idx + ident.len();
+        let after_ok = after_idx == bytes.len() || !is_ident_char(bytes[after_idx]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + ident.len();
+    }
+    false
+}
+
+fn contains_ts_call(haystack: &str, ident: &str) -> bool {
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(ident) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !is_ident_char(bytes[idx - 1]);
+        let after_idx = idx + ident.len();
+        if before_ok && bytes.get(after_idx) == Some(&b'(') {
+            return true;
+        }
+        start = idx + ident.len();
+    }
+    false
+}
+
 pub fn emit_ts(ir: &NormalizedIr, cfg: &EmitConfig) -> Vec<GeneratedFile> {
     let domains = domain_map(ir);
     let rec_map: BTreeMap<&str, &NormalizedRecord> =
@@ -1197,20 +1230,20 @@ fn emit_codecs_ts(
         "present",
         "withTypeName",
     ] {
-        if body.contains(&format!("{helper}(")) {
+        if contains_ts_call(&body, helper) {
             domain_imports.insert(helper.to_string());
         }
     }
-    if body.contains("bytesCodec") {
+    if contains_ts_ident(&body, "bytesCodec") {
         domain_imports.insert("bytesCodec".to_string());
     }
     for d in &ir.domains {
         let cname = format!("{}Codec", to_camel_case(&d.name));
-        if body.contains(&cname) {
+        if contains_ts_ident(&body, &cname) {
             domain_imports.insert(cname);
         }
         let aname = format!("assert{}", d.name);
-        if body.contains(&format!("{aname}(")) {
+        if contains_ts_call(&body, &aname) {
             domain_imports.insert(aname);
         }
     }
@@ -1265,7 +1298,10 @@ fn emit_codecs_ts_with_cfg(
     domains: &BTreeMap<&str, &DomainDef>,
     rec_map: &BTreeMap<&str, &NormalizedRecord>,
 ) -> String {
-    emit_codecs_ts(ir, domains, rec_map).replace(cfg_import_placeholder(), &cfg.ts_cultcache_import)
+    emit_codecs_ts(ir, domains, rec_map).replace(
+        &format!("{:?}", cfg_import_placeholder()),
+        &format!("{:?}", cfg.ts_cultcache_import),
+    )
 }
 
 fn ts_codec_imports_for_slots(
@@ -1605,19 +1641,19 @@ fn emit_factory_doc_ts(
 
     let filtered_domain: Vec<String> = domain_imports
         .into_iter()
-        .filter(|sym| body.contains(sym))
+        .filter(|sym| contains_ts_ident(&body, sym))
         .collect();
     let filtered_domain_types: Vec<String> = domain_type_imports
         .into_iter()
-        .filter(|sym| body.contains(sym))
+        .filter(|sym| contains_ts_ident(&body, sym))
         .collect();
     let filtered_composite_types: Vec<String> = composite_type_imports
         .into_iter()
-        .filter(|sym| body.contains(sym))
+        .filter(|sym| contains_ts_ident(&body, sym))
         .collect();
     let filtered_codecs: Vec<String> = codec_imports
         .into_iter()
-        .filter(|sym| body.contains(sym))
+        .filter(|sym| contains_ts_ident(&body, sym))
         .collect();
 
     buf.clear();
@@ -1793,20 +1829,20 @@ fn emit_documents_ts(
             "present",
             "withTypeName",
         ] {
-            if body.contains(&format!("{helper}(")) {
+            if contains_ts_call(&body, helper) {
                 dom_imp.insert(helper.to_string());
             }
         }
-        if body.contains("bytesCodec") {
+        if contains_ts_ident(&body, "bytesCodec") {
             dom_imp.insert("bytesCodec".to_string());
         }
         for d in &ir.domains {
             let cname = format!("{}Codec", to_camel_case(&d.name));
-            if body.contains(&cname) {
+            if contains_ts_ident(&body, &cname) {
                 dom_imp.insert(cname);
             }
             let aname = format!("assert{}", d.name);
-            if body.contains(&format!("{aname}(")) {
+            if contains_ts_call(&body, &aname) {
                 dom_imp.insert(aname);
             }
         }
@@ -1834,19 +1870,19 @@ fn emit_documents_ts(
         let used_comp_types: Vec<String> = std_docs.iter().map(|d| d.name.clone()).collect();
         let mut all_codec_syms = BTreeSet::new();
         for c in codec_imports {
-            if body.contains(&c) {
+            if contains_ts_ident(&body, &c) {
                 all_codec_syms.insert(c);
             }
         }
         for rec in &ir.records {
             let aname = format!("assert{}", rec.name);
-            if body.contains(&format!("{aname}(")) {
+            if contains_ts_call(&body, &aname) {
                 all_codec_syms.insert(aname);
             }
         }
         for union in &ir.unions {
             let aname = format!("assert{}", union.name);
-            if body.contains(&format!("{aname}(")) {
+            if contains_ts_call(&body, &aname) {
                 all_codec_syms.insert(aname);
             }
         }

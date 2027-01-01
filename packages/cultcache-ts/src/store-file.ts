@@ -4,10 +4,10 @@
 // (flock, LockFileEx, a POSIX-semantics rename on Windows) go through koffi, which is required
 // lazily inside `loadKernel`, so a consumer that never writes a store never loads it.
 
-import { closeSync, openSync, constants as fsConstants } from "node:fs";
+import { closeSync, lstatSync, openSync, constants as fsConstants } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 
 const LOCK_POLL_MS = 10;
 const LOCK_TIMEOUT_MS = 30_000;
@@ -202,6 +202,7 @@ export async function withStoreWriteLock<T>(
   const lockPath = `${storePath}.lock`;
   const timeoutMs = options.timeoutMs ?? LOCK_TIMEOUT_MS;
   await refuseLinkedStore(storePath);
+  await refuseLinkedStore(lockPath);
   await mkdir(dirname(lockPath), { recursive: true });
 
   const started = Date.now();
@@ -335,33 +336,63 @@ function loadLibc(platform: "linux" | "darwin"): Libc {
   return libcCache;
 }
 
+function windowsExtendedPath(targetPath: string): string {
+  const full = resolve(targetPath);
+  if (full.startsWith("\\\\?\\") || full.startsWith("\\\\.\\")) {
+    return full;
+  }
+  if (full.startsWith("\\\\")) {
+    return `\\\\?\\UNC\\${full.slice(2)}`;
+  }
+  return `\\\\?\\${full}`;
+}
+
 /** The bound kernel32 replace calls; exported for the tests that run them against the real kernel. */
 export function windowsKernel(): ReplaceKernel {
   const k = loadKernel32();
+  const pointerSize = process.arch === "ia32" || process.arch === "arm" ? 4 : 8;
+  const lengthOffset = 2 * pointerSize;
+  const nameOffset = lengthOffset + 4;
   return {
     renamePosix: (staged, destination) => {
-      const handle = k.createFile(staged, GENERIC_ALL_DELETE_SYNC, SHARE_READ_WRITE_DELETE, OPEN_EXISTING);
+      const extStaged = windowsExtendedPath(staged);
+      const extDestination = windowsExtendedPath(destination);
+      const handle = k.createFile(extStaged, GENERIC_ALL_DELETE_SYNC, SHARE_READ_WRITE_DELETE, OPEN_EXISTING);
       if (handle === INVALID_HANDLE_VALUE) {
         return k.lastError();
       }
 
       try {
-        const name = Buffer.from(destination, "utf16le");
-        const info = Buffer.alloc(20 + name.length + 2);
+        const name = Buffer.from(extDestination, "utf16le");
+        const info = Buffer.alloc(nameOffset + name.length + 2);
         info.writeUInt32LE(RENAME_REPLACE_POSIX, 0);
-        info.writeUInt32LE(name.length, 16);
-        name.copy(info, 20);
+        info.writeUInt32LE(name.length, lengthOffset);
+        name.copy(info, nameOffset);
         return k.setRenameInfo(handle, info) ? 0 : k.lastError();
       } finally {
         k.closeHandle(handle);
       }
     },
-    moveFileEx: (staged, destination, flags) => (k.moveFileEx(staged, destination, flags) ? 0 : k.lastError()),
+    moveFileEx: (staged, destination, flags) =>
+      k.moveFileEx(windowsExtendedPath(staged), windowsExtendedPath(destination), flags) ? 0 : k.lastError(),
     sleep,
   };
 }
 
+function refuseLinkedSync(targetPath: string): void {
+  try {
+    if (lstatSync(targetPath).isSymbolicLink()) {
+      throw new StoreLinkedError(targetPath);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
+  }
+}
+
 function tryLockWindows(lockPath: string): (() => void) | undefined {
+  refuseLinkedSync(lockPath);
   const k = loadKernel32();
   const handle = k.createFile(lockPath, GENERIC_READ_WRITE, SHARE_READ_WRITE_DELETE, OPEN_ALWAYS);
   if (handle === INVALID_HANDLE_VALUE) {
@@ -392,9 +423,19 @@ function tryLockWindows(lockPath: string): (() => void) | undefined {
 }
 
 function tryLockUnix(lockPath: string, platform: "linux" | "darwin"): (() => void) | undefined {
+  refuseLinkedSync(lockPath);
   const libc = loadLibc(platform);
   const wouldBlock = platform === "darwin" ? 35 : 11; // EWOULDBLOCK == EAGAIN
-  const fd = openSync(lockPath, fsConstants.O_RDWR | fsConstants.O_CREAT, 0o666);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd: number;
+  try {
+    fd = openSync(lockPath, fsConstants.O_RDWR | fsConstants.O_CREAT | noFollow, 0o666);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+      throw new StoreLinkedError(lockPath);
+    }
+    throw error;
+  }
   for (;;) {
     if (libc.flock(fd, LOCK_EX_NB) === 0) {
       return () => {

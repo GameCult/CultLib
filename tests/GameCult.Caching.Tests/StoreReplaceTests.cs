@@ -235,6 +235,35 @@ namespace GameCult.Caching.Tests
             finally { Directory.Delete(dir, true); }
         }
 
+        [Test]
+        public void OnWindowsReplaceSucceedsForLongExtendedPaths()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                Assert.Ignore("The real kernel runs on Windows only.");
+
+            var dir = Path.Combine(TestContext.CurrentContext.WorkDirectory, "storereplace-" + Guid.NewGuid().ToString("N"));
+            var deep = dir;
+            for (var i = 0; i < 8; i++)
+                deep = Path.Combine(deep, $"segment_{i}_0123456789abcdef0123456789");
+            var extDeep = @"\\?\" + Path.GetFullPath(deep);
+            Directory.CreateDirectory(extDeep);
+            try
+            {
+                var destination = Path.Combine(deep, "store.cc");
+                var staged = Path.Combine(deep, "staged");
+                Assert.That(destination.Length, Is.GreaterThanOrEqualTo(260));
+                File.WriteAllBytes(@"\\?\" + Path.GetFullPath(destination), new byte[] { 1 });
+                File.WriteAllBytes(@"\\?\" + Path.GetFullPath(staged), new byte[] { 2 });
+                StoreReplace.Replace(staged, destination);
+                Assert.That(File.ReadAllBytes(@"\\?\" + Path.GetFullPath(destination)), Is.EqualTo(new byte[] { 2 }));
+            }
+            finally
+            {
+                if (Directory.Exists(@"\\?\" + Path.GetFullPath(dir)))
+                    Directory.Delete(@"\\?\" + Path.GetFullPath(dir), true);
+            }
+        }
+
         private sealed class CountingKernel : IReplaceKernel
         {
             private readonly IReplaceKernel _inner;

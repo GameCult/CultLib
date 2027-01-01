@@ -20,12 +20,12 @@ cultgen check <schema.ron> --lock <file.lock> [--rs <dir>] [--cs <dir>] [--ts <d
 
 Schemas are RON files describing:
 
-- **Metadata**: `package`, `cs_namespace`, `domain_exception`, `rust_error_type`, `union_tag`, optional `cs_keys_class`, optional `doc`.
+- **Metadata**: `package`, `cs_namespace`, `domain_exception`, optional `rust_error_type` (default `"DomainError"`), optional `list_mode` (`Immutable` or `List`, default `Immutable`), optional `union_tag` (default `"kind"`), optional `cs_keys_class`, optional `doc`.
 - **Domains**: Named value constraints over `String`, `CharScalar`, `I32`, `I64`, `F64`, `U8`, or `Channel`, with rules such as `Present`, `NonEmpty`, `SingleScalar`, `AsciiLen { min, max }`, `PrintableAsciiLen { min, max }`, `NoControl`, `Forbid(...)`, `Finite`, `NonNegative`, `Min(...)`, `Max(...)`, `Range { min, max }`.
-- **Templates**: Parameterized record/union templates monomorphized into concrete types.
+- **Templates**: Parameterized union templates (`templates` + `instantiations`) monomorphized into concrete union types.
 - **Records**: Slot-indexed structs/classes (`#[cultcache(key = N)]` / `[Key(N)]`) with optional `validate: true`, `validate_fn`, `cs_type_name`, and slot `default` / `convenience_default`.
 - **Unions**: Tagged unions (`[armKey, [armSlots...]]`) with unit arms (`payload: None`) or record payload arms (`payload: Some(...)`).
-- **Documents**: Top-level `CultDocument` / `DatabaseEntry` contracts with `type_id`, `schema`, `version`, `global`, optional `validate`, and constructor mode (`Public` or `FactoryOnly` with named factory methods and optional `key_helper`).
+- **Documents**: Top-level `CultDocument` / `DatabaseEntry` contracts with `type_id`, `schema`, `version`, `global`, optional `validate`, and constructor mode (`Standard` or `FactoryOnly` with named factory methods and optional `key_helper`).
 
 ## Lockfile Evolution
 
@@ -39,7 +39,7 @@ Lockfiles (`schema.lock`) track published document schemas, slot types/keys, dom
 
 Records and documents with `validate: true` invoke a user-supplied validator after built-in slot and domain checks:
 
-- **Rust**: Implement `impl::validate` (or the path in `validate_fn`, e.g. `impl TypeName { fn validate(self) -> Result<Self, ParityDomainError> { ... } }`), called via `#[cultcache(validate = "...")]` on decode and in generated `new(...)` / factory constructors.
+- **Rust**: Implement `impl::validate` (or the path in `validate_fn`, e.g. `impl TypeName { fn validate(self) -> Result<Self, <rust_error_type>> { ... } }`), called via `#[cultcache(validate = "...")]` on decode and in generated `new(...)` / factory constructors.
 - **C#**: Implement `partial void Validate();` in a companion partial class file, called in constructors, factory methods, and `OnAfterDeserialize()` (for `FactoryOnly` or wire-defaulted types).
 - **TypeScript**: Export `validate<TypeName>(value: <TypeName>): void` from `../validators` (e.g. `src/validators.ts` beside `src/generated/`), called by generated codecs, `assert<Union>` (with the union `kind` tag stripped for arm payloads), `schema.parse`, and `FactoryOnly` minting/decoding.
 

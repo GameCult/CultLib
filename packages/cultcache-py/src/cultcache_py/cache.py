@@ -687,7 +687,16 @@ class CultCache:
                 if status == "mismatch":
                     return "mismatch"
                 if status == "changed":
-                    self._pull_all_backing_stores()
+                    reload_error: Exception | None = None
+                    try:
+                        self._pull_all_backing_stores()
+                    except Exception as exc:
+                        reload_error = exc
+                    if reload_error is not None:
+                        record_keys = sorted({envelope.key for envelope, _ in records}, key=_utf16_order)
+                        raise WriteConflictError(
+                            record_keys, payload_res, reload_failed=True
+                        ) from reload_error
                     return "mismatch"
                 stamps = payload_res
             else:
@@ -699,10 +708,10 @@ class CultCache:
             if push_unchanged is not None:
                 status, payload_res = push_unchanged([envelope for envelope, _ in records])
                 if status == "changed":
-                    reload_error: BaseException | None = None
+                    reload_error: Exception | None = None
                     try:
                         self._pull_all_backing_stores()
-                    except BaseException as exc:
+                    except Exception as exc:
                         reload_error = exc
                     record_keys = sorted({envelope.key for envelope, _ in records}, key=_utf16_order)
                     raise WriteConflictError(
@@ -941,6 +950,10 @@ class CultCache:
         if store is not None:
             # One record per key: the owned record when this document does not hold the key, else its own, in one store call.
             holder = owned[0][0] if owned else document.type
+            describe = getattr(store, "describe", None)
+            if callable(describe):
+                target_doc = self._state.documents[holder] if owned else document
+                describe(holder, target_doc.catalog_entry())
             store.delete(holder, key if legacy_key is None else legacy_key)
         if legacy_key is not None:
             del self._state.legacy_global_keys[document.type]

@@ -132,6 +132,7 @@ namespace CultgenParity.Contract
         [MessagePackFormatter(typeof(__CultgenStrictBytesFormatter))]
         public ReadOnlyMemory<byte> Raw { get; }
         [Key(2)]
+        [MessagePackFormatter(typeof(__CultgenStrictNullableBytesFormatter))]
         public ReadOnlyMemory<byte>? Note { get; }
 
         [SerializationConstructor]
