@@ -5,6 +5,8 @@ import { readSingleFileStore } from "@gamecult/cultcache-ts";
 import { documentPayloadBytes, documentPayloadFromBytes } from "@gamecult/cultcache-ts/document";
 import { decode, encode } from "@msgpack/msgpack";
 
+import { SAFE_MSGPACK_DECODE_OPTIONS } from "./wire-value";
+
 import {
   GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA,
   GAMECULT_RUNTIME_PRESENCE_IDENTITY_NAME,
@@ -502,7 +504,7 @@ function readMachineId(): string {
 }
 
 function readProviderHealthIdentityCredential(bytes: Buffer): Uint8Array {
-  const decoded = decode(bytes);
+  const decoded = decode(bytes, SAFE_MSGPACK_DECODE_OPTIONS);
   if (!Array.isArray(decoded) || decoded.length !== 1) {
     throw new Error("Provider-health identity credential must contain exactly one envelope.");
   }
@@ -591,7 +593,7 @@ function array(value: unknown, length: number, label: string): unknown[] {
 }
 
 function decodeArray(payload: Uint8Array, length: number, label: string): unknown[] {
-  return array(decode(payload), length, label);
+  return array(decode(payload, SAFE_MSGPACK_DECODE_OPTIONS), length, label);
 }
 
 function arrayOf(value: unknown, label: string): unknown[] {

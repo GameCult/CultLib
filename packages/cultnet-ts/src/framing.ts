@@ -17,6 +17,7 @@ export function encodeFrame(payload: Uint8Array): Buffer {
 export class LengthPrefixedMessageFramer {
   readonly #maxPayloadBytes: number;
   #chunks: Buffer[] = [];
+  #chunkHead = 0;
   #headOffset = 0;
   #totalBytes = 0;
 
@@ -59,14 +60,14 @@ export class LengthPrefixedMessageFramer {
   }
 
   #peekUint32BE(): number {
-    const first = this.#chunks[0]!;
+    const first = this.#chunks[this.#chunkHead]!;
     if (first.length - this.#headOffset >= FRAME_HEADER_BYTES) {
       return first.readUInt32BE(this.#headOffset);
     }
 
     const header = Buffer.allocUnsafe(FRAME_HEADER_BYTES);
     let copied = 0;
-    let chunkIndex = 0;
+    let chunkIndex = this.#chunkHead;
     let offset = this.#headOffset;
     while (copied < FRAME_HEADER_BYTES) {
       const current = this.#chunks[chunkIndex]!;
@@ -83,7 +84,7 @@ export class LengthPrefixedMessageFramer {
   #discard(byteCount: number): void {
     let remaining = byteCount;
     while (remaining > 0) {
-      const head = this.#chunks[0]!;
+      const head = this.#chunks[this.#chunkHead]!;
       const available = head.length - this.#headOffset;
       if (remaining < available) {
         this.#headOffset += remaining;
@@ -92,8 +93,7 @@ export class LengthPrefixedMessageFramer {
       }
       remaining -= available;
       this.#totalBytes -= available;
-      this.#chunks.shift();
-      this.#headOffset = 0;
+      this.#advanceHead();
     }
   }
 
@@ -101,7 +101,7 @@ export class LengthPrefixedMessageFramer {
     const out = new Uint8Array(byteCount);
     let written = 0;
     while (written < byteCount) {
-      const head = this.#chunks[0]!;
+      const head = this.#chunks[this.#chunkHead]!;
       const available = head.length - this.#headOffset;
       const take = Math.min(byteCount - written, available);
       out.set(head.subarray(this.#headOffset, this.#headOffset + take), written);
@@ -110,15 +110,27 @@ export class LengthPrefixedMessageFramer {
       if (take < available) {
         this.#headOffset += take;
       } else {
-        this.#chunks.shift();
-        this.#headOffset = 0;
+        this.#advanceHead();
       }
     }
     return out;
   }
 
+  #advanceHead(): void {
+    this.#chunkHead += 1;
+    this.#headOffset = 0;
+    if (this.#chunkHead >= this.#chunks.length) {
+      this.#chunks.length = 0;
+      this.#chunkHead = 0;
+    } else if (this.#chunkHead >= 64 && this.#chunkHead * 2 >= this.#chunks.length) {
+      this.#chunks = this.#chunks.slice(this.#chunkHead);
+      this.#chunkHead = 0;
+    }
+  }
+
   #reset(): void {
     this.#chunks = [];
+    this.#chunkHead = 0;
     this.#headOffset = 0;
     this.#totalBytes = 0;
   }

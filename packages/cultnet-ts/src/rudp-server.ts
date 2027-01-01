@@ -110,6 +110,9 @@ export class CultNetRudpSocketTransportServer extends EventEmitter {
     if (!Number.isInteger(this.#maxPeers) || this.#maxPeers < 1) {
       throw new Error("RUDP server maxPeers must be a positive integer.");
     }
+    if (!Number.isFinite(this.#peerTimeoutMs) || this.#peerTimeoutMs <= 0) {
+      throw new RangeError("RUDP server peerTimeoutMs must be a positive finite number.");
+    }
     const address = this.#socket.address();
     this.#maxDatagramBytes =
       typeof address !== "string" && String(address.family).endsWith("6") ? MAX_UDP6_DATAGRAM_BYTES : MAX_UDP4_DATAGRAM_BYTES;
@@ -158,9 +161,14 @@ export class CultNetRudpSocketTransportServer extends EventEmitter {
       nowMs: Date.now(),
       maxFragmentBytes: this.#options.maxFragmentBytes,
     });
-    for (const packet of packets) {
-      const thrown = this.#transmit(entry, packet);
-      if (thrown) throw thrown;
+    for (let index = 0; index < packets.length; index += 1) {
+      const thrown = this.#transmit(entry, packets[index]!);
+      if (thrown) {
+        if (index > 0) {
+          this.#endPeer(entry, entry.session.endUnsendableSession(thrown));
+        }
+        throw thrown;
+      }
     }
     this.#stats.framesSent += 1;
   }

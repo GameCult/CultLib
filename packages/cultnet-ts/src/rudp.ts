@@ -37,6 +37,9 @@ export const MAX_UDP6_DATAGRAM_BYTES = 65_527;
 const MAX_CHANNEL_ID_BYTES = 255;
 export const CULTNET_RUDP_RELIABLE_SEND_WINDOW_PACKETS = 32;
 const RUDP_RECEIVED_SEQUENCE_WINDOW = 4_096;
+const RUDP_DEFAULT_MAX_PENDING_RELIABLE_PACKETS = 256;
+const RUDP_MAX_FRAGMENTS_PER_SET = 256;
+const RUDP_MAX_PENDING_FRAGMENT_BYTES = 4 * 1024 * 1024;
 const RUDP_MAX_TRACKED_CHANNELS = 64;
 const RUDP_RECEIVE_AHEAD_WINDOW = 1_024;
 const RUDP_MAX_ORDERED_BUFFERED_FRAMES = 256;
@@ -130,6 +133,8 @@ export interface CultNetRudpSessionOptions {
   maxPendingReliablePackets?: number;
   maxOrderedBufferedFrames?: number;
   maxOrderedBufferedBytes?: number;
+  maxFragmentsPerSet?: number;
+  maxPendingFragmentBytes?: number;
 }
 
 export interface CultNetRudpReceiveResult {
@@ -156,6 +161,7 @@ type FragmentBuffer = {
   fragmentCount: number;
   payloads: Map<number, Uint8Array>;
   sequences: Map<number, number>;
+  totalBytes: number;
 };
 
 export interface RudpTransportProfileOptions {
@@ -242,6 +248,9 @@ export class CultNetRudpSession {
   readonly #maxPendingReliablePackets: number | undefined;
   readonly #maxOrderedBufferedFrames: number;
   readonly #maxOrderedBufferedBytes: number;
+  readonly #maxFragmentsPerSet: number;
+  readonly #maxPendingFragmentBytes: number;
+  #pendingFragmentBytes = 0;
   #lastReceivedAtMs: number | undefined;
   #highestReceivedSequence: number | undefined;
   readonly #receivedSequences = new Set<number>();
@@ -278,14 +287,22 @@ export class CultNetRudpSession {
     if (options.maxPendingReliablePackets !== undefined && options.maxPendingReliablePackets <= 0) {
       throw new Error("RUDP maxPendingReliablePackets must be greater than zero.");
     }
-    this.#maxPendingReliablePackets = options.maxPendingReliablePackets;
+    this.#maxPendingReliablePackets = options.maxPendingReliablePackets ?? RUDP_DEFAULT_MAX_PENDING_RELIABLE_PACKETS;
     this.#maxOrderedBufferedFrames = options.maxOrderedBufferedFrames ?? RUDP_MAX_ORDERED_BUFFERED_FRAMES;
     this.#maxOrderedBufferedBytes = options.maxOrderedBufferedBytes ?? RUDP_MAX_ORDERED_BUFFERED_BYTES;
+    this.#maxFragmentsPerSet = options.maxFragmentsPerSet ?? RUDP_MAX_FRAGMENTS_PER_SET;
+    this.#maxPendingFragmentBytes = options.maxPendingFragmentBytes ?? RUDP_MAX_PENDING_FRAGMENT_BYTES;
     if (this.#maxOrderedBufferedFrames <= 0) {
       throw new Error("RUDP maxOrderedBufferedFrames must be greater than zero.");
     }
     if (this.#maxOrderedBufferedBytes <= 0) {
       throw new Error("RUDP maxOrderedBufferedBytes must be greater than zero.");
+    }
+    if (this.#maxFragmentsPerSet <= 0) {
+      throw new Error("RUDP maxFragmentsPerSet must be greater than zero.");
+    }
+    if (this.#maxPendingFragmentBytes <= 0) {
+      throw new Error("RUDP maxPendingFragmentBytes must be greater than zero.");
     }
   }
 
@@ -356,7 +373,12 @@ export class CultNetRudpSession {
     this.#receivedThrough = undefined;
     this.#orderedHeld.clear();
     this.#fragmentBuffers.clear();
+    this.#pendingFragmentBytes = 0;
     this.#fragmentSetsEvicted = 0;
+  }
+
+  get pendingFragmentBytes(): number {
+    return this.#pendingFragmentBytes;
   }
 
   createConnect(nowMs = 0, payload = new Uint8Array()): CultNetRudpPacket {
@@ -448,14 +470,19 @@ export class CultNetRudpSession {
     return response;
   }
 
-  /// The Accept still awaiting acknowledgement, resent.
+  /// The Accept still awaiting acknowledgement, resent (capped at RUDP_MAX_ACCEPT_RESENDS total resends).
   #pendingAcceptForResend(nowMs: number): CultNetRudpPacket | undefined {
     const pendingAccept = [...this.#pendingReliable.values()]
       .find(pending => pending.packet.packetType === "accept");
     if (!pendingAccept) {
       return undefined;
     }
+    if (pendingAccept.resendCount >= RUDP_MAX_ACCEPT_RESENDS) {
+      this.#pendingReliable.delete(pendingAccept.packet.sequence);
+      return undefined;
+    }
     pendingAccept.lastSentAtMs = nowMs;
+    pendingAccept.resendCount += 1;
     return {
       ...pendingAccept.packet,
       payload: new Uint8Array(pendingAccept.packet.payload ?? new Uint8Array()),
@@ -609,10 +636,15 @@ export class CultNetRudpSession {
       return { delivered: [], readyToSend };
     }
 
+    // Reject sequences outside the forward receive-ahead window, including the
+    // exact RFC 1982 2^31 antipode (seqDiff === 0x8000_0000).
+    const ahead = this.#highestReceivedSequence !== undefined
+      ? seqDiff(packet.sequence, this.#highestReceivedSequence)
+      : 0;
     const farAhead = (packet.reliable ?? false)
       && this.#highestReceivedSequence !== undefined
-      && seqAfter(packet.sequence, this.#highestReceivedSequence)
-      && seqDiff(packet.sequence, this.#highestReceivedSequence) > RUDP_RECEIVE_AHEAD_WINDOW;
+      && ahead > RUDP_RECEIVE_AHEAD_WINDOW
+      && ahead <= 0x8000_0000;
     if (farAhead) {
       return { delivered: [], readyToSend };
     }
@@ -992,8 +1024,14 @@ export class CultNetRudpSession {
     if (fragmentId === 0) {
       throw new Error("RUDP fragmented packet must have a non-zero fragment id.");
     }
+    if (fragmentCount > this.#maxFragmentsPerSet) {
+      throw new Error("RUDP fragment count exceeds maximum fragments per set.");
+    }
     if (fragmentIndex >= fragmentCount) {
       throw new Error("RUDP fragment index must be lower than fragment count.");
+    }
+    if (payload.byteLength > this.#maxPendingFragmentBytes) {
+      throw new Error("RUDP fragment payload exceeds maximum pending fragment bytes.");
     }
 
     const key = `${packet.channelId}\0${fragmentId}`;
@@ -1007,29 +1045,40 @@ export class CultNetRudpSession {
         fragmentCount,
         payloads: new Map(),
         sequences: new Map(),
+        totalBytes: 0,
       };
-      // Evict the oldest stranded set rather than refusing the payload. A
-      // receiver that stops accepting fragmented traffic after a bounded
-      // number of losses is a denial of service delivered by the network;
-      // dropping the least recent incomplete set costs one payload that was
-      // already incomplete. Map iteration is insertion-ordered, so the first
-      // key is the oldest.
+      // Evict the least-recently-touched stranded set rather than refusing the
+      // payload. Map iteration is insertion-ordered, and touching deletes and
+      // re-inserts the key so eviction follows LRU.
       while (this.#fragmentBuffers.size >= this.#maxPendingFragmentSets) {
-        const oldest = this.#fragmentBuffers.keys().next();
-        if (oldest.done) {
+        if (!this.#evictOldestFragmentSet(undefined)) {
           break;
         }
-        this.#fragmentBuffers.delete(oldest.value);
-        this.#fragmentSetsEvicted += 1;
       }
+      this.#fragmentBuffers.set(key, buffer);
+    } else {
+      this.#fragmentBuffers.delete(key);
       this.#fragmentBuffers.set(key, buffer);
     }
     if (buffer.fragmentCount !== fragmentCount || buffer.ordered !== (packet.ordered ?? false)) {
       throw new Error("RUDP fragment metadata changed within a fragment set.");
     }
 
+    const prevBytes = buffer.payloads.get(fragmentIndex)?.byteLength ?? 0;
+    const deltaBytes = payload.byteLength - prevBytes;
+    while (deltaBytes > 0 && this.#pendingFragmentBytes + deltaBytes > this.#maxPendingFragmentBytes) {
+      if (!this.#evictOldestFragmentSet(key)) {
+        if (buffer.payloads.size === 0 && buffer.totalBytes === 0) {
+          this.#fragmentBuffers.delete(key);
+        }
+        throw new Error("RUDP pending fragment byte buffer is full.");
+      }
+    }
+
     buffer.payloads.set(fragmentIndex, payload);
     buffer.sequences.set(fragmentIndex, packet.sequence);
+    buffer.totalBytes += deltaBytes;
+    this.#pendingFragmentBytes += deltaBytes;
     if (buffer.payloads.size < fragmentCount) {
       return undefined;
     }
@@ -1054,6 +1103,7 @@ export class CultNetRudpSession {
       merged.set(chunk, offset);
       offset += chunk.byteLength;
     }
+    this.#pendingFragmentBytes -= buffer.totalBytes;
     this.#fragmentBuffers.delete(key);
     let minSeq = sequences[0]!;
     let maxSeq = sequences[0]!;
@@ -1070,6 +1120,19 @@ export class CultNetRudpSession {
       ordered: buffer.ordered,
       nextSequence: (maxSeq + 1) >>> 0,
     };
+  }
+
+  #evictOldestFragmentSet(excludeKey: string | undefined): boolean {
+    for (const [candidateKey, candidateBuffer] of this.#fragmentBuffers) {
+      if (excludeKey !== undefined && candidateKey === excludeKey) {
+        continue;
+      }
+      this.#pendingFragmentBytes -= candidateBuffer.totalBytes;
+      this.#fragmentBuffers.delete(candidateKey);
+      this.#fragmentSetsEvicted += 1;
+      return true;
+    }
+    return false;
   }
 
   /// Delivers, in sequence order, every held ordered frame whose first sequence

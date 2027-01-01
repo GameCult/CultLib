@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import dgram from "node:dgram";
+import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 
@@ -13,6 +14,7 @@ import {
   decodeRudpPacket,
   encodeFrame,
   encodeRudpPacket,
+  type CultNetTransportConnection,
 } from "../src";
 
 test("LengthPrefixedMessageFramer enforces maxPayloadBytes before buffering and avoids slab pinning", () => {
@@ -54,22 +56,48 @@ test("CultNetPeer rejects MsgPack payloads exceeding bounded decode limits", () 
 });
 
 test("CultNetPeer rejects MsgPack string exceeding maxStrLength", () => {
-  const stream = new PassThrough();
-  const peer = new CultNetPeer(stream, {
+  class StubTransport extends EventEmitter implements CultNetTransportConnection {
+    readonly profile = {
+      schemaVersion: "cultnet.transport_profile.v0" as const,
+      runtimeId: "stub",
+      transports: [],
+    };
+    readonly stats = {
+      bytesReceived: 0,
+      bytesSent: 0,
+      framesReceived: 0,
+      framesSent: 0,
+      packetsDropped: 0,
+      sendFailures: 0,
+    };
+    send(): void {}
+    close(): void {}
+  }
+
+  const transport = new StubTransport();
+  const peer = new CultNetPeer(transport, {
     wireContract: "cultnet.schema.v0",
     maxPayloadBytes: 64,
   });
   const invalid: Error[] = [];
   peer.on("invalidMessage", (err) => invalid.push(err));
   const payload = encode({ schemaVersion: "cultnet.hello.v0", runtimeId: "x".repeat(80), runtimeKind: "ts" });
-  const framerStream = new PassThrough();
-  // Create a peer with maxPayloadBytes large enough for the frame, but force decode limit check via smaller maxPayloadBytes on a second peer?
-  // Wait: encode is > 64 bytes so framer rejects; verify encode <= 1024 with maxPayloadBytes=1024 succeeds for valid hello.
-  assert.ok(payload.byteLength > 64);
+  transport.emit("frame", { channelId: "schema", payload });
   peer.close();
-  framerStream.end();
-  stream.end();
-  assert.equal(invalid.length, 0);
+  assert.equal(invalid.length, 1);
+  assert.match(invalid[0]!.message, /maxStrLength|length|exceed/i);
+});
+
+test("LengthPrefixedMessageFramer handles >200 single-byte trickled chunks cleanly", () => {
+  const framer = new LengthPrefixedMessageFramer({ maxPayloadBytes: 1024 });
+  const body = Buffer.from("trickle-cursor-payload-".repeat(4));
+  const wire = encodeFrame(body);
+  const out: Uint8Array[] = [];
+  for (let i = 0; i < wire.length; i += 1) {
+    out.push(...framer.push(wire.subarray(i, i + 1)));
+  }
+  assert.equal(out.length, 1);
+  assert.deepEqual(Buffer.from(out[0]!), body);
 });
 
 test("CultNetRudpSession enforces receive-ahead window, ordered hold bounds, and 32-bit wraparound", () => {
@@ -146,6 +174,152 @@ test("CultNetRudpSession caps Accept retransmissions at 8 retries", () => {
     totalResends += server.dueResends(t).length;
   }
   assert.equal(totalResends, 8);
+});
+
+test("CultNetRudpSession enforces RFC 1982 antipode, duplicate Connect cap, fragment byte/count bounds, and default 256 cap", () => {
+  // Default maxPendingReliablePackets is 256.
+  const defaultCapSender = new CultNetRudpSession({ connectionId: 90, initialSequence: 1 });
+  const defaultCapReceiver = new CultNetRudpSession({ connectionId: 90, initialSequence: 10 });
+  const capConnect = defaultCapSender.createConnect(0);
+  const capAccept = defaultCapReceiver.acceptConnect(capConnect, 0);
+  defaultCapSender.receive(capAccept, 0);
+  defaultCapSender.sendMany("schema", new Uint8Array(256), { reliable: true, ordered: true, nowMs: 1, maxFragmentBytes: 1 });
+  assert.equal(defaultCapSender.outstandingReliablePacketCount, 256);
+  assert.throws(
+    () => defaultCapSender.sendMany("schema", Uint8Array.from([1]), { reliable: true, ordered: true, nowMs: 1 }),
+    /reliable send queue is full/,
+  );
+
+  // RFC 1982 antipode (highest = 1, incoming = 0x8000_0001).
+  const antiClient = new CultNetRudpSession({ connectionId: 91, initialSequence: 1 });
+  const antiServer = new CultNetRudpSession({ connectionId: 91, initialSequence: 10 });
+  antiClient.receive(antiServer.acceptConnect(antiClient.createConnect(0), 0), 0);
+  for (const ordered of [false, true]) {
+    const res = antiServer.receive({
+      packetType: "data",
+      connectionId: 91,
+      sequence: 0x8000_0001,
+      ack: 0,
+      ackMask: 0,
+      channelId: "schema",
+      reliable: true,
+      ordered,
+      payload: Uint8Array.from([0x42]),
+    }, 1);
+    assert.equal(res.delivered.length, 0);
+  }
+  assert.notEqual(antiServer.createAck().ack, 0x8000_0001);
+
+  // Duplicate Connect -> Accept capped at 8 resends, 9th returns ack.
+  const dupClient = new CultNetRudpSession({ connectionId: 92, initialSequence: 10 });
+  const dupServer = new CultNetRudpSession({ connectionId: 92, initialSequence: 20 });
+  const dupConnect = dupClient.createConnect(0);
+  assert.equal(dupServer.acceptConnect(dupConnect, 0).packetType, "accept");
+  for (let i = 0; i < 8; i += 1) {
+    assert.equal(dupServer.acceptConnect(dupConnect, i + 1).packetType, "accept");
+  }
+  assert.equal(dupServer.acceptConnect(dupConnect, 10).packetType, "ack");
+
+  // Fragment set maxFragmentsPerSet and maxPendingFragmentBytes bounds + LRU eviction.
+  assert.throws(() => antiServer.receive({
+    packetType: "data",
+    connectionId: 91,
+    sequence: 2,
+    ack: 0,
+    ackMask: 0,
+    channelId: "realtime",
+    reliable: false,
+    fragmentId: 1,
+    fragmentIndex: 0,
+    fragmentCount: 257,
+    payload: Uint8Array.from([1]),
+  }, 2), /maximum fragments per set/);
+
+  const byteServer = new CultNetRudpSession({
+    connectionId: 93,
+    initialSequence: 1,
+    maxPendingFragmentBytes: 10,
+  });
+  byteServer.acceptConnect(new CultNetRudpSession({ connectionId: 93, initialSequence: 1 }).createConnect(0), 0);
+  byteServer.receive({
+    packetType: "data",
+    connectionId: 93,
+    sequence: 2,
+    ack: 0,
+    ackMask: 0,
+    channelId: "realtime",
+    fragmentId: 1,
+    fragmentIndex: 0,
+    fragmentCount: 2,
+    payload: new Uint8Array(6),
+  }, 1);
+  byteServer.receive({
+    packetType: "data",
+    connectionId: 93,
+    sequence: 3,
+    ack: 0,
+    ackMask: 0,
+    channelId: "realtime",
+    fragmentId: 2,
+    fragmentIndex: 0,
+    fragmentCount: 2,
+    payload: new Uint8Array(4),
+  }, 1);
+  // Touch fragmentId=1 so fragmentId=2 is LRU and gets evicted when fragmentId=3 arrives.
+  byteServer.receive({
+    packetType: "data",
+    connectionId: 93,
+    sequence: 4,
+    ack: 0,
+    ackMask: 0,
+    channelId: "realtime",
+    fragmentId: 1,
+    fragmentIndex: 0,
+    fragmentCount: 2,
+    payload: new Uint8Array(6),
+  }, 2);
+  byteServer.receive({
+    packetType: "data",
+    connectionId: 93,
+    sequence: 5,
+    ack: 0,
+    ackMask: 0,
+    channelId: "realtime",
+    fragmentId: 3,
+    fragmentIndex: 0,
+    fragmentCount: 2,
+    payload: new Uint8Array(4),
+  }, 3);
+  assert.equal(byteServer.pendingFragmentBytes, 10);
+  assert.equal(byteServer.fragmentSetsEvicted, 1);
+  assert.throws(() => byteServer.receive({
+    packetType: "data",
+    connectionId: 93,
+    sequence: 6,
+    ack: 0,
+    ackMask: 0,
+    channelId: "realtime",
+    fragmentId: 4,
+    fragmentIndex: 0,
+    fragmentCount: 2,
+    payload: new Uint8Array(11),
+  }, 4), /maximum pending fragment bytes/);
+});
+
+test("CultNetRudpSocketTransportServer validates finite positive peerTimeoutMs", () => {
+  const sock = dgram.createSocket("udp4");
+  try {
+    assert.throws(
+      () => new CultNetRudpSocketTransportServer({ runtimeId: "bad-timeout", socket: sock, connectionId: 1, peerTimeoutMs: Infinity }),
+      RangeError,
+    );
+    assert.throws(
+      () => new CultNetRudpSocketTransportServer({ runtimeId: "zero-timeout", socket: sock, connectionId: 1, peerTimeoutMs: 0 }),
+      RangeError,
+    );
+  } finally {
+    sock.close();
+  }
 });
 
 test("CultNetRudpSocketTransportServer does not ACK unreliable data packets", async () => {

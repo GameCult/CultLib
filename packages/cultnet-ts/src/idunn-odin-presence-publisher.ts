@@ -1,6 +1,8 @@
 import dgram from "node:dgram";
 import { decode, encode } from "@msgpack/msgpack";
 
+import { SAFE_MSGPACK_DECODE_OPTIONS } from "./wire-value";
+
 import { encodeCultNetMessageForWire, parseCultNetMessage } from "./contracts";
 import type { IdunnRuntimeSigner } from "./idunn-runtime-authority";
 import { CultNetRudpSession, decodeRudpPacket, encodeRudpPacket } from "./rudp";
@@ -118,7 +120,7 @@ export async function sendPresenceDocument(
     // The transport ack is delivery, not admission. A refusal that arrives by then rejects; no other frame means anything.
     const onFrame = (frame: { channelId: string; payload: Uint8Array }) => {
       if (frame.channelId !== "schema") return;
-      const response = parseCultNetMessage(decode(frame.payload));
+      const response = parseCultNetMessage(decode(frame.payload, SAFE_MSGPACK_DECODE_OPTIONS));
       if (response.schemaVersion === "cultnet.error.v0") throw new IdunnPresenceRefusedError(response);
       // An error.v1 refuses this put only when it names it (or names nothing).
       if (response.schemaVersion === "cultnet.error.v1" && (response.messageId === null || response.messageId === message.messageId)) {
