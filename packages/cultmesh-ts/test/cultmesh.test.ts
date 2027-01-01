@@ -21,7 +21,13 @@ import {
   type CultNetMessage,
   type CultNetSnapshotResponseRawMessage,
 } from "@gamecult/cultnet-ts";
-import { CultMesh, CultMeshGrantAllWrites, CultMeshRudpUnservableDocumentError, CultMeshRudpWriteUnconfirmedError } from "../src/index";
+import {
+  CultMesh,
+  CultMeshGrantAllWrites,
+  CultMeshHmacAuthorityLeaseVerifier,
+  CultMeshRudpUnservableDocumentError,
+  CultMeshRudpWriteUnconfirmedError,
+} from "../src/index";
 
 // A record's payload as the bytes a peer would put on the wire.
 const payloadOf = (value: unknown) => documentPayloadFromBytes(encodeWireValue(value));
@@ -1322,7 +1328,7 @@ test("CultMesh TS collection catalogs resolve watches by schema version", async 
 
 test("CultMesh TS local authority leases do not trust peer cards by contact alone", () => {
   const peers = CultMesh.createPeerCatalog();
-  const leases = CultMesh.createAuthorityLeaseCatalog();
+  const leases = CultMesh.createAuthorityLeaseCatalog({ allowUnsignedLocalLeases: true });
   const peerUpdates: string[] = [];
   const unsubscribePeer = peers.watch((peerCard) => {
     peerUpdates.push(peerCard.peerId);
@@ -1383,6 +1389,59 @@ test("CultMesh TS local authority leases do not trust peer cards by contact alon
     peer,
   );
   assert.equal(peers.firstAuthorized("local", "schema", leases), undefined);
+});
+
+test("CultMesh TS authority lease catalog fails closed on unsigned, unverified, revoked, or epoch-regressed leases", () => {
+  const verifier = new CultMeshHmacAuthorityLeaseVerifier({
+    odin: "test-hmac-secret",
+  });
+  const now = Date.now();
+  const peer = {
+    peerId: "peer-1",
+    verseId: "local",
+    endpoints: ["cultmesh://localhost"],
+    roles: ["shard-primary"],
+    authorityLeaseId: "lease:peer-1",
+  };
+  const unsignedLease = {
+    leaseId: "lease:peer-1",
+    verseId: "local",
+    peerId: "peer-1",
+    roles: ["shard-primary"],
+    issuerRuntimeId: "odin",
+    authorityEpoch: 1,
+    validFrom: new Date(now - 5_000),
+    expiresAt: new Date(now + 60_000),
+  };
+
+  // Default catalog without allowUnsignedLocalLeases fails closed even if a lease is present.
+  const defaultCatalog = CultMesh.createAuthorityLeaseCatalog();
+  defaultCatalog.upsert(unsignedLease);
+  assert.equal(defaultCatalog.isAuthorized(peer, "shard-primary"), false);
+
+  // Verifier-backed catalog rejects unsigned and forged signatures.
+  const verifiedCatalog = CultMesh.createAuthorityLeaseCatalog({
+    signatureVerifier: (lease) => verifier.verify(lease),
+  });
+  verifiedCatalog.upsert(unsignedLease);
+  assert.equal(verifiedCatalog.isAuthorized(peer, "shard-primary"), false);
+  verifiedCatalog.upsert({ ...unsignedLease, signature: "hmac-sha256:forged" });
+  assert.equal(verifiedCatalog.isAuthorized(peer, "shard-primary"), false);
+
+  // Properly signed lease authorizes cleanly.
+  const signedEpoch1 = verifier.issue(unsignedLease);
+  verifiedCatalog.upsert(signedEpoch1);
+  assert.equal(verifiedCatalog.isAuthorized(peer, "shard-primary"), true);
+
+  // Authority epoch cannot regress once epoch 2 is admitted.
+  const signedEpoch2 = verifier.issue({ ...unsignedLease, authorityEpoch: 2 });
+  verifiedCatalog.upsert(signedEpoch2);
+  assert.equal(verifiedCatalog.isAuthorized(peer, "shard-primary"), true);
+  assert.throws(() => verifiedCatalog.upsert(signedEpoch1), /authorityEpoch/i);
+
+  // Revoking the lease immediately fails closed.
+  assert.equal(verifiedCatalog.revoke("lease:peer-1"), true);
+  assert.equal(verifiedCatalog.isAuthorized(peer, "shard-primary"), false);
 });
 
 test("CultMesh TS local Verse catalog exposes sorted views and watch ergonomics", () => {
@@ -2734,7 +2793,7 @@ test("CultMesh TS branded facade creates RUDP clients from peer endpoints", asyn
     authorityLeaseId: "lease:cultmesh-ts-rudp-server",
   };
   const peers = CultMesh.createPeerCatalog();
-  const leases = CultMesh.createAuthorityLeaseCatalog();
+  const leases = CultMesh.createAuthorityLeaseCatalog({ allowUnsignedLocalLeases: true });
   peers.upsert(peer);
   await assert.rejects(
     CultMesh.createRudpClientForAuthorizedPeer(
@@ -2833,7 +2892,7 @@ test("CultMesh TS creates connected RUDP schema peers for catalog requests", asy
     authorityLeaseId: "lease:cultmesh-ts-rudp-schema-server",
   };
   const peers = CultMesh.createPeerCatalog();
-  const leases = CultMesh.createAuthorityLeaseCatalog();
+  const leases = CultMesh.createAuthorityLeaseCatalog({ allowUnsignedLocalLeases: true });
   peers.upsert(peer);
   leases.upsert({
     leaseId: "lease:cultmesh-ts-rudp-schema-server",

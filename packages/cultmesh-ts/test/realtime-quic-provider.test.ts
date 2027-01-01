@@ -66,11 +66,15 @@ function testFrame(overrides: Partial<CultMeshRealtimeFrame> = {}): CultMeshReal
   };
 }
 
+const testClientIdentity = generateQuicRpkIdentity();
+
 async function startProvider(): Promise<CultMeshQuicRealtimeProvider> {
   return await CultMeshQuicRealtimeProvider.listen({
     host: "127.0.0.1",
     port: 0,
     serverIdentity: generateQuicRpkIdentity(),
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
   });
 }
 
@@ -82,7 +86,7 @@ async function dialProvider(provider: CultMeshQuicRealtimeProvider): Promise<Cul
     priority: 0,
     generation: "gen-1",
   };
-  const connector = new CultMeshQuicRealtimeConnector();
+  const connector = new CultMeshQuicRealtimeConnector({ clientIdentity: testClientIdentity });
   return await connector.connect(candidate, target);
 }
 
@@ -139,10 +143,11 @@ test("advertisedEndpoint carries lowercase ?peer-id=, ephemeral default works, s
     provider.dispose();
   }
 
-  // Ephemeral default when serverIdentity is omitted.
+  // Ephemeral default when serverIdentity is omitted (explicit allow-any-rpk for open dial).
   const ephemeralProvider = await CultMeshQuicRealtimeProvider.listen({
     host: "127.0.0.1",
     port: 0,
+    clientTrust: "allow-any-rpk",
   });
   try {
     assert.match(
@@ -749,6 +754,8 @@ test(
       host: "127.0.0.1",
       port: 0,
       handshakeTimeoutMs,
+      clientTrust: "allow-list",
+      allowedClientPeerIds: [testClientIdentity.peerIdHex],
     });
     try {
       const consumer = await dialProvider(provider);
@@ -1056,6 +1063,8 @@ test("fix 1: a publish-only provider faults a client that sends streams or datag
     host: "127.0.0.1",
     port: 0,
     acceptClientFrames: false,
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
   });
   try {
     const consumer = await dialProvider(provider);
@@ -1099,6 +1108,8 @@ test("fix 2: a connection beyond maxConnections is refused and existing peers ar
     host: "127.0.0.1",
     port: 0,
     maxConnections: 1,
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
   });
   try {
     const first = await dialProvider(provider);
@@ -1124,6 +1135,95 @@ test("fix 2: a connection beyond maxConnections is refused and existing peers ar
       assert.equal((await first.receiveFrame()).sequence, 7n, "the existing peer must still be fully usable");
     } finally {
       first.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});
+
+test("B2: default clientTrust fails closed and rejects unknown client peers", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+  });
+  try {
+    const unknownClient = generateQuicRpkIdentity();
+    const target: CultMeshRealtimeTarget = { verseId: "aetheria", authorityRuntimeId: "service:aetheria.daemon" };
+    const candidate: CultMeshRealtimeCandidate = {
+      endpoint: provider.advertisedEndpoint,
+      authorityRuntimeId: target.authorityRuntimeId,
+      priority: 0,
+      generation: "gen-1",
+    };
+    const connector = new CultMeshQuicRealtimeConnector({ clientIdentity: unknownClient, handshakeTimeoutMs: 1_500 });
+    try {
+      const transport = await connector.connect(candidate, target);
+      try {
+        await assert.rejects(transport.receiveFrame(), /closed|ApplicationVerificationFailure|rejected/i);
+      } finally {
+        transport.dispose();
+      }
+    } catch (error) {
+      assert.match(error instanceof Error ? error.message : String(error), /closed|timed out|rejected/i);
+    }
+  } finally {
+    provider.dispose();
+  }
+});
+
+test("B4: retained latest-only map uses bounded LRU eviction, removeRetained clears stale keys, and unkeyed inbox is bounded", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
+    maxRetainedKeys: 2,
+    maxReceiveQueueFrames: 3,
+  });
+  try {
+    // 1. Retained latest-only LRU eviction (maxRetainedKeys = 2) + removeRetained.
+    await provider.broadcast(testFrame({ bodyId: "b1", sequence: 1n }));
+    await provider.broadcast(testFrame({ bodyId: "b2", sequence: 1n }));
+    // Touch b1 so b2 becomes least-recently-used.
+    await provider.broadcast(testFrame({ bodyId: "b1", sequence: 2n }));
+    await provider.broadcast(testFrame({ bodyId: "b3", sequence: 1n }));
+    assert.equal(provider.retainedCount, 2);
+
+    const late = await dialProvider(provider);
+    try {
+      const seededIds: string[] = [];
+      seededIds.push((await late.receiveFrame()).bodyId);
+      seededIds.push((await late.receiveFrame()).bodyId);
+      assert.deepEqual(seededIds.sort(), ["b1", "b3"]);
+    } finally {
+      late.dispose();
+    }
+    await waitUntil(() => provider.connectionCount === 0);
+
+    assert.equal(provider.removeRetained("aetheria.entities", "b1"), true);
+    assert.equal(provider.removeRetained("aetheria.entities", "b1"), false);
+    assert.equal(provider.retainedCount, 1);
+
+    // 2. Bounded unkeyed unreliable receive queue (maxReceiveQueueFrames = 3 drops oldest).
+    const sender = await dialProvider(provider);
+    try {
+      await waitUntil(() => provider.connectionCount === 1);
+      for (let seq = 1n; seq <= 6n; seq += 1n) {
+        await sender.sendFrame(testFrame({ delivery: "unreliable", sequence: seq }));
+      }
+      await waitUntil(() => provider.receiveQueueSize === 3);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(provider.receiveQueueSize, 3);
+      const drained: bigint[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        drained.push((await provider.receive()).sequence);
+      }
+      assert.equal(drained.length, 3);
+      assert.ok(drained[0]! >= 4n, `expected oldest unreliable frames dropped, got ${drained.join(",")}`);
+    } finally {
+      sender.dispose();
     }
   } finally {
     provider.dispose();
