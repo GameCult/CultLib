@@ -97,7 +97,11 @@ namespace GameCult.Networking.Tests
                 {
                     Shards = [new CultNetShardDescriptor(ShardId, "primary", epoch: 1, isPrimary: true, schemaIds: [schemaId])]
                 });
-                var server = new Server(cache, ServerSecurityOptions.Development()) { Port = 0 };
+                var server = new Server(cache, ServerSecurityOptions.Development())
+                {
+                    Port = 0,
+                    AllowUnauthenticatedDatabaseMessages = true
+                };
                 var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
                 {
                     RemoteWriteAuthority = new Authority()

@@ -1478,7 +1478,7 @@ const FLOW_CONNECTION_ID = 0x464c4f57;
 const MIB = 1024 * 1024;
 
 function flowSession(initialSequence: number): CultNetRudpSession {
-  return new CultNetRudpSession({ connectionId: FLOW_CONNECTION_ID, initialSequence, resendDelayMs: 25 });
+  return new CultNetRudpSession({ connectionId: FLOW_CONNECTION_ID, initialSequence, resendDelayMs: 25, maxPendingReliablePackets: 8192 });
 }
 
 // A sender and a receiver that have shaken hands: the receiver's watermark is seeded by the sender's Connect, and the

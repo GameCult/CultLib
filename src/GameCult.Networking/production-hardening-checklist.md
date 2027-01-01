@@ -16,11 +16,9 @@ not yet claiming sainthood on the public internet.
 
 ### Transport posture
 
-- LiteNetLib remains the transport substrate.
-- There is no transport-level TLS story in this library today.
-- Before internet exposure, decide whether LiteNetLib stays and gains a real
-  outer protection model, or whether another transport becomes the canonical
-  public edge.
+- Plaintext custom RUDP and shared-key LiteNetLib remain strictly for **trusted loopback or private WireGuard networks**; neither provides transport-level TLS or asymmetric peer identity.
+- For untrusted networks, **`cultnet-quic`** (`GameCult.Networking.Quic`, TLS 1.3 with mutual Ed25519 RPK) is the sole supported transport.
+- Browser edges must terminate TLS (`wss://`) and enforce explicit `AllowedOrigins` (CSWSH protection) plus `AuthorizeAsync` in `GameCult.Networking.WebSockets`.
 
 ### Credential and replay posture
 
@@ -46,13 +44,13 @@ Before hostile exposure:
 ### Input abuse and malformed payload handling
 
 - malformed MessagePack is rejected by the serializer path
-- there is no explicit message-size policy or backpressure contract yet
+- TCP framed, WebSocket, and RUDP transports enforce bounded frame/payload ceilings (`16 MiB` TCP framed default, `4 MiB` WebSocket default, `MaxPendingFragmentBytes = 4 MiB` / `MaxFragmentsPerSet = 256` RUDP, and `MaxPasswordLength = 1024` before Argon2); legacy LiteNetLib still relies on its underlying peer packet boundary without an independent application envelope cap
 
 Before hostile exposure:
 
-- add payload-size ceilings
-- add stress tests for oversized and malformed inputs
-- decide what gets dropped, logged, or disconnected
+- add configurable payload-size ceilings on legacy LiteNetLib envelopes as well
+- add stress tests for sustained oversized and malformed inputs
+- decide what gets dropped, logged, or disconnected across all transports
 
 ### Replication abuse cases
 

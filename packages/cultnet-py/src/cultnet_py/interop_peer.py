@@ -38,7 +38,10 @@ from .cultmesh_contracts import (
     simulation_fact_document,
 )
 
-from .messages import unsupported_schema_version_error as _unsupported_schema_version_error
+from .messages import (
+    MSGPACK_UNPACK_LIMITS,
+    unsupported_schema_version_error as _unsupported_schema_version_error,
+)
 from .schema_catalog import INTEROP_WIRE_CONTRACT, wire_message_schema_descriptors
 from .client import create_rudp_schema_transport
 from .transport import (
@@ -251,7 +254,7 @@ def handle_connection(client: socket.socket, state: PeerState) -> None:
                 frame = transport.receive()
             except EOFError:
                 return
-            message = msgpack.unpackb(frame.payload, raw=False)
+            message = msgpack.unpackb(frame.payload, raw=False, **MSGPACK_UNPACK_LIMITS)
             if not isinstance(message, dict):
                 continue
             response_messages = handle_server_message(state, message, subscriptions)
@@ -316,7 +319,7 @@ def rudp_loop(
             for frame in result.delivered:
                 if frame.channel_id != "schema":
                     continue
-                message = msgpack.unpackb(frame.payload, raw=False)
+                message = msgpack.unpackb(frame.payload, raw=False, **MSGPACK_UNPACK_LIMITS)
                 if not isinstance(message, dict):
                     continue
                 for response in handle_server_message(state, message, peer.subscriptions):
@@ -708,7 +711,7 @@ def discovery_loop(sock: socket.socket, advertise_host: str, tcp_port: int, rudp
         except OSError:
             break
         try:
-            message = msgpack.unpackb(packet, raw=False)
+            message = msgpack.unpackb(packet, raw=False, **MSGPACK_UNPACK_LIMITS)
         except Exception:
             continue
         if not isinstance(message, dict) or message.get("schemaVersion") != DISCOVERY_PROBE_SCHEMA_VERSION:
@@ -751,7 +754,7 @@ def probe(args: argparse.Namespace) -> None:
         for key, _ in selector.select(timeout=max(0, deadline - time.monotonic())):
             packet, _ = key.fileobj.recvfrom(65536)
             try:
-                announce = msgpack.unpackb(packet, raw=False)
+                announce = msgpack.unpackb(packet, raw=False, **MSGPACK_UNPACK_LIMITS)
             except Exception:
                 continue
             if isinstance(announce, dict) and announce.get("schemaVersion") == DISCOVERY_ANNOUNCE_SCHEMA_VERSION and announce.get("messageId") == message_id:
@@ -1179,7 +1182,7 @@ def read_until(transport: TcpFramedTransportConnection, predicate: Callable[[dic
     deadline = time.monotonic() + timeout_ms / 1000
     while time.monotonic() < deadline:
         frame = transport.receive()
-        message = msgpack.unpackb(frame.payload, raw=False)
+        message = msgpack.unpackb(frame.payload, raw=False, **MSGPACK_UNPACK_LIMITS)
         if isinstance(message, dict) and predicate(message):
             return message
     raise TimeoutError(f"Timed out waiting for CultNet message after {timeout_ms}ms")

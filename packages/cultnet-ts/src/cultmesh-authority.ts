@@ -407,6 +407,15 @@ export function isLoopbackEndpoint(value: string): boolean {
  * (a non-breaking space in the host) both throw in `URL`, so they answered
  * false before this pre-check existed too. Neither is dialable from a browser.
  */
+const PROTECTED_ENDPOINT_SCHEMES: ReadonlySet<string> = new Set([
+  "wss",
+  "https",
+  "quic",
+  "cultnet-quic",
+  "cultnet+quic",
+  "cultmesh-state+quic",
+]);
+
 export function isProtectedEndpoint(value: string): boolean {
   if (refusedByCSharpUriShape(value)) return false;
   let scheme: string;
@@ -415,7 +424,7 @@ export function isProtectedEndpoint(value: string): boolean {
   } catch {
     return false;
   }
-  return scheme === "wss" || scheme === "https" || scheme.includes("quic");
+  return PROTECTED_ENDPOINT_SCHEMES.has(scheme);
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {

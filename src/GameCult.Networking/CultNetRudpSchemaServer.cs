@@ -62,9 +62,17 @@ namespace GameCult.Networking
         /// </summary>
         public int? MaxFragmentBytes { get; set; } = 1024;
         /// <summary>
-        /// Gets or sets the maximum pending reliable packet count.
+        /// Gets or sets the maximum pending reliable packet count. Defaults to 256.
         /// </summary>
-        public int? MaxPendingReliablePackets { get; set; }
+        public int? MaxPendingReliablePackets { get; set; } = 256;
+        /// <summary>
+        /// Gets or sets the maximum number of simultaneous peers tracked by this server. Defaults to 1024.
+        /// </summary>
+        public int MaxPeers { get; set; } = 1024;
+        /// <summary>
+        /// Gets or sets the idle peer timeout in milliseconds before a silent peer is dropped. Defaults to 30000 ms.
+        /// </summary>
+        public long PeerTimeoutMs { get; set; } = 30_000;
         /// <summary>
         /// Gets or sets the payload sent with accept packets.
         /// </summary>
@@ -166,6 +174,8 @@ namespace GameCult.Networking
                 TransportId = options.TransportId,
                 MaxFragmentBytes = options.MaxFragmentBytes,
                 MaxPendingReliablePackets = options.MaxPendingReliablePackets,
+                MaxPeers = options.MaxPeers,
+                PeerTimeoutMs = options.PeerTimeoutMs,
                 AcceptPayload = options.AcceptPayload
             });
             _transport.PeerDisconnected += OnTransportPeerDisconnected;

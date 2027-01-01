@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import type { Duplex } from "node:stream";
 
 import type { CultNetTransportProfile } from "./contracts";
-import { encodeFrame, LengthPrefixedMessageFramer } from "./framing";
+import { DEFAULT_MAX_PAYLOAD_BYTES, encodeFrame, LengthPrefixedMessageFramer } from "./framing";
 
 export interface CultNetTransportFrame {
   channelId: string;
@@ -195,7 +195,7 @@ export function createTcpFramedTransportProfile(
 export class TcpFramedTransportConnection extends EventEmitter implements CultNetTransportConnection {
   readonly profile: CultNetTransportProfile;
   readonly #stream: Duplex;
-  readonly #framer = new LengthPrefixedMessageFramer();
+  readonly #framer: LengthPrefixedMessageFramer;
   readonly #stats: CultNetTransportStats = {
     bytesReceived: 0,
     bytesSent: 0,
@@ -209,14 +209,23 @@ export class TcpFramedTransportConnection extends EventEmitter implements CultNe
     super();
     this.#stream = stream;
     this.profile = profile;
+    const maxPayloadBytes =
+      profile.transports[0]?.channels.find((channel) => channel.channelId === "schema")?.maxPayloadBytes ??
+      DEFAULT_MAX_PAYLOAD_BYTES;
+    this.#framer = new LengthPrefixedMessageFramer({ maxPayloadBytes });
     this.#stream.on("data", (chunk: Buffer) => {
       this.#stats.bytesReceived += chunk.length;
-      for (const payload of this.#framer.push(chunk)) {
-        this.#stats.framesReceived += 1;
-        this.emit("frame", {
-          channelId: "schema",
-          payload,
-        });
+      try {
+        for (const payload of this.#framer.push(chunk)) {
+          this.#stats.framesReceived += 1;
+          this.emit("frame", {
+            channelId: "schema",
+            payload,
+          });
+        }
+      } catch (error) {
+        this.emit("error", error instanceof Error ? error : new Error(String(error)));
+        this.close();
       }
     });
     this.#stream.on("close", () => this.emit("close"));

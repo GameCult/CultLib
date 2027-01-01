@@ -31,11 +31,10 @@ export interface CultNetRudpSocketServerOptions {
   maxFragmentBytes?: number;
   maxPendingReliablePackets?: number;
   reconnectPolicy?: CultNetReconnectPolicy;
-  /** A Connect from an endpoint beyond this many peers is dropped. Default 256. */
+  /** A Connect from an endpoint beyond this many peers is dropped. Default 1024. */
   maxPeers?: number;
   /**
-   * A peer that has sent nothing for this long is ended and told so. TypeScript only: the
-   * Rust and C# servers never reap. Default `Infinity`, which keeps idle peers until they leave.
+   * A peer that has sent nothing for this long is ended and told so. Default 30_000 ms.
    */
   peerTimeoutMs?: number;
   /** How long `close()` waits for the goodbyes to leave the socket. Default 1000. */
@@ -106,10 +105,13 @@ export class CultNetRudpSocketTransportServer extends EventEmitter {
     super();
     this.#options = options;
     this.#socket = options.socket;
-    this.#maxPeers = options.maxPeers ?? 256;
-    this.#peerTimeoutMs = options.peerTimeoutMs ?? Infinity;
+    this.#maxPeers = options.maxPeers ?? 1024;
+    this.#peerTimeoutMs = options.peerTimeoutMs ?? 30_000;
     if (!Number.isInteger(this.#maxPeers) || this.#maxPeers < 1) {
       throw new Error("RUDP server maxPeers must be a positive integer.");
+    }
+    if (!Number.isFinite(this.#peerTimeoutMs) || this.#peerTimeoutMs <= 0) {
+      throw new RangeError("RUDP server peerTimeoutMs must be a positive finite number.");
     }
     const address = this.#socket.address();
     this.#maxDatagramBytes =
@@ -159,9 +161,14 @@ export class CultNetRudpSocketTransportServer extends EventEmitter {
       nowMs: Date.now(),
       maxFragmentBytes: this.#options.maxFragmentBytes,
     });
-    for (const packet of packets) {
-      const thrown = this.#transmit(entry, packet);
-      if (thrown) throw thrown;
+    for (let index = 0; index < packets.length; index += 1) {
+      const thrown = this.#transmit(entry, packets[index]!);
+      if (thrown) {
+        if (index > 0) {
+          this.#endPeer(entry, entry.session.endUnsendableSession(thrown));
+        }
+        throw thrown;
+      }
     }
     this.#stats.framesSent += 1;
   }
@@ -330,7 +337,7 @@ export class CultNetRudpSocketTransportServer extends EventEmitter {
         }
         return;
       }
-      if (this.#entries.get(entry.key) === entry && (packet.packetType === "data" || result.delivered.length > 0)) {
+      if (this.#entries.get(entry.key) === entry && packet.packetType === "data" && (packet.reliable ?? false)) {
         this.#sendInPoll(entry, session.createAckForReceived(packet.sequence));
       }
     } catch (error) {
@@ -351,6 +358,10 @@ export class CultNetRudpSocketTransportServer extends EventEmitter {
         this.#sendInPoll(entry, packet);
         // A resend that can never be sent ended the session and what it owed.
         if (entry.session.generation !== generation || this.#entries.get(entry.key) !== entry) break;
+      }
+      if (entry.session.ended && this.#entries.get(entry.key) === entry) {
+        this.#entries.delete(entry.key);
+        this.emit("peerDisconnected", { peer: entry.peer, reason: utf8("handshake timed out") });
       }
     }
   }

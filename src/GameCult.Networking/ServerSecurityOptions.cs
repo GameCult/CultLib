@@ -84,7 +84,8 @@ namespace GameCult.Networking
         }
 
         /// <summary>
-        /// Creates a deterministic development-only configuration.
+        /// Creates a deterministic development-only configuration with shared default keys.
+        /// Strictly for trusted loopback or private WireGuard networks; never expose to untrusted networks.
         /// </summary>
         public static ServerSecurityOptions Development()
         {

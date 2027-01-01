@@ -922,7 +922,11 @@ class CultNetTests(unittest.TestCase):
 
     def _flow_session(self, initial_sequence: int) -> CultNetRudpSession:
         return CultNetRudpSession(
-            CultNetRudpSessionOptions(connection_id=self.FLOW_CONNECTION_ID, initial_sequence=initial_sequence)
+            CultNetRudpSessionOptions(
+                connection_id=self.FLOW_CONNECTION_ID,
+                initial_sequence=initial_sequence,
+                max_pending_reliable_packets=8192,
+            )
         )
 
     def _connected_flow_pair(

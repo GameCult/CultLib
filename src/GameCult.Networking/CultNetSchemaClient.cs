@@ -162,13 +162,29 @@ namespace GameCult.Networking
             if (string.IsNullOrWhiteSpace(host)) throw new ArgumentException("Host is required.", nameof(host));
             if (port <= 0 || port > 65535) throw new ArgumentOutOfRangeException(nameof(port));
 
-            var remoteAddress = IPAddress.TryParse(host, out var parsed)
-                ? parsed
-                : Dns.GetHostAddresses(host)[0];
-            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-            socket.Bind(new IPEndPoint(
-                IPAddress.IsLoopback(remoteAddress) ? IPAddress.Loopback : IPAddress.Any,
-                0));
+            IPAddress remoteAddress;
+            if (IPAddress.TryParse(host, out var parsed))
+            {
+                remoteAddress = parsed;
+            }
+            else
+            {
+                var addresses = Dns.GetHostAddresses(host);
+                if (addresses.Length == 0)
+                {
+                    throw new SocketException((int)SocketError.HostNotFound);
+                }
+
+                remoteAddress = addresses.FirstOrDefault(address => address.AddressFamily == AddressFamily.InterNetwork)
+                    ?? addresses.FirstOrDefault(address => address.AddressFamily == AddressFamily.InterNetworkV6)
+                    ?? addresses[0];
+            }
+
+            var socket = new Socket(remoteAddress.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            var bindAddress = IPAddress.IsLoopback(remoteAddress)
+                ? (remoteAddress.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Loopback : IPAddress.Loopback)
+                : (remoteAddress.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any);
+            socket.Bind(new IPEndPoint(bindAddress, 0));
             socket.ReceiveTimeout = 20;
             if (string.Equals(Environment.GetEnvironmentVariable("CULTNET_TRACE_RUDP"), "1", StringComparison.Ordinal))
             {

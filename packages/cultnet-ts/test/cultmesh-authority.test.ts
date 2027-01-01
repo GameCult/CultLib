@@ -302,11 +302,24 @@ test("the provider session proof binds the nonce, the endpoint and the certified
   assert.equal(await verifyProviderSessionProof(open, route.endpoint, keyPair("provider-1").publicKey, signature), false);
 });
 
-test("isProtectedEndpoint is the C# rule: wss, https, or any scheme containing quic", () => {
-  for (const accepted of ["wss://provider.example/mesh", "https://provider.example/content", "cultmesh-state+quic://provider.example:4433"]) {
+test("isProtectedEndpoint accepts exact allowlisted TLS and QUIC schemes only", () => {
+  for (const accepted of [
+    "wss://provider.example/mesh",
+    "https://provider.example/content",
+    "quic://provider.example:4433",
+    "cultnet-quic://provider.example:4433",
+    "cultnet+quic://provider.example:4433",
+    "cultmesh-state+quic://provider.example:4433",
+  ]) {
     assert.equal(isProtectedEndpoint(accepted), true, accepted);
   }
-  for (const refused of ["ws://provider.example/mesh", "cultnet+tcp://provider.example:3076", "not a url"]) {
+  for (const refused of [
+    "ws://provider.example/mesh",
+    "cultnet+tcp://provider.example:3076",
+    "fakequic://provider.example/mesh",
+    "x-quic://provider.example/mesh",
+    "not a url",
+  ]) {
     assert.equal(isProtectedEndpoint(refused), false, refused);
   }
 });
@@ -414,6 +427,10 @@ const STRICTER_THAN_CSHARP: readonly string[] = [
   "wss://host:8443/\\",
   "wss://host\u00a0/m",
   "QUIC:\\\\host",
+  "Quic+x://host/m",
+  "quic+wss://host",
+  "x-quic://host",
+  "xquicx://host",
 ];
 
 test("isProtectedEndpoint is never more permissive than the C# IsProtected, over every raw-shape spelling Soul probed", () => {

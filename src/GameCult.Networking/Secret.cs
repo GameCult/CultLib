@@ -14,6 +14,7 @@ namespace GameCult.Networking
             new(() => ServerSecurityOptions.FromEnvironment());
 
         private static readonly RandomNumberGenerator Rng = RandomNumberGenerator.Create();
+        private static readonly byte[] FieldNonceSalt = Encoding.UTF8.GetBytes("cultnet.field-nonce.v1");
 
         /// <summary>
         /// Configures the default server security options used by overloads that do not take an explicit options instance.
@@ -42,6 +43,23 @@ namespace GameCult.Networking
                 Rng.GetBytes(bytes);
                 return bytes;
             }
+        }
+
+        /// <summary>
+        /// Derives a domain-separated 96-bit AES-GCM field nonce from a fresh master nonce using HMAC-SHA256.
+        /// </summary>
+        public static byte[] DeriveFieldNonce(byte[] masterNonce, string domain)
+        {
+            if (masterNonce == null || masterNonce.Length != AesGcm.NonceByteSizes.MaxSize)
+                throw new CryptographicException("Invalid nonce");
+            if (string.IsNullOrEmpty(domain))
+                throw new ArgumentException("Domain must be provided.", nameof(domain));
+
+            var prk = ComputeHmacSha256(FieldNonceSalt, masterNonce);
+            var okm = ComputeHmacSha256(prk, Encoding.UTF8.GetBytes(domain));
+            var derived = new byte[AesGcm.NonceByteSizes.MaxSize];
+            Buffer.BlockCopy(okm, 0, derived, 0, derived.Length);
+            return derived;
         }
 
         /// <summary>

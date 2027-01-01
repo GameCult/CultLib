@@ -1,6 +1,8 @@
 import { createSocket, type RemoteInfo, type Socket } from "node:dgram";
 import { decode, encode } from "@msgpack/msgpack";
 
+import { SAFE_MSGPACK_DECODE_OPTIONS } from "./wire-value";
+
 import {
   encodeCultNetMessageForWire,
   parseCultNetMessage,
@@ -239,7 +241,7 @@ async function handleServerDatagram(
   for (const frame of result.delivered) {
     if (frame.channelId !== "schema") continue;
     try {
-      const message = parseCultNetMessage(decode(frame.payload));
+      const message = parseCultNetMessage(decode(frame.payload, SAFE_MSGPACK_DECODE_OPTIONS));
       if (message.schemaVersion !== "cultnet.operation_request.v0") continue;
       peer.handling += 1;
       let response: CultNetOperationResponseMessage;

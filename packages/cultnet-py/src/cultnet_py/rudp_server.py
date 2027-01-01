@@ -42,9 +42,11 @@ class CultNetRudpSocketServerOptions:
     transport_id: str = "rudp"
     max_payload_bytes: int | None = None
     max_fragment_bytes: int | None = None
-    max_pending_reliable_packets: int | None = None
+    max_pending_reliable_packets: int | None = 256
     reconnect_policy: CultNetReconnectPolicy | None = None
     accept_payload: bytes = b""
+    max_peers: int = 1024
+    peer_timeout_ms: int = 30_000
 
 
 class CultNetRudpSocketServerPeer:
@@ -80,8 +82,15 @@ class CultNetRudpSocketTransportServer:
     def __init__(self, options: CultNetRudpSocketServerOptions) -> None:
         if not options.runtime_id.strip():
             raise ValueError("Runtime id is required.")
+        if options.max_peers <= 0:
+            raise ValueError("RUDP server max_peers must be greater than zero.")
+        if options.peer_timeout_ms <= 0:
+            raise ValueError("RUDP server peer_timeout_ms must be greater than zero.")
         self.socket = options.socket
         self._options = options
+        self._max_peers = options.max_peers
+        self._peer_timeout_ms = options.peer_timeout_ms
+        self._last_timeout_sweep_ms = _now_ms()
         host, port = self.socket.getsockname()[:2]
         self.profile = create_rudp_transport_profile(
             options.runtime_id,
@@ -181,6 +190,9 @@ class CultNetRudpSocketTransportServer:
     def try_receive_once(self) -> tuple[bool, CultNetRudpSocketServerFrame | None]:
         """Consumes one transport work item. Returns whether progress was made, independently of
         whether it completed an application frame."""
+        now_ms = _now_ms()
+        if now_ms - self._last_timeout_sweep_ms >= 1_000:
+            self._sweep_timeouts(now_ms)
         if self._delivered:
             return True, self._delivered.popleft()
         try:
@@ -211,14 +223,27 @@ class CultNetRudpSocketTransportServer:
 
     def poll_resends(self) -> None:
         """Sends the reliable packets whose resend timers are due, for every peer."""
+        now_ms = _now_ms()
+        self._sweep_timeouts(now_ms)
         for peer in self.peers:
             if self._peers.get(_remote_key(peer.remote_addr)) is not peer:
                 continue
-            for packet in peer.session.due_resends(_now_ms()):
+            for packet in peer.session.due_resends(now_ms):
                 error = self._send_packet(peer.remote_addr, packet)
                 if error is not None:
                     self._end_unsendable_peer(peer, error)
                     break
+            if peer.session.ended and self._peers.get(_remote_key(peer.remote_addr)) is peer:
+                self._retire(peer, b"handshake timed out")
+
+    def _sweep_timeouts(self, now_ms: int) -> None:
+        self._last_timeout_sweep_ms = now_ms
+        for peer in self.peers:
+            if self._peers.get(_remote_key(peer.remote_addr)) is not peer:
+                continue
+            if peer.session.check_timeout(now_ms, self._peer_timeout_ms):
+                self._send_packet(peer.remote_addr, peer.session.create_disconnect(b"session timed out"))
+                self._retire(peer, b"session timed out")
 
     def close(self) -> None:
         if self._closed:
@@ -250,6 +275,9 @@ class CultNetRudpSocketTransportServer:
                     self._end_unsendable_peer(admitted, error)
                 return
             admitted.session.reset_peer_state()
+        elif len(self._peers) >= self._max_peers:
+            self._packets_dropped += 1
+            return
 
         peer = CultNetRudpSocketServerPeer(
             tuple(remote),
@@ -304,7 +332,7 @@ class CultNetRudpSocketTransportServer:
                 CultNetRudpSocketServerFrame(peer, CultNetTransportFrame(frame.channel_id, frame.payload))
             )
             self._frames_received += 1
-        if error is None and packet.packet_type == CultNetRudpPacketType.DATA:
+        if error is None and packet.packet_type == CultNetRudpPacketType.DATA and packet.reliable:
             error = self._send_packet(peer.remote_addr, session.create_ack_for_received(packet.sequence))
         if error is not None:
             self._end_unsendable_peer(peer, error)

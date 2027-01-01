@@ -25,7 +25,8 @@ internal static class CultNetWebSocketMessageIO
             if (result.MessageType == WebSocketMessageType.Close) return null;
             if (result.MessageType != WebSocketMessageType.Binary)
             {
-                await socket.CloseAsync(
+                await ClosePromptlyAsync(
+                    socket,
                     WebSocketCloseStatus.InvalidMessageType,
                     "CultNet requires binary MessagePack WebSocket messages.",
                     cancellationToken).ConfigureAwait(false);
@@ -33,7 +34,8 @@ internal static class CultNetWebSocketMessageIO
             }
             if (message.Length + result.Count > maxMessageBytes)
             {
-                await socket.CloseAsync(
+                await ClosePromptlyAsync(
+                    socket,
                     WebSocketCloseStatus.MessageTooBig,
                     "CultNet message exceeds the configured maximum.",
                     cancellationToken).ConfigureAwait(false);
@@ -41,6 +43,27 @@ internal static class CultNetWebSocketMessageIO
             }
             message.Write(segment, 0, result.Count);
             if (result.EndOfMessage) return message.ToArray();
+        }
+    }
+
+    private static async Task ClosePromptlyAsync(
+        WebSocket socket,
+        WebSocketCloseStatus status,
+        string reason,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(1));
+            if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                await socket.CloseOutputAsync(status, reason, cts.Token).ConfigureAwait(false);
+            }
+        }
+        catch (Exception error) when (error is WebSocketException or OperationCanceledException or ObjectDisposedException)
+        {
+            socket.Abort();
         }
     }
 }

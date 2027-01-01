@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using GameCult.Caching;
@@ -20,24 +21,30 @@ namespace GameCult.Networking
     /// </summary>
     public class Server : ICultNetSchemaServer, ICultNetSchemaServerPeerLifecycle, IDisposable
     {
-        private const string EmailPattern =
-            @"^([0-9a-zA-Z]([\+\-_\.][0-9a-zA-Z]+)*)+@(([0-9a-zA-Z][-\w]*[0-9a-zA-Z]*\.)+[a-zA-Z0-9]{2,17})$";
         private const string UsernamePattern = @"^[A-Za-z0-9]+(?:[ _-][A-Za-z0-9]+)*$";
         private const int DefaultPort = 3075;
+        private const int MinPasswordLength = 8;
+        private const int MaxPasswordLength = 1024;
+        private const int MaxEmailLength = 320;
+        private const int MaxUsernameLength = 128;
+        private const int MaxTrackedRateLimitIps = 16_384;
         private const float SessionTimeoutSeconds = 1800; // 30 minutes
         private const float SessionRefreshThresholdSeconds = 300; // 5 minutes
         private const int MaxConnectionAttemptsPerMinute = 30;
         private const int MaxLoginAttemptsPerMinute = 5;
+        private const int PasswordHashMemoryCost = 16384;
+        private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(100);
+        private static readonly TimeSpan UnverifiedPeerTimeout = TimeSpan.FromSeconds(60);
+        private static readonly Stopwatch MonotonicClock = Stopwatch.StartNew();
+        private static readonly string DummyArgon2Hash = Argon2.Hash("cultnet-dummy-timing-guard-password", memoryCost: PasswordHashMemoryCost);
 
         private readonly ConcurrentDictionary<Type, Delegate> _messageDelegates = new();
         private readonly ConcurrentDictionary<Type, Delegate> _cultNetMessageDelegates = new();
         private readonly ConcurrentDictionary<Type, Delegate> _cultNetServerPeerMessageDelegates = new();
         private readonly ConcurrentDictionary<Delegate, Delegate> _cultNetSchemaPeerAdapters = new();
         private readonly ConcurrentDictionary<long, User> _users = new();
-        private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _connectionAttempts = new();
-        private readonly ConcurrentDictionary<string, object> _connectionAttemptLocks = new();
-        private readonly ConcurrentDictionary<string, Queue<DateTimeOffset>> _authAttempts = new();
-        private readonly ConcurrentDictionary<string, object> _authAttemptLocks = new();
+        private readonly RateLimiterTable _connectionLimiter = new(MaxConnectionAttemptsPerMinute, MaxTrackedRateLimitIps);
+        private readonly RateLimiterTable _authLimiter = new(MaxLoginAttemptsPerMinute, MaxTrackedRateLimitIps);
         private readonly IDisposable _cleanupSubscription;
         private readonly CultCache _database;
         private readonly ServerSecurityOptions _security;
@@ -59,9 +66,15 @@ namespace GameCult.Networking
         }
 
         /// <summary>
-        /// Gets or sets whether raw payload bodies may be logged for diagnostics.
+        /// Gets or sets whether raw payload bodies may be logged for diagnostics. Defaults to <c>false</c>.
         /// </summary>
         public bool LogSensitivePayloads { get; set; }
+
+        /// <summary>
+        /// Gets or sets whether unverified peers may dispatch CultNet database messages
+        /// (snapshot, put, delete, subscribe, unsubscribe, shard catalog/log). Defaults to <c>false</c> (fail closed).
+        /// </summary>
+        public bool AllowUnauthenticatedDatabaseMessages { get; set; }
 
         /// <summary>
         /// Gets or sets the UDP port <see cref="Start"/> binds (default 3075; 0 asks the OS for a free one). After
@@ -92,24 +105,185 @@ namespace GameCult.Networking
         {
             _database = cache;
             _security = security ?? ServerSecurityOptions.FromEnvironment();
-            LogSensitivePayloads = _security.IsDevelopment;
+            LogSensitivePayloads = false;
+            AddMessageListener<ChangeNameMessage>(async message =>
+            {
+                try
+                {
+                    if (message?.Peer == null)
+                    {
+                        return;
+                    }
+
+                    if (string.IsNullOrEmpty(message.Name) || !IsValidUsername(message.Name))
+                    {
+                        SendLegacy(message.Peer, new ErrorMessage { Error = "Username Invalid" });
+                        return;
+                    }
+
+                    if (_database.GetByName<PlayerData>(message.Name) != null)
+                    {
+                        SendLegacy(message.Peer, new ErrorMessage { Error = "Username Taken" });
+                        return;
+                    }
+
+                    if (_users.TryGetValue(message.Peer.Id, out var user))
+                    {
+                        var data = SessionData(user);
+                        if (data == null)
+                        {
+                            SendLegacy(message.Peer, new ErrorMessage { Error = "User Not Verified" });
+                            return;
+                        }
+
+                        data.Username = message.Name;
+                        await _database.AddAsync(data).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError($"ChangeName handling failed: {ex.Message}");
+                }
+            });
             _cleanupSubscription = Observable.Timer(TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60))
                 .Subscribe(_ => CleanupExpiredSessions());
         }
 
         /// <summary>
-        /// Validates an email address against the server's accepted pattern.
+        /// Validates an email address in linear time without backtracking.
         /// </summary>
         /// <param name="email">The email address to validate.</param>
         /// <returns><c>true</c> when the address matches the expected format.</returns>
-        public bool IsValidEmail(string email) => Regex.IsMatch(email, EmailPattern);
+        public bool IsValidEmail(string email)
+        {
+            if (string.IsNullOrEmpty(email) || email.Length > MaxEmailLength)
+            {
+                return false;
+            }
+
+            var atIndex = email.IndexOf('@');
+            if (atIndex <= 0 || atIndex >= email.Length - 1 || email.IndexOf('@', atIndex + 1) != -1)
+            {
+                return false;
+            }
+
+            if (!IsValidEmailLocalPart(email.AsSpan(0, atIndex)))
+            {
+                return false;
+            }
+
+            return IsValidEmailDomain(email.AsSpan(atIndex + 1));
+        }
+
+        private static bool IsValidEmailLocalPart(ReadOnlySpan<char> local)
+        {
+            if (local.IsEmpty)
+            {
+                return false;
+            }
+
+            var previousWasSeparator = true;
+            for (var i = 0; i < local.Length; i++)
+            {
+                var c = local[i];
+                if (IsAsciiAlphanumeric(c))
+                {
+                    previousWasSeparator = false;
+                }
+                else if (c is '+' or '-' or '_' or '.')
+                {
+                    if (previousWasSeparator)
+                    {
+                        return false;
+                    }
+
+                    previousWasSeparator = true;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            return !previousWasSeparator;
+        }
+
+        private static bool IsValidEmailDomain(ReadOnlySpan<char> domain)
+        {
+            if (domain.IsEmpty)
+            {
+                return false;
+            }
+
+            var labelCount = 0;
+            var labelStart = 0;
+            while (labelStart <= domain.Length)
+            {
+                var dotOffset = domain.Slice(labelStart).IndexOf('.');
+                var labelEnd = dotOffset < 0 ? domain.Length : labelStart + dotOffset;
+                var label = domain.Slice(labelStart, labelEnd - labelStart);
+                if (label.IsEmpty)
+                {
+                    return false;
+                }
+
+                labelCount++;
+                var isLastLabel = dotOffset < 0;
+                if (isLastLabel)
+                {
+                    if (labelCount < 2 || label.Length < 2 || label.Length > 17)
+                    {
+                        return false;
+                    }
+
+                    for (var i = 0; i < label.Length; i++)
+                    {
+                        if (!IsAsciiAlphanumeric(label[i]))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+
+                if (!IsAsciiAlphanumeric(label[0]))
+                {
+                    return false;
+                }
+
+                for (var i = 1; i < label.Length; i++)
+                {
+                    var c = label[i];
+                    if (!IsAsciiAlphanumeric(c) && c != '-' && c != '_')
+                    {
+                        return false;
+                    }
+                }
+
+                labelStart = labelEnd + 1;
+            }
+
+            return false;
+        }
+
+        private static bool IsAsciiAlphanumeric(char c) =>
+            (c is >= '0' and <= '9') || (c is >= 'a' and <= 'z') || (c is >= 'A' and <= 'Z');
 
         /// <summary>
         /// Validates a username against the server's accepted pattern.
         /// </summary>
         /// <param name="name">The username to validate.</param>
         /// <returns><c>true</c> when the username matches the expected format.</returns>
-        public bool IsValidUsername(string name) => Regex.IsMatch(name, UsernamePattern);
+        public bool IsValidUsername(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length > MaxUsernameLength)
+            {
+                return false;
+            }
+
+            return Regex.IsMatch(name, UsernamePattern, RegexOptions.None, RegexMatchTimeout);
+        }
 
         /// <summary>
         /// Removes all registered message listeners.
@@ -452,11 +626,11 @@ namespace GameCult.Networking
                     {
                         if (IsVerified(user))
                         {
-                            SendSessionToken(peer, user.PlayerId);
+                            await SendSessionTokenAsync(peer, user.PlayerId).ConfigureAwait(false);
                             return;
                         }
 
-                        if (message is LoginMessage or RegisterMessage && !CheckAuthRateLimit(peer.Address.ToString()))
+                        if (!CheckAuthRateLimit(peer.Address.ToString()))
                         {
                             SendLegacy(peer, new ErrorMessage { Error = "Too Many Attempts" });
                             return;
@@ -465,13 +639,13 @@ namespace GameCult.Networking
                         switch (message)
                         {
                             case RegisterMessage register:
-                                await HandleRegisterAsync(peer, user, register);
+                                await HandleRegisterAsync(peer, user, register).ConfigureAwait(false);
                                 break;
                             case VerifyMessage verify:
-                                HandleVerify(peer, user, verify);
+                                await HandleVerifyAsync(peer, user, verify).ConfigureAwait(false);
                                 break;
                             case LoginMessage login:
-                                HandleLogin(peer, user, login);
+                                await HandleLoginAsync(peer, user, login).ConfigureAwait(false);
                                 break;
                         }
                     }
@@ -487,7 +661,7 @@ namespace GameCult.Networking
                         }
 
                         user.SessionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
-                        RefreshSessionIfNeeded(peer, user);
+                        await RefreshSessionIfNeededAsync(peer, user).ConfigureAwait(false);
                     }
                     else
                     {
@@ -499,34 +673,6 @@ namespace GameCult.Networking
                     Logger.LogError($"Message processing failed: {ex.Message}");
                 }
             };
-
-            AddMessageListener<ChangeNameMessage>(async message =>
-            {
-                if (!IsValidUsername(message.Name))
-                {
-                    SendLegacy(message.Peer, new ErrorMessage { Error = "Username Invalid" });
-                    return;
-                }
-
-                if (_database.GetByName<PlayerData>(message.Name) != null)
-                {
-                    SendLegacy(message.Peer, new ErrorMessage { Error = "Username Taken" });
-                    return;
-                }
-
-                if (message.Peer != null && _users.TryGetValue(message.Peer.Id, out var user))
-                {
-                    var data = SessionData(user);
-                    if (data == null)
-                    {
-                        SendLegacy(message.Peer, new ErrorMessage { Error = "User Not Verified" });
-                        return;
-                    }
-
-                    data.Username = message.Name;
-                    await _database.AddAsync(data);
-                }
-            });
 
             Logger.LogInfo($"Server started on port {Port}.");
         }
@@ -571,8 +717,11 @@ namespace GameCult.Networking
 
             if (handled)
             {
-                user.SessionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
-                RefreshSessionIfNeeded(peer, user);
+                if (IsVerified(user))
+                {
+                    user.SessionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
+                    await RefreshSessionIfNeededAsync(peer, user).ConfigureAwait(false);
+                }
             }
             else
             {
@@ -580,20 +729,27 @@ namespace GameCult.Networking
             }
         }
 
-        private static bool CanProcessBeforeVerification(ICultNetSchemaMessage message)
+        private bool CanProcessBeforeVerification(ICultNetSchemaMessage message)
         {
-            return message is CultNetHelloMessage
-                or CultNetSchemaCatalogRequestMessage
-                or CultNetDocumentPutRawMessage
+            if (message is CultNetHelloMessage or CultNetSchemaCatalogRequestMessage)
+            {
+                return true;
+            }
+
+            if (!AllowUnauthenticatedDatabaseMessages)
+            {
+                return false;
+            }
+
+            return message is CultNetDocumentPutRawMessage
                 or CultNetDocumentDeleteMessage
                 or CultNetDatabaseSubscribeMessage
                 or CultNetDatabaseUnsubscribeMessage
                 or CultNetSnapshotRequestMessage
-                // R-A: v1 requests reach the same pre-verification handling as their v0 counterparts -
-                // otherwise a v1 snapshot/subscribe from an unverified peer is silently dropped before
-                // any listener runs, unlike v0 (docs/cultnet-selection-cut.md, Soul's whole-cut pass F1).
                 or CultNetSnapshotRequestV1Message
-                or CultNetDatabaseSubscribeV1Message;
+                or CultNetDatabaseSubscribeV1Message
+                or CultNetShardCatalogRequestMessage
+                or CultNetShardLogRequestMessage;
         }
 
         /// <inheritdoc />
@@ -611,9 +767,20 @@ namespace GameCult.Networking
 
         private async Task HandleRegisterAsync(NetPeer peer, User user, RegisterMessage register)
         {
-            var name = Secret.DecryptString(register.Name, register.Nonce, _security);
-            var email = Secret.DecryptString(register.Email, register.Nonce, _security);
-            var password = Secret.DecryptString(register.Password, register.Nonce, _security);
+            string? name;
+            string? email;
+            string? password;
+            try
+            {
+                name = Secret.DecryptString(register.Name, Secret.DeriveFieldNonce(register.Nonce, "register.name"), _security);
+                email = Secret.DecryptString(register.Email, Secret.DeriveFieldNonce(register.Nonce, "register.email"), _security);
+                password = Secret.DecryptString(register.Password, Secret.DeriveFieldNonce(register.Nonce, "register.password"), _security);
+            }
+            catch (CryptographicException)
+            {
+                SendLegacy(peer, new ErrorMessage { Error = "Registration Payload Invalid" });
+                return;
+            }
 
             if (string.IsNullOrWhiteSpace(name) || !IsValidUsername(name))
             {
@@ -639,7 +806,7 @@ namespace GameCult.Networking
                 return;
             }
 
-            if (string.IsNullOrWhiteSpace(password))
+            if (string.IsNullOrWhiteSpace(password) || password.Length < MinPasswordLength || password.Length > MaxPasswordLength)
             {
                 SendLegacy(peer, new ErrorMessage { Error = "Password Invalid" });
                 return;
@@ -649,18 +816,28 @@ namespace GameCult.Networking
             {
                 PlayerId = Guid.NewGuid(),
                 Email = email,
-                PasswordHash = Argon2.Hash(password, memoryCost: 16384),
+                PasswordHash = Argon2.Hash(password, memoryCost: PasswordHashMemoryCost),
                 Username = name
             };
 
-            await _database.AddAsync(newUserData);
+            await _database.AddAsync(newUserData).ConfigureAwait(false);
             AttachUser(user, newUserData.PlayerId);
-            SendSessionToken(peer, newUserData.PlayerId);
+            await SendSessionTokenAsync(peer, newUserData).ConfigureAwait(false);
         }
 
-        private void HandleVerify(NetPeer peer, User user, VerifyMessage verify)
+        private async Task HandleVerifyAsync(NetPeer peer, User user, VerifyMessage verify)
         {
-            var token = Secret.DecryptString(verify.Session, verify.Nonce, _security);
+            string? token;
+            try
+            {
+                token = Secret.DecryptString(verify.Session, verify.Nonce, _security);
+            }
+            catch (CryptographicException)
+            {
+                SendLegacy(peer, new ErrorMessage { Error = "Session Invalid" });
+                return;
+            }
+
             if (!Secret.TryValidateSessionToken(token, _security, out var playerId, out _, out var sessionVersion))
             {
                 SendLegacy(peer, new ErrorMessage { Error = "Session Invalid" });
@@ -681,16 +858,27 @@ namespace GameCult.Networking
             }
 
             AttachUser(user, playerId);
-            SendSessionToken(peer, player);
+            await SendSessionTokenAsync(peer, player).ConfigureAwait(false);
         }
 
-        private void HandleLogin(NetPeer peer, User user, LoginMessage login)
+        private async Task HandleLoginAsync(NetPeer peer, User user, LoginMessage login)
         {
-            var auth = Secret.DecryptString(login.Auth, login.Nonce, _security);
-            var password = Secret.DecryptString(login.Password, login.Nonce, _security);
-            if (string.IsNullOrWhiteSpace(auth) || string.IsNullOrWhiteSpace(password))
+            string? auth;
+            string? password;
+            try
             {
-                SendLegacy(peer, new ErrorMessage { Error = "Credentials Invalid" });
+                auth = Secret.DecryptString(login.Auth, Secret.DeriveFieldNonce(login.Nonce, "login.auth"), _security);
+                password = Secret.DecryptString(login.Password, Secret.DeriveFieldNonce(login.Nonce, "login.password"), _security);
+            }
+            catch (CryptographicException)
+            {
+                SendLegacy(peer, new ErrorMessage { Error = "Invalid credentials" });
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(auth) || string.IsNullOrWhiteSpace(password) || password.Length > MaxPasswordLength)
+            {
+                SendLegacy(peer, new ErrorMessage { Error = "Invalid credentials" });
                 return;
             }
 
@@ -701,18 +889,19 @@ namespace GameCult.Networking
 
             if (userData == null)
             {
-                SendLegacy(peer, new ErrorMessage { Error = isEmail ? "Email Not Found" : "Username Not Found" });
+                _ = Argon2.Verify(DummyArgon2Hash, password);
+                SendLegacy(peer, new ErrorMessage { Error = "Invalid credentials" });
                 return;
             }
 
             if (!Argon2.Verify(userData.PasswordHash, password))
             {
-                SendLegacy(peer, new ErrorMessage { Error = "Password Incorrect" });
+                SendLegacy(peer, new ErrorMessage { Error = "Invalid credentials" });
                 return;
             }
 
             AttachUser(user, userData.PlayerId);
-            SendSessionToken(peer, userData);
+            await SendSessionTokenAsync(peer, userData).ConfigureAwait(false);
         }
 
         private bool IsVerified(User? user) =>
@@ -724,28 +913,41 @@ namespace GameCult.Networking
         private PlayerData? SessionData(User user) =>
             IsVerified(user) ? _database.GetByIndex<PlayerData>("PlayerId", user.PlayerId.ToString("D")) : null;
 
-        internal bool CheckConnectionRateLimit(string ip)
-        {
-            return CheckRateLimit(ip, MaxConnectionAttemptsPerMinute, _connectionAttempts, _connectionAttemptLocks);
-        }
+        internal int AuthRateLimitBucketCount => _authLimiter.BucketCount;
+        internal int ConnectionRateLimitBucketCount => _connectionLimiter.BucketCount;
+        internal int GetAuthRateLimitSampleCount(string ip) => _authLimiter.GetSampleCount(ip);
 
-        internal bool CheckAuthRateLimit(string ip)
-        {
-            return CheckRateLimit(ip, MaxLoginAttemptsPerMinute, _authAttempts, _authAttemptLocks);
-        }
+        internal bool CheckConnectionRateLimit(string ip) => _connectionLimiter.Check(ip, MonotonicClock.ElapsedMilliseconds);
 
-        private void CleanupExpiredSessions()
+        internal bool CheckConnectionRateLimitAt(string ip, long monotonicNowMs) => _connectionLimiter.Check(ip, monotonicNowMs);
+
+        internal bool CheckAuthRateLimit(string ip) => _authLimiter.Check(ip, MonotonicClock.ElapsedMilliseconds);
+
+        internal bool CheckAuthRateLimitAt(string ip, long monotonicNowMs) => _authLimiter.Check(ip, monotonicNowMs);
+
+        internal void CleanupExpiredSessions(DateTimeOffset? nowOverride = null) =>
+            CleanupExpiredSessionsAt(nowOverride, MonotonicClock.ElapsedMilliseconds);
+
+        internal void CleanupExpiredSessionsAt(DateTimeOffset? nowOverride, long monotonicNowMs)
         {
+            var now = nowOverride ?? DateTimeOffset.UtcNow;
             foreach (var entry in _users.ToArray())
             {
-                if (entry.Value.SessionExpiresAt != default && entry.Value.SessionExpiresAt <= DateTimeOffset.UtcNow)
+                var user = entry.Value;
+                var sessionExpired = user.SessionExpiresAt != default && user.SessionExpiresAt <= now;
+                var unverifiedTimedOut = user.PlayerId == Guid.Empty && now - user.ConnectedAtUtc > UnverifiedPeerTimeout;
+                if (sessionExpired || unverifiedTimedOut)
                 {
-                    if (_users.TryRemove(entry.Key, out var user))
+                    if (_users.TryRemove(entry.Key, out var removed))
                     {
-                        user.Peer.Disconnect();
+                        removed.Peer.Disconnect();
                     }
                 }
             }
+
+            var windowStartMs = monotonicNowMs - RateLimiterTable.WindowMs;
+            _connectionLimiter.PruneExpired(windowStartMs);
+            _authLimiter.PruneExpired(windowStartMs);
         }
 
         private void AttachUser(User user, Guid playerId)
@@ -754,7 +956,7 @@ namespace GameCult.Networking
             user.SessionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
         }
 
-        private void SendSessionToken(NetPeer peer, Guid playerId)
+        private async Task SendSessionTokenAsync(NetPeer peer, Guid playerId)
         {
             var player = _database.GetByIndex<PlayerData>("PlayerId", playerId.ToString("D"));
             if (player == null)
@@ -763,15 +965,15 @@ namespace GameCult.Networking
                 return;
             }
 
-            SendSessionToken(peer, player);
+            await SendSessionTokenAsync(peer, player).ConfigureAwait(false);
         }
 
-        private void SendSessionToken(NetPeer peer, PlayerData player)
+        private async Task SendSessionTokenAsync(NetPeer peer, PlayerData player)
         {
             var expiresAtUtc = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
             player.SessionVersion++;
             var token = Secret.CreateSessionToken(player.PlayerId, expiresAtUtc, player.SessionVersion, _security);
-            _database.AddAsync(player).GetAwaiter().GetResult();
+            await _database.AddAsync(player).ConfigureAwait(false);
 
             if (_users.TryGetValue(peer.Id, out var user))
             {
@@ -789,14 +991,14 @@ namespace GameCult.Networking
             });
         }
 
-        private void RefreshSessionIfNeeded(NetPeer peer, User user)
+        private async Task RefreshSessionIfNeededAsync(NetPeer peer, User user)
         {
             if ((user.SessionExpiresAt - DateTimeOffset.UtcNow).TotalSeconds > SessionRefreshThresholdSeconds)
             {
                 return;
             }
 
-            SendSessionToken(peer, user.PlayerId);
+            await SendSessionTokenAsync(peer, user.PlayerId).ConfigureAwait(false);
         }
 
         private void SendLegacy(NetPeer? peer, Message message)
@@ -820,26 +1022,158 @@ namespace GameCult.Networking
             GetPeerContext(peer).SendCultNet(message);
         }
 
-        private static bool CheckRateLimit(
-            string ip,
-            int maxAttemptsPerMinute,
-            ConcurrentDictionary<string, Queue<DateTimeOffset>> attemptBuckets,
-            ConcurrentDictionary<string, object> attemptLocks)
+        private sealed class RateLimiterTable
         {
-            var now = DateTimeOffset.UtcNow;
-            var windowStart = now.AddMinutes(-1);
-            var queue = attemptBuckets.GetOrAdd(ip, _ => new Queue<DateTimeOffset>());
-            var gate = attemptLocks.GetOrAdd(ip, _ => new object());
+            public const long WindowMs = 60_000;
 
-            lock (gate)
+            private sealed class IpRateBucket
             {
-                while (queue.Count > 0 && queue.Peek() < windowStart)
+                public readonly Queue<long> Timestamps = new();
+                public LinkedListNode<string> LruNode = null!;
+                public LinkedListNode<string>? NonBannedNode;
+                public long LastSeenMs;
+            }
+
+            private readonly object _gate = new();
+            private readonly Dictionary<string, IpRateBucket> _buckets = new(StringComparer.Ordinal);
+            private readonly LinkedList<string> _lruOrder = new();
+            private readonly LinkedList<string> _nonBannedLru = new();
+            private readonly int _maxAttemptsPerMinute;
+            private readonly int _maxTrackedIps;
+
+            public RateLimiterTable(int maxAttemptsPerMinute, int maxTrackedIps)
+            {
+                _maxAttemptsPerMinute = maxAttemptsPerMinute;
+                _maxTrackedIps = maxTrackedIps;
+            }
+
+            public int BucketCount
+            {
+                get { lock (_gate) return _buckets.Count; }
+            }
+
+            public int GetSampleCount(string ip)
+            {
+                lock (_gate)
                 {
-                    queue.Dequeue();
+                    return _buckets.TryGetValue(ip, out var bucket) ? bucket.Timestamps.Count : 0;
+                }
+            }
+
+            public bool Check(string ip, long nowMs)
+            {
+                var windowStartMs = nowMs - WindowMs;
+                lock (_gate)
+                {
+                    if (_buckets.TryGetValue(ip, out var bucket))
+                    {
+                        while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < windowStartMs)
+                        {
+                            bucket.Timestamps.Dequeue();
+                        }
+
+                        if (bucket.Timestamps.Count >= _maxAttemptsPerMinute)
+                        {
+                            if (bucket.NonBannedNode != null)
+                            {
+                                _nonBannedLru.Remove(bucket.NonBannedNode);
+                                bucket.NonBannedNode = null;
+                            }
+
+                            return false;
+                        }
+
+                        _lruOrder.Remove(bucket.LruNode);
+                        _lruOrder.AddLast(bucket.LruNode);
+                        bucket.LastSeenMs = nowMs;
+
+                        bucket.Timestamps.Enqueue(nowMs);
+                        if (bucket.Timestamps.Count >= _maxAttemptsPerMinute)
+                        {
+                            if (bucket.NonBannedNode != null)
+                            {
+                                _nonBannedLru.Remove(bucket.NonBannedNode);
+                                bucket.NonBannedNode = null;
+                            }
+                        }
+                        else if (bucket.NonBannedNode != null)
+                        {
+                            _nonBannedLru.Remove(bucket.NonBannedNode);
+                            _nonBannedLru.AddLast(bucket.NonBannedNode);
+                        }
+                        else
+                        {
+                            bucket.NonBannedNode = _nonBannedLru.AddLast(ip);
+                        }
+
+                        return true;
+                    }
+
+                    if (_buckets.Count >= _maxTrackedIps)
+                    {
+                        PruneExpiredLocked(windowStartMs);
+                        if (_buckets.Count >= _maxTrackedIps && !TryEvictOldestNonBannedLocked())
+                        {
+                            return false;
+                        }
+                    }
+
+                    var newBucket = new IpRateBucket { LastSeenMs = nowMs };
+                    newBucket.Timestamps.Enqueue(nowMs);
+                    newBucket.LruNode = _lruOrder.AddLast(ip);
+                    if (newBucket.Timestamps.Count < _maxAttemptsPerMinute)
+                    {
+                        newBucket.NonBannedNode = _nonBannedLru.AddLast(ip);
+                    }
+                    _buckets[ip] = newBucket;
+                    return true;
+                }
+            }
+
+            public void PruneExpired(long windowStartMs)
+            {
+                lock (_gate)
+                {
+                    PruneExpiredLocked(windowStartMs);
+                }
+            }
+
+            private void PruneExpiredLocked(long windowStartMs)
+            {
+                while (_lruOrder.First != null)
+                {
+                    var key = _lruOrder.First.Value;
+                    var bucket = _buckets[key];
+                    if (bucket.LastSeenMs >= windowStartMs)
+                    {
+                        break;
+                    }
+
+                    _lruOrder.RemoveFirst();
+                    if (bucket.NonBannedNode != null)
+                    {
+                        _nonBannedLru.Remove(bucket.NonBannedNode);
+                        bucket.NonBannedNode = null;
+                    }
+                    _buckets.Remove(key);
+                }
+            }
+
+            private bool TryEvictOldestNonBannedLocked()
+            {
+                var oldest = _nonBannedLru.First;
+                if (oldest == null)
+                {
+                    return false;
                 }
 
-                queue.Enqueue(now);
-                return queue.Count <= maxAttemptsPerMinute;
+                var key = oldest.Value;
+                var bucket = _buckets[key];
+                _nonBannedLru.RemoveFirst();
+                bucket.NonBannedNode = null;
+                _lruOrder.Remove(bucket.LruNode);
+                _buckets.Remove(key);
+                return true;
             }
         }
     }
@@ -946,5 +1280,10 @@ namespace GameCult.Networking
         /// The session version associated with the latest issued token.
         /// </summary>
         public long SessionVersion;
+
+        /// <summary>
+        /// Timestamp in UTC when this peer connected (used to expire idle unverified peers).
+        /// </summary>
+        public DateTimeOffset ConnectedAtUtc = DateTimeOffset.UtcNow;
     }
 }

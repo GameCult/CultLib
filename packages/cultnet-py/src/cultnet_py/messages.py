@@ -22,8 +22,17 @@ class CultNetMessage:
         return msgpack.packb(self.to_wire(), use_bin_type=True)
 
 
+MSGPACK_UNPACK_LIMITS = {
+    "max_bin_len": 16 * 1024 * 1024,
+    "max_str_len": 16 * 1024 * 1024,
+    "max_array_len": 1_048_576,
+    "max_map_len": 262_144,
+    "max_ext_len": 1024 * 1024,
+}
+
+
 def parse_message(payload: bytes) -> CultNetMessage:
-    decoded = msgpack.unpackb(payload, raw=False)
+    decoded = msgpack.unpackb(payload, raw=False, **MSGPACK_UNPACK_LIMITS)
     if not isinstance(decoded, dict):
         raise ValueError("CultNet schema-v0 messages must be MessagePack maps")
     schema_version = decoded.get("schemaVersion")

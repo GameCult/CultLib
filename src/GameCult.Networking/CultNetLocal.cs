@@ -120,6 +120,8 @@ namespace GameCult.Networking
 
     /// <summary>
     /// Friendly local entrypoints for CultNet host/client creation.
+    /// When <see cref="ServerSecurityOptions"/> or <see cref="ClientSecurityOptions"/> are omitted,
+    /// deterministic shared development keys are used — strictly for trusted loopback or WireGuard private networks.
     /// </summary>
     public static class CultNetLocal
     {

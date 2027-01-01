@@ -70,7 +70,8 @@ namespace GameCult.Networking.Tests
                 ConnectionId = ConnectionId,
                 ResendDelayMs = 5,
                 MaxFragmentBytes = maxFragmentBytes,
-                InitialSequence = initialSequence
+                InitialSequence = initialSequence,
+                MaxPendingReliablePackets = 8192
             });
             var x = Connect(server, serverSocket.LocalEndPoint!);
             var y = Connect(server, serverSocket.LocalEndPoint!);
