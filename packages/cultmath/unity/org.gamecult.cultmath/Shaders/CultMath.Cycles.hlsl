@@ -197,7 +197,7 @@ float cultmath_cycles_map_range_smootherstep(float value, float from_min, float 
 // ---- Clamp node (kernel/svm/clamp.h svm_node_clamp) ----
 
 // Type Min Max
-float cultmath_cycles_clamp_minmax(float value, float min_value, float max_value) { return clamp(value, min_value, max_value); }
+float cultmath_cycles_clamp_minmax(float value, float min_value, float max_value) { return min(max(value, min_value), max_value); }
 
 // Type Range: the bounds swap when min_value > max_value.
 float cultmath_cycles_clamp_range(float value, float min_value, float max_value)

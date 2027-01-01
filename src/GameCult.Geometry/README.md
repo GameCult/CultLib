@@ -77,16 +77,36 @@ using var chunks = node.Database
 The record key is part of the contract. Rust and C# must compute the same key
 for the same geometry record, so stable fingerprints use the Rust canonical
 field order and encoding: vector/mesh float arrays hash as lowercase 8-character
-IEEE-754 float32 hex bits (normalizing `-0.0f` to `+0.0f`), `CultGeometryBuildRequest`
-scalar floats (`ViewportHeightPixels`, `VerticalFovRadians`, `TargetError`) hash
-as round-trip `"R"` invariant text, array elements are `\u001e`-delimited, and
-document hash parts are `\u001f`-delimited into lowercase hex SHA-256.
-`CultGeometryChunkArtifact.CreateRecordKey` hashes `CutKey`, `ChunkId`,
-`SelectedCutId`, `SourceDomainKeys`, `SourceClaimKeys`, `RenderMesh`, and
-`ColliderMesh` (omitting chunk bounds, counters, `StableClipSeed`, and
-`SupportsParentChildCoexistence` to match the Rust CSG canonical key). If this
-drifts between runtimes, the same chunk becomes two different chunks depending
-on which runtime touched it first. That is not a cache miss; that is
+IEEE-754 float32 hex bits (normalizing `-0.0f` to `+0.0f` and canonicalizing any
+`NaN` bit pattern to quiet `7fc00000`), `CultGeometryBuildRequest` scalar floats
+(`ViewportHeightPixels`, `VerticalFovRadians`, `TargetError`) hash as round-trip
+`"R"` invariant text, array elements are `\u001e`-delimited, and document hash
+parts are `\u001f`-delimited into lowercase hex SHA-256. Each `CreateRecordKey`
+includes only the canonical content fields matching the Rust CSG contract:
+
+- `CultGeometryDomainDocument.CreateRecordKey` (`geometry:domain:`): hashes
+  `RootKey`, `SourceRuntime`, and `Root.StableFingerprint()` (per-node `Name`,
+  `Kind`, `Translation`, `RotationXyzw`, `Seed`, `Claims` [`Name`, `Translation`,
+  `RotationXyzw`, `SupportCenter`, `SupportSize`, `Kind`, `Material`,
+  `LoweringPolicy`], and `Children`), omitting document `DomainId`/`CreatedAt`
+  and node/claim `Id`.
+- `CultGeometryBuildRequest.CreateRecordKey` (`geometry:request:`): hashes
+  `DomainKey.Key.Value`, `WorkerGroup`, `CameraPosition`, `FrustumMin`,
+  `FrustumMax`, `ViewportHeightPixels`, `VerticalFovRadians`, `TargetError`,
+  `TriangleBudget`, `ColliderBudget`, `SemanticFilter`, `RequestedChunkKeys`,
+  and `DirtyDomainKeys`, omitting `RequestId` and `CreatedAt`.
+- `CultGeometrySelectedCutManifest.CreateRecordKey` (`geometry:cut:`): hashes
+  `RequestKey.Key.Value`, `CutId`, `SelectedNodes`, `DeferredChildRequests`, and
+  `ParentFallbackNodes`, omitting `Diagnostics`.
+- `CultGeometryChunkArtifact.CreateRecordKey` (`geometry:chunk:`): hashes
+  `CutKey.Key.Value`, `ChunkId`, `SelectedCutId`, `SourceDomainKeys`,
+  `SourceClaimKeys`, `RenderMesh.StableFingerprint()` (`Positions`, `Normals`,
+  `Uvs`, `Indices`, `TriangleMaterials`), and `ColliderMesh.StableFingerprint()`,
+  omitting `BoundsMin`, `BoundsMax`, `InputBrushes`, `CandidatePairs`,
+  `RejectedPairs`, `StableClipSeed`, and `SupportsParentChildCoexistence`.
+
+If this drifts between runtimes, the same chunk becomes two different chunks
+depending on which runtime touched it first. That is not a cache miss; that is
 split-brain geometry.
 
 ## Documents

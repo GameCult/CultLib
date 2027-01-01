@@ -97,6 +97,38 @@ static int4 clamp(int4 x, int4 a, int4 b) { if (a.x > b.x || a.y > b.y || a.z > 
         Assert.True(bad.Count == 0, $"{bad.Count} cases clamp with the minimum above the maximum:{Environment.NewLine}{string.Join(Environment.NewLine, bad.Take(12))}");
     }
 
+    [Fact]
+    public void CyclesClampMinMaxNeverClampsWithMinAboveMaxAndMatchesCSharp()
+    {
+        var (assembly, errors) = HlslSourceCompatibilityTests.CompileShaderMirror(CountingClampShadows);
+        Assert.True(assembly is not null, string.Join(Environment.NewLine, errors));
+        var shaderType = assembly!.GetType("CultMathHlsl.HlslShader")!;
+        var shader = Activator.CreateInstance(shaderType);
+        var count = shaderType.GetField("ClampMinAboveMax")!;
+        var function = shaderType.GetMethod("cultmath_cycles_clamp_minmax", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        foreach (var (value, minValue, maxValue) in new[]
+        {
+            (-5.0f, 5.0f, 2.0f),
+            (3.5f, 5.0f, 2.0f),
+            (10.0f, 5.0f, 2.0f),
+            (0.0f, 1.0f, -1.0f),
+            (1.0f, 1.0f, 1.0f),
+            (0.5f, 0.0f, 1.0f),
+        })
+        {
+            count.SetValue(null, 0);
+            var actual = (float)function.Invoke(shader, new object[] { value, minValue, maxValue })!;
+            Assert.Equal(0, (int)count.GetValue(null)!);
+            var expected = math.cycles_clamp_minmax(value, minValue, maxValue);
+            Assert.Equal(BitConverter.SingleToInt32Bits(expected), BitConverter.SingleToInt32Bits(actual));
+            if (minValue > maxValue)
+            {
+                Assert.Equal(maxValue, actual);
+            }
+        }
+    }
+
     // Identifier boundaries: cultmath_lerp is a CultMath function, lerp( is HLSL.
     private static readonly Regex HlslOnly = new(
         @"\b(float|u?int|bool)[234]\b|\bfloat3x3\b|\blerp\(|\bfrac\(|\bsaturate\(|\brsqrt\(|\basuint\(|\basfloat\(|\batan2\(|static const|\((float|int|uint)\)|Texture2D|SamplerState|#include|precision (high|medium|low)p");

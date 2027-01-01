@@ -206,12 +206,12 @@ namespace GameCult.Geometry
             float cellSize,
             out float3 vertex)
         {
-            var sum = float3.zero;
+            var localSum = double3.zero;
             var count = 0;
 
-            AccumulateAxisEdgesX(samples, cx, cy, cz, isoValue, ref sum, ref count);
-            AccumulateAxisEdgesY(samples, cx, cy, cz, isoValue, ref sum, ref count);
-            AccumulateAxisEdgesZ(samples, cx, cy, cz, isoValue, ref sum, ref count);
+            AccumulateAxisEdgesX(samples, cx, cy, cz, isoValue, ref localSum, ref count);
+            AccumulateAxisEdgesY(samples, cx, cy, cz, isoValue, ref localSum, ref count);
+            AccumulateAxisEdgesZ(samples, cx, cy, cz, isoValue, ref localSum, ref count);
 
             if (count == 0)
             {
@@ -219,7 +219,11 @@ namespace GameCult.Geometry
                 return false;
             }
 
-            vertex = origin + (sum / count) * cellSize;
+            var localAverage = localSum / count;
+            vertex = origin + new float3(
+                (float)(cx + localAverage.x),
+                (float)(cy + localAverage.y),
+                (float)(cz + localAverage.z)) * cellSize;
             return true;
         }
 
@@ -229,19 +233,21 @@ namespace GameCult.Geometry
             int cy,
             int cz,
             float isoValue,
-            ref float3 sum,
+            ref double3 localSum,
             ref int count)
         {
             for (var i = 0; i < 4; i++)
             {
-                var sy = cy + PerimeterLoop[i].U;
-                var sz = cz + PerimeterLoop[i].V;
+                var u = PerimeterLoop[i].U;
+                var v = PerimeterLoop[i].V;
+                var sy = cy + u;
+                var sz = cz + v;
                 var startValue = samples[cx, sy, sz];
                 var endValue = samples[cx + 1, sy, sz];
                 if (IsInside(startValue, isoValue) == IsInside(endValue, isoValue)) continue;
 
                 var t = InterpolateFactor(startValue, endValue, isoValue);
-                sum += new float3(cx + t, sy, sz);
+                localSum += new double3(t, u, v);
                 count++;
             }
         }
@@ -252,19 +258,21 @@ namespace GameCult.Geometry
             int cy,
             int cz,
             float isoValue,
-            ref float3 sum,
+            ref double3 localSum,
             ref int count)
         {
             for (var i = 0; i < 4; i++)
             {
-                var sx = cx + PerimeterLoop[i].U;
-                var sz = cz + PerimeterLoop[i].V;
+                var u = PerimeterLoop[i].U;
+                var v = PerimeterLoop[i].V;
+                var sx = cx + u;
+                var sz = cz + v;
                 var startValue = samples[sx, cy, sz];
                 var endValue = samples[sx, cy + 1, sz];
                 if (IsInside(startValue, isoValue) == IsInside(endValue, isoValue)) continue;
 
                 var t = InterpolateFactor(startValue, endValue, isoValue);
-                sum += new float3(sx, cy + t, sz);
+                localSum += new double3(u, t, v);
                 count++;
             }
         }
@@ -275,28 +283,30 @@ namespace GameCult.Geometry
             int cy,
             int cz,
             float isoValue,
-            ref float3 sum,
+            ref double3 localSum,
             ref int count)
         {
             for (var i = 0; i < 4; i++)
             {
-                var sx = cx + PerimeterLoop[i].U;
-                var sy = cy + PerimeterLoop[i].V;
+                var u = PerimeterLoop[i].U;
+                var v = PerimeterLoop[i].V;
+                var sx = cx + u;
+                var sy = cy + v;
                 var startValue = samples[sx, sy, cz];
                 var endValue = samples[sx, sy, cz + 1];
                 if (IsInside(startValue, isoValue) == IsInside(endValue, isoValue)) continue;
 
                 var t = InterpolateFactor(startValue, endValue, isoValue);
-                sum += new float3(sx, sy, cz + t);
+                localSum += new double3(u, v, t);
                 count++;
             }
         }
 
-        private static float InterpolateFactor(float firstValue, float secondValue, float isoValue)
+        private static double InterpolateFactor(float firstValue, float secondValue, float isoValue)
         {
             // A straddling edge has exactly one endpoint <= isoValue and the other > isoValue, so
             // delta is always non-zero. Compute in double so secondValue - firstValue cannot overflow.
-            return (float)(((double)isoValue - firstValue) / ((double)secondValue - firstValue));
+            return ((double)isoValue - firstValue) / ((double)secondValue - firstValue);
         }
 
         private static void Append(float3 value, List<float> destination)

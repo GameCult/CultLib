@@ -87,6 +87,11 @@ float3 cultmath_af_mul(float3 x, float3 y)
 // in math.Affine.cs.
 float3 cultmath_af_snoise(float3 centre, float3 axis, float radius)
 {
+    if (radius < 0.0)
+    {
+        radius = 0.0;
+    }
+
     float4 g = cultmath_snoise_grad(centre);
     float3 gradient = float3(g.x, g.y, g.z);
     float reach = length(axis) + radius;

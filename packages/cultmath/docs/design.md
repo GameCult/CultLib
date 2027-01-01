@@ -149,8 +149,9 @@ it fails the same walk that already handles a bare vector return.
 
 `shaders/CultMath.glsl` is a GLSL ES 3.00 (WebGL2) library generated from
 `shaders/CultMath.hlsl` by `GlslLowering` (in the test project), and
-`shaders/CultMath.Phacelle.glsl` is generated beside it from
-`shaders/CultMath.Phacelle.hlsl`. Both are derived files: never edit them by
+`shaders/CultMath.Phacelle.glsl` and `shaders/CultMath.Cycles.glsl` are
+generated beside it from `shaders/CultMath.Phacelle.hlsl` and
+`shaders/CultMath.Cycles.hlsl`. All three are derived files: never edit them by
 hand. Regenerate them, and the golden fixture
 `tests/CultMath.Tests/fixtures/glsl-parity.json`, with:
 
@@ -170,10 +171,11 @@ transformations, in order, are the complete list:
    same resolver the C# mirror uses; GLSL has no `#include`. The exception is
    an include under a file-level licence of its own, listed in one table,
    `GlslLowering.SeparateFiles`: its line is dropped and the file is lowered on
-   its own, by the same steps, into its own output. The table has one entry,
-   `CultMath.Phacelle.hlsl` to `CultMath.Phacelle.glsl`, because Phacelle is
-   MPL-2.0 and MPL-2.0 is file-level: kept separate, it leaves
-   `CultMath.glsl` MIT. Nothing else in the lowering is keyed by name.
+   its own, by the same steps, into its own output. The table has two entries —
+   `CultMath.Phacelle.hlsl` to `CultMath.Phacelle.glsl` (MPL-2.0) and
+   `CultMath.Cycles.hlsl` to `CultMath.Cycles.glsl` (Apache-2.0) — because
+   MPL-2.0 and Apache-2.0 are kept at file level, leaving `CultMath.glsl` MIT.
+   Nothing else in the lowering is keyed by name.
 2. Include guards are dropped, and so are the functions taking
    `Texture2D`/`SamplerState`; the host shader samples its own textures.
 3. Type names: `floatN`, `intN`, `uintN` and `boolN` become `vecN`, `ivecN`,
@@ -187,7 +189,7 @@ transformations, in order, are the complete list:
    `uintBitsToFloat`, and `saturate(x)` becomes `clamp(x, 0.0, 1.0)`.
 7. Float literals pass through unchanged.
 8. Each output is wrapped in a guard named for its file: `CULTMATH_GLSL`,
-   `CULTMATH_PHACELLE_GLSL`.
+   `CULTMATH_PHACELLE_GLSL`, `CULTMATH_CYCLES_GLSL`.
 9. The first line names the file as generated, its sources and its licence,
    and says how to regenerate it; `CultMath.glsl`'s also says which
    functions live in the separate file.

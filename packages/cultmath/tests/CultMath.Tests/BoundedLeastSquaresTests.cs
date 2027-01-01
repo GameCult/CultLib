@@ -1731,4 +1731,37 @@ public sealed class BoundedLeastSquaresTests
                 }
         Assert.True(differ >= total / 10, $"only {differ} of {total} all-free solves changed between the default and 1e-12");
     }
+
+    [Fact]
+    public void CheckedDimensionsAndNonOverlappingSpansAreEnforced()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => BoundedLeastSquares.WorkspaceLength(-1));
+        Assert.Throws<OverflowException>(() => BoundedLeastSquares.WorkspaceLength(30_000));
+        Assert.Throws<OverflowException>(() =>
+            BoundedLeastSquares.Validate(65536, 65536, ReadOnlySpan<float>.Empty, ReadOnlySpan<float>.Empty, ReadOnlySpan<float>.Empty, ReadOnlySpan<float>.Empty));
+
+        var buffer = new float[64];
+        var a = new float[] { 1f, 0f, 0f, 1f };
+        var b = new float[] { 1f, 2f };
+        var lo = new float[] { -10f, -10f };
+        var hi = new float[] { 10f, 10f };
+        var x = new float[2];
+        var ws = new float[BoundedLeastSquares.WorkspaceLength(2)];
+
+        // x overlapping workspace
+        Assert.Throws<ArgumentException>(() =>
+            BoundedLeastSquares.Solve(2, 2, a, b, lo, hi, buffer.AsSpan(0, 2), buffer.AsSpan(0, ws.Length), out _));
+
+        // x overlapping a or b
+        Assert.Throws<ArgumentException>(() =>
+            BoundedLeastSquares.Solve(2, 2, buffer.AsSpan(0, 4), b, lo, hi, buffer.AsSpan(1, 2), ws, out _));
+        Assert.Throws<ArgumentException>(() =>
+            BoundedLeastSquares.Solve(2, 2, a, buffer.AsSpan(0, 2), lo, hi, buffer.AsSpan(0, 2), ws, out _));
+
+        // workspace overlapping a or b
+        Assert.Throws<ArgumentException>(() =>
+            BoundedLeastSquares.Solve(2, 2, buffer.AsSpan(0, 4), b, lo, hi, x, buffer.AsSpan(2, ws.Length), out _));
+        Assert.Throws<ArgumentException>(() =>
+            BoundedLeastSquares.Solve(2, 2, a, buffer.AsSpan(0, 2), lo, hi, x, buffer.AsSpan(1, ws.Length), out _));
+    }
 }

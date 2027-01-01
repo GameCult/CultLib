@@ -147,6 +147,26 @@ namespace GameCult.Geometry.Tests
         }
 
         [Test]
+        public void GeometryDocuments_CanonicalizeAllNaNBitPatternsInStableFloatVectors()
+        {
+            var nanA = BitConverter.Int32BitsToSingle(0x7fc00001);
+            var nanB = BitConverter.Int32BitsToSingle(unchecked((int)0xffc01234));
+
+            var chunkQuiet = SampleChunk();
+            chunkQuiet.RenderMesh.Positions = [float.NaN, 1f, 0f];
+
+            var chunkPayload = SampleChunk();
+            chunkPayload.RenderMesh.Positions = [nanA, 1f, 0f];
+
+            var chunkNegSignaling = SampleChunk();
+            chunkNegSignaling.RenderMesh.Positions = [nanB, 1f, 0f];
+
+            var expectedKey = CultGeometryChunkArtifact.CreateRecordKey(chunkQuiet);
+            CultGeometryChunkArtifact.CreateRecordKey(chunkPayload).Should().Be(expectedKey);
+            CultGeometryChunkArtifact.CreateRecordKey(chunkNegSignaling).Should().Be(expectedKey);
+        }
+
+        [Test]
         public void GeometryPrimitives_PreserveWholeVectorsForSoaAndPhysicsQueries()
         {
             var sphere = new CultSphere(new float3(1f, 2f, 3f), 5f);

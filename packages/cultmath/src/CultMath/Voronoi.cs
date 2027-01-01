@@ -100,6 +100,10 @@ public static class Voronoi
         {
             nativeAvailable = false;
         }
+        catch (BadImageFormatException)
+        {
+            nativeAvailable = false;
+        }
 
         return false;
     }

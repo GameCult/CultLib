@@ -110,7 +110,7 @@ public static partial class math
         var rawLength = sqrt(rawCos * rawCos + rawSin * rawSin);
         var floorLength = 1.0f - normalization;
 
-        if (rawLength > floorLength)
+        if (rawLength > floorLength && rawLength > 0.0f)
         {
             var outCos = rawCos / rawLength;
             var outSin = rawSin / rawLength;
@@ -118,6 +118,13 @@ public static partial class math
             return new CultPhasor(
                 new float4((gradRawCos - outCos * gradLength) / rawLength, outCos),
                 new float4((gradRawSin - outSin * gradLength) / rawLength, outSin));
+        }
+
+        if (floorLength <= 0.0f)
+        {
+            return new CultPhasor(
+                new float4(0.0f, 0.0f, 0.0f, 0.0f),
+                new float4(0.0f, 0.0f, 0.0f, 0.0f));
         }
 
         return new CultPhasor(

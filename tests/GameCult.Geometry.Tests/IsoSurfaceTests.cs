@@ -146,6 +146,52 @@ namespace GameCult.Geometry.Tests
             }
         }
 
+        [TestCase(1e-20f)]
+        [TestCase(1e15f)]
+        public void Extreme_cell_sizes_produce_unit_finite_normals(float cellSize)
+        {
+            var samples = new float[2, 2, 2];
+            for (var y = 0; y < 2; y++)
+            for (var z = 0; z < 2; z++)
+            {
+                samples[0, y, z] = -0.5f;
+                samples[1, y, z] = 0.5f;
+            }
+
+            var mesh = CultGeometryIsoSurface.Extract(samples, cellSize: cellSize);
+
+            mesh.TriangleCount.Should().BeGreaterThan(0);
+            mesh.Normals.Should().OnlyContain(value => float.IsFinite(value));
+            for (var index = 0; index < mesh.Normals.Length; index += 3)
+            {
+                mesh.Normals[index].Should().BeApproximately(1f, 1e-5f);
+                mesh.Normals[index + 1].Should().BeApproximately(0f, 1e-5f);
+                mesh.Normals[index + 2].Should().BeApproximately(0f, 1e-5f);
+            }
+        }
+
+        [Test]
+        public void Huge_origin_centroid_does_not_overflow_to_nan()
+        {
+            var samples = new float[2, 2, 2];
+            for (var y = 0; y < 2; y++)
+            for (var z = 0; z < 2; z++)
+            {
+                samples[0, y, z] = -0.5f;
+                samples[1, y, z] = 0.5f;
+            }
+
+            var mesh = CultGeometryIsoSurface.Extract(samples, origin: new float3(3e38f, 0f, 0f), cellSize: 1e37f);
+
+            mesh.TriangleCount.Should().BeGreaterThan(0);
+            mesh.Positions.Should().OnlyContain(value => float.IsFinite(value));
+            mesh.Normals.Should().OnlyContain(value => float.IsFinite(value));
+            for (var index = 0; index < mesh.Normals.Length; index += 3)
+            {
+                mesh.Normals[index].Should().BeApproximately(1f, 1e-5f);
+            }
+        }
+
         private static float[,,] Filled(int size, float value)
         {
             var samples = new float[size, size, size];

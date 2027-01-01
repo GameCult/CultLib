@@ -602,4 +602,41 @@ public sealed class MathTests
             Voronoi.SampleTones(buffer, ys, tones, spans, 1080.0f, 1, colors);
         });
     }
+
+    [Fact]
+    public void VoronoiFallsBackToManagedOnBadImageFormatException()
+    {
+        var asmPath = typeof(Voronoi).Assembly.Location;
+        var alc = new System.Runtime.Loader.AssemblyLoadContext("voronoi-bad-image", isCollectible: true);
+        try
+        {
+            var isolatedAsm = alc.LoadFromAssemblyPath(asmPath);
+            System.Runtime.InteropServices.NativeLibrary.SetDllImportResolver(isolatedAsm, (name, _, _) =>
+            {
+                if (name == "cultmath_core")
+                    throw new BadImageFormatException("Simulated mismatched architecture.");
+                return IntPtr.Zero;
+            });
+
+            var voronoiType = isolatedAsm.GetType("CultMath.Voronoi", throwOnError: true)!;
+            var toneType = isolatedAsm.GetType("CultMath.CultMathTone", throwOnError: true)!;
+            var sampleTone = voronoiType.GetMethod("SampleTone", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)!;
+            var nativeAvailableProp = voronoiType.GetProperty("NativeAvailable", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)!;
+
+            var colorObj = sampleTone.Invoke(null, new object[] { 10.0f, 20.0f, 1080.0f, 12, Enum.ToObject(toneType, (byte)CultMathTone.Header), 8.0f })!;
+            var colorType = colorObj.GetType();
+            var r = (byte)colorType.GetProperty("r")!.GetValue(colorObj)!;
+            var g = (byte)colorType.GetProperty("g")!.GetValue(colorObj)!;
+            var b = (byte)colorType.GetProperty("b")!.GetValue(colorObj)!;
+            var a = (byte)colorType.GetProperty("a")!.GetValue(colorObj)!;
+
+            Assert.False((bool)nativeAvailableProp.GetValue(null)!);
+            var expected = Voronoi.SampleTone(10.0f, 20.0f, 1080.0f, 12, CultMathTone.Header, 8.0f);
+            Assert.Equal((expected.r, expected.g, expected.b, expected.a), (r, g, b, a));
+        }
+        finally
+        {
+            alc.Unload();
+        }
+    }
 }

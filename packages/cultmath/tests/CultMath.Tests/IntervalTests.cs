@@ -332,4 +332,44 @@ public sealed class IntervalTests
         Assert.True(b2.x <= b2.y);
         Assert.Equal(snoise(new float2(0.5f, -0.25f)), b2.x, precision: 6);
     }
+
+    [Fact]
+    public void MulPropagatesNaNAndExpPreservesPositiveInfinity()
+    {
+        var (assembly, errors) = HlslSourceCompatibilityTests.CompileShaderMirror();
+        Assert.True(assembly is not null, string.Join(Environment.NewLine, errors));
+        var shaderType = assembly!.GetType("CultMathHlsl.HlslShader")!;
+        var shader = Activator.CreateInstance(shaderType);
+        var hlslMul = shaderType.GetMethod("cultmath_iv_mul", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var hlslExp = shaderType.GetMethod("cultmath_iv_exp", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        foreach (var (a, b) in new[]
+        {
+            (new float2(float.NaN, 2.0f), new float2(1.0f, 1.0f)),
+            (new float2(1.0f, 2.0f), new float2(float.NaN, 1.0f)),
+            (new float2(0.0f, 1.0f), new float2(float.PositiveInfinity, float.PositiveInfinity)),
+        })
+        {
+            var csMul = iv_mul(a, b);
+            Assert.True(float.IsNaN(csMul.x) && float.IsNaN(csMul.y), $"iv_mul({a}, {b}) = {csMul}");
+
+            var mirrorMul = (float2)hlslMul.Invoke(shader, new object[] { a, b })!;
+            Assert.True(float.IsNaN(mirrorMul.x) && float.IsNaN(mirrorMul.y), $"cultmath_iv_mul({a}, {b}) = {mirrorMul}");
+        }
+
+        foreach (var a in new[]
+        {
+            new float2(0.0f, 100.0f),
+            new float2(0.0f, float.PositiveInfinity),
+        })
+        {
+            var csExp = iv_exp(a);
+            Assert.Equal(float.PositiveInfinity, csExp.y);
+            Assert.False(float.IsNaN(csExp.y));
+
+            var mirrorExp = (float2)hlslExp.Invoke(shader, new object[] { a })!;
+            Assert.Equal(float.PositiveInfinity, mirrorExp.y);
+            Assert.False(float.IsNaN(mirrorExp.y));
+        }
+    }
 }

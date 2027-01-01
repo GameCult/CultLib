@@ -26,8 +26,15 @@ public static class BatchMath
         Span<float> accelerationY)
     {
         ValidateEqualLengths(positionX.Length, positionY.Length, accelerationX.Length, accelerationY.Length);
+        if (MemoryMarshal.AsBytes(accelerationX).Overlaps(MemoryMarshal.AsBytes(positionX)) ||
+            MemoryMarshal.AsBytes(accelerationX).Overlaps(MemoryMarshal.AsBytes(positionY)) ||
+            MemoryMarshal.AsBytes(accelerationY).Overlaps(MemoryMarshal.AsBytes(positionX)) ||
+            MemoryMarshal.AsBytes(accelerationY).Overlaps(MemoryMarshal.AsBytes(positionY)))
+        {
+            throw new ArgumentException("CultMath batch acceleration spans must not overlap position spans.");
+        }
 
-        if (!(radius > 0.0f) || !float.IsFinite(radius) || strength == 0.0f || positionX.Length == 0)
+        if (!(radius > 0.0f) || !float.IsFinite(radius) || !float.IsFinite(strength) || strength == 0.0f || positionX.Length == 0)
         {
             return;
         }
@@ -52,7 +59,7 @@ public static class BatchMath
             var distanceSquared = Vector.Max(distanceSquaredRaw, minimumDistanceSquared);
             var distance = Vector.SquareRoot(distanceSquared);
             var inRange = Vector.BitwiseAnd(
-                Vector.LessThanOrEqual(distance, radiusVector),
+                Vector.LessThan(distance, radiusVector),
                 Vector.Equals(distanceSquaredRaw, distanceSquaredRaw));
             var falloff = Vector.Max(zero, one - distance / radiusVector);
             var magnitude = strengthVector * falloff;
@@ -73,7 +80,7 @@ public static class BatchMath
             var dy = centerY - positionY[i];
             var distanceSquared = MathF.Max(dx * dx + dy * dy, MinimumDistanceSquared);
             var distance = MathF.Sqrt(distanceSquared);
-            if (!(distance <= radius))
+            if (!(distance < radius))
             {
                 continue;
             }
@@ -93,8 +100,12 @@ public static class BatchMath
         Span<float2> acceleration)
     {
         ValidateEqualLengths(positions.Length, acceleration.Length);
+        if (MemoryMarshal.AsBytes(acceleration).Overlaps(MemoryMarshal.AsBytes(positions)))
+        {
+            throw new ArgumentException("CultMath batch acceleration span must not overlap positions span.");
+        }
 
-        if (!(radius > 0.0f) || !float.IsFinite(radius) || strength == 0.0f || positions.Length == 0)
+        if (!(radius > 0.0f) || !float.IsFinite(radius) || !float.IsFinite(strength) || strength == 0.0f || positions.Length == 0)
         {
             return;
         }
@@ -104,7 +115,7 @@ public static class BatchMath
             var delta = center - positions[i];
             var distanceSquared = MathF.Max(delta.x * delta.x + delta.y * delta.y, MinimumDistanceSquared);
             var distance = MathF.Sqrt(distanceSquared);
-            if (!(distance <= radius))
+            if (!(distance < radius))
             {
                 continue;
             }
@@ -138,12 +149,14 @@ public static class BatchMath
             accelerationX.Length,
             accelerationY.Length);
 
+        var zero = Vector<float>.Zero;
         var delta = new Vector<float>(deltaTime);
         var i = 0;
         var lanes = Vector<float>.Count;
         for (; i <= positionX.Length - lanes; i += lanes)
         {
             var mask = LoadVector(dynamicMask.Slice(i, lanes));
+            var inactive = Vector.Equals(mask, zero);
             var vxSlice = velocityX.Slice(i, lanes);
             var vySlice = velocityY.Slice(i, lanes);
             var pxSlice = positionX.Slice(i, lanes);
@@ -155,20 +168,25 @@ public static class BatchMath
             var ax = LoadVector(accelerationX.Slice(i, lanes));
             var ay = LoadVector(accelerationY.Slice(i, lanes));
 
-            vx += ax * delta * mask;
-            vy += ay * delta * mask;
-            px += vx * delta * mask;
-            py += vy * delta * mask;
+            var nextVx = vx + ax * delta * mask;
+            var nextVy = vy + ay * delta * mask;
+            var nextPx = px + nextVx * delta * mask;
+            var nextPy = py + nextVy * delta * mask;
 
-            StoreVector(vxSlice, vx);
-            StoreVector(vySlice, vy);
-            StoreVector(pxSlice, px);
-            StoreVector(pySlice, py);
+            StoreVector(vxSlice, Vector.ConditionalSelect(inactive, vx, nextVx));
+            StoreVector(vySlice, Vector.ConditionalSelect(inactive, vy, nextVy));
+            StoreVector(pxSlice, Vector.ConditionalSelect(inactive, px, nextPx));
+            StoreVector(pySlice, Vector.ConditionalSelect(inactive, py, nextPy));
         }
 
         for (; i < positionX.Length; i++)
         {
             var mask = dynamicMask[i];
+            if (mask == 0.0f)
+            {
+                continue;
+            }
+
             velocityX[i] += accelerationX[i] * deltaTime * mask;
             velocityY[i] += accelerationY[i] * deltaTime * mask;
             positionX[i] += velocityX[i] * deltaTime * mask;
@@ -193,6 +211,11 @@ public static class BatchMath
         for (var i = 0; i < position.Length; i++)
         {
             var mask = dynamicMask[i];
+            if (mask == 0.0f)
+            {
+                continue;
+            }
+
             velocity[i] += acceleration[i] * deltaTime * mask;
             position[i] += velocity[i] * deltaTime * mask;
         }

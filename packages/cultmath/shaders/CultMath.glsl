@@ -894,6 +894,12 @@ vec2 cultmath_iv_mul(vec2 a, vec2 b)
     float p1 = a.x * b.y;
     float p2 = a.y * b.x;
     float p3 = a.y * b.y;
+    if ((floatBitsToUint(p0) & 0x7fffffffu) > 0x7f800000u || (floatBitsToUint(p1) & 0x7fffffffu) > 0x7f800000u ||
+        (floatBitsToUint(p2) & 0x7fffffffu) > 0x7f800000u || (floatBitsToUint(p3) & 0x7fffffffu) > 0x7f800000u)
+    {
+        return vec2(uintBitsToFloat(0x7fc00000u), uintBitsToFloat(0x7fc00000u));
+    }
+
     return vec2(min(min(p0, p1), min(p2, p3)), max(max(p0, p1), max(p2, p3)));
 }
 
@@ -934,7 +940,9 @@ vec2 cultmath_iv_exp(vec2 a)
 {
     float lo = exp(a.x);
     float hi = exp(a.y);
-    return vec2(lo > 0.0 ? uintBitsToFloat(floatBitsToUint(lo) - 1u) : 0.0, uintBitsToFloat(floatBitsToUint(hi) + 1u));
+    return vec2(
+        lo > 0.0 ? uintBitsToFloat(floatBitsToUint(lo) - 1u) : 0.0,
+        (floatBitsToUint(hi) & 0x7fffffffu) >= 0x7f800000u ? hi : uintBitsToFloat(floatBitsToUint(hi) + 1u));
 }
 
 vec2 cultmath_iv_clamp(vec2 a, float minimum, float maximum)
@@ -1107,6 +1115,11 @@ vec3 cultmath_af_mul(vec3 x, vec3 y)
 // in math.Affine.cs.
 vec3 cultmath_af_snoise(vec3 centre, vec3 axis, float radius)
 {
+    if (radius < 0.0)
+    {
+        radius = 0.0;
+    }
+
     vec4 g = cultmath_snoise_grad(centre);
     vec3 gradient = vec3(g.x, g.y, g.z);
     float reach = length(axis) + radius;

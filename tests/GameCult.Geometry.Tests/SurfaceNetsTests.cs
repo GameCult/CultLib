@@ -860,5 +860,30 @@ namespace GameCult.Geometry.Tests
             mesh.Positions[0].Should().BeApproximately(expected, 1e-3f);
             mesh.Positions[0].Should().NotBe(originCoord);
         }
+
+        [Test]
+        public void Large_grid_cell_preserves_subcell_offset_precision()
+        {
+            const int sizeX = 4097;
+            var samples = new float[sizeX, 2, 2];
+            for (var x = 0; x < sizeX; x++)
+            for (var y = 0; y < 2; y++)
+            for (var z = 0; z < 2; z++)
+            {
+                samples[x, y, z] = 999f;
+            }
+
+            // Only (4095, 0, 0) is inside: cell (4095, 0, 0) crosses on 3 edges at t = 1/1000,
+            // and cell (4094, 0, 0) crosses on 1 edge at x = 1.
+            samples[4095, 0, 0] = -1f;
+
+            var mesh = CultGeometrySurfaceNets.Extract(samples);
+
+            mesh.VertexCount.Should().Be(2);
+            var cell4095X = mesh.Positions[3];
+            var expectedX = (float)(4095d + (1d / 1000d) / 3d);
+            cell4095X.Should().BeGreaterThan(4095f);
+            cell4095X.Should().Be(expectedX);
+        }
     }
 }

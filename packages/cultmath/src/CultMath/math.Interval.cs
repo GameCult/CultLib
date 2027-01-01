@@ -50,6 +50,11 @@ public static partial class math
         var p1 = a.x * b.y;
         var p2 = a.y * b.x;
         var p3 = a.y * b.y;
+        if (float.IsNaN(p0) || float.IsNaN(p1) || float.IsNaN(p2) || float.IsNaN(p3))
+        {
+            return new(float.NaN, float.NaN);
+        }
+
         return new(min(min(p0, p1), min(p2, p3)), max(max(p0, p1), max(p2, p3)));
     }
 
@@ -102,14 +107,16 @@ public static partial class math
 
     /// <summary>
     /// Encloses exp(x) for x in a. Widened by one ulp on each side, because exp is not required to be
-    /// correctly rounded, so a libm need not be monotone. Where exp(hi) overflows to infinity, hi is NaN,
-    /// which a cull test hi &lt; cutoff reads as "not provably below", the safe side.
+    /// correctly rounded, so a libm need not be monotone. Where exp(hi) overflows to infinity, hi stays
+    /// +Inf, which a cull test hi &lt; cutoff reads as "not provably below", the safe side.
     /// </summary>
     public static float2 iv_exp(float2 a)
     {
         var lo = exp(a.x);
         var hi = exp(a.y);
-        return new(lo > 0.0f ? asfloat(asuint(lo) - 1u) : 0.0f, asfloat(asuint(hi) + 1u));
+        return new(
+            lo > 0.0f ? asfloat(asuint(lo) - 1u) : 0.0f,
+            float.IsPositiveInfinity(hi) || float.IsNaN(hi) ? hi : asfloat(asuint(hi) + 1u));
     }
 
     /// <summary>Encloses clamp(x, minimum, maximum) for x in a. Monotone: no widening.</summary>

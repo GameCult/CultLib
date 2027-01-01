@@ -540,4 +540,123 @@ public sealed class BatchMathTests
             Assert.Equal(negZeroBits, BitConverter.SingleToInt32Bits(ay[i]));
         }
     }
+
+    [Fact]
+    public void EulerIntegrationZeroMaskNeverPoisonsWithNaNOrInfInVectorOrScalarTail()
+    {
+        var lanes = BatchMath.LaneCount;
+        var count = lanes * 2 + 1;
+        var mask = new float[count];
+        var px = new float[count];
+        var py = new float[count];
+        var vx = new float[count];
+        var vy = new float[count];
+        var ax = new float[count];
+        var ay = new float[count];
+
+        for (var i = 0; i < count; i++)
+        {
+            mask[i] = i % 2 == 0 ? 0.0f : 1.0f;
+            px[i] = i + 1.5f;
+            py[i] = -i - 2.5f;
+            vx[i] = i * 0.5f + 0.25f;
+            vy[i] = -i * 0.25f - 0.5f;
+            ax[i] = mask[i] == 0.0f ? float.NaN : 2.0f;
+            ay[i] = mask[i] == 0.0f ? float.PositiveInfinity : -3.0f;
+        }
+        // Explicitly test -0.0f mask and scalar tail index count - 1
+        mask[0] = -0.0f;
+        mask[count - 1] = 0.0f;
+        ax[count - 1] = float.NegativeInfinity;
+        ay[count - 1] = float.NaN;
+
+        var expectedPx = (float[])px.Clone();
+        var expectedPy = (float[])py.Clone();
+        var expectedVx = (float[])vx.Clone();
+        var expectedVy = (float[])vy.Clone();
+
+        BatchMath.IntegrateSemiImplicitEuler2D(0.5f, mask, px, py, vx, vy, ax, ay);
+
+        for (var i = 0; i < count; i++)
+        {
+            if (mask[i] == 0.0f)
+            {
+                Assert.Equal(expectedVx[i], vx[i]);
+                Assert.Equal(expectedVy[i], vy[i]);
+                Assert.Equal(expectedPx[i], px[i]);
+                Assert.Equal(expectedPy[i], py[i]);
+            }
+            else
+            {
+                Assert.True(float.IsFinite(vx[i]) && float.IsFinite(vy[i]) && float.IsFinite(px[i]) && float.IsFinite(py[i]));
+            }
+        }
+
+        // float2 overload
+        var f2Mask = new[] { 0.0f, -0.0f, 1.0f };
+        var f2Pos = new[] { new float2(1f, 2f), new float2(3f, 4f), new float2(5f, 6f) };
+        var f2Vel = new[] { new float2(7f, 8f), new float2(9f, 10f), new float2(11f, 12f) };
+        var f2Acc = new[] { new float2(float.NaN, float.PositiveInfinity), new float2(float.NegativeInfinity, float.NaN), new float2(1f, -1f) };
+        BatchMath.IntegrateSemiImplicitEuler2D(0.5f, f2Mask, f2Pos, f2Vel, f2Acc);
+        Assert.Equal(new float2(1f, 2f), f2Pos[0]);
+        Assert.Equal(new float2(7f, 8f), f2Vel[0]);
+        Assert.Equal(new float2(3f, 4f), f2Pos[1]);
+        Assert.Equal(new float2(9f, 10f), f2Vel[1]);
+    }
+
+    [Fact]
+    public void RadialFalloffRejectsOverlappingSpans()
+    {
+        var shared = new float[8];
+        var other = new float[8];
+
+        Assert.Throws<ArgumentException>(() => BatchMath.AddRadialFalloffAcceleration2D(shared, other, 0f, 0f, 1f, 1f, shared, other));
+        Assert.Throws<ArgumentException>(() => BatchMath.AddRadialFalloffAcceleration2D(shared, other, 0f, 0f, 1f, 1f, other, shared));
+        Assert.Throws<ArgumentException>(() => BatchMath.AddRadialFalloffAcceleration2D(other, shared, 0f, 0f, 1f, 1f, shared, other));
+        Assert.Throws<ArgumentException>(() => BatchMath.AddRadialFalloffAcceleration2D(other, shared, 0f, 0f, 1f, 1f, other, shared));
+
+        var f2Shared = new float2[4];
+        Assert.Throws<ArgumentException>(() => BatchMath.AddRadialFalloffAcceleration2D(f2Shared, float2.zero, 1f, 1f, f2Shared));
+    }
+
+    [Fact]
+    public void RadialFalloffGuardsNonFiniteStrengthAndBoundaryDistance()
+    {
+        var lanes = BatchMath.LaneCount;
+        var count = lanes + 2;
+        var px = new float[count];
+        var py = new float[count];
+        var ax = new float[count];
+        var ay = new float[count];
+
+        // Non-finite strength must be a no-op (never Inf * 0 = NaN).
+        px[0] = 5.0f;
+        px[lanes] = 5.0f;
+        foreach (var badStrength in new[] { float.PositiveInfinity, float.NegativeInfinity, float.NaN })
+        {
+            Array.Fill(ax, 2.0f);
+            Array.Fill(ay, -3.0f);
+            BatchMath.AddRadialFalloffAcceleration2D(px, py, 0.0f, 0.0f, badStrength, 5.0f, ax, ay);
+            Assert.All(ax, v => Assert.Equal(2.0f, v));
+            Assert.All(ay, v => Assert.Equal(-3.0f, v));
+
+            var f2Pos = new[] { new float2(5.0f, 0.0f) };
+            var f2Acc = new[] { new float2(2.0f, -3.0f) };
+            BatchMath.AddRadialFalloffAcceleration2D(f2Pos, float2.zero, badStrength, 5.0f, f2Acc);
+            Assert.Equal(new float2(2.0f, -3.0f), f2Acc[0]);
+        }
+
+        // Exact distance == radius contributes 0f and preserves -0.0f in both vector and scalar lanes.
+        var negZeroBits = BitConverter.SingleToInt32Bits(-0.0f);
+        Array.Fill(px, 5.0f);
+        Array.Fill(py, 0.0f);
+        Array.Fill(ax, -0.0f);
+        Array.Fill(ay, -0.0f);
+        BatchMath.AddRadialFalloffAcceleration2D(px, py, 0.0f, 0.0f, 1e30f, 5.0f, ax, ay);
+        for (var i = 0; i < count; i++)
+        {
+            Assert.Equal(negZeroBits, BitConverter.SingleToInt32Bits(ax[i]));
+            Assert.Equal(negZeroBits, BitConverter.SingleToInt32Bits(ay[i]));
+        }
+    }
 }

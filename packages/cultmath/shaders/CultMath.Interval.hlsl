@@ -23,6 +23,12 @@ float2 cultmath_iv_mul(float2 a, float2 b)
     float p1 = a.x * b.y;
     float p2 = a.y * b.x;
     float p3 = a.y * b.y;
+    if ((asuint(p0) & 0x7fffffffu) > 0x7f800000u || (asuint(p1) & 0x7fffffffu) > 0x7f800000u ||
+        (asuint(p2) & 0x7fffffffu) > 0x7f800000u || (asuint(p3) & 0x7fffffffu) > 0x7f800000u)
+    {
+        return float2(asfloat(0x7fc00000u), asfloat(0x7fc00000u));
+    }
+
     return float2(min(min(p0, p1), min(p2, p3)), max(max(p0, p1), max(p2, p3)));
 }
 
@@ -63,7 +69,9 @@ float2 cultmath_iv_exp(float2 a)
 {
     float lo = exp(a.x);
     float hi = exp(a.y);
-    return float2(lo > 0.0 ? asfloat(asuint(lo) - 1u) : 0.0, asfloat(asuint(hi) + 1u));
+    return float2(
+        lo > 0.0 ? asfloat(asuint(lo) - 1u) : 0.0,
+        (asuint(hi) & 0x7fffffffu) >= 0x7f800000u ? hi : asfloat(asuint(hi) + 1u));
 }
 
 float2 cultmath_iv_clamp(float2 a, float minimum, float maximum)
