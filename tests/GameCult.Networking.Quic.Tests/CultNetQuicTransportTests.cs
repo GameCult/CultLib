@@ -670,6 +670,69 @@ public class CultNetQuicTransportTests
         }
     }
 
+    [Test]
+    public async Task Framer_EnforcesMaxFrameBytes_And_SendAsync_Streams_Over4MiB_And_RejectsPostFin()
+    {
+        // 1. IncrementalFramer enforces maxFrameBytes before buffering trailing bytes.
+        var boundedFramer = new CultNetQuicFrameCodec.IncrementalFramer(maxFrameBytes: 1024);
+        var oversizedHeader = new byte[128];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(oversizedHeader, 2048);
+        Action pushOversized = () => boundedFramer.Push(oversizedHeader);
+        pushOversized.Should().Throw<InvalidDataException>();
+        boundedFramer.BufferedBytes.Should().Be(0);
+
+        // Multi-frame batch round-trip through O(n) IncrementalFramer.
+        var batchFramer = new CultNetQuicFrameCodec.IncrementalFramer();
+        var batch = new List<byte>();
+        for (int i = 0; i < 200; i++)
+        {
+            batch.AddRange(CultNetQuicFrameCodec.EncodeFrame(Encoding.UTF8.GetBytes($"item-{i}")));
+        }
+        var decodedBatch = batchFramer.Push(batch.ToArray());
+        decodedBatch.Should().HaveCount(200);
+        Encoding.UTF8.GetString(decodedBatch[199]).Should().Be("item-199");
+        batchFramer.BufferedBytes.Should().Be(0);
+
+        // 2. SendAsync streams > 4 MiB (5 MiB) cleanly across native MAX_STREAM_OUTBOUND_BYTES,
+        //    and post-FIN Send fails closed instead of silently dropping bytes.
+        using var runtime = new QuicRuntime();
+        using var serverId = QuicRpkIdentity.Generate();
+        using var clientId = QuicRpkIdentity.Generate();
+
+        using var server = QuicEndpoint.BindServer(runtime, LoopbackAny, serverId, QuicTrustPolicy.Pinned(clientId.PeerId));
+        using var client = QuicEndpoint.BindClient(runtime, LoopbackAny, clientId, QuicTrustPolicy.Pinned(serverId.PeerId));
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var acceptTask = server.AcceptAsync(cts.Token).AsTask();
+        using var clientConn = await client.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, server.BoundPort),
+            serverId.PeerId,
+            "localhost",
+            cts.Token);
+        using var serverConn = (await acceptTask)!;
+
+        const int fiveMiB = 5 * 1024 * 1024;
+        var bigPayload = new byte[fiveMiB];
+        for (int i = 0; i < bigPayload.Length; i++) bigPayload[i] = (byte)(i * 131);
+
+        using var cliStream = await clientConn.OpenUnidirectionalStreamAsync(cts.Token);
+        await cliStream.SendAsync(bigPayload, fin: true, cts.Token);
+
+        // Post-FIN send must fail closed (IOException), never return success.
+        Action sendAfterFin = () => cliStream.Send(new byte[] { 1, 2, 3 }, fin: false);
+        sendAfterFin.Should().Throw<IOException>();
+
+        using var srvStream = (await serverConn.AcceptStreamAsync(cts.Token))!;
+        using var ms = new MemoryStream(fiveMiB);
+        while (true)
+        {
+            var chunk = await srvStream.ReadAsync(cts.Token);
+            if (chunk == null) break;
+            ms.Write(chunk, 0, chunk.Length);
+        }
+        ms.ToArray().Should().Equal(bigPayload);
+    }
+
     private static void RunSingleDisposeCycle()
     {
         using var rt = new QuicRuntime();
