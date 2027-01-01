@@ -735,9 +735,10 @@ namespace GameCult.Einherjar.Policy
                     float maxRange = MathF.Max(desiredRange, obs.Self.MaxWeaponRange);
 
                     Vector3 aimPoint = slot.AimPosition;
+                    Vector3 shooterVel = obs.Self.ProjectilesInheritVelocity ? obs.Self.Velocity : Vector3.Zero;
                     if (EinherjarSpatialTactics.TryComputeIntercept(
                             obs.Self.Position,
-                            obs.Self.Velocity,
+                            shooterVel,
                             slot.AimPosition,
                             slot.Velocity,
                             obs.Self.ProjectileSpeed,

@@ -31,6 +31,7 @@ namespace GameCult.Einherjar.BuiltinBrains
         private const byte ActInteractObjective = 8;
         private const byte ActInvestigateBearing = 9;
         private const byte ActPatrolOrHold = 10;
+        private const byte ActVentHeat = 11;
 
         private static readonly GoapOperator[] Operators = new GoapOperator[]
         {
@@ -55,6 +56,13 @@ namespace GameCult.Einherjar.BuiltinBrains
                 addFacts: FactHealthyHull | FactThermalReady,
                 removeFacts: 0u,
                 cost: 0.8f),
+            new GoapOperator(
+                ActVentHeat,
+                requiredTrue: FactInsideSafeZone | FactOrdnanceSafe,
+                requiredFalse: FactThermalReady,
+                addFacts: FactThermalReady,
+                removeFacts: 0u,
+                cost: 0.7f),
             new GoapOperator(
                 ActLootNearest,
                 requiredTrue: FactInsideSafeZone | FactOrdnanceSafe | FactHasLoot,
@@ -422,6 +430,50 @@ namespace GameCult.Einherjar.BuiltinBrains
                         speedScale: 1f,
                         firePolicy: BuiltinBrainHelpers.SelectFirePolicy(in obs.Self, opportunistic: true),
                         reasonCode: ActRetreatRepair);
+                }
+
+                case ActVentHeat:
+                {
+                    Vector3 safePos;
+                    ulong handle = 0;
+                    if (sensed.HasRepair)
+                    {
+                        safePos = sensed.Repair.Position;
+                        handle = sensed.Repair.HandleId;
+                    }
+                    else if (sensed.HasEnemy)
+                    {
+                        Vector3 away = obs.Self.Position - sensed.Enemy.Position;
+                        if (!obs.Self.Is3D) away.Y = 0f;
+                        Vector3 dir = away.LengthSquared() > 1e-4f ? Vector3.Normalize(away) : Vector3.UnitX;
+                        safePos = EinherjarSpatialTactics.ClampGoalToZone(
+                            obs.Self.Position,
+                            obs.Self.Position + dir * MathF.Max(30f, obs.Self.MaxSpeed * 2f),
+                            in obs.Zone,
+                            obs.Self.Is3D);
+                    }
+                    else
+                    {
+                        safePos = obs.Zone.HasActiveZone
+                            ? obs.Zone.SafeCenter
+                            : BuiltinBrainHelpers.ComputePatrolGoal(in obs, _patrolAngle);
+                    }
+
+                    if ((obs.Self.Capabilities & EinheriCapabilities.Repair) != 0)
+                    {
+                        return TacticalIntent.RetreatAndRepair(
+                            safePos,
+                            repairHandle: handle,
+                            speedScale: 1f,
+                            firePolicy: EinheriFirePolicy.HoldFire,
+                            reasonCode: ActVentHeat);
+                    }
+                    return TacticalIntent.MoveTo(
+                        safePos,
+                        speedScale: 1f,
+                        firePolicy: EinheriFirePolicy.HoldFire,
+                        targetHandle: handle,
+                        reasonCode: ActVentHeat);
                 }
 
                 case ActLootNearest when sensed.HasLoot:

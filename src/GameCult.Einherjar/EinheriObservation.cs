@@ -115,6 +115,9 @@ namespace GameCult.Einherjar
         /// <summary>Whether weapons are currently able to fire.</summary>
         public readonly bool CanFire;
 
+        /// <summary>Whether fired projectiles inherit the shooter's velocity vector (Newtonian/inertial ballistics).</summary>
+        public readonly bool ProjectilesInheritVelocity;
+
         /// <summary>Capability flags advertised by the actor.</summary>
         public readonly EinheriCapabilities Capabilities;
 
@@ -140,7 +143,8 @@ namespace GameCult.Einherjar
             bool is3D = false,
             bool canFire = true,
             EinheriCapabilities capabilities = EinheriCapabilities.StandardGround,
-            EinheriActorTags actorTags = default)
+            EinheriActorTags actorTags = default,
+            bool projectilesInheritVelocity = false)
         {
             Position = position;
             Velocity = velocity;
@@ -158,6 +162,7 @@ namespace GameCult.Einherjar
             CanFire = canFire;
             Capabilities = capabilities;
             ActorTags = actorTags;
+            ProjectilesInheritVelocity = projectilesInheritVelocity;
         }
 
         /// <inheritdoc />
@@ -177,6 +182,7 @@ namespace GameCult.Einherjar
                 && ProjectileSpeed.Equals(other.ProjectileSpeed)
                 && Is3D == other.Is3D
                 && CanFire == other.CanFire
+                && ProjectilesInheritVelocity == other.ProjectilesInheritVelocity
                 && Capabilities == other.Capabilities
                 && ActorTags.Equals(other.ActorTags);
         }
@@ -202,6 +208,7 @@ namespace GameCult.Einherjar
             hc.Add(ProjectileSpeed);
             hc.Add(Is3D);
             hc.Add(CanFire);
+            hc.Add(ProjectilesInheritVelocity);
             hc.Add(Capabilities);
             hc.Add(ActorTags);
             return hc.ToHashCode();

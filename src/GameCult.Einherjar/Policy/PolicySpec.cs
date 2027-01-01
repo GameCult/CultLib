@@ -935,6 +935,27 @@ namespace GameCult.Einherjar.Policy
             if (hasAction)
             {
                 PolicyActionSpec act = branch.Action!;
+                if (!Enum.IsDefined(typeof(TacticalIntentKind), act.Kind))
+                {
+                    error = new PolicyCompileError(
+                        $"Action has invalid TacticalIntentKind '{act.Kind}'.",
+                        $"branch[{name}].action.kind");
+                    return false;
+                }
+                if (!Enum.IsDefined(typeof(PolicyTargetSlot), act.Target.Slot))
+                {
+                    error = new PolicyCompileError(
+                        $"Action has invalid PolicyTargetSlot '{act.Target.Slot}'.",
+                        $"branch[{name}].action.target");
+                    return false;
+                }
+                if (act.FirePolicy.HasValue && !Enum.IsDefined(typeof(EinheriFirePolicy), act.FirePolicy.Value))
+                {
+                    error = new PolicyCompileError(
+                        $"Action has invalid EinheriFirePolicy '{act.FirePolicy.Value}'.",
+                        $"branch[{name}].action.fire_policy");
+                    return false;
+                }
                 if ((act.Kind == TacticalIntentKind.EngageTarget ||
                      act.Kind == TacticalIntentKind.OrbitOrFlank ||
                      act.Kind == TacticalIntentKind.AttackStructure) &&

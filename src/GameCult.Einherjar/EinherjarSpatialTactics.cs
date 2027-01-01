@@ -435,16 +435,17 @@ namespace GameCult.Einherjar
                     // Zone safety pressure.
                     if (zone.HasActiveZone)
                     {
+                        float urgency = MathF.Max(0f, zone.Urgency);
                         float distFromCenter = DistanceInFrame(candPos, zone.SafeCenter, query.Is3D);
                         float margin = zone.SafeRadius - distFromCenter;
                         if (margin < 0f)
                         {
-                            score -= (2.5f + MathF.Abs(margin) * 0.15f) * query.ZoneWeight * (1f + zone.Urgency);
+                            score -= (2.5f + MathF.Abs(margin) * 0.15f) * query.ZoneWeight * (1f + urgency);
                         }
                         else
                         {
                             float normMargin = Math.Clamp(margin / MathF.Max(10f, zone.SafeRadius), 0f, 1f);
-                            score += normMargin * 0.6f * query.ZoneWeight * (0.25f + zone.Urgency);
+                            score += normMargin * 0.6f * query.ZoneWeight * (0.25f + urgency);
                         }
                     }
 
@@ -538,7 +539,7 @@ namespace GameCult.Einherjar
             }
 
             float safeMargin = float.IsFinite(margin) ? MathF.Max(0f, margin) : 0f;
-            float limit = MathF.Max(1f, zone.SafeRadius - safeMargin);
+            float limit = MathF.Max(0f, zone.SafeRadius - safeMargin);
             Vector3 offset = goalPos - zone.SafeCenter;
             if (!is3D)
             {

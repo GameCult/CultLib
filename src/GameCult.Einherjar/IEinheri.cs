@@ -337,6 +337,10 @@ namespace GameCult.Einherjar
                 case TacticalIntentKind.MoveTo:
                 case TacticalIntentKind.RetreatAndRepair:
                 {
+                    if (!IsFinite(obs.Self.Position) || !IsFinite(intent.TargetPosition))
+                    {
+                        return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unreachable);
+                    }
                     EinheriReachEstimate reach = obs.Motion != null
                         ? obs.Motion.EstimateReach(obs.Self.Position, intent.TargetPosition)
                         : KinematicMotionModel.EstimateReach(in obs.Self, obs.Self.Position, intent.TargetPosition);
@@ -364,12 +368,20 @@ namespace GameCult.Einherjar
                     {
                         return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
                     }
+                    if (!IsFinite(obs.Self.Position) || !IsFinite(contact.Position))
+                    {
+                        return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
+                    }
+                    float dist = Vector3.Distance(obs.Self.Position, contact.Position);
+                    if (!float.IsFinite(dist))
+                    {
+                        return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.InvalidTarget);
+                    }
                     if (!obs.Self.CanFire && intent.FirePolicy != EinheriFirePolicy.HoldFire)
                     {
                         return EinheriAffordanceEstimate.Of(0.25f, EinheriFailureReason.InsufficientResource);
                     }
 
-                    float dist = Vector3.Distance(obs.Self.Position, contact.Position);
                     float maxRange = MathF.Max(1f, obs.Self.MaxWeaponRange);
                     if (dist > maxRange * 1.6f && intent.Kind != TacticalIntentKind.OrbitOrFlank)
                     {
@@ -394,6 +406,10 @@ namespace GameCult.Einherjar
                         if (contact.IsClaimedByOther(obs.Tick.ActorId))
                         {
                             return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.ClaimedByOther);
+                        }
+                        if (!IsFinite(obs.Self.Position) || !IsFinite(contact.Position))
+                        {
+                            return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unreachable);
                         }
 
                         float interactionRange = 0f;
@@ -425,7 +441,12 @@ namespace GameCult.Einherjar
                             return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unreachable);
                         }
 
-                        if (interactionRange > 0f && Vector3.Distance(obs.Self.Position, contact.Position) > interactionRange)
+                        float dist = Vector3.Distance(obs.Self.Position, contact.Position);
+                        if (!float.IsFinite(dist))
+                        {
+                            return EinheriAffordanceEstimate.Unavailable(EinheriFailureReason.Unreachable);
+                        }
+                        if (interactionRange > 0f && dist > interactionRange)
                         {
                             return EinheriAffordanceEstimate.Of(0.35f, EinheriFailureReason.OutOfRange);
                         }
@@ -469,6 +490,9 @@ namespace GameCult.Einherjar
                     return false;
             }
         }
+
+        private static bool IsFinite(Vector3 v)
+            => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 
         private static bool TryFindContact(ReadOnlySpan<EinheriContact> contacts, ulong handleId, out EinheriContact found)
         {
@@ -594,6 +618,24 @@ namespace GameCult.Einherjar
         /// <summary>Optional diagnostic reason code set by the brain.</summary>
         public readonly uint ReasonCode;
 
+        /// <summary>Arrival or interaction tolerance in meters, or 0 if unspecified.</summary>
+        public readonly float ToleranceM;
+
+        /// <summary>Orbit arc angle in radians for flanking maneuvers, or 0 if unspecified.</summary>
+        public readonly float OrbitArcRad;
+
+        /// <summary>Preferred orbit/flank side sign (+1 or -1), or 0 if unspecified.</summary>
+        public readonly float SideSign;
+
+        /// <summary>Preferred altitude/hover hint in meters, or 0 if unspecified.</summary>
+        public readonly float AltitudeHintM;
+
+        /// <summary>Whether the actor should prefer cover along the route.</summary>
+        public readonly bool PreferCover;
+
+        /// <summary>Whether self-repair/healing is permitted during execution.</summary>
+        public readonly bool AllowSelfHeal;
+
         /// <summary>
         /// Initializes a <see cref="TacticalIntent"/> with explicit field values.
         /// </summary>
@@ -608,7 +650,13 @@ namespace GameCult.Einherjar
             EinheriLootFilter lootFilter = EinheriLootFilter.None,
             EinheriRawInput rawInput = default,
             AffordanceHandle affordance = default,
-            uint reasonCode = 0)
+            uint reasonCode = 0,
+            float toleranceM = 0f,
+            float orbitArcRad = 0f,
+            float sideSign = 0f,
+            float altitudeHintM = 0f,
+            bool preferCover = false,
+            bool allowSelfHeal = false)
         {
             Kind = kind;
             TargetHandle = targetHandle;
@@ -621,6 +669,12 @@ namespace GameCult.Einherjar
             RawInput = rawInput;
             Affordance = affordance;
             ReasonCode = reasonCode;
+            ToleranceM = toleranceM;
+            OrbitArcRad = orbitArcRad;
+            SideSign = sideSign;
+            AltitudeHintM = altitudeHintM;
+            PreferCover = preferCover;
+            AllowSelfHeal = allowSelfHeal;
         }
 
         /// <summary>Creates a <see cref="TacticalIntentKind.Hold"/> intent.</summary>
@@ -828,7 +882,13 @@ namespace GameCult.Einherjar
                 && LootFilter == other.LootFilter
                 && RawInput.Equals(other.RawInput)
                 && Affordance.Equals(other.Affordance)
-                && ReasonCode == other.ReasonCode;
+                && ReasonCode == other.ReasonCode
+                && ToleranceM.Equals(other.ToleranceM)
+                && OrbitArcRad.Equals(other.OrbitArcRad)
+                && SideSign.Equals(other.SideSign)
+                && AltitudeHintM.Equals(other.AltitudeHintM)
+                && PreferCover == other.PreferCover
+                && AllowSelfHeal == other.AllowSelfHeal;
         }
 
         /// <inheritdoc />
@@ -849,6 +909,12 @@ namespace GameCult.Einherjar
             hc.Add(RawInput);
             hc.Add(Affordance);
             hc.Add(ReasonCode);
+            hc.Add(ToleranceM);
+            hc.Add(OrbitArcRad);
+            hc.Add(SideSign);
+            hc.Add(AltitudeHintM);
+            hc.Add(PreferCover);
+            hc.Add(AllowSelfHeal);
             return hc.ToHashCode();
         }
     }

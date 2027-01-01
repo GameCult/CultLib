@@ -52,6 +52,7 @@ namespace GameCult.Einherjar
     {
         private const int MaxExpandedNodes = 64;
         private const int MaxSupportedHorizon = 16;
+        private const int MaxSearchIterations = MaxExpandedNodes * 4;
 
         private struct SearchNode
         {
@@ -76,6 +77,48 @@ namespace GameCult.Einherjar
             int maxHorizon,
             Span<byte> outPlan)
         {
+            float minAllCost = operators.Length > 0 ? float.PositiveInfinity : 0f;
+            float minGoalCost = float.PositiveInfinity;
+            int maxGoalBitsPerOp = 1;
+
+            for (int i = 0; i < operators.Length; i++)
+            {
+                float cost = operators[i].Cost;
+                if (!float.IsFinite(cost) || cost < 0f)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(operators),
+                        cost,
+                        "GOAP operator cost must be finite and non-negative.");
+                }
+                if (cost < minAllCost)
+                {
+                    minAllCost = cost;
+                }
+                uint goalBitsAdded = operators[i].AddFacts & goalRequiredTrue;
+                if (goalBitsAdded != 0u)
+                {
+                    if (cost < minGoalCost)
+                    {
+                        minGoalCost = cost;
+                    }
+                    int addedCount = PopCount(goalBitsAdded);
+                    if (addedCount > maxGoalBitsPerOp)
+                    {
+                        maxGoalBitsPerOp = addedCount;
+                    }
+                }
+            }
+
+            if (!float.IsFinite(minAllCost))
+            {
+                minAllCost = 0f;
+            }
+            if (!float.IsFinite(minGoalCost))
+            {
+                minGoalCost = minAllCost;
+            }
+
             if ((startState & goalRequiredTrue) == goalRequiredTrue || maxHorizon <= 0)
             {
                 return 0;
@@ -89,7 +132,7 @@ namespace GameCult.Einherjar
             {
                 State = startState,
                 G = 0f,
-                F = Heuristic(startState, goalRequiredTrue),
+                F = Heuristic(startState, goalRequiredTrue, minAllCost, minGoalCost, maxGoalBitsPerOp),
                 ParentIndex = -1,
                 Action = 0,
                 Depth = 0,
@@ -99,8 +142,9 @@ namespace GameCult.Einherjar
             int goalIndex = -1;
             int bestPartialIndex = 0;
             int bestPartialMissing = PopCount(goalRequiredTrue & ~startState);
+            int iterations = 0;
 
-            while (true)
+            while (iterations++ < MaxSearchIterations)
             {
                 int currentIdx = -1;
                 float bestF = float.PositiveInfinity;
@@ -151,7 +195,11 @@ namespace GameCult.Einherjar
                     }
 
                     float nextG = cur.G + op.Cost;
-                    float h = Heuristic(nextState, goalRequiredTrue);
+                    if (!float.IsFinite(nextG))
+                    {
+                        continue;
+                    }
+                    float h = Heuristic(nextState, goalRequiredTrue, minAllCost, minGoalCost, maxGoalBitsPerOp);
                     float nextF = nextG + h;
                     int missingCount = PopCount(goalRequiredTrue & ~nextState);
 
@@ -162,13 +210,18 @@ namespace GameCult.Einherjar
                     {
                         if (nodes[i].State == nextState)
                         {
-                            if (nodes[i].Depth <= nextDepth && nodes[i].G <= nextG)
+                            if (nodes[i].Depth < nextDepth && nodes[i].G <= nextG)
                             {
                                 dominated = true;
                                 break;
                             }
                             if (nodes[i].Depth == nextDepth)
                             {
+                                if (nodes[i].G <= nextG + 1e-6f)
+                                {
+                                    dominated = true;
+                                    break;
+                                }
                                 sameDepthIdx = i;
                             }
                         }
@@ -240,7 +293,21 @@ namespace GameCult.Einherjar
             return writeLen;
         }
 
-        private static float Heuristic(uint state, uint goal) => 0f;
+        private static float Heuristic(
+            uint state,
+            uint goal,
+            float minAllCost,
+            float minGoalCost,
+            int maxGoalBitsPerOp)
+        {
+            int missing = PopCount(goal & ~state);
+            if (missing == 0)
+            {
+                return 0f;
+            }
+            int minSteps = (missing + maxGoalBitsPerOp - 1) / maxGoalBitsPerOp;
+            return MathF.Max(minGoalCost, minSteps * minAllCost);
+        }
 
         private static int PopCount(uint x)
         {
