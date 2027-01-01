@@ -160,14 +160,15 @@ public sealed class CultMeshSessionManagerTests
         var clock = new ManualSessionClock();
         using var discovery = Discovery(clock, () => new[] { "rudp://127.0.0.2:3076" });
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource();
+        CancellationToken attemptToken = default;
         var connector = new FakeConnector(async (_, token) =>
         {
-            token.CanBeCanceled.Should().BeFalse();
+            attemptToken = token;
             await release.Task;
             return new FakeSchemaClient();
         });
         using var manager = new CultMeshSessionManager(discovery, new[] { connector }, CultMeshTestTrust.LocalSessionsWithClock(clock));
-        using var cancellation = new CancellationTokenSource();
         var target = Target;
 
         var cancelled = manager.ConnectAsync(target, CultMeshProtocols.Documents, cancellation.Token);
@@ -175,6 +176,7 @@ public sealed class CultMeshSessionManagerTests
         await WaitUntilAsync(() => connector.ConnectCount == 1);
         cancellation.Cancel();
         Assert.ThrowsAsync<OperationCanceledException>(async () => await cancelled);
+        attemptToken.IsCancellationRequested.Should().BeFalse("caller cancellation must not cancel the shared attempt");
         release.TrySetResult();
 
         (await survivor).State.Status.Should().Be(CultMeshSessionStatus.Online);
@@ -314,6 +316,90 @@ public sealed class CultMeshSessionManagerTests
         secondCount.Should().Be(2);
         client.DisposeCount.Should().Be(0);
         session.State.Status.Should().Be(CultMeshSessionStatus.Online);
+    }
+
+    [Test]
+    public async Task Connect_CancelsRacedLoserTokenWhenWinnerCompletes()
+    {
+        var clock = new ManualSessionClock();
+        using var discovery = Discovery(clock, () => new[] { "rudp://127.0.0.3:3076", "rudp://127.0.0.4:3076" });
+        var slowCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slowSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connector = new FakeConnector(async (candidate, token) =>
+        {
+            if (candidate.Endpoint.Contains("127.0.0.3"))
+            {
+                using var reg = token.Register(() => slowCancelled.TrySetResult());
+                slowSeen.TrySetResult();
+                await slowCancelled.Task;
+                token.ThrowIfCancellationRequested();
+            }
+            await slowSeen.Task;
+            return new FakeSchemaClient();
+        });
+        using var manager = new CultMeshSessionManager(discovery, new[] { connector }, CultMeshTestTrust.LocalSessionsWithClock(clock));
+
+        var session = await manager.ConnectAsync(Target, CultMeshProtocols.Documents);
+        session.State.Path!.Endpoint.Should().Be("rudp://127.0.0.4:3076");
+        await slowCancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Test]
+    public async Task Reconnect_RetriesWithBackoffAfterTransientFailuresAndRecoversOnline()
+    {
+        var clock = new ManualSessionClock();
+        using var discovery = Discovery(clock, () => new[] { "rudp://127.0.0.8:3076" }, TimeSpan.FromSeconds(5));
+        var clients = new List<FakeSchemaClient>();
+        var attempts = 0;
+        var connector = new FakeConnector((_, _) =>
+        {
+            var attempt = Interlocked.Increment(ref attempts);
+            if (attempt == 2 || attempt == 3)
+            {
+                throw new IOException("transient restart");
+            }
+            var client = new FakeSchemaClient();
+            clients.Add(client);
+            return Task.FromResult<ICultNetSchemaClient>(client);
+        });
+        var options = CultMeshTestTrust.LocalSessionsWithClock(clock);
+        options.MaxReconnectAttempts = 4;
+        options.ReconnectInitialDelay = TimeSpan.FromMilliseconds(10);
+        options.ReconnectMaxDelay = TimeSpan.FromMilliseconds(100);
+        using var manager = new CultMeshSessionManager(discovery, new[] { connector }, options);
+
+        var session = await manager.ConnectAsync(Target, CultMeshProtocols.Documents);
+        clients[0].Fail(new IOException("drop"));
+
+        await WaitUntilAsync(() => session.State.Status == CultMeshSessionStatus.Online && clients.Count == 2);
+        attempts.Should().Be(4);
+    }
+
+    [Test]
+    public async Task Dispose_CancelsInFlightConnectAndDisposesEventualSocket()
+    {
+        var clock = new ManualSessionClock();
+        using var discovery = Discovery(clock, () => new[] { "rudp://127.0.0.2:3076" });
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delayedClient = new FakeSchemaClient();
+        CancellationToken connectToken = default;
+        var connector = new FakeConnector(async (_, token) =>
+        {
+            connectToken = token;
+            await release.Task;
+            return delayedClient;
+        });
+        var manager = new CultMeshSessionManager(discovery, new[] { connector }, CultMeshTestTrust.LocalSessionsWithClock(clock));
+
+        var pending = manager.ConnectAsync(Target, CultMeshProtocols.Documents);
+        await WaitUntilAsync(() => connector.ConnectCount == 1);
+
+        manager.Dispose();
+        connectToken.IsCancellationRequested.Should().BeTrue();
+        release.TrySetResult();
+
+        await WaitUntilAsync(() => delayedClient.DisposeCount == 1);
+        try { await pending; } catch { }
     }
 
     private static CultMeshDiscoveryService Discovery(

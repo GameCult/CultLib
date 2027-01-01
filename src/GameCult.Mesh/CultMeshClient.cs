@@ -46,10 +46,10 @@ namespace GameCult.Mesh
         public TimeSpan OperationResponseTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
         /// <summary>
-        /// Gets or sets how long after a submitted document the provider's refusal may still arrive. The provider
-        /// sends no success frame for an admitted submission, so this window bounds <c>SubmitDocumentAsync</c>.
+        /// Gets or sets how long <c>SubmitDocumentAsync</c> waits for a provider-authored write receipt
+        /// (<c>cultnet.write_admitted.v0</c>) or refusal before throwing <see cref="CultNetWriteUnconfirmedException"/>.
         /// </summary>
-        public TimeSpan SubmitResultWindow { get; set; } = CultNetWriteCompletion.DefaultResultWindow;
+        public TimeSpan SubmitResultWindow { get; set; } = CultNetWriteCompletion.ReceiptResultWindow;
     }
 
     /// <summary>
@@ -167,6 +167,8 @@ namespace GameCult.Mesh
                 throw new ArgumentOutOfRangeException(nameof(options.SubscriptionResponseTimeout));
             if (options.OperationResponseTimeout <= TimeSpan.Zero)
                 throw new ArgumentOutOfRangeException(nameof(options.OperationResponseTimeout));
+            if (options.SubmitResultWindow <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(nameof(options.SubmitResultWindow));
             var endpoints = options.RendezvousEndpoints
                 .Where(endpoint => !string.IsNullOrWhiteSpace(endpoint))
                 .Distinct(StringComparer.Ordinal)
@@ -256,13 +258,19 @@ namespace GameCult.Mesh
             ThrowIfDisposed();
             if (target == null) throw new ArgumentNullException(nameof(target));
             if (string.IsNullOrWhiteSpace(recordKey)) throw new ArgumentException("Record key is required.", nameof(recordKey));
+            cancellationToken.ThrowIfCancellationRequested();
             var key = target.SessionKey + "\u001f" + typeof(TDocument).AssemblyQualifiedName + "\u001f" + recordKey.Trim();
             while (true)
             {
                 var resource = _documents.GetOrAdd(key, _ => new SharedResource(
                     async owner => await OpenDocumentAsync<TDocument>(target, recordKey.Trim(), owner).ConfigureAwait(false)));
-                if (!resource.TryAcquire())
+                if (!resource.TryAcquire() || resource.IsFaulted)
                 {
+                    if (resource.IsFaulted)
+                    {
+                        resource.Release();
+                        resource.Dispose();
+                    }
                     RemoveExact(_documents, key, resource);
                     continue;
                 }
@@ -277,6 +285,10 @@ namespace GameCult.Mesh
                 catch
                 {
                     Release(_documents, key, resource);
+                    if (resource.IsFaulted)
+                    {
+                        RemoveExact(_documents, key, resource);
+                    }
                     throw;
                 }
             }
@@ -298,14 +310,20 @@ namespace GameCult.Mesh
         {
             ThrowIfDisposed();
             if (target == null) throw new ArgumentNullException(nameof(target));
+            cancellationToken.ThrowIfCancellationRequested();
             var identity = target.SessionKey;
             var key = identity + "\u001f" + typeof(TDocument).AssemblyQualifiedName + "\u001f" + includeInitialSnapshot;
             while (true)
             {
                 var resource = _collections.GetOrAdd(key, _ => new SharedResource(
                     async owner => await OpenCollectionAsync<TDocument>(target, includeInitialSnapshot, owner).ConfigureAwait(false)));
-                if (!resource.TryAcquire())
+                if (!resource.TryAcquire() || resource.IsFaulted)
                 {
+                    if (resource.IsFaulted)
+                    {
+                        resource.Release();
+                        resource.Dispose();
+                    }
                     RemoveExact(_collections, key, resource);
                     continue;
                 }
@@ -320,17 +338,20 @@ namespace GameCult.Mesh
                 catch
                 {
                     Release(_collections, key, resource);
+                    if (resource.IsFaulted)
+                    {
+                        RemoveExact(_collections, key, resource);
+                    }
                     throw;
                 }
             }
         }
 
         /// <summary>
-        /// Submits one typed document to a provider by stable identity. Submission is uncommitted input;
-        /// only a provider-authored receipt or resulting state can establish acceptance. The task completes on
-        /// the provider's result frame: a refusal (<c>write_not_authorized</c>, <c>message_invalid</c>, ...) throws
-        /// <see cref="CultNetWriteRefusedException"/>, and a submission not refused within
-        /// <see cref="CultMeshClientOptions.SubmitResultWindow"/> completes.
+        /// Submits one typed document to a provider by stable identity. Submission completes only on a
+        /// provider-authored write receipt (<c>cultnet.write_admitted.v0</c>); a refusal throws
+        /// <see cref="CultNetWriteRefusedException"/>, and silence within
+        /// <see cref="CultMeshClientOptions.SubmitResultWindow"/> throws <see cref="CultNetWriteUnconfirmedException"/>.
         /// </summary>
         public async Task SubmitDocumentAsync<TDocument>(
             CultMeshSessionTarget target,
@@ -350,8 +371,9 @@ namespace GameCult.Mesh
 
             var cacheRegistry = CultMesh.CreateCultCacheDocumentRegistry(typeof(TDocument));
             var networkRegistry = CultMesh.CreateCultNetDocumentRegistry(new[] { typeof(TDocument) }, cacheRegistry);
+            var messageId = "cultmesh-client-submit-" + Guid.NewGuid().ToString("N");
             var message = networkRegistry.CreateRawDocumentPutMessage(
-                "cultmesh-client-submit-" + Guid.NewGuid().ToString("N"),
+                messageId,
                 new CultRecordHandle<TDocument>(new CultRecordKey(recordKey.Trim())),
                 document,
                 new CultNetDocumentMessageOptions
@@ -362,9 +384,13 @@ namespace GameCult.Mesh
             var session = await ConnectAsync(target, CultMeshProtocols.Documents, cancellationToken)
                 .ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            await CultNetWriteCompletion.SendAndAwaitResultAsync(
-                refuse => session.OnCultNet(refuse),
+            await CultNetWriteCompletion.SendAndAwaitReceiptAsync(
+                (admitted, errorV0, errorV1) => new CultMeshCompositeDisposable(
+                    session.OnCultNet(admitted),
+                    session.OnCultNet(errorV0),
+                    session.OnCultNet(errorV1)),
                 () => session.SendCultNet(message),
+                messageId,
                 _submitResultWindow,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -582,7 +608,7 @@ namespace GameCult.Mesh
             => await ReadManyCoreAsync<TDocument>(
                     target,
                     recordKeys,
-                    TimeSpan.FromSeconds(10),
+                    _operationResponseTimeout,
                     cancellationToken)
                 .ConfigureAwait(false);
 
@@ -605,7 +631,7 @@ namespace GameCult.Mesh
                     CultMeshProtocols.Documents,
                     new CultMeshSnapshotRequestOptions
                     {
-                        ConnectTimeout = TimeSpan.FromSeconds(5),
+                        ConnectTimeout = responseTimeout,
                         ResponseTimeout = responseTimeout,
                         MessageIdPrefix = "cultmesh-client-read"
                     },
@@ -640,13 +666,19 @@ namespace GameCult.Mesh
             SharedResource owner)
             where TDocument : class
         {
-            var session = await ConnectAsync(target, CultMeshProtocols.Documents).ConfigureAwait(false);
+            var session = await ConnectAsync(target, CultMeshProtocols.Documents, owner.OpenToken).ConfigureAwait(false);
             var binding = new RemoteDocumentBinding<TDocument>(session, target, recordKey, _subscriptionResponseTimeout);
             owner.Attach(binding);
             try
             {
-                await binding.StartAsync().ConfigureAwait(false);
+                await binding.StartAsync(owner.OpenToken).ConfigureAwait(false);
                 return binding;
+            }
+            catch (OperationCanceledException) when (Volatile.Read(ref _disposed))
+            {
+                owner.Detach(binding);
+                binding.Dispose();
+                throw new ObjectDisposedException(nameof(CultMeshClient));
             }
             catch
             {
@@ -662,13 +694,19 @@ namespace GameCult.Mesh
             SharedResource owner)
             where TDocument : class
         {
-            var session = await ConnectAsync(target, CultMeshProtocols.Documents).ConfigureAwait(false);
+            var session = await ConnectAsync(target, CultMeshProtocols.Documents, owner.OpenToken).ConfigureAwait(false);
             var binding = new RemoteCollectionBinding<TDocument>(session, target, includeInitialSnapshot, _subscriptionResponseTimeout);
             owner.Attach(binding);
             try
             {
-                await binding.StartAsync().ConfigureAwait(false);
+                await binding.StartAsync(owner.OpenToken).ConfigureAwait(false);
                 return binding;
+            }
+            catch (OperationCanceledException) when (Volatile.Read(ref _disposed))
+            {
+                owner.Detach(binding);
+                binding.Dispose();
+                throw new ObjectDisposedException(nameof(CultMeshClient));
             }
             catch
             {
@@ -712,6 +750,7 @@ namespace GameCult.Mesh
         private sealed class SharedResource : IDisposable
         {
             private readonly object _gate = new();
+            private readonly CancellationTokenSource _openLifetime = new();
             private readonly Lazy<Task<object>> _value;
             private IDisposable? _attached;
             private int _leases;
@@ -720,10 +759,13 @@ namespace GameCult.Mesh
             public SharedResource(Func<SharedResource, Task<object>> open)
             {
                 if (open == null) throw new ArgumentNullException(nameof(open));
+                OpenToken = _openLifetime.Token;
                 _value = new Lazy<Task<object>>(() => open(this), LazyThreadSafetyMode.ExecutionAndPublication);
             }
 
+            public CancellationToken OpenToken { get; }
             public Task<object> Value => _value.Value;
+            public bool IsFaulted => _value.IsValueCreated && (_value.Value.IsFaulted || _value.Value.IsCanceled);
 
             public bool TryAcquire()
             {
@@ -780,6 +822,7 @@ namespace GameCult.Mesh
                     _attached = null;
                 }
                 attached?.Dispose();
+                _openLifetime.Cancel();
             }
         }
 
@@ -787,6 +830,7 @@ namespace GameCult.Mesh
         {
             private readonly CultMeshSession _session;
             private readonly string _recordKey;
+            private readonly string _schemaId;
             private readonly string _subscriptionId;
             private readonly CultCache _cache;
             private readonly CultNetDatabaseSubscriptionClient _subscription;
@@ -810,6 +854,7 @@ namespace GameCult.Mesh
                 _recordKey = recordKey;
                 _subscriptionId = "cultmesh-document:" + target.SessionKey + ":" + recordKey;
                 var cacheRegistry = CultMesh.CreateCultCacheDocumentRegistry(typeof(TDocument));
+                _schemaId = cacheRegistry.GetRequired<TDocument>().SchemaId;
                 var networkRegistry = CultMesh.CreateCultNetDocumentRegistry(new[] { typeof(TDocument) }, cacheRegistry);
                 _cache = new CultCache(cacheRegistry);
                 _subscription = new CultNetDatabaseSubscriptionClient(session.OpenSchemaClient(), _cache, networkRegistry);
@@ -822,13 +867,13 @@ namespace GameCult.Mesh
 
             public CultMeshDocumentHandle<TDocument> Handle { get; }
 
-            public async Task StartAsync()
+            public async Task StartAsync(CancellationToken cancellationToken = default)
             {
                 _stateWatch = _session.WatchState()
                     .Where(state => state.Status == CultMeshSessionStatus.Online)
                     .Subscribe(state => { _ = EnsureSubscribedAsync(); });
                 _ = EnsureSubscribedAsync();
-                await _ready.Task.ConfigureAwait(false);
+                await AwaitForCallerAsync(_ready.Task, cancellationToken).ConfigureAwait(false);
             }
 
             private Task EnsureSubscribedAsync()
@@ -844,6 +889,7 @@ namespace GameCult.Mesh
 
             private async Task SubscribeAsync()
             {
+                var attempt = 0;
                 try
                 {
                     while (!_disposed)
@@ -855,7 +901,7 @@ namespace GameCult.Mesh
                             await _subscription.SubscribeAsync(
                                     _subscriptionId,
                                     recordKeys: new[] { _recordKey },
-                                    schemaIds: new[] { CultDocumentRegistry.Shared.GetRequired<TDocument>().SchemaId },
+                                    schemaIds: new[] { _schemaId },
                                     cancellationToken: deadline.Token)
                                 .ConfigureAwait(false);
                             _ready.TrySetResult(true);
@@ -864,6 +910,14 @@ namespace GameCult.Mesh
                         catch (OperationCanceledException) when (!_lifetime.IsCancellationRequested)
                         {
                         }
+                        catch (Exception) when (!_lifetime.IsCancellationRequested && !_disposed)
+                        {
+                        }
+
+                        var baseDelayMs = Math.Min(50, Math.Max(5, (int)(_responseTimeout.TotalMilliseconds / 2)));
+                        var backoffMs = Math.Min(2000, baseDelayMs * (1 << Math.Min(attempt, 6)));
+                        attempt++;
+                        await Task.Delay(backoffMs, _lifetime.Token).ConfigureAwait(false);
                     }
                 }
                 catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
@@ -890,6 +944,7 @@ namespace GameCult.Mesh
         private sealed class RemoteCollectionBinding<TDocument> : IDisposable where TDocument : class
         {
             private readonly CultMeshSession _session;
+            private readonly string _schemaId;
             private readonly string _subscriptionId;
             private readonly CultCache _cache;
             private readonly CultNetDatabaseSubscriptionClient _subscription;
@@ -914,6 +969,7 @@ namespace GameCult.Mesh
                 _subscriptionId = "cultmesh-collection:" + target.SessionKey + ":" + typeof(TDocument).FullName;
                 _includeInitialSnapshot = includeInitialSnapshot;
                 var cacheRegistry = CultMesh.CreateCultCacheDocumentRegistry(typeof(TDocument));
+                _schemaId = cacheRegistry.GetRequired<TDocument>().SchemaId;
                 var networkRegistry = CultMesh.CreateCultNetDocumentRegistry(new[] { typeof(TDocument) }, cacheRegistry);
                 _cache = new CultCache(cacheRegistry);
                 _subscription = new CultNetDatabaseSubscriptionClient(session.OpenSchemaClient(), _cache, networkRegistry);
@@ -924,13 +980,13 @@ namespace GameCult.Mesh
 
             public CultMeshCollectionHandle<TDocument> Handle { get; }
 
-            public async Task StartAsync()
+            public async Task StartAsync(CancellationToken cancellationToken = default)
             {
                 _stateWatch = _session.WatchState()
                     .Where(state => state.Status == CultMeshSessionStatus.Online)
                     .Subscribe(state => { _ = EnsureSubscribedAsync(); });
                 _ = EnsureSubscribedAsync();
-                await _ready.Task.ConfigureAwait(false);
+                await AwaitForCallerAsync(_ready.Task, cancellationToken).ConfigureAwait(false);
             }
 
             private Task EnsureSubscribedAsync()
@@ -946,6 +1002,7 @@ namespace GameCult.Mesh
 
             private async Task SubscribeAsync()
             {
+                var attempt = 0;
                 try
                 {
                     while (!_disposed)
@@ -956,7 +1013,7 @@ namespace GameCult.Mesh
                         {
                             await _subscription.SubscribeAsync(
                                     _subscriptionId,
-                                    schemaIds: new[] { CultDocumentRegistry.Shared.GetRequired<TDocument>().SchemaId },
+                                    schemaIds: new[] { _schemaId },
                                     includeSnapshot: _includeInitialSnapshot,
                                     cancellationToken: deadline.Token)
                                 .ConfigureAwait(false);
@@ -966,6 +1023,14 @@ namespace GameCult.Mesh
                         catch (OperationCanceledException) when (!_lifetime.IsCancellationRequested)
                         {
                         }
+                        catch (Exception) when (!_lifetime.IsCancellationRequested && !_disposed)
+                        {
+                        }
+
+                        var baseDelayMs = Math.Min(50, Math.Max(5, (int)(_responseTimeout.TotalMilliseconds / 2)));
+                        var backoffMs = Math.Min(2000, baseDelayMs * (1 << Math.Min(attempt, 6)));
+                        attempt++;
+                        await Task.Delay(backoffMs, _lifetime.Token).ConfigureAwait(false);
                     }
                 }
                 catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)

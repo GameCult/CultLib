@@ -316,24 +316,73 @@ public sealed class CultMeshClientTests
     }
 
     [Test]
-    public async Task SubmitDocument_CompletesOnlyAfterTheResultWindow_NotOnTheSendReturning()
+    public async Task SubmitDocument_ThrowsWriteUnconfirmedWhenReceiptIsSilentOrDropped()
     {
-        var connector = new DocumentConnector();
+        var connector = new DocumentConnector { SuppressSubmissionReceipt = true };
         using var mesh = new CultMeshClient(new CultMeshClientOptions
         {
             RendezvousEndpoints = new[] { "rudp://odin:3076" },
             Discovery = new CultMeshVerseDiscoveryClientOptions { CreateClient = () => new RendezvousClient() },
             Sessions = CultMeshTestTrust.LocalSessions,
             Connectors = new[] { connector },
-            SubmitResultWindow = TimeSpan.FromMilliseconds(400)
+            SubmitResultWindow = TimeSpan.FromMilliseconds(150)
         });
         var request = new ClientTestDocument { Id = "command:1", Text = "move" };
         await mesh.ConnectAsync(Target, CultMeshProtocols.Documents);
         var started = DateTime.UtcNow;
 
-        await mesh.SubmitDocumentAsync(Target, request.Id, request, "pilot-one", "pilot");
+        Func<Task> submit = () => mesh.SubmitDocumentAsync(Target, request.Id, request, "pilot-one", "pilot");
 
-        (DateTime.UtcNow - started).Should().BeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(380));
+        await submit.Should().ThrowAsync<CultNetWriteUnconfirmedException>();
+        (DateTime.UtcNow - started).Should().BeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(120));
+    }
+
+    [Test]
+    public async Task LeaseDocument_CanceledOrFailedOpenDoesNotPoisonFutureLeases()
+    {
+        var connector = new DocumentConnector { SuppressFirstSnapshot = true };
+        using var mesh = new CultMeshClient(new CultMeshClientOptions
+        {
+            RendezvousEndpoints = new[] { "rudp://odin:3076" },
+            Discovery = new CultMeshVerseDiscoveryClientOptions { CreateClient = () => new RendezvousClient() },
+            Sessions = CultMeshTestTrust.LocalSessions,
+            Connectors = new[] { connector },
+            SubscriptionResponseTimeout = TimeSpan.FromMilliseconds(50)
+        });
+
+        using var cts = new CancellationTokenSource();
+        var canceledLease = mesh.LeaseDocumentAsync<ClientTestDocument>(Target, "surface:poison", cts.Token);
+        await WaitUntilAsync(() => connector.Clients.Count == 1 && connector.Clients[0].SubscribeCount == 1);
+        cts.Cancel();
+
+        Func<Task> awaitCanceled = async () => await canceledLease;
+        await awaitCanceled.Should().ThrowAsync<OperationCanceledException>();
+        mesh.ActiveDocumentResourceCount.Should().Be(0);
+
+        // Next lease for the same key must succeed cleanly with a fresh resource.
+        connector.SuppressFirstSnapshot = false;
+        connector.Clients[0].Fail(new InvalidOperationException("reconnect"));
+        using var recovered = await mesh.LeaseDocumentAsync<ClientTestDocument>(Target, "surface:poison");
+        (await recovered.Handle.LatestAsync()).Id.Should().Be("surface:poison");
+    }
+
+    [Test]
+    public async Task ReadMany_HonorsOperationResponseTimeout()
+    {
+        var connector = new DocumentConnector { IgnoreSnapshots = true };
+        using var mesh = new CultMeshClient(new CultMeshClientOptions
+        {
+            RendezvousEndpoints = new[] { "rudp://odin:3076" },
+            Discovery = new CultMeshVerseDiscoveryClientOptions { CreateClient = () => new RendezvousClient() },
+            Sessions = CultMeshTestTrust.LocalSessions,
+            Connectors = new[] { connector },
+            OperationResponseTimeout = TimeSpan.FromMilliseconds(120)
+        });
+
+        var started = DateTime.UtcNow;
+        Func<Task> read = () => mesh.ReadManyAsync<ClientTestDocument>(Target, new[] { "surface:1" });
+        await read.Should().ThrowAsync<TimeoutException>();
+        (DateTime.UtcNow - started).Should().BeLessThan(TimeSpan.FromSeconds(2));
     }
 
     [Test]
@@ -540,6 +589,8 @@ public sealed class CultMeshClientTests
         public List<DocumentClient> Clients { get; } = new();
         public bool SuppressFirstSnapshot { get; set; }
         public bool SuppressFirstSubscriptionSnapshot { get; set; }
+        public bool IgnoreSnapshots { get; set; }
+        public bool SuppressSubmissionReceipt { get; set; }
         public bool RejectOperations { get; set; }
         public string? RefuseSubmissionsWith { get; set; }
         public TimeSpan RefusalDelay { get; set; }
@@ -556,14 +607,17 @@ public sealed class CultMeshClientTests
         {
             var client = new DocumentClient(
                 "pilot surface " + (Clients.Count + 1),
-                snapshotsToSuppress: SuppressFirstSnapshot && Clients.Count == 0
+                snapshotsToSuppress: IgnoreSnapshots
                     ? int.MaxValue
-                    : SuppressFirstSubscriptionSnapshot && Clients.Count == 0 ? 1 : 0,
+                    : SuppressFirstSnapshot && Clients.Count == 0
+                        ? int.MaxValue
+                        : SuppressFirstSubscriptionSnapshot && Clients.Count == 0 ? 1 : 0,
                 rejectOperations: RejectOperations,
                 failOperationBeforeResponse: FailFirstOperationBeforeResponse && Clients.Count == 0,
                 responseSourceRuntimeId: ResponseSourceRuntimeId);
             client.RefuseSubmissionsWith = RefuseSubmissionsWith;
             client.RefusalDelay = RefusalDelay;
+            client.SuppressSubmissionReceipt = SuppressSubmissionReceipt;
             Clients.Add(client);
             return Task.FromResult<ICultNetSchemaClient>(client);
         }
@@ -572,8 +626,11 @@ public sealed class CultMeshClientTests
     private sealed class DocumentClient : ICultNetSchemaClient, ICultNetSchemaClientHealth, ICultMeshVerifiedSchemaClient
     {
         private readonly List<Action<CultNetErrorMessage>> _errors = new();
+        private readonly List<Action<CultNetErrorV1Message>> _errorsV1 = new();
+        private readonly List<Action<CultNetWriteAdmittedMessage>> _admitted = new();
         public string? RefuseSubmissionsWith { get; set; }
         public TimeSpan RefusalDelay { get; set; }
+        public bool SuppressSubmissionReceipt { get; set; }
         private readonly List<Action<CultNetSnapshotResponseRawMessage>> _snapshots = new();
         private readonly List<Action<CultNetOperationResponseMessage>> _operationResponses = new();
         private readonly CultNetDocumentRegistry _documents;
@@ -618,6 +675,17 @@ public sealed class CultMeshClientTests
                     {
                         foreach (var handler in _errors.ToArray()) handler(refusal);
                     });
+                }
+                else if (!SuppressSubmissionReceipt)
+                {
+                    var receipt = new CultNetWriteAdmittedMessage
+                    {
+                        MessageId = submitted.MessageId,
+                        Operation = "put",
+                        SchemaId = submitted.Document.SchemaId,
+                        RecordKey = submitted.Document.RecordKey
+                    };
+                    foreach (var handler in _admitted.ToArray()) handler(receipt);
                 }
                 return;
             }
@@ -705,6 +773,10 @@ public sealed class CultMeshClientTests
                 _operationResponses.Add(response => callback((T)(object)response));
             if (typeof(T) == typeof(CultNetErrorMessage))
                 _errors.Add(error => callback((T)(object)error));
+            if (typeof(T) == typeof(CultNetErrorV1Message))
+                _errorsV1.Add(error => callback((T)(object)error));
+            if (typeof(T) == typeof(CultNetWriteAdmittedMessage))
+                _admitted.Add(admitted => callback((T)(object)admitted));
         }
         public void Dispose() { }
         public void Fail(Exception error) => _failure.TrySetResult(error);

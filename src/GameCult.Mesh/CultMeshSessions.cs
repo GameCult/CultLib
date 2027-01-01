@@ -334,8 +334,10 @@ namespace GameCult.Mesh
 
     public sealed class CultMeshSession : IDisposable
     {
+        private readonly object _stateGate = new();
         private readonly Subject<CultMeshSessionState> _states = new();
         private readonly ManagedSchemaChannel _channel;
+        private CultMeshSessionState _state;
         private long _physicalGeneration;
         private bool _disposed;
         internal CultMeshSession(CultMeshSessionTarget target, CultMeshProtocolId protocol, ICultNetSchemaClient channel, CultMeshSessionState state)
@@ -343,12 +345,12 @@ namespace GameCult.Mesh
             Target = target;
             Protocol = protocol;
             _channel = new ManagedSchemaChannel(channel);
-            State = state;
+            _state = state;
         }
         public CultMeshSessionTarget Target { get; }
         public CultMeshProtocolId Protocol { get; }
         internal ICultNetSchemaClient Channel => _channel;
-        public CultMeshSessionState State { get; private set; }
+        public CultMeshSessionState State => Volatile.Read(ref _state);
         internal long PhysicalGeneration => Interlocked.Read(ref _physicalGeneration);
         public Observable<CultMeshSessionState> WatchState() => _states;
         public ICultNetSchemaClient OpenSchemaClient() => new SessionSchemaClient(this);
@@ -359,7 +361,15 @@ namespace GameCult.Mesh
             if (callback == null) throw new ArgumentNullException(nameof(callback));
             return _channel.Subscribe(callback);
         }
-        internal void Transition(CultMeshSessionState state) { State = state; _states.OnNext(state); }
+        internal void Transition(CultMeshSessionState state)
+        {
+            lock (_stateGate)
+            {
+                if (_disposed) return;
+                Volatile.Write(ref _state, state);
+                _states.OnNext(state);
+            }
+        }
         internal void ReplacePhysicalChannel(ICultNetSchemaClient channel)
         {
             _channel.Replace(channel);
@@ -367,8 +377,11 @@ namespace GameCult.Mesh
         }
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
+            lock (_stateGate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+            }
             _channel.Dispose();
             _states.Dispose();
         }
@@ -544,6 +557,12 @@ namespace GameCult.Mesh
         public int MaxRacedCandidates { get; set; } = 2;
         public string RuntimeId { get; set; } = "cultmesh-client";
         public TimeSpan IdentityHandshakeTimeout { get; set; } = TimeSpan.FromSeconds(5);
+        /// <summary>Maximum number of reconnect retries after an initial reconnect attempt fails.</summary>
+        public int MaxReconnectAttempts { get; set; } = 8;
+        /// <summary>Initial delay before the first reconnect retry.</summary>
+        public TimeSpan ReconnectInitialDelay { get; set; } = TimeSpan.FromMilliseconds(100);
+        /// <summary>Maximum delay between reconnect retries.</summary>
+        public TimeSpan ReconnectMaxDelay { get; set; } = TimeSpan.FromSeconds(5);
         /// <summary>Gets or sets the consumer-owned trust roots and explicit local-development policy.</summary>
         public CultMeshAuthorityTrustPolicy Trust { get; set; } = new(
             CultMeshAuthorityTrustMode.AuthenticatedRemote);
@@ -559,6 +578,8 @@ namespace GameCult.Mesh
         private readonly ConcurrentDictionary<string, Lazy<Task<CultMeshSession>>> _sessions = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, Lazy<Task<CultMeshContentSession>>> _contentSessions = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, Lazy<Task<CultMeshRealtimeSession>>> _realtimeSessions = new(StringComparer.Ordinal);
+        private readonly object _disposeGate = new();
+        private readonly CancellationTokenSource _disposeCts = new();
         private long _diagnosticSequence;
         private bool _disposed;
 
@@ -608,6 +629,9 @@ namespace GameCult.Mesh
             if (_options.MaxRacedCandidates <= 0) throw new ArgumentOutOfRangeException(nameof(options));
             if (string.IsNullOrWhiteSpace(_options.RuntimeId)) throw new ArgumentException("Client runtime identity is required.", nameof(options));
             if (_options.IdentityHandshakeTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options));
+            if (_options.MaxReconnectAttempts < 0) throw new ArgumentOutOfRangeException(nameof(options));
+            if (_options.ReconnectInitialDelay <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(options));
+            if (_options.ReconnectMaxDelay < _options.ReconnectInitialDelay) throw new ArgumentOutOfRangeException(nameof(options));
         }
 
         public async Task<CultMeshSession> ConnectAsync(
@@ -707,8 +731,9 @@ namespace GameCult.Mesh
             var failures = new List<Exception>();
             foreach (var tier in routes.GroupBy(route => route.Connector.Priority).OrderBy(group => group.Key))
             {
+                using var raceCts = CreateLinkedDisposeTokenSource();
                 var attempts = tier.Take(_options.MaxRacedCandidates)
-                    .Select(route => ConnectContentCandidateAsync(target, route))
+                    .Select(route => ConnectContentCandidateAsync(target, route, raceCts.Token))
                     .ToList();
                 while (attempts.Count > 0)
                 {
@@ -717,11 +742,13 @@ namespace GameCult.Mesh
                     try
                     {
                         var result = await completed.ConfigureAwait(false);
+                        raceCts.Cancel();
                         foreach (var loser in attempts)
-                            _ = loser.ContinueWith(task =>
+                            _ = loser.ContinueWith(static task =>
                             {
                                 if (task.Status == TaskStatus.RanToCompletion) task.Result.Transport.Dispose();
-                            }, TaskScheduler.Default);
+                                else _ = task.Exception;
+                            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                         return result;
                     }
                     catch (Exception error)
@@ -745,9 +772,10 @@ namespace GameCult.Mesh
 
         private static async Task<ConnectedContentPath> ConnectContentCandidateAsync(
             CultMeshSessionTarget target,
-            ContentRoute route)
+            ContentRoute route,
+            CancellationToken cancellationToken)
         {
-            var transport = await route.Connector.ConnectAsync(route.Candidate, target).ConfigureAwait(false);
+            var transport = await route.Connector.ConnectAsync(route.Candidate, target, cancellationToken).ConfigureAwait(false);
             try
             {
                 CultMeshTransportIdentity.RequireVerified(
@@ -846,8 +874,9 @@ namespace GameCult.Mesh
             var failures = new List<Exception>();
             foreach (var tier in routes.GroupBy(route => route.Connector.Priority).OrderBy(group => group.Key))
             {
+                using var raceCts = CreateLinkedDisposeTokenSource();
                 var attempts = tier.Take(_options.MaxRacedCandidates)
-                    .Select(route => ConnectRealtimeCandidateAsync(target, route))
+                    .Select(route => ConnectRealtimeCandidateAsync(target, route, raceCts.Token))
                     .ToList();
                 while (attempts.Count > 0)
                 {
@@ -856,11 +885,13 @@ namespace GameCult.Mesh
                     try
                     {
                         var result = await completed.ConfigureAwait(false);
+                        raceCts.Cancel();
                         foreach (var loser in attempts)
-                            _ = loser.ContinueWith(task =>
+                            _ = loser.ContinueWith(static task =>
                             {
                                 if (task.Status == TaskStatus.RanToCompletion) task.Result.Transport.Dispose();
-                            }, TaskScheduler.Default);
+                                else _ = task.Exception;
+                            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                         return result;
                     }
                     catch (Exception error)
@@ -884,9 +915,10 @@ namespace GameCult.Mesh
 
         private static async Task<ConnectedRealtimePath> ConnectRealtimeCandidateAsync(
             CultMeshSessionTarget target,
-            RealtimeRoute route)
+            RealtimeRoute route,
+            CancellationToken cancellationToken)
         {
-            var transport = await route.Connector.ConnectAsync(route.Candidate, target).ConfigureAwait(false);
+            var transport = await route.Connector.ConnectAsync(route.Candidate, target, cancellationToken).ConfigureAwait(false);
             try
             {
                 CultMeshTransportIdentity.RequireVerified(
@@ -954,8 +986,9 @@ namespace GameCult.Mesh
             var failures = new List<Exception>();
             foreach (var tier in routes.GroupBy(route => route.Connector.Priority).OrderBy(group => group.Key))
             {
+                using var raceCts = CreateLinkedDisposeTokenSource();
                 var attempts = tier.Take(_options.MaxRacedCandidates)
-                    .Select(route => ConnectCandidateAsync(target, route, protocol))
+                    .Select(route => ConnectCandidateAsync(target, route, protocol, raceCts.Token))
                     .ToList();
                 while (attempts.Count > 0)
                 {
@@ -964,8 +997,13 @@ namespace GameCult.Mesh
                     try
                     {
                         var result = await completed.ConfigureAwait(false);
+                        raceCts.Cancel();
                         foreach (var loser in attempts)
-                            _ = loser.ContinueWith(task => { if (task.Status == TaskStatus.RanToCompletion) task.Result.Client.Dispose(); }, TaskScheduler.Default);
+                            _ = loser.ContinueWith(static task =>
+                            {
+                                if (task.Status == TaskStatus.RanToCompletion) task.Result.Client.Dispose();
+                                else _ = task.Exception;
+                            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                         return result;
                     }
                     catch (Exception error) { failures.Add(error); }
@@ -997,7 +1035,7 @@ namespace GameCult.Mesh
             ConnectedPath failedPath,
             Task<Exception> failureTask)
         {
-            if (_disposed || session.State.Status == CultMeshSessionStatus.Offline) return;
+            if (Volatile.Read(ref _disposed) || _disposeCts.IsCancellationRequested || session.State.Status == CultMeshSessionStatus.Offline) return;
             var error = failureTask.Status == TaskStatus.RanToCompletion ? failureTask.Result : failureTask.Exception;
             var failure = new CultMeshSessionFailure(
                 CultMeshSessionFailureReason.Transport,
@@ -1009,42 +1047,101 @@ namespace GameCult.Mesh
                 failedPath.Candidate,
                 failure));
             Emit(session.Target, session.Protocol, "reconnecting", failedPath.Candidate.Endpoint);
-            try
+
+            Exception? lastError = null;
+            for (var attempt = 0; attempt <= _options.MaxReconnectAttempts; attempt++)
             {
-                _discovery.Invalidate(new CultMeshDiscoveryQuery(
-                    session.Target.AuthorityRuntimeId,
-                    new[] { session.Target.VerseId },
-                    session.Target.AuthorityRuntimeId));
-                var replacement = await ResolveConnectedPathAsync(session.Target, session.Protocol).ConfigureAwait(false);
-                session.ReplacePhysicalChannel(replacement.Client);
-                session.Transition(new CultMeshSessionState(
-                    CultMeshSessionStatus.Online,
-                    _options.Clock.UtcNow,
-                    replacement.Candidate));
-                ObservePhysicalFailure(key, session, replacement);
-                Emit(session.Target, session.Protocol, "online", replacement.Candidate.Endpoint);
+                if (Volatile.Read(ref _disposed) || _disposeCts.IsCancellationRequested)
+                {
+                    lastError ??= new ObjectDisposedException(nameof(CultMeshSessionManager));
+                    break;
+                }
+
+                if (attempt > 0)
+                {
+                    var delay = ComputeReconnectDelay(attempt - 1);
+                    try
+                    {
+                        await _options.Clock.DelayAsync(delay, _disposeCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        lastError ??= new ObjectDisposedException(nameof(CultMeshSessionManager));
+                        break;
+                    }
+                }
+
+                if (Volatile.Read(ref _disposed) || _disposeCts.IsCancellationRequested)
+                {
+                    lastError ??= new ObjectDisposedException(nameof(CultMeshSessionManager));
+                    break;
+                }
+
+                try
+                {
+                    _discovery.Invalidate(new CultMeshDiscoveryQuery(
+                        session.Target.AuthorityRuntimeId,
+                        new[] { session.Target.VerseId },
+                        session.Target.AuthorityRuntimeId));
+                    var replacement = await ResolveConnectedPathAsync(session.Target, session.Protocol).ConfigureAwait(false);
+                    if (Volatile.Read(ref _disposed) || _disposeCts.IsCancellationRequested)
+                    {
+                        replacement.Client.Dispose();
+                        lastError = new ObjectDisposedException(nameof(CultMeshSessionManager));
+                        break;
+                    }
+                    session.ReplacePhysicalChannel(replacement.Client);
+                    session.Transition(new CultMeshSessionState(
+                        CultMeshSessionStatus.Online,
+                        _options.Clock.UtcNow,
+                        replacement.Candidate));
+                    ObservePhysicalFailure(key, session, replacement);
+                    Emit(session.Target, session.Protocol, "online", replacement.Candidate.Endpoint);
+                    return;
+                }
+                catch (Exception reconnectError)
+                {
+                    lastError = reconnectError;
+                }
             }
-            catch (Exception reconnectError)
+
+            session.Transition(new CultMeshSessionState(
+                CultMeshSessionStatus.Offline,
+                _options.Clock.UtcNow,
+                failedPath.Candidate,
+                new CultMeshSessionFailure(
+                    lastError is CultMeshSessionException typed ? typed.Failure.Reason : CultMeshSessionFailureReason.Transport,
+                    lastError?.Message ?? "Reconnect attempts exhausted.",
+                    failedPath.Candidate.Endpoint)));
+            _sessions.TryRemove(key, out _);
+            Emit(session.Target, session.Protocol, "offline", failedPath.Candidate.Endpoint);
+        }
+
+        private TimeSpan ComputeReconnectDelay(int retryIndex)
+        {
+            var baseMs = _options.ReconnectInitialDelay.TotalMilliseconds * Math.Pow(2d, Math.Min(retryIndex, 16));
+            var cappedMs = Math.Min(_options.ReconnectMaxDelay.TotalMilliseconds, baseMs);
+            var unit = BitConverter.ToUInt32(Guid.NewGuid().ToByteArray(), 0) / (double)uint.MaxValue;
+            var jitteredMs = Math.Min(_options.ReconnectMaxDelay.TotalMilliseconds, cappedMs * (0.75d + 0.5d * unit));
+            return TimeSpan.FromMilliseconds(Math.Max(1d, jitteredMs));
+        }
+
+        private CancellationTokenSource CreateLinkedDisposeTokenSource()
+        {
+            lock (_disposeGate)
             {
-                session.Transition(new CultMeshSessionState(
-                    CultMeshSessionStatus.Offline,
-                    _options.Clock.UtcNow,
-                    failedPath.Candidate,
-                    new CultMeshSessionFailure(
-                        reconnectError is CultMeshSessionException typed ? typed.Failure.Reason : CultMeshSessionFailureReason.Transport,
-                        reconnectError.Message,
-                        failedPath.Candidate.Endpoint)));
-                _sessions.TryRemove(key, out _);
-                Emit(session.Target, session.Protocol, "offline", failedPath.Candidate.Endpoint);
+                ThrowIfDisposed();
+                return CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
             }
         }
 
         private async Task<ConnectedPath> ConnectCandidateAsync(
             CultMeshSessionTarget target,
             SchemaRoute route,
-            CultMeshProtocolId protocol)
+            CultMeshProtocolId protocol,
+            CancellationToken cancellationToken)
         {
-            var client = await route.Connector.ConnectAsync(route.Candidate, protocol).ConfigureAwait(false);
+            var client = await route.Connector.ConnectAsync(route.Candidate, protocol, cancellationToken).ConfigureAwait(false);
             try
             {
                 await CultMeshSessionIdentityClient.VerifyAsync(
@@ -1141,20 +1238,47 @@ namespace GameCult.Mesh
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-            foreach (var lazy in _sessions.Values)
-                if (lazy.IsValueCreated && lazy.Value.Status == TaskStatus.RanToCompletion) lazy.Value.Result.Dispose();
-            _sessions.Clear();
-            foreach (var lazy in _contentSessions.Values)
-                if (lazy.IsValueCreated && lazy.Value.Status == TaskStatus.RanToCompletion) lazy.Value.Result.Dispose();
-            _contentSessions.Clear();
-            foreach (var lazy in _realtimeSessions.Values)
-                if (lazy.IsValueCreated && lazy.Value.Status == TaskStatus.RanToCompletion) lazy.Value.Result.Dispose();
-            _realtimeSessions.Clear();
+            lock (_disposeGate)
+            {
+                if (_disposed) return;
+                Volatile.Write(ref _disposed, true);
+                _disposeCts.Cancel();
+            }
+
+            DisposeOwnedMap(_sessions);
+            DisposeOwnedMap(_contentSessions);
+            DisposeOwnedMap(_realtimeSessions);
         }
 
-        private void ThrowIfDisposed() { if (_disposed) throw new ObjectDisposedException(nameof(CultMeshSessionManager)); }
+        private static void DisposeOwnedMap<TSession>(ConcurrentDictionary<string, Lazy<Task<TSession>>> map)
+            where TSession : IDisposable
+        {
+            foreach (var lazy in map.Values)
+            {
+                if (!lazy.IsValueCreated) continue;
+                var task = lazy.Value;
+                if (task.Status == TaskStatus.RanToCompletion)
+                {
+                    task.Result.Dispose();
+                }
+                else if (!task.IsCompleted)
+                {
+                    _ = task.ContinueWith(
+                        static completed =>
+                        {
+                            if (completed.Status == TaskStatus.RanToCompletion) completed.Result.Dispose();
+                            else _ = completed.Exception;
+                        },
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+            }
+
+            map.Clear();
+        }
+
+        private void ThrowIfDisposed() { if (Volatile.Read(ref _disposed)) throw new ObjectDisposedException(nameof(CultMeshSessionManager)); }
 
         private sealed class ConnectedPath
         {
