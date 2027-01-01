@@ -786,6 +786,11 @@ namespace GameCult.Hamr
                                 return;
                             }
 
+                            if (anyNewlyForfeited)
+                            {
+                                FinalizePendingTerminalSnapshots();
+                            }
+
                             BeginSynchronizedCommands();
                         }
                     }

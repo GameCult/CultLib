@@ -187,8 +187,11 @@ def main() -> int:
     _validate_finite("strafe", args.strafe)
     _validate_finite("vertical", args.vertical)
     _validate_finite("timeout", args.timeout)
-    if args.target_handle is not None and args.target_handle < 0:
-        print(f"Error: --target-handle must be non-negative, got {args.target_handle}.", file=sys.stderr)
+    if args.timeout < 0:
+        print(f"Error: --timeout must be non-negative, got {args.timeout}.", file=sys.stderr)
+        return 2
+    if args.target_handle is not None and (args.target_handle < 0 or args.target_handle > 0xFFFFFFFFFFFFFFFF):
+        print(f"Error: --target-handle must be a uint64 in [0, 18446744073709551615], got {args.target_handle}.", file=sys.stderr)
         return 2
 
     if args.seat_dir is not None:

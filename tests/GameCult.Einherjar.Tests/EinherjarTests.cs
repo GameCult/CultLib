@@ -1888,6 +1888,24 @@ namespace GameCult.Einherjar.Tests
             btIntent.TargetPosition.X.Should().BeLessThan(selfPos.X);
             btIntent.FirePolicy.Should().Be(EinheriFirePolicy.HoldFire);
 
+            // 2b. BehaviorTreeEinherjarBrain: NaN HeatOrResourceLoad also triggers safe heat retreat with HoldFire,
+            //     and 2D retreat with zero separation + vertical-only Forward falls back cleanly to +X.
+            var nanHeatSelf = new EinheriSelfState(
+                selfPos, Vector3.Zero, Vector3.UnitY,
+                healthRatio: 0.9f, shieldOrArmorRatio: 1f, heatOrResourceLoad: float.NaN,
+                maxSpeed: 20f, is3D: false, canFire: true);
+            var samePosContacts = new[]
+            {
+                new EinheriContact(10UL, EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                    selfPos, threatScore: 1f, isLiveSensed: true)
+            };
+            TacticalIntent btNanHeat = bt.Decide(new EinheriObservation(new EinheriTickContext(2, 1f / 60f, 0.1f, 1, 1, 1), nanHeatSelf, samePosContacts));
+            btNanHeat.Kind.Should().Be(TacticalIntentKind.RetreatAndRepair);
+            btNanHeat.FirePolicy.Should().Be(EinheriFirePolicy.HoldFire);
+            float.IsFinite(btNanHeat.TargetPosition.X).Should().BeTrue();
+            btNanHeat.TargetPosition.X.Should().BeGreaterThan(selfPos.X);
+
             // 3. UtilityEinherjarBrain: retreats away from threat instead of (0, 0, 0) and sanitizes NaN Zone.Urgency.
             var utility = new UtilityEinherjarBrain();
             utility.Reset(1, 1, 1);

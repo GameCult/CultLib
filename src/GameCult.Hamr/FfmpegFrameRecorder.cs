@@ -218,7 +218,7 @@ namespace GameCult.Hamr
                 }
 
                 const int maxAttempts = 6;
-                for (int attempt = 0; attempt < maxAttempts; attempt++)
+                for (int attempt = 0; ; attempt++)
                 {
                     try
                     {
@@ -239,12 +239,15 @@ namespace GameCult.Hamr
                         }
                         return true;
                     }
-                    catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && attempt + 1 < maxAttempts)
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                     {
+                        if (attempt + 1 >= maxAttempts)
+                        {
+                            throw;
+                        }
                         Thread.Sleep(10);
                     }
                 }
-                return false;
             }
             catch (Exception ex)
             {

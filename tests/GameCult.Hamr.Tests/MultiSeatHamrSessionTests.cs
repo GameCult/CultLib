@@ -1953,7 +1953,9 @@ namespace GameCult.Hamr.Tests
                 host.StatusChanges.Should().Contain(("beta", HamrSeatStatus.Forfeited));
                 host.StatusChanges.Should().NotContain(s => s.SeatId == "alpha");
                 ReadSeatState(session, "alpha", 1).WindowEndReason.Should().Be(HamrWindowEndReason.HostAlert);
-                ReadSeatState(session, "beta", 2).WindowEndReason.Should().Be(HamrWindowEndReason.PeerWindowEnded);
+                HamrStepState beta2 = ReadSeatState(session, "beta", 2);
+                beta2.SeatStatus.Should().Be(HamrSeatStatus.Forfeited);
+                beta2.WindowEndReason.Should().Be(HamrWindowEndReason.ZeroDuration);
             }
 
             // 3. SeatDisconnect auto-releases solo hold.
@@ -2369,6 +2371,8 @@ namespace GameCult.Hamr.Tests
                 RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --pos 1 nan 3 --duration 0").ExitCode.Should().NotBe(0);
                 RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --duration inf").ExitCode.Should().NotBe(0);
                 RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --target-handle -1 --duration 0").ExitCode.Should().NotBe(0);
+                RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --target-handle 18446744073709551616 --duration 0").ExitCode.Should().NotBe(0);
+                RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --timeout -1 --duration 0").ExitCode.Should().NotBe(0);
                 RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat alpha --cmd-json \"{{\\\"duration_s\\\": NaN}}\"").ExitCode.Should().NotBe(0);
 
                 var missingSeat = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat phantom_seat --duration 0");
@@ -2378,6 +2382,49 @@ namespace GameCult.Hamr.Tests
                 var bomList = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --list-seats");
                 bomList.ExitCode.Should().Be(0, bomList.StdErr);
                 bomList.StdOut.Should().Contain("alpha");
+            }
+
+            // Soul R2B HIGH: timeout-forfeited seat emits terminal snapshot immediately BEFORE BeginSynchronizedCommands(),
+            // preserving PendingTimeoutMessage even when surviving peer submits policy_compile_error or scenario.
+            foreach (string peerAction in new[] { "compile_error", "scenario" })
+            {
+                string dir = Path.Combine(_tempDir, "r2b_timeout_forfeit_" + peerAction);
+                var alpha = new FakePrivilegedHamrSeat("alpha", actorId: 1u, teamId: 1u, allowDirectorOps: true);
+                var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+                var host = new FakeFullMultiSeatHost(new[] { alpha, beta });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false,
+                        SeatCommandTimeoutSec = 0.5,
+                        SeatTimeoutPolicy = HamrSeatTimeoutPolicy.Forfeit
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                WriteSeatCmd(session, "alpha", 1, peerAction == "compile_error"
+                    ? new HamrStepCommand { DurationS = 0.1, PolicySource = "invalid syntax @@@" }
+                    : new HamrStepCommand { DurationS = 0.1, ScenarioPath = "arena.json" });
+
+                session.StepProcessFrame(0.6);
+
+                // Even before any window runs (and even on policy_compile_error or scenario), beta's terminal state_0001.json is emitted!
+                File.Exists(Path.Combine(session.GetSeatDir("beta"), "state_0001.json")).Should().BeTrue();
+                HamrStepState beta1 = ReadSeatState(session, "beta", 1);
+                beta1.SeatStatus.Should().Be(HamrSeatStatus.Forfeited);
+                beta1.WindowEndReason.Should().Be(HamrWindowEndReason.ZeroDuration);
+                beta1.Events.Should().Contain(e => e.Contains("command timeout") && e.Contains("forfeited"));
+                session.GetSeatNextStepIndex("beta").Should().Be(2);
+
+                if (peerAction == "scenario")
+                {
+                    PumpStep(session, host, simDt: 1.0 / 60.0);
+                }
+                File.Exists(Path.Combine(session.GetSeatDir("beta"), "state_0002.json")).Should().BeFalse();
+                session.GetSeatNextStepIndex("beta").Should().Be(2);
             }
         }
 

@@ -265,19 +265,22 @@ namespace GameCult.Hamr
             {
                 float health = self.HealthRatio;
                 float cumDelta = health - _lastReportedHealth;
-                if (cumDelta <= -(HealthEventDeltaThreshold - 1e-6f))
+                if (float.IsFinite(cumDelta))
                 {
-                    float? bearing = nearestHostileHandle != 0UL && posFinite
-                        ? ComputeBearingDeg(self.Forward, nearestHostilePos - pos, _leftHanded)
-                        : (float?)null;
-                    float? dist = nearestHostileHandle != 0UL ? MathF.Round(nearestHostileDist, 3) : (float?)null;
-                    AddEvent(simTimeS, "damage_taken", nearestHostileHandle, bearing, dist, MathF.Round(cumDelta, 4), null);
-                    _lastReportedHealth = health;
-                }
-                else if (cumDelta >= HealthEventDeltaThreshold - 1e-6f)
-                {
-                    AddEvent(simTimeS, "healed", 0UL, null, null, MathF.Round(cumDelta, 4), null);
-                    _lastReportedHealth = health;
+                    if (cumDelta <= -(HealthEventDeltaThreshold - 1e-6f))
+                    {
+                        float? bearing = nearestHostileHandle != 0UL && posFinite
+                            ? ComputeBearingDeg(self.Forward, nearestHostilePos - pos, _leftHanded)
+                            : (float?)null;
+                        float? dist = nearestHostileHandle != 0UL ? MathF.Round(nearestHostileDist, 3) : (float?)null;
+                        AddEvent(simTimeS, "damage_taken", nearestHostileHandle, bearing, dist, MathF.Round(cumDelta, 4), null);
+                        _lastReportedHealth = health;
+                    }
+                    else if (cumDelta >= HealthEventDeltaThreshold - 1e-6f)
+                    {
+                        AddEvent(simTimeS, "healed", 0UL, null, null, MathF.Round(cumDelta, 4), null);
+                        _lastReportedHealth = health;
+                    }
                 }
             }
 

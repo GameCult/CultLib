@@ -537,11 +537,20 @@ namespace GameCult.Einherjar.BuiltinBrains
                 {
                     away.Y = 0f;
                 }
-                Vector3 dir = away.LengthSquared() > 1e-4f
-                    ? Vector3.Normalize(away)
-                    : (obs.Self.Forward.LengthSquared() > 1e-4f
-                        ? -Vector3.Normalize(obs.Self.Forward)
-                        : Vector3.UnitX);
+                Vector3 dir;
+                if (away.LengthSquared() > 1e-4f)
+                {
+                    dir = Vector3.Normalize(away);
+                }
+                else
+                {
+                    Vector3 fwd = obs.Self.Forward;
+                    if (!obs.Self.Is3D)
+                    {
+                        fwd.Y = 0f;
+                    }
+                    dir = fwd.LengthSquared() > 1e-4f ? -Vector3.Normalize(fwd) : Vector3.UnitX;
+                }
                 float maxSpeed = float.IsFinite(obs.Self.MaxSpeed) && obs.Self.MaxSpeed > 0f ? obs.Self.MaxSpeed : 10f;
                 float retreatDist = MathF.Max(30f, maxSpeed * 2f);
                 return obs.Self.Position + dir * retreatDist;

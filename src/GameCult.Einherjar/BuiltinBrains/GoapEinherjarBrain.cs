@@ -435,30 +435,8 @@ namespace GameCult.Einherjar.BuiltinBrains
 
                 case ActVentHeat:
                 {
-                    Vector3 safePos;
-                    ulong handle = 0;
-                    if (sensed.HasRepair)
-                    {
-                        safePos = sensed.Repair.Position;
-                        handle = sensed.Repair.HandleId;
-                    }
-                    else if (sensed.HasEnemy)
-                    {
-                        Vector3 away = obs.Self.Position - sensed.Enemy.Position;
-                        if (!obs.Self.Is3D) away.Y = 0f;
-                        Vector3 dir = away.LengthSquared() > 1e-4f ? Vector3.Normalize(away) : Vector3.UnitX;
-                        safePos = EinherjarSpatialTactics.ClampGoalToZone(
-                            obs.Self.Position,
-                            obs.Self.Position + dir * MathF.Max(30f, obs.Self.MaxSpeed * 2f),
-                            in obs.Zone,
-                            obs.Self.Is3D);
-                    }
-                    else
-                    {
-                        safePos = obs.Zone.HasActiveZone
-                            ? obs.Zone.SafeCenter
-                            : BuiltinBrainHelpers.ComputePatrolGoal(in obs, _patrolAngle);
-                    }
+                    Vector3 safePos = BuiltinBrainHelpers.ComputeRetreatGoal(in obs, in sensed, _patrolAngle);
+                    ulong handle = sensed.HasRepair ? sensed.Repair.HandleId : 0;
 
                     if ((obs.Self.Capabilities & EinheriCapabilities.Repair) != 0)
                     {

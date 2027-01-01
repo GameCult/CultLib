@@ -109,7 +109,10 @@ namespace GameCult.Einherjar.BuiltinBrains
                     })),
 
                 new BtSequence<Blackboard>(
-                    new BtCondition<Blackboard>(bb => bb.Self.HealthRatio < 0.32f || bb.Self.HeatOrResourceLoad >= 0.90f),
+                    new BtCondition<Blackboard>(bb =>
+                        bb.Self.HealthRatio < 0.32f ||
+                        !float.IsFinite(bb.Self.HeatOrResourceLoad) ||
+                        bb.Self.HeatOrResourceLoad >= 0.90f),
                     new BtAction<Blackboard>(bb =>
                     {
                         var obs = bb.AsObservation(in _currentTick, in _currentFeedback);

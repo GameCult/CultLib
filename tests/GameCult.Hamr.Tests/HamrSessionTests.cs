@@ -661,6 +661,7 @@ namespace GameCult.Hamr.Tests
             float.IsFinite(digest.PathDistanceM).Should().BeTrue();
             float.IsFinite(digest.Health.Delta).Should().BeTrue();
             float.IsFinite(digest.HeatOrResource.Delta).Should().BeTrue();
+            digest.NotableEvents.Should().OnlyContain(ev => !ev.Delta.HasValue || float.IsFinite(ev.Delta.Value));
 
             // 3. HamrSession guards NaN DefaultCaptureFps and NaN obs.Tick.ElapsedTimeSec.
             var ontology = new SmartObjectOntologyBuilder().Build();
