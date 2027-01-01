@@ -3904,3 +3904,164 @@ fn rudp_document_server_transfers_over_5_mib_sequentially() -> Result<()> {
     assert_eq!(sink.0.lock().unwrap().receipts.len(), iterations);
     Ok(())
 }
+
+#[test]
+fn rudp_document_server_does_not_leak_budget_on_duplicate_or_evicted_fragments() -> Result<()> {
+    let options = CultMeshRudpDocumentServerOptions {
+        max_admitted_payload_bytes: 600,
+        max_admitted_payload_bytes_per_session: 600,
+        max_snapshot_response_bytes: 600,
+        ..Default::default()
+    };
+    let sink = Sink::default();
+    let mut server = server(options, Clock::new(85_000), sink.clone(), Source::default())?;
+    let mut peer = RawPeer::connect(&mut server, 960)?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+
+    // Send 70 incomplete 2-fragment unreliable sets (exceeding the 64-set fragment buffer,
+    // causing eviction) plus duplicate fragment_index=0 packets totaling > 20 KiB >> 600B budget.
+    for frag_id in 1_u16..=70_u16 {
+        for _dup in 0..2 {
+            let pkt = cultnet_rs::CultNetRudpPacket {
+                packet_type: cultnet_rs::CultNetRudpPacketType::Data,
+                connection_id: 960,
+                sequence: 0,
+                ack: 0,
+                ack_mask: 0,
+                channel_id: "schema".into(),
+                reliable: false,
+                ordered: false,
+                sequenced: false,
+                fragment_id: frag_id,
+                fragment_index: 0,
+                fragment_count: 2,
+                payload: vec![0xaa; 250],
+            };
+            peer.send_packet(&pkt)?;
+            while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+        }
+    }
+
+    // Valid put under 600B still succeeds cleanly because duplicate/evicted fragments leaked 0 budget.
+    peer.send(&CultNetMessage::DocumentPutRaw {
+        message_id: "after-frag-evict".into(),
+        document: document("frag-ok", vec![1; 64]),
+    })?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    assert_eq!(sink.0.lock().unwrap().receipts.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn rudp_document_server_does_not_leak_queued_snapshot_budget_while_one_packet_remains_unacked()
+-> Result<()> {
+    let payload_doc = document("snap-doc", vec![0x55; 2_500]);
+    let options = CultMeshRudpDocumentServerOptions {
+        max_fragment_bytes: 64,
+        max_pending_reliable_packets_per_session: 128,
+        max_admitted_payload_bytes: 6_000,
+        max_admitted_payload_bytes_per_session: 6_000,
+        max_snapshot_response_bytes: 4_000,
+        ..Default::default()
+    };
+    let sink = Sink::default();
+    let source = Source::documents(vec![payload_doc]);
+    let mut server = server(options, Clock::new(86_000), sink.clone(), source)?;
+    let mut peer = RawPeer::connect(&mut server, 961)?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+
+    // Negotiate write receipts and ACK server's Hello.
+    peer.send(&receipt_hello())?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    let hello_pkt = peer.receive().expect("server hello");
+    let ack_hello = cultnet_rs::CultNetRudpPacket {
+        packet_type: cultnet_rs::CultNetRudpPacketType::Ack,
+        connection_id: 961,
+        sequence: 0,
+        ack: hello_pkt.sequence,
+        ack_mask: 0,
+        channel_id: "control".into(),
+        reliable: false,
+        ordered: false,
+        sequenced: false,
+        fragment_id: 0,
+        fragment_index: 0,
+        fragment_count: 0,
+        payload: Vec::new(),
+    };
+    peer.send_packet(&ack_hello)?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+
+    // Trigger one WriteAdmitted packet (`unacked_seq`) and intentionally NEVER ACK it,
+    // keeping `outstanding_reliable_packet_count() >= 1` for the entire test!
+    peer.send(&CultNetMessage::DocumentPutRaw {
+        message_id: "hold-unacked".into(),
+        document: document("held", vec![1; 16]),
+    })?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    let unacked_pkt = peer.receive().expect("write admitted packet");
+    let unacked_seq = unacked_pkt.sequence;
+
+    // Now request 5 large fragmented snapshots (> 32 fragments each, forcing `queued_reliable`
+    // + `ready_to_send` promotion). Total snapshot bytes (~13 KiB) > 6,000B budget.
+    let mut last_ack = unacked_seq;
+    for idx in 0..5 {
+        peer.send(&CultNetMessage::SnapshotRequest {
+            message_id: format!("qsnap-{idx}"),
+            schema_ids: None,
+            record_keys: Some(vec!["snap-doc".into()]),
+        })?;
+        while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+
+        let mut received_seqs = Vec::new();
+        let mut received_bytes = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Some(pkt) = peer.receive() {
+                if pkt.sequence == unacked_seq {
+                    continue;
+                }
+                received_seqs.push(pkt.sequence);
+                received_bytes += pkt.payload.len();
+                // ACK each received snapshot fragment immediately without ACKing `unacked_seq`,
+                // driving `ready_to_send` promotion from `queued_reliable`.
+                if pkt.sequence > last_ack {
+                    last_ack = pkt.sequence;
+                }
+                let mut mask = 0_u32;
+                for bit in 0..32 {
+                    let s = last_ack.wrapping_sub(bit + 1);
+                    if s != unacked_seq && s > unacked_seq {
+                        mask |= 1_u32 << bit;
+                    }
+                }
+                peer.send_packet(&cultnet_rs::CultNetRudpPacket {
+                    packet_type: cultnet_rs::CultNetRudpPacketType::Ack,
+                    connection_id: 961,
+                    sequence: 0,
+                    ack: last_ack,
+                    ack_mask: mask,
+                    channel_id: "control".into(),
+                    reliable: false,
+                    ordered: false,
+                    sequenced: false,
+                    fragment_id: 0,
+                    fragment_index: 0,
+                    fragment_count: 0,
+                    payload: Vec::new(),
+                })?;
+                while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+                if received_bytes >= 2_500 && pkt.fragment_index + 1 == pkt.fragment_count {
+                    break;
+                }
+            }
+        }
+        assert!(
+            received_seqs.len() > 32,
+            "iteration {idx}: expected > 32 fragments to exercise queued_reliable, got {}",
+            received_seqs.len()
+        );
+    }
+    assert_eq!(server.session_count(), 1);
+    Ok(())
+}

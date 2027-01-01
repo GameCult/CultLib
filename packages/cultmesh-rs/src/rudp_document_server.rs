@@ -220,16 +220,33 @@ impl SessionEntry {
             return;
         }
         if self.session.queued_reliable_packet_count() == 0 {
-            let pending = self.session.pending_reliable_sequences();
-            self.outbound_snapshot_packets
-                .retain(|(seq, _)| pending.contains(seq));
-            let tracked: usize = self
-                .outbound_snapshot_packets
-                .iter()
-                .map(|(_, bytes)| *bytes)
-                .sum();
-            self.outbound_snapshot_in_flight_bytes =
-                tracked.saturating_add(self.untracked_queued_snapshot_bytes);
+            self.untracked_queued_snapshot_bytes = 0;
+        }
+        let pending = self.session.pending_reliable_sequences();
+        self.outbound_snapshot_packets
+            .retain(|(seq, _)| pending.contains(seq));
+        let tracked: usize = self
+            .outbound_snapshot_packets
+            .iter()
+            .map(|(_, bytes)| *bytes)
+            .sum();
+        self.outbound_snapshot_in_flight_bytes =
+            tracked.saturating_add(self.untracked_queued_snapshot_bytes);
+    }
+
+    fn promote_tracked_snapshot_packets(&mut self, promoted: &[CultNetRudpPacket]) {
+        if self.untracked_queued_snapshot_bytes == 0 || promoted.is_empty() {
+            return;
+        }
+        for packet in promoted {
+            if self.untracked_queued_snapshot_bytes == 0 {
+                break;
+            }
+            let moved = packet.payload.len().min(self.untracked_queued_snapshot_bytes);
+            if moved > 0 {
+                self.untracked_queued_snapshot_bytes -= moved;
+                self.outbound_snapshot_packets.push((packet.sequence, moved));
+            }
         }
     }
 }
@@ -389,26 +406,14 @@ where
                 return Ok(CultMeshRudpPollOutcome::Handled);
             }
         };
-        let accepted_inbound = if packet.reliable {
-            first_receipt
-                && self
-                    .sessions
-                    .get(&key)
-                    .is_some_and(|entry| entry.session.has_received(packet.sequence))
-        } else {
-            packet.packet_type == CultNetRudpPacketType::Data
-        };
         if let Some(entry) = self.sessions.get_mut(&key) {
+            entry.promote_tracked_snapshot_packets(&result.ready_to_send);
             entry.reconcile_outbound_snapshot_bytes();
-            if payload_charge > 0
-                && (!accepted_inbound
-                    || (result.delivered.is_empty()
-                        && packet.fragment_count <= 1
-                        && !packet.ordered))
-            {
-                entry.inbound_in_flight_bytes =
-                    entry.inbound_in_flight_bytes.saturating_sub(payload_charge);
-            }
+            // Inbound packet bytes are only held for this packet's receive/decode cycle;
+            // multi-packet reassembly & ordered-hold memory are bounded inside `CultNetRudpSession`,
+            // and delivered frames are checked against the payload budget individually below.
+            entry.inbound_in_flight_bytes =
+                entry.inbound_in_flight_bytes.saturating_sub(payload_charge);
         }
 
         let mut unsendable = match result.reply {
@@ -467,8 +472,17 @@ where
         for frame in result.delivered {
             let frame_bytes = frame.payload.len();
             if frame.channel_id != "schema" {
-                self.release_inbound_payload(key, frame_bytes);
                 continue;
+            }
+            if !self.payload_budget_allows(key, frame_bytes) {
+                if self.receipts(key) {
+                    self.end_session(key, SessionEnd::Refused)?;
+                }
+                return Ok(CultMeshRudpPollOutcome::Handled);
+            }
+            if let Some(entry) = self.sessions.get_mut(&key) {
+                entry.inbound_in_flight_bytes =
+                    entry.inbound_in_flight_bytes.saturating_add(frame_bytes);
             }
             if refuse_sequenced && sequence_at_or_before(frame.sequence, packet.sequence) {
                 if let CultMeshRudpPollOutcome::ApplicationRejected(rejection) =
