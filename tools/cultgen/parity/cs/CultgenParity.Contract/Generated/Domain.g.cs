@@ -10,7 +10,6 @@ namespace CultgenParity.Contract
     internal static class __CultgenDomain
     {
         public static T Present<T>(T? value, string domain) where T : class => value ?? throw new global::CultgenParity.Contract.ParityDomainException(domain, "present");
-        public static ReadOnlyMemory<byte> PresentBytes(ReadOnlyMemory<byte> value, string domain) => value.Equals(default(ReadOnlyMemory<byte>)) ? throw new global::CultgenParity.Contract.ParityDomainException(domain, "present") : value;
         public static List<T> NonNullItems<T>(List<T> value, string domain) where T : class
         {
             for (var i = 0; i < value.Count; i++)
@@ -26,23 +25,6 @@ namespace CultgenParity.Contract
             for (var i = 0; i < value.Length; i++)
             {
                 if (value[i] is null) throw new global::CultgenParity.Contract.ParityDomainException(domain, "items");
-            }
-            return value;
-        }
-        public static List<ReadOnlyMemory<byte>> NonDefaultBytesItems(List<ReadOnlyMemory<byte>> value, string domain)
-        {
-            for (var i = 0; i < value.Count; i++)
-            {
-                if (value[i].Equals(default(ReadOnlyMemory<byte>))) throw new global::CultgenParity.Contract.ParityDomainException(domain, "items");
-            }
-            return value;
-        }
-        public static ImmutableArray<ReadOnlyMemory<byte>> NonDefaultBytesItems(ImmutableArray<ReadOnlyMemory<byte>> value, string domain)
-        {
-            if (value.IsDefault) throw new global::CultgenParity.Contract.ParityDomainException(domain, "present");
-            for (var i = 0; i < value.Length; i++)
-            {
-                if (value[i].Equals(default(ReadOnlyMemory<byte>))) throw new global::CultgenParity.Contract.ParityDomainException(domain, "items");
             }
             return value;
         }

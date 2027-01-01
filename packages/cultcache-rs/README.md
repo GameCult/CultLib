@@ -370,7 +370,7 @@ a sharded store or a real database instead of asking one file to become a
 warehouse and then acting wounded when physics invoices us.
 
 The single-file store uses a sidecar lock file for shared reads and exclusive
-writes. That protects ordinary multi-process access to the same file. It is
+writes (with a 30-second lock timeout). That protects ordinary multi-process access to the same file. It is
 still not a multi-master replication protocol, and it is not a substitute for a
 coordinator when higher-level write ordering matters.
 

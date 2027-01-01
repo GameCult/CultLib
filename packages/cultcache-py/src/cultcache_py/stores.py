@@ -170,12 +170,18 @@ class SingleFileMessagePackBackingStore:
         self._lock = threading.RLock()
         # The header this store read; a rewrite keeps it, so a store that holds element ids never sheds its marker.
         self._format = STORE_FORMAT_VERSION
+        # What this store handle last read or wrote: key -> record_version. Used by push_all_unchanged to guard indexed writes.
+        self._last_read: dict[str, str] = {}
 
     def pull_all(self) -> list[CultCacheEnvelope]:
-        return self._pull() or []
+        envelopes = self._pull()
+        self._last_read = {} if envelopes is None else {item.key: record_version(item) for item in envelopes}
+        return envelopes or []
 
     def pull_or_absent(self) -> list[CultCacheEnvelope] | None:
-        return self._pull()
+        envelopes = self._pull()
+        self._last_read = {} if envelopes is None else {item.key: record_version(item) for item in envelopes}
+        return envelopes
 
     def _pull(self) -> list[CultCacheEnvelope] | None:
         """The envelopes the reader reads, or None when nothing is at the path."""
@@ -199,7 +205,7 @@ class SingleFileMessagePackBackingStore:
 
     def push(self, envelope: CultCacheEnvelope) -> str | None:
         with self._write_transaction():
-            return self._replace_all([envelope], self.pull_all())[envelope.key]
+            return self._replace_all([envelope], self._pull() or [])[envelope.key]
 
     def push_all(self, envelopes: list[CultCacheEnvelope], soft: bool = False) -> dict[str, str]:
         """A soft push writes only where nothing is at the path: a store the reader reads is left byte for byte, and a file it
@@ -210,9 +216,41 @@ class SingleFileMessagePackBackingStore:
                 return {}
             return self._replace_all(list(envelopes), arrived or [])
 
+    def push_all_unchanged(
+        self,
+        envelopes: list[CultCacheEnvelope],
+        *,
+        expected: tuple[str, str | None] | None = None,
+    ) -> tuple[str, Any]:
+        """Writes `envelopes` only if the store holds the same record versions this handle last read or wrote,
+        judged under `<path>.lock`; returns ('changed', changed_keys) with nothing written when moved."""
+        with self._write_transaction():
+            arrived = self._pull() or []
+            if expected is not None:
+                expected_key, expected_version = expected
+                current = next((item for item in arrived if item.key == expected_key), None)
+                if (None if current is None else record_version(current)) != expected_version:
+                    return "mismatch", {}
+
+            now = {item.key: record_version(item) for item in arrived}
+            changed = sorted(
+                (
+                    [key for key, version in now.items() if self._last_read.get(key) != version]
+                    + [key for key in self._last_read if key not in now]
+                ),
+                key=lambda s: s.encode("utf-16-be", "surrogatepass"),
+            )
+            if changed:
+                return "changed", changed
+            return "committed", self._replace_all(list(envelopes), arrived)
+
     def delete(self, type: str, key: str) -> None:
         with self._write_transaction():
-            self._replace_all([], [item for item in self.pull_all() if not (item.type == type and item.key == key)])
+            arrived = self._pull() or []
+            remaining = [item for item in arrived if not (item.type == type and item.key == key)]
+            self._replace_all([], remaining)
+            if len(remaining) != len(arrived):
+                self._last_read.pop(key, None)
 
     def read(self, key: str) -> tuple[CultCacheEnvelope, str] | None:
         """The record at the key, of any type, and its content version, from one read; None when the key holds nothing."""
@@ -247,6 +285,9 @@ class SingleFileMessagePackBackingStore:
     def _replace_all(self, supplied: list[CultCacheEnvelope], arrived: list[CultCacheEnvelope]) -> dict[str, str]:
         snapshot, stamps = _encode_snapshot(supplied, arrived, self._format)
         commit_store_file(self.path, msgpack.packb(snapshot, use_bin_type=True))
+        for envelope in supplied:
+            if envelope.key in stamps:
+                self._last_read[envelope.key] = record_version(replace(envelope, stored_at=stamps[envelope.key]))
         return stamps
 
 

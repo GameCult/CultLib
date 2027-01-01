@@ -91,6 +91,20 @@ class CultCacheError(RuntimeError):
     pass
 
 
+class WriteConflictError(CultCacheError):
+    """Raised when an indexed write is refused because the backing store changed since this cache last read it."""
+
+    def __init__(self, record_keys: list[str], changed_keys: list[str], *, reload_failed: bool = False) -> None:
+        super().__init__(
+            "CultCache store changed since this cache last read it, and a record has a unique index; nothing was written. "
+            f"Records: {', '.join(repr(k) for k in record_keys)}; changed: {', '.join(repr(k) for k in changed_keys)}. "
+            + ("Reloading changed records failed." if reload_failed else "The cache reloaded them; retry against what the store holds now.")
+        )
+        self.record_keys = list(record_keys)
+        self.changed_keys = list(changed_keys)
+        self.reload_failed = reload_failed
+
+
 # Blank is no value: empty or only C# White_Space characters (the 25 chars string.IsNullOrWhiteSpace is true for).
 # An explicit set, not str.isspace(): Python also counts U+001C-001F, which C# does not, and omits nothing C# counts.
 _BLANK_INDEX_CHARS = frozenset(
@@ -396,6 +410,9 @@ class CultCache:
         """Builds the complete next state (values, envelopes, name and index lookups) in local
         structures, running every check and every user extractor; the cache's state is replaced
         only once that build finishes, so a refused load admits nothing."""
+        self._pull_all_backing_stores()
+
+    def _pull_all_backing_stores(self) -> None:
         loaded_values: dict[str, dict[str, Any]] = {}
         read_values: dict[tuple[str, str], Any] = {}  # (type, key) -> value, one per key, the last read wins; the judge is order-free
         loaded_envelopes: dict[str, dict[str, CultCacheEnvelope]] = {}
@@ -653,6 +670,7 @@ class CultCache:
         store = self._store_for_type(type)
         legacy_key = self._state.legacy_global_keys.get(type)
         stamps: dict[str, Any] = {}
+        push_unchanged = getattr(store, "push_all_unchanged", None) if (store is not None and index_extractors) else None
         if expected is not None:
             if legacy_key is not None:
                 raise self._legacy_global_refusal(document, legacy_key)
@@ -662,13 +680,36 @@ class CultCache:
                     return "mismatch"
             elif store is not expected.store:
                 return "mismatch"
+            elif push_unchanged is not None:
+                status, payload_res = push_unchanged(
+                    [records[0][0]], expected=(records[0][0].key, expected.version)
+                )
+                if status == "mismatch":
+                    return "mismatch"
+                if status == "changed":
+                    self._pull_all_backing_stores()
+                    return "mismatch"
+                stamps = payload_res
             else:
                 stamp = store.commit_if(records[0][0], expected.version)  # type: ignore[attr-defined]
                 if stamp is None:
                     return "mismatch"
                 stamps[records[0][0].key] = stamp
         elif store is not None:
-            if batch:
+            if push_unchanged is not None:
+                status, payload_res = push_unchanged([envelope for envelope, _ in records])
+                if status == "changed":
+                    reload_error: BaseException | None = None
+                    try:
+                        self._pull_all_backing_stores()
+                    except BaseException as exc:
+                        reload_error = exc
+                    record_keys = sorted({envelope.key for envelope, _ in records}, key=_utf16_order)
+                    raise WriteConflictError(
+                        record_keys, payload_res, reload_failed=reload_error is not None
+                    ) from reload_error
+                stamps = payload_res
+            elif batch:
                 reported = store.push_all([envelope for envelope, _ in records])
                 stamps = reported if isinstance(reported, dict) else {}
             else:

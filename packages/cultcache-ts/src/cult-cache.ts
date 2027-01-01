@@ -10,7 +10,7 @@ import {
 import { resolveDocumentFormatter } from "./document-formatter";
 import type { NotedSlots } from "./codec";
 import type { DocumentPayload } from "./document";
-import { SchemaConflictError, schemaIdForEnvelope, writtenOwns } from "./store-format";
+import { CultCacheWriteConflictError, SchemaConflictError, schemaIdForEnvelope, writtenOwns } from "./store-format";
 import type {
   AnyCultCacheDocumentDefinition,
   CacheBackingStore,
@@ -884,15 +884,50 @@ export class CultCache {
         return "mismatch";
       }
     }
+    const hasUniqueIndex = registered.indexAccessors.size > 0;
     if (expected !== undefined && "version" in expected) {
-      if (home?.commitIf === undefined) {
-        throw new Error(`CultCache backing store for type "${entry.type}" cannot write conditionally; update needs a store with read and commitIf.`);
+      if (hasUniqueIndex && home?.pushAllUnchanged) {
+        const result = await home.pushAllUnchanged([entry], { key: entry.key, version: expected.version });
+        if (result.outcome === "mismatch") {
+          return "mismatch";
+        }
+        if (result.outcome === "changed") {
+          await this.#pullNow();
+          return "mismatch";
+        }
+        const stamp = result.stamps[0];
+        if (typeof stamp === "string" && !Number.isNaN(Date.parse(stamp))) {
+          hydrated.storedAt = stamp;
+        }
+      } else {
+        if (home?.commitIf === undefined) {
+          throw new Error(`CultCache backing store for type "${entry.type}" cannot write conditionally; update needs a store with read and commitIf.`);
+        }
+        const committed = await home.commitIf(entry, expected.version);
+        if (committed.outcome === "mismatch") {
+          return "mismatch";
+        }
+        hydrated.storedAt = committed.storedAt;
       }
-      const committed = await home.commitIf(entry, expected.version);
-      if (committed.outcome === "mismatch") {
-        return "mismatch";
+    } else if (hasUniqueIndex && home?.pushAllUnchanged) {
+      const result = await home.pushAllUnchanged([entry]);
+      if (result.outcome === "changed") {
+        let reloadFailed = false;
+        let reloadError: unknown;
+        try {
+          await this.#pullNow();
+        } catch (error) {
+          reloadFailed = true;
+          reloadError = error;
+        }
+        throw new CultCacheWriteConflictError([entry.key], result.changedKeys, reloadFailed, reloadError);
       }
-      hydrated.storedAt = committed.storedAt;
+      if (result.outcome === "committed") {
+        const stamp = result.stamps[0];
+        if (typeof stamp === "string" && !Number.isNaN(Date.parse(stamp))) {
+          hydrated.storedAt = stamp;
+        }
+      }
     } else {
       // A store that re-stamps a write (storedAt later than the record it replaces) reports the stamp; the cache holds that one.
       const pushed = await home?.push(entry);

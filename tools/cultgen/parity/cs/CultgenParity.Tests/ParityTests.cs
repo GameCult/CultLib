@@ -238,16 +238,21 @@ namespace CultgenParity.Tests
         [Test]
         public void UnifiedCallbackReceiver_ChecksNilBytesBeforeValidate_AndNeverDoubleCalls()
         {
-            // Case 1: nil non-optional bytes on ValidatedPayload (CultSlots)
+            // Case 1: Empty ReadOnlyMemory<byte> is valid at slot level (parity with Rust vec![] and TS Uint8Array(0)),
+            // so domain Validate() enforces non-empty bytes on ValidatedPayload; null byte[] ctor still throws "Raw" before Validate().
             ValidatedPayload.ValidateCallCount = 0;
-            var nilPayload = new byte[] { 0x93, 0xa2, (byte)'o', (byte)'k', 0xc0, 0xc0 };
+            Assert.That(
+                Assert.Throws<ParityDomainException>(() => new ValidatedPayload("ok", (byte[])null!, null))!.Domain,
+                Is.EqualTo("Raw"));
+            Assert.That(ValidatedPayload.ValidateCallCount, Is.EqualTo(0), "Validate() must NOT run on null byte[]");
+            var emptyWirePayload = new byte[] { 0x93, 0xa2, (byte)'o', (byte)'k', 0xc4, 0x00, 0xc0 };
             var ex1 = Assert.Throws<MessagePackSerializationException>(() =>
-                MessagePackSerializer.Deserialize<ValidatedPayload>(nilPayload, ContractOptions))!;
+                MessagePackSerializer.Deserialize<ValidatedPayload>(emptyWirePayload, ContractOptions))!;
             var dom1 = UnwrapDomainException(ex1);
             Assert.That(dom1, Is.Not.Null);
-            Assert.That(dom1!.Domain, Is.EqualTo("Raw"));
-            Assert.That(dom1.Message, Does.Contain("present"));
-            Assert.That(ValidatedPayload.ValidateCallCount, Is.EqualTo(0), "Validate() must NOT run on nil bytes");
+            Assert.That(dom1!.Domain, Is.EqualTo("ValidatedPayload"));
+            Assert.That(dom1.Message, Does.Contain("not be empty"));
+            Assert.That(ValidatedPayload.ValidateCallCount, Is.EqualTo(1), "Validate() runs on empty ReadOnlyMemory<byte>");
 
             // Case 2: valid decode calls Validate() exactly once
             ValidatedPayload.ValidateCallCount = 0;
@@ -257,15 +262,19 @@ namespace CultgenParity.Tests
             Assert.That(decodedVp.Label, Is.EqualTo("ok"));
             Assert.That(decodedVp.Raw.ToArray(), Is.EqualTo(new byte[] { 0x01, 0x02 }));
 
-            // Case 3: nil non-optional bytes on ValidatedDoc (DatabaseEntry)
+            // Case 3: null byte[] throws "Payload" before Validate() on ValidatedDoc (DatabaseEntry); empty wire bin reaches Validate()
             ValidatedDoc.ValidateCallCount = 0;
+            Assert.That(
+                Assert.Throws<ParityDomainException>(() => new ValidatedDoc("ok", (byte[])null!, null))!.Domain,
+                Is.EqualTo("Payload"));
+            Assert.That(ValidatedDoc.ValidateCallCount, Is.EqualTo(0));
             var ex2 = Assert.Throws<MessagePackSerializationException>(() =>
-                CultDocumentMessagePackSerialization.DeserializeUntyped(typeof(ValidatedDoc), nilPayload, Registry))!;
+                CultDocumentMessagePackSerialization.DeserializeUntyped(typeof(ValidatedDoc), emptyWirePayload, Registry))!;
             var dom2 = UnwrapDomainException(ex2);
             Assert.That(dom2, Is.Not.Null);
-            Assert.That(dom2!.Domain, Is.EqualTo("Payload"));
-            Assert.That(dom2.Message, Does.Contain("present"));
-            Assert.That(ValidatedDoc.ValidateCallCount, Is.EqualTo(0));
+            Assert.That(dom2!.Domain, Is.EqualTo("ValidatedDoc"));
+            Assert.That(dom2.Message, Does.Contain("not be empty"));
+            Assert.That(ValidatedDoc.ValidateCallCount, Is.EqualTo(1));
 
             // Case 4: forbidden label runs Validate() once and throws ParityDomainException
             ValidatedPayload.ValidateCallCount = 0;
@@ -284,9 +293,9 @@ namespace CultgenParity.Tests
             Assert.That(vpCreated.Raw.ToArray(), Is.EqualTo(new byte[] { 7, 8 }));
             ValidatedPayload.ValidateCallCount = 0;
             Assert.That(
-                Assert.Throws<ParityDomainException>(() => ValidatedPayload.Create("ok", default(ReadOnlyMemory<byte>), null))!.Domain,
-                Is.EqualTo("Raw"));
-            Assert.That(ValidatedPayload.ValidateCallCount, Is.EqualTo(0));
+                Assert.Throws<ParityDomainException>(() => ValidatedPayload.Create("ok", ReadOnlyMemory<byte>.Empty, null))!.Domain,
+                Is.EqualTo("ValidatedPayload"));
+            Assert.That(ValidatedPayload.ValidateCallCount, Is.EqualTo(1));
 
             ValidatedDoc.ValidateCallCount = 0;
             var vdCreated = ValidatedDoc.Create("created-doc", new byte[] { 9 }, null);
@@ -350,17 +359,10 @@ namespace CultgenParity.Tests
                     validDoc.OptTags))!.Domain,
                 Is.EqualTo("CharKey"));
 
-            // M2: ParityDocument direct ctor rejects default(ReadOnlyMemory<byte>), allows empty Array.Empty<byte>() and 0xc4 0x00 on wire
-            Assert.That(
-                Assert.Throws<ParityDomainException>(() => new ParityDocument(
-                    validDoc.Id, validDoc.Seq, validDoc.Pct, validDoc.Cap, validDoc.Count, validDoc.Weight,
-                    validDoc.Font, "\U0001D11E", validDoc.Channel, default(ReadOnlyMemory<byte>), validDoc.OptRaw, validDoc.Select,
-                    validDoc.Arg, validDoc.FloatVal, validDoc.LabelVal, validDoc.Root, validDoc.Tags, validDoc.Outcomes,
-                    null))!.Domain,
-                Is.EqualTo("Raw"));
+            // M2: ParityDocument accepts ReadOnlyMemory<byte>.Empty (default(ReadOnlyMemory<byte>) == Empty in .NET; parity with Rust vec![] and TS Uint8Array(0))
             var emptyBinDoc = new ParityDocument(
                 validDoc.Id, validDoc.Seq, validDoc.Pct, validDoc.Cap, validDoc.Count, validDoc.Weight,
-                validDoc.Font, "\U0001D11E", validDoc.Channel, new ReadOnlyMemory<byte>(Array.Empty<byte>()), null, validDoc.Select,
+                validDoc.Font, "\U0001D11E", validDoc.Channel, ReadOnlyMemory<byte>.Empty, null, validDoc.Select,
                 validDoc.Arg, validDoc.FloatVal, validDoc.LabelVal, validDoc.Root, validDoc.Tags, validDoc.Outcomes,
                 null);
             Assert.That(emptyBinDoc.Raw.ToArray(), Is.Empty);
@@ -393,8 +395,8 @@ namespace CultgenParity.Tests
             Assert.That(decodedProbe.Tag, Is.EqualTo("tag"));
             Assert.That(decodedProbe.Hint, Is.Null);
 
-            // M1: List<Bytes> roundtrips bin and rejects [1, 2] array & nil items
-            var bbatch = new BytesBatch(new List<ReadOnlyMemory<byte>> { new byte[] { 1, 2 }, Array.Empty<byte>() });
+            // M1: List<Bytes> roundtrips bin (including Empty) and rejects [1, 2] array & null byte[] items
+            var bbatch = new BytesBatch(new List<ReadOnlyMemory<byte>> { new byte[] { 1, 2 }, ReadOnlyMemory<byte>.Empty });
             var bbatchBytes = MessagePackSerializer.Serialize(bbatch, ContractOptions);
             var decodedBbatch = MessagePackSerializer.Deserialize<BytesBatch>(bbatchBytes, ContractOptions);
             Assert.That(decodedBbatch.Chunks.Count, Is.EqualTo(2));
@@ -402,9 +404,9 @@ namespace CultgenParity.Tests
             Assert.That(decodedBbatch.Chunks[1].ToArray(), Is.Empty);
             Assert.Throws<MessagePackSerializationException>(() =>
                 MessagePackSerializer.Deserialize<BytesBatch>(new byte[] { 0x91, 0x91, 0x92, 0x01, 0x02 }, ContractOptions));
-            var nilChunkEx = Assert.Throws<MessagePackSerializationException>(() =>
-                MessagePackSerializer.Deserialize<BytesBatch>(new byte[] { 0x91, 0x91, 0xc0 }, ContractOptions))!;
-            Assert.That(UnwrapDomainException(nilChunkEx)!.Domain, Is.EqualTo("Chunks"));
+            Assert.That(
+                Assert.Throws<ParityDomainException>(() => new BytesBatch((List<ReadOnlyMemory<byte>>)null!))!.Domain,
+                Is.EqualTo("Chunks"));
 
             // Reject [1, 2] array in bytes & bytes?
             var arrayInReq = new byte[] { 0x93, 0xa2, (byte)'o', (byte)'k', 0x92, 0x01, 0x02, 0xc0 };

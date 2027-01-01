@@ -1,5 +1,6 @@
 import { decode } from "@msgpack/msgpack";
 
+import { safeMsgpackDecodeOptions } from "./payload-depth";
 import type { CultCacheEnvelope, CultCacheUnreadSlots } from "./types";
 
 export const STORE_FORMAT_VERSION = "cultcache.store.v1";
@@ -60,7 +61,8 @@ function peekHeader(bytes: Uint8Array): string | undefined {
   else if (tag === 0xdb && bytes.length >= offset + 5) { length = view.getUint32(offset + 1); offset += 5; }
   else return undefined;
   if (bytes.length < offset + length) return undefined;
-  const header = decode(bytes.subarray(start, offset + length));
+  const headerSlice = bytes.subarray(start, offset + length);
+  const header = decode(headerSlice, safeMsgpackDecodeOptions(headerSlice));
   return typeof header === "string" ? header : undefined;
 }
 
@@ -108,6 +110,25 @@ export class StoreUnreadableError extends Error {
     super(`CultCache store ${filePath} is not readable: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
     this.name = "StoreUnreadableError";
     this.filePath = filePath;
+  }
+}
+
+export class CultCacheWriteConflictError extends Error {
+  readonly recordKeys: readonly string[];
+  readonly changedKeys: readonly string[];
+  readonly reloadFailed: boolean;
+
+  constructor(recordKeys: readonly string[], changedKeys: readonly string[], reloadFailed = false, cause?: unknown) {
+    super(
+      `CultCache store changed since this cache last read it, and a record has a unique index; nothing was written. ` +
+        `Records: ${recordKeys.map((key) => `'${key}'`).join(", ")}; changed: ${changedKeys.map((key) => `'${key}'`).join(", ")}. ` +
+        (reloadFailed ? "Reloading changed records failed." : "The cache reloaded them; retry against what the store holds now."),
+      cause !== undefined ? { cause } : undefined,
+    );
+    this.name = "CultCacheWriteConflictError";
+    this.recordKeys = [...recordKeys];
+    this.changedKeys = [...changedKeys];
+    this.reloadFailed = reloadFailed;
   }
 }
 

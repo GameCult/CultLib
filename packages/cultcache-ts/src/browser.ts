@@ -14,10 +14,10 @@ export {
   schemaIdentityOf,
   type CultCacheSchemaIdentity,
 } from "./document";
-export { CultCachePayloadDepthError, MAX_PAYLOAD_DEPTH } from "./payload-depth";
+export { CultCachePayloadDepthError, MAX_PAYLOAD_DEPTH, SAFE_MSGPACK_DECODE_OPTIONS, safeMsgpackDecodeOptions } from "./payload-depth";
 export type { DocumentPayload } from "./document";
 export { isStoredAtStamp } from "./stored-at";
-export { SchemaConflictError, StoreUnreadableError } from "./store-format";
+export { CultCacheWriteConflictError, SchemaConflictError, StoreUnreadableError } from "./store-format";
 export type {
   AnyCultCacheDocumentDefinition,
   CacheBackingStore,

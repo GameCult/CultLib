@@ -3,6 +3,7 @@ from __future__ import annotations
 import itertools
 import shutil
 import tempfile
+import threading
 import unittest
 from dataclasses import asdict, dataclass
 from decimal import Decimal
@@ -14,6 +15,7 @@ from cultcache_py import (
     CultCache,
     CultCacheEnvelope,
     SingleFileMessagePackBackingStore,
+    WriteConflictError,
     define_database_entry_type,
     define_document_type,
     leaves as t,
@@ -657,6 +659,60 @@ class DefinitionTests(unittest.TestCase):
             DocumentDefinition(type="item", indexes={"sku": "sku"}, roles={"sku": "sku"})
         with self.assertRaisesRegex(ValueError, "both an index and a role"):
             replace(item_doc(roles={}), roles={"sku": "sku"})
+
+
+class ConcurrentUniqueIndexStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.path = self.dir / "items.cc"
+
+    def test_two_independent_caches_writing_distinct_keys_with_same_unique_index_cannot_corrupt_store(self) -> None:
+        document = item_doc()
+        cache_a = cache_of(document, store=SingleFileMessagePackBackingStore(self.path))
+        cache_b = cache_of(document, store=SingleFileMessagePackBackingStore(self.path))
+        cache_a.pull_all_backing_stores()
+        cache_b.pull_all_backing_stores()
+
+        barrier = threading.Barrier(2)
+        outcomes: list[tuple[str, BaseException | None]] = []
+        lock = threading.Lock()
+
+        def write(name: str, cache: CultCache, key: str) -> None:
+            barrier.wait()
+            err: BaseException | None = None
+            try:
+                cache.put(document, key, Item(sku="POT-1"))
+            except BaseException as exc:
+                err = exc
+            with lock:
+                outcomes.append((name, err))
+
+        threads = [
+            threading.Thread(target=write, args=("a", cache_a, "alpha")),
+            threading.Thread(target=write, args=("b", cache_b, "beta")),
+        ]
+        for t_item in threads:
+            t_item.start()
+        for t_item in threads:
+            t_item.join()
+
+        successes = [name for name, err in outcomes if err is None]
+        failures = [err for _, err in outcomes if err is not None]
+        self.assertEqual(len(successes), 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIsInstance(failures[0], WriteConflictError)
+
+        # An unpulled third cache targeting the existing store file is also refused without corrupting.
+        unpulled = cache_of(document, store=SingleFileMessagePackBackingStore(self.path))
+        with self.assertRaises(WriteConflictError):
+            unpulled.put(document, "gamma", Item(sku="POT-1"))
+
+        # After reload, writing a distinct sku succeeds and a fresh reader loads cleanly.
+        unpulled.put(document, "gamma", Item(sku="POT-2"))
+        fresh = cache_of(document, store=SingleFileMessagePackBackingStore(self.path))
+        fresh.pull_all_backing_stores()
+        self.assertEqual(len(fresh.get_all(document)), 2)
 
 
 if __name__ == "__main__":

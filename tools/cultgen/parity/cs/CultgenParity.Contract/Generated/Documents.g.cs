@@ -13,14 +13,11 @@ namespace CultgenParity.Contract
     /// </summary>
     [CultDocument(DocumentType, SchemaVersion)]
     [MessagePackObject(AllowPrivate = true)]
-    public sealed partial class ParityDocument : IEquatable<ParityDocument>, IMessagePackSerializationCallbackReceiver
+    public sealed partial class ParityDocument : IEquatable<ParityDocument>
     {
         public const string DocumentType = "parity.document";
         public const string SchemaName = "parity.document";
         public const string SchemaVersion = "parity.document.v1";
-
-        [IgnoreMember]
-        private readonly bool _rawWasDefault;
 
         [Key(0)]
         public string Id { get; }
@@ -108,8 +105,6 @@ namespace CultgenParity.Contract
             Font = __CultgenDomain.ValidateFontTag(__CultgenDomain.Present(font, "Font"));
             KeyChar = __CultgenDomain.ValidateCharKey(__CultgenDomain.Present(keyChar, "KeyChar"));
             Channel = __CultgenDomain.ValidateChannelByte(channel);
-            _rawWasDefault = raw.Equals(default(ReadOnlyMemory<byte>));
-            if (_rawWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Raw", "present");
             Raw = raw.ToArray();
             OptRaw = optRaw is { } __b_optRaw ? __b_optRaw.ToArray() : (ReadOnlyMemory<byte>?)null;
             Select = __CultgenDomain.Present(select, "Select");
@@ -134,7 +129,6 @@ namespace CultgenParity.Contract
             Font = __CultgenDomain.ValidateFontTag(__CultgenDomain.Present(font, "Font"));
             KeyChar = __CultgenDomain.ValidateCharKey(__CultgenDomain.Present(keyChar, "KeyChar"));
             Channel = __CultgenDomain.ValidateChannelByte(channel);
-            if (raw.Equals(default(ReadOnlyMemory<byte>))) throw new global::CultgenParity.Contract.ParityDomainException("Raw", "present");
             Raw = raw.ToArray();
             OptRaw = optRaw is { } __b_optRaw ? __b_optRaw.ToArray() : (ReadOnlyMemory<byte>?)null;
             Select = __CultgenDomain.Present(select, "Select");
@@ -152,13 +146,6 @@ namespace CultgenParity.Contract
         }
 
         public ParityDocument(string id, int seq, int pct, int cap, long count, double weight, string font, string keyChar, byte channel, ReadOnlyMemory<byte> raw, ReadOnlyMemory<byte>? optRaw, SelectNode select, ArgValue arg, FloatVal floatVal, LabelVal labelVal, ParityNode? root, List<string> tags, ImmutableArray<Outcome> outcomes, List<string>? optTags) : this(id, seq, pct, cap, count, weight, font, keyChar, channel, raw, optRaw, select, arg, floatVal, labelVal, root, tags, outcomes, optTags, ImmutableArray<string>.Empty, 42, "anon", null) { }
-
-        void IMessagePackSerializationCallbackReceiver.OnBeforeSerialize() { }
-
-        void IMessagePackSerializationCallbackReceiver.OnAfterDeserialize()
-        {
-            if (_rawWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Raw", "present");
-        }
 
         public bool Equals(ParityDocument? other)
         {
@@ -306,14 +293,11 @@ namespace CultgenParity.Contract
     /// </summary>
     [CultDocument(DocumentType, SchemaVersion)]
     [MessagePackObject(AllowPrivate = true)]
-    public sealed partial class ValidatedDoc : IEquatable<ValidatedDoc>, IMessagePackSerializationCallbackReceiver
+    public sealed partial class ValidatedDoc : IEquatable<ValidatedDoc>
     {
         public const string DocumentType = "parity.validated_doc";
         public const string SchemaName = "parity.validated_doc";
         public const string SchemaVersion = "parity.validated_doc.v1";
-
-        [IgnoreMember]
-        private readonly bool _payloadWasDefault;
 
         [Key(0)]
         public string Title { get; }
@@ -326,31 +310,23 @@ namespace CultgenParity.Contract
         private ValidatedDoc(string title, ReadOnlyMemory<byte> payload, ReadOnlyMemory<byte>? extra)
         {
             Title = __CultgenDomain.Present(title, "Title");
-            _payloadWasDefault = payload.Equals(default(ReadOnlyMemory<byte>));
             Payload = payload.ToArray();
             Extra = extra is { } __b_extra ? __b_extra.ToArray() : (ReadOnlyMemory<byte>?)null;
+            Validate();
         }
 
-        public ValidatedDoc(string title, byte[] payload, ReadOnlyMemory<byte>? extra) : this(title, payload is null ? default(ReadOnlyMemory<byte>) : new ReadOnlyMemory<byte>(payload), extra)
+        public ValidatedDoc(string title, byte[] payload, ReadOnlyMemory<byte>? extra)
         {
-            if (_payloadWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Payload", "present");
+            Title = __CultgenDomain.Present(title, "Title");
+            Payload = new ReadOnlyMemory<byte>(new ReadOnlySpan<byte>(__CultgenDomain.Present(payload, "Payload")).ToArray());
+            Extra = extra is { } __b_extra ? __b_extra.ToArray() : (ReadOnlyMemory<byte>?)null;
             Validate();
         }
 
         public static ValidatedDoc Create(string title, ReadOnlyMemory<byte> payload, ReadOnlyMemory<byte>? extra)
         {
             var instance = new ValidatedDoc(title, payload, extra);
-            if (instance._payloadWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Payload", "present");
-            instance.Validate();
             return instance;
-        }
-
-        void IMessagePackSerializationCallbackReceiver.OnBeforeSerialize() { }
-
-        void IMessagePackSerializationCallbackReceiver.OnAfterDeserialize()
-        {
-            if (_payloadWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Payload", "present");
-            Validate();
         }
 
         partial void Validate();

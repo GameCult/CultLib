@@ -81,6 +81,7 @@ References stay explicit in the domain. The cache will resolve them on demand,
 but it will not quietly build an entire haunted object graph behind your back.
 
 ```csharp
+[MessagePackObject]
 [CultDocument("gamecult.quest_data", "gamecult.quest_data.v1")]
 public sealed class QuestData
 {
@@ -108,9 +109,10 @@ The domain payload stays free of storage metadata.
 
 ## Backing Store
 
-CultCache now has one sanctioned persistence format:
+CultCache has two sanctioned persistence layouts:
 
-- `SingleFileMessagePackBackingStore`
+- `SingleFileMessagePackBackingStore` (whole snapshot in one MessagePack file)
+- `DirectoryMessagePackBackingStore` (hot manifest + cold content-addressed record pages)
 
 It persists the whole store as:
 
@@ -184,13 +186,14 @@ identity, reactive presentation, and CPU-local structure-of-arrays table behind
 that POCO surface.
 
 ```csharp
+[MessagePackObject]
 [CultDocument("game.player_transform", "game.player_transform.v1")]
 public sealed class PlayerTransform
 {
-    [CultName] public string Name = string.Empty;
-    public float PositionX;
-    public float PositionY;
-    public int Health;
+    [Key(0)] [CultName] public string Name = string.Empty;
+    [Key(1)] public float PositionX;
+    [Key(2)] public float PositionY;
+    [Key(3)] public int Health;
 }
 
 var player = cache.Document<PlayerTransform>(new CultRecordKey("player:alice"));
