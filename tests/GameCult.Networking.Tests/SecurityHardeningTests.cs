@@ -453,6 +453,31 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
+        public void Server_RateLimiter_RejectedHitsOnBannedIps_DoNotDelayWindowExpiry()
+        {
+            using var server = new Server(new CultCache(), ServerSecurityOptions.Development());
+            for (var i = 0; i < 16_384; i++)
+            {
+                var ip = $"172.17.{(i >> 8) & 0xFF}.{i & 0xFF}";
+                for (var attempt = 0; attempt < 5; attempt++)
+                {
+                    Assert.That(server.CheckAuthRateLimitAt(ip, 1_000), Is.True);
+                }
+            }
+
+            // Rejected hits at t=59_000 must not extend LastSeenMs / _lruOrder for already-banned buckets.
+            for (var i = 0; i < 16_384; i++)
+            {
+                var ip = $"172.17.{(i >> 8) & 0xFF}.{i & 0xFF}";
+                Assert.That(server.CheckAuthRateLimitAt(ip, 59_000), Is.False);
+            }
+
+            // At t=61_001 (past 1_000 + 60_000), a fresh legitimate IP must succeed immediately.
+            Assert.That(server.CheckAuthRateLimitAt("203.0.113.99", 61_001), Is.True);
+            Assert.That(server.AuthRateLimitBucketCount, Is.EqualTo(1));
+        }
+
+        [Test]
         public void Server_DummyArgon2Hash_MatchesRegisterMemoryCost()
         {
             var dummyField = typeof(Server).GetField("DummyArgon2Hash", BindingFlags.Static | BindingFlags.NonPublic)!;

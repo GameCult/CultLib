@@ -1072,10 +1072,6 @@ namespace GameCult.Networking
                             bucket.Timestamps.Dequeue();
                         }
 
-                        _lruOrder.Remove(bucket.LruNode);
-                        _lruOrder.AddLast(bucket.LruNode);
-                        bucket.LastSeenMs = nowMs;
-
                         if (bucket.Timestamps.Count >= _maxAttemptsPerMinute)
                         {
                             if (bucket.NonBannedNode != null)
@@ -1086,6 +1082,10 @@ namespace GameCult.Networking
 
                             return false;
                         }
+
+                        _lruOrder.Remove(bucket.LruNode);
+                        _lruOrder.AddLast(bucket.LruNode);
+                        bucket.LastSeenMs = nowMs;
 
                         bucket.Timestamps.Enqueue(nowMs);
                         if (bucket.Timestamps.Count >= _maxAttemptsPerMinute)
