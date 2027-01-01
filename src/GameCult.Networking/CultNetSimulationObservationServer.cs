@@ -11,18 +11,21 @@ namespace GameCult.Networking
     {
         private readonly Server _server;
         private readonly CultNetSimulationObservationHub _hub;
+        private readonly Action<CultNetSimulationObservationMessage>? _authorizeObservation;
         private readonly Func<CultNetSimulationObservationMessage, CultNetServerPeer, Task> _observationHandler;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         /// <summary>
         /// Creates and attaches a simulation observation bridge.
         /// </summary>
         public CultNetSimulationObservationServer(
             Server server,
-            CultNetSimulationObservationHub hub)
+            CultNetSimulationObservationHub hub,
+            Action<CultNetSimulationObservationMessage>? authorizeObservation = null)
         {
             _server = server ?? throw new ArgumentNullException(nameof(server));
             _hub = hub ?? throw new ArgumentNullException(nameof(hub));
+            _authorizeObservation = authorizeObservation;
             _observationHandler = HandleObservationAsync;
             _server.OnCultNet(_observationHandler);
         }
@@ -39,6 +42,7 @@ namespace GameCult.Networking
             CultNetSimulationObservationMessage message)
         {
             if (message == null) throw new ArgumentNullException(nameof(message));
+            _authorizeObservation?.Invoke(message);
             return _hub.Submit(message)
                 .Select(candidate => CultNetSimulationConsensusCandidateMessage.FromCandidate(
                     message.MessageId,

@@ -84,7 +84,7 @@ namespace GameCult.Mesh
         private readonly string _verseId;
         private readonly CultMeshPeerCard? _localPeer;
         private readonly long? _authorityEpoch;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         /// <summary>
         /// Creates a game session facade.
@@ -122,7 +122,10 @@ namespace GameCult.Mesh
 
             if (options.ServeSimulationObservations)
             {
-                _owned.Add(new CultNetSimulationObservationServer(Node.Server, ObservationHub));
+                _owned.Add(new CultNetSimulationObservationServer(
+                    Node.Server,
+                    ObservationHub,
+                    AuthorizeNetworkObservation));
             }
 
             if (options.ServeVerseDiscovery)
@@ -310,7 +313,13 @@ namespace GameCult.Mesh
             }
             finally
             {
-                _commitGate.Release();
+                try
+                {
+                    _commitGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
 
             return handles;
@@ -332,6 +341,34 @@ namespace GameCult.Mesh
 
             ObservationHub.Dispose();
             _owned.Clear();
+            _commitGate.Dispose();
+        }
+
+        private void AuthorizeNetworkObservation(CultNetSimulationObservationMessage message)
+        {
+            ThrowIfDisposed();
+            if (message == null)
+            {
+                throw new ArgumentNullException(nameof(message));
+            }
+
+            if (message.Observation == null)
+            {
+                throw new ArgumentException("Observation payload is required.", nameof(message));
+            }
+
+            if (message.Observation.ShardEpoch < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(message), "Shard epoch must be non-negative.");
+            }
+
+            var witnessPeer = ResolveWitnessPeer(message.Observation.WitnessRuntimeId);
+            Authorize(
+                witnessPeer,
+                CultMeshPeerRoles.SimulationObserver,
+                message.Observation.ShardId,
+                message.Observation.ShardEpoch,
+                nameof(CultNetSimulationObservationServer));
         }
 
         private CultMeshPeerCard ResolveLocalPeer()

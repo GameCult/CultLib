@@ -7278,6 +7278,49 @@ namespace GameCult.Networking.Tests
             Assert.That(hub.Observations.Select(o => o.Frame).ToArray(), Is.EqualTo(new[] { 3L, 4L, 5L }));
         }
 
+        [Test]
+        public void CultNetSimulationConsensus_NormalizesExtremeWeightsWithoutNaN()
+        {
+            var consensus = new CultNetSimulationConsensus(new CultNetSimulationConsensusOptions
+            {
+                MinimumWitnesses = 2,
+                MinimumWeight = 1d,
+                QuorumRatio = 0.75d
+            });
+
+            var claim = CultNetSimulationObservation.ComputeClaimHash("hit", "max-weight");
+            var candidates = consensus.BuildCandidates(new[]
+            {
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "w-1",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 10,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = claim,
+                    Weight = double.MaxValue
+                },
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "w-2",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 10,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = claim,
+                    Weight = double.MaxValue
+                }
+            });
+
+            Assert.That(candidates, Has.Count.EqualTo(1));
+            Assert.That(double.IsNaN(candidates[0].Confidence), Is.False);
+            Assert.That(candidates[0].Confidence, Is.EqualTo(1.0d).Within(1e-9));
+            Assert.That(candidates[0].HasQuorum, Is.True);
+        }
+
         private sealed class TestAllowSignatureVerifier : ICultMeshAuthoritySignatureVerifier
         {
             public bool Verify(CultMeshAuthorityLease lease) => !string.IsNullOrWhiteSpace(lease.Signature);

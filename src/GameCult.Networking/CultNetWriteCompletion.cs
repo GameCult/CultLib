@@ -94,7 +94,7 @@ namespace GameCult.Networking
                 error => answer.TrySetResult(error),
                 error =>
                 {
-                    if (error.MessageId == null || string.Equals(error.MessageId, messageId, StringComparison.Ordinal))
+                    if (string.IsNullOrWhiteSpace(error.MessageId) || string.Equals(error.MessageId, messageId, StringComparison.Ordinal))
                         answer.TrySetResult(error.ToV0());
                 });
             send();

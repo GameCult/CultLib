@@ -172,6 +172,180 @@ public sealed class CultMeshGameSessionTests
         node.Database.GetMutationLog("arena").Should().HaveCount(1);
     }
 
+    [Test]
+    public async Task RemoteObservationServer_DeniesUnauthorizedNetworkObservation_AndAdmitsAuthorizedLease()
+    {
+        var rootPath = Path.Combine(TestContext.CurrentContext.WorkDirectory, "game-session-net-obs", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(rootPath);
+        var cachePath = Path.Combine(rootPath, "world.ccmp");
+
+        using var node = await CultMesh.CreateNodeAsync(cachePath, new CultMeshNodeOptions
+        {
+            StartServer = true,
+            Security = ServerSecurityOptions.Development(),
+            ConfigureServer = server =>
+            {
+                server.Port = 0;
+                server.AllowUnauthenticatedDatabaseMessages = true;
+            },
+            DatabaseOptions = new CultNetDatabaseOptions
+            {
+                RuntimeId = "runtime-a",
+                Shards = new[]
+                {
+                    new CultNetShardDescriptor("arena", "runtime-a", epoch: 4, isPrimary: true)
+                }
+            }
+        });
+
+        var now = DateTimeOffset.UtcNow;
+        var leases = new CultMeshAuthorityLeaseCatalog();
+        var lease = new CultMeshAuthorityLease(
+            "lease-witness-1",
+            "default",
+            "authorized-witness",
+            new[] { CultMeshPeerRoles.SimulationObserver },
+            new[] { "arena" },
+            "odin",
+            now.AddMinutes(-1),
+            now.AddMinutes(10),
+            signature: "sig-witness",
+            authorityEpoch: 4);
+        leases.Upsert(lease);
+
+        var peers = new CultMeshPeerCatalog();
+        peers.Upsert(new CultMeshPeerCard(
+            "authorized-witness",
+            "default",
+            Array.Empty<string>(),
+            new[] { CultMeshPeerRoles.SimulationObserver },
+            new[] { "arena" },
+            authorityLeaseId: lease.LeaseId));
+
+        using var defaultDenySession = CultMesh.CreateGameSession(node, new CultMeshGameSessionOptions
+        {
+            VerseId = "default",
+            ServeSimulationObservations = true,
+            ServeVerseDiscovery = false,
+            ServePeerExchange = false,
+            AuthorityLeases = leases,
+            PeerCatalog = peers
+        });
+
+        using var defaultClient = new Client(ClientSecurityOptions.Development());
+        var defaultErrorTcs = new TaskCompletionSource<CultNetErrorMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        defaultClient.OnCultNet<CultNetErrorMessage>(err => defaultErrorTcs.TrySetResult(err));
+        defaultClient.Connect("127.0.0.1", node.Server.Port);
+        var defaultDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (!defaultClient.Connected && DateTime.UtcNow < defaultDeadline)
+        {
+            await Task.Delay(10);
+        }
+        defaultClient.Connected.Should().BeTrue();
+        defaultClient.Register("w1@example.test", "witness1", "StrongPass!1");
+        while (!defaultClient.Verified && DateTime.UtcNow < defaultDeadline)
+        {
+            await Task.Delay(10);
+        }
+        defaultClient.Verified.Should().BeTrue();
+
+        defaultClient.SendCultNet(new CultNetSimulationObservationMessage
+        {
+            MessageId = "obs-default-deny",
+            Observation = new CultNetSimulationObservation
+            {
+                WitnessRuntimeId = "authorized-witness",
+                ShardId = "arena",
+                ShardEpoch = 4,
+                Frame = 1,
+                SubjectId = "bob",
+                ClaimKind = "hit",
+                ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "1")
+            }
+        });
+        var defaultErr = await defaultErrorTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        defaultErr.Error.Should().Contain("denied");
+        defaultDenySession.ObservationHub.Observations.Should().BeEmpty();
+        defaultClient.Disconnect();
+        defaultDenySession.Dispose();
+
+        using var session = CultMesh.CreateGameSession(node, new CultMeshGameSessionOptions
+        {
+            VerseId = "default",
+            ServeSimulationObservations = true,
+            ServeVerseDiscovery = false,
+            ServePeerExchange = false,
+            AuthorityLeases = leases,
+            PeerCatalog = peers,
+            AuthorityResolver = new CultMeshAuthorityResolver(
+                leases,
+                new AllowValidSignatureVerifier(),
+                new NoRevocations(),
+                CultMeshSystemClock.Instance)
+        });
+
+        using var client = new Client(ClientSecurityOptions.Development());
+        var errorTcs = new TaskCompletionSource<CultNetErrorMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var candidateTcs = new TaskCompletionSource<CultNetSimulationConsensusCandidateMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnCultNet<CultNetErrorMessage>(err => errorTcs.TrySetResult(err));
+        client.OnCultNet<CultNetSimulationConsensusCandidateMessage>(cand => candidateTcs.TrySetResult(cand));
+
+        client.Connect("127.0.0.1", node.Server.Port);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (!client.Connected && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+        client.Connected.Should().BeTrue();
+        client.Register("w2@example.test", "witness2", "StrongPass!2");
+        while (!client.Verified && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+        client.Verified.Should().BeTrue();
+
+        // 1. Unauthorized witness over the wire must be rejected and NOT enter ObservationHub.
+        client.SendCultNet(new CultNetSimulationObservationMessage
+        {
+            MessageId = "obs-denied-1",
+            Observation = new CultNetSimulationObservation
+            {
+                WitnessRuntimeId = "rogue-witness",
+                ShardId = "arena",
+                ShardEpoch = 4,
+                Frame = 1,
+                SubjectId = "bob",
+                ClaimKind = "hit",
+                ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "1")
+            }
+        });
+
+        var err = await errorTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        err.Error.Should().Contain("denied");
+        session.ObservationHub.Observations.Should().BeEmpty();
+
+        // 2. Authorized witness with valid lease IS admitted into ObservationHub.
+        client.SendCultNet(new CultNetSimulationObservationMessage
+        {
+            MessageId = "obs-ok-1",
+            Observation = new CultNetSimulationObservation
+            {
+                WitnessRuntimeId = "authorized-witness",
+                ShardId = "arena",
+                ShardEpoch = 4,
+                Frame = 2,
+                SubjectId = "bob",
+                ClaimKind = "hit",
+                ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "2")
+            }
+        });
+
+        var cand = await candidateTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cand.MessageId.Should().Be("obs-ok-1");
+        cand.SubjectId.Should().Be("bob");
+        session.ObservationHub.Observations.Should().HaveCount(1);
+    }
+
     private sealed class AllowValidSignatureVerifier : ICultMeshAuthoritySignatureVerifier
     {
         public bool Verify(CultMeshAuthorityLease lease) => !string.IsNullOrWhiteSpace(lease.Signature);
