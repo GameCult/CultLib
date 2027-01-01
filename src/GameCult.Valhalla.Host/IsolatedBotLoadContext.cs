@@ -46,7 +46,7 @@ namespace GameCult.Valhalla.Host
                 {
                     throw new ArgumentException($"Sibling assembly '{kv.Key}' cannot have a null buffer.", nameof(preAuditedSiblings));
                 }
-                _preAuditedSiblings.Add(kv.Key, kv.Value);
+                _preAuditedSiblings.Add(kv.Key, (byte[])kv.Value.Clone());
             }
 
             _loadedSiblings = new Dictionary<string, Assembly>(_preAuditedSiblings.Count, StringComparer.OrdinalIgnoreCase);

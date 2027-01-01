@@ -429,6 +429,7 @@ namespace GameCult.Valhalla
             finally
             {
                 Dictionary<int, string>? disposeFailures = null;
+                OperationCanceledException? disposeCancellation = null;
                 for (int s = 0; s < sideCount; s++)
                 {
                     if (brains[s] is IDisposable disposable)
@@ -437,12 +438,21 @@ namespace GameCult.Valhalla
                         {
                             disposable.Dispose();
                         }
+                        catch (OperationCanceledException oce) when (cancellationToken.IsCancellationRequested)
+                        {
+                            disposeCancellation ??= oce;
+                        }
                         catch (Exception ex)
                         {
                             disposeFailures ??= new Dictionary<int, string>();
                             disposeFailures[s] = ex.Message;
                         }
                     }
+                }
+
+                if (primaryException == null && disposeCancellation != null)
+                {
+                    ExceptionDispatchInfo.Capture(disposeCancellation).Throw();
                 }
 
                 if (primaryException == null && disposeFailures != null && result != null)
@@ -467,7 +477,9 @@ namespace GameCult.Valhalla
                                 orig.DecisionStopwatchTicks,
                                 orig.DecisionCalls,
                                 orig.MaxDecisionMs,
-                                orig.Metrics);
+                                orig.Metrics,
+                                orig.PostWarmupDecisionStopwatchTicks,
+                                orig.PostWarmupDecisionCalls);
                         }
                         else
                         {

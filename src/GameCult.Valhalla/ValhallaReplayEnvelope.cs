@@ -215,7 +215,7 @@ namespace GameCult.Valhalla
     }
 
     /// <summary>
-    /// Immutable deterministic replay envelope (VHLR v2) with bounded, validated versioned binary serialization.
+    /// Immutable deterministic replay envelope (VHLR v3 (v2 read-compatible)) with bounded, validated versioned binary serialization.
     /// </summary>
     public sealed class ValhallaReplayEnvelope
     {
@@ -501,7 +501,7 @@ namespace GameCult.Valhalla
         }
 
         /// <summary>
-        /// Serializes this replay envelope in deterministic VHLR v2 binary format to <paramref name="stream"/>.
+        /// Serializes this replay envelope in deterministic VHLR v3 (v2 read-compatible) binary format to <paramref name="stream"/>.
         /// </summary>
         public void Write(Stream stream)
         {
@@ -511,7 +511,7 @@ namespace GameCult.Valhalla
         }
 
         /// <summary>
-        /// Serializes this replay envelope in deterministic VHLR v2 binary format to <paramref name="writer"/>.
+        /// Serializes this replay envelope in deterministic VHLR v3 (v2 read-compatible) binary format to <paramref name="writer"/>.
         /// </summary>
         public void Write(BinaryWriter writer)
         {
@@ -1081,12 +1081,12 @@ namespace GameCult.Valhalla
     }
 
     /// <summary>
-    /// Verifies deterministic replay determinism against a recorded <see cref="ValhallaReplayEnvelope"/> (VHLR v2).
+    /// Verifies deterministic replay determinism against a recorded <see cref="ValhallaReplayEnvelope"/> (VHLR v3 (v2 read-compatible)).
     /// </summary>
     public static class ValhallaReplayVerifier
     {
         /// <summary>
-        /// Compares <paramref name="actual"/> against <paramref name="expected"/> across every VHLR v2 field.
+        /// Compares <paramref name="actual"/> against <paramref name="expected"/> across every VHLR v3 (v2 read-compatible) field.
         /// </summary>
         public static ReplayVerifyResult Verify(
             ValhallaReplayEnvelope expected,

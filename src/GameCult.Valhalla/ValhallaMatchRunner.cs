@@ -377,7 +377,7 @@ namespace GameCult.Valhalla
         /// <summary>Per-side match results ordered by side ID.</summary>
         public IReadOnlyList<SideMatchResult> SideResults { get; }
 
-        /// <summary>Optional deterministic replay envelope (VHLR v2) when replay capture was enabled.</summary>
+        /// <summary>Optional deterministic replay envelope (VHLR v3 (v2 read-compatible)) when replay capture was enabled.</summary>
         public ValhallaReplayEnvelope? Replay { get; }
 
         /// <summary>True when at least one side was disqualified/forfeited for CPU budget.</summary>
@@ -661,6 +661,13 @@ namespace GameCult.Valhalla
                     {
                         throw new InvalidOperationException($"Host GetPlacements() must return {sideCount} entries.");
                     }
+                    for (int s = 0; s < sideCount; s++)
+                    {
+                        if (rawPlacements[s] < 1)
+                        {
+                            throw new InvalidOperationException($"Host GetPlacements()[{s}] must be >= 1 (got {rawPlacements[s]}).");
+                        }
+                    }
                     placements = rawPlacements;
                 }
                 catch (OperationCanceledException)
@@ -691,7 +698,9 @@ namespace GameCult.Valhalla
                     }
                 }
             }
-            int forfeitRank = anyNonForfeited ? maxNonForfeitedRank + 1 : 1;
+            int forfeitRank = anyNonForfeited
+                ? (maxNonForfeitedRank == int.MaxValue ? int.MaxValue : maxNonForfeitedRank + 1)
+                : 1;
 
             var sideResults = new SideMatchResult[sideCount];
             for (int s = 0; s < sideCount; s++)

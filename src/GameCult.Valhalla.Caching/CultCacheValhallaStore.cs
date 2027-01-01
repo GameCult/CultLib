@@ -196,6 +196,8 @@ namespace GameCult.Valhalla.Caching
 
             lock (_commitLock)
             {
+                _cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
+
                 for (int attempt = 1; attempt <= MaxCommitAttempts; attempt++)
                 {
                     ValhallaChampionDocument? currentChamp = _cache.Get<ValhallaChampionDocument>(champKey);
@@ -275,6 +277,10 @@ namespace GameCult.Valhalla.Caching
                             batch.Expect(champKey, currentChamp);
                             batch.Expect(hypKey, currentHyp);
                             batch.Expect(candKey, currentCand);
+                            if (runKey.HasValue)
+                            {
+                                batch.Expect(runKey.Value, evalRun);
+                            }
                             batch.Upsert(nextDoc, new CultRecordHandle<ValhallaChampionDocument>(champKey));
                             batch.Upsert(hypDoc, new CultRecordHandle<ValhallaHypothesisDocument>(hypKey));
                         });
@@ -496,6 +502,8 @@ namespace GameCult.Valhalla.Caching
 
             lock (_commitLock)
             {
+                _cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
+
                 for (int attempt = 1; attempt <= MaxCommitAttempts; attempt++)
                 {
                     ValhallaRunSummaryDocument? curSummary = _cache.Get<ValhallaRunSummaryDocument>(summaryKey);
