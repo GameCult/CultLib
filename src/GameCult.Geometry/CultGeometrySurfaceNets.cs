@@ -9,20 +9,11 @@ namespace GameCult.Geometry
     /// </summary>
     public static class CultGeometrySurfaceNets
     {
-        // For axis A, the two perpendicular axes in (u, v) order. Axis 0 (X) pairs (Y, Z) and axis
-        // 2 (Z) pairs (X, Y): both right-handed, u x v == +A_hat. Axis 1 (Y) pairs (X, Z), which is
-        // left-handed (X x Z == -Y). OrientationSign below records that mirroring explicitly so
-        // quad winding can be derived from it instead of a per-quad geometric test.
-        private static readonly (int U, int V)[] PerpAxes = { (1, 2), (0, 2), (0, 1) };
-
         // +1 when (PerpAxes[axis].U, .V) is right-handed, -1 when it is mirrored (axis 1 only).
         private static readonly int[] OrientationSign = { 1, -1, 1 };
 
         // The perimeter loop around a crossing edge, in perpendicular (u, v) space: a proper square
-        // loop (0,0) -> (1,0) -> (1,1) -> (0,1), not a diagonal cross. Added to a cell's own
-        // coordinate it gives the axis's four parallel edges inside that cell (for vertex
-        // placement); shifted by -1 it gives the four cells that share a crossing edge (for quad
-        // assembly). One table, two uses, instead of three axis-specific copies of each.
+        // loop (0,0) -> (1,0) -> (1,1) -> (0,1), not a diagonal cross.
         private static readonly (int U, int V)[] PerimeterLoop = { (0, 0), (1, 0), (1, 1), (0, 1) };
 
         /// <summary>
@@ -79,21 +70,25 @@ namespace GameCult.Geometry
             var sizeX = samples.GetLength(0);
             var sizeY = samples.GetLength(1);
             var sizeZ = samples.GetLength(2);
-            var cellCounts = new[] { sizeX - 1, sizeY - 1, sizeZ - 1 };
+            var cellCountX = sizeX - 1;
+            var cellCountY = sizeY - 1;
+            var cellCountZ = sizeZ - 1;
 
-            var vertexIndex = new Dictionary<(int, int, int), uint>();
+            var vertexIndices = new int[checked(cellCountX * cellCountY * cellCountZ)];
+            Array.Fill(vertexIndices, -1);
             var positions = new List<float>();
 
-            for (var cx = 0; cx < cellCounts[0]; cx++)
-            for (var cy = 0; cy < cellCounts[1]; cy++)
-            for (var cz = 0; cz < cellCounts[2]; cz++)
+            for (var cx = 0; cx < cellCountX; cx++)
+            for (var cy = 0; cy < cellCountY; cy++)
+            for (var cz = 0; cz < cellCountZ; cz++)
             {
-                var cellCoord = new[] { cx, cy, cz };
-                var vertex = CellVertex(samples, cellCoord, isoValue, origin, cellSize);
-                if (vertex == null) continue;
+                if (!TryComputeCellVertex(samples, cx, cy, cz, isoValue, origin, cellSize, out var vertex))
+                {
+                    continue;
+                }
 
-                vertexIndex[(cx, cy, cz)] = (uint)(positions.Count / 3);
-                Append(vertex.Value, positions);
+                vertexIndices[CellFlatIndex(cx, cy, cz, cellCountY, cellCountZ)] = positions.Count / 3;
+                Append(vertex, positions);
             }
 
             var quads = new List<uint>();
@@ -103,46 +98,45 @@ namespace GameCult.Geometry
             for (var y = 0; y < sizeY; y++)
             for (var z = 0; z < sizeZ; z++)
             {
-                var coord = new[] { x, y, z };
+                var sample = samples[x, y, z];
 
-                for (byte axis = 0; axis < 3; axis++)
+                if (x < cellCountX && y >= 1 && y < cellCountY && z >= 1 && z < cellCountZ)
                 {
-                    // Only an edge whose far endpoint is still inside the grid can cross into a
-                    // quad. Bounding the loop with this one condition, instead of a helper that
-                    // returned a bool for the caller to branch on, leaves one path through the
-                    // rest of the body instead of two that happened to produce the same result.
-                    if (coord[axis] < cellCounts[axis])
-                    {
-                        var other = (int[])coord.Clone();
-                        other[axis] += 1;
+                    TryEmitQuad(
+                        x, y, z, 0,
+                        sample, samples[x + 1, y, z], isoValue,
+                        vertexIndices,
+                        CellFlatIndex(x, y - 1, z - 1, cellCountY, cellCountZ),
+                        CellFlatIndex(x, y, z - 1, cellCountY, cellCountZ),
+                        CellFlatIndex(x, y, z, cellCountY, cellCountZ),
+                        CellFlatIndex(x, y - 1, z, cellCountY, cellCountZ),
+                        quads, quadEdges);
+                }
 
-                        var inside = IsInside(samples[x, y, z], isoValue);
-                        var otherInside = IsInside(samples[other[0], other[1], other[2]], isoValue);
-                        if (inside != otherInside && TryGetQuadCells(cellCounts, coord, axis, out var cells))
-                        {
-                            // The four cells around a crossing edge each contain that same crossing
-                            // edge among their own twelve, so each of them is mixed and has a
-                            // vertex: this indexer cannot miss without the extraction invariant
-                            // already being broken.
-                            var v = new uint[4];
-                            for (var i = 0; i < 4; i++) v[i] = vertexIndex[cells[i]];
+                if (y < cellCountY && x >= 1 && x < cellCountX && z >= 1 && z < cellCountZ)
+                {
+                    TryEmitQuad(
+                        x, y, z, 1,
+                        sample, samples[x, y + 1, z], isoValue,
+                        vertexIndices,
+                        CellFlatIndex(x - 1, y, z - 1, cellCountY, cellCountZ),
+                        CellFlatIndex(x, y, z - 1, cellCountY, cellCountZ),
+                        CellFlatIndex(x, y, z, cellCountY, cellCountZ),
+                        CellFlatIndex(x - 1, y, z, cellCountY, cellCountZ),
+                        quads, quadEdges);
+                }
 
-                            // Orientation comes only from which endpoint is inside and the axis's
-                            // fixed handedness (OrientationSign) - never from the quad's own
-                            // geometry, so degenerate (zero-area) quads still orient consistently
-                            // with their neighbours.
-                            if (inside == (OrientationSign[axis] < 0))
-                            {
-                                (v[1], v[3]) = (v[3], v[1]);
-                            }
-
-                            quads.Add(v[0]);
-                            quads.Add(v[1]);
-                            quads.Add(v[2]);
-                            quads.Add(v[3]);
-                            quadEdges.Add(new CultGeometryGridEdge(x, y, z, axis));
-                        }
-                    }
+                if (z < cellCountZ && x >= 1 && x < cellCountX && y >= 1 && y < cellCountY)
+                {
+                    TryEmitQuad(
+                        x, y, z, 2,
+                        sample, samples[x, y, z + 1], isoValue,
+                        vertexIndices,
+                        CellFlatIndex(x - 1, y - 1, z, cellCountY, cellCountZ),
+                        CellFlatIndex(x, y - 1, z, cellCountY, cellCountZ),
+                        CellFlatIndex(x, y, z, cellCountY, cellCountZ),
+                        CellFlatIndex(x - 1, y, z, cellCountY, cellCountZ),
+                        quads, quadEdges);
                 }
             }
 
@@ -156,95 +150,154 @@ namespace GameCult.Geometry
 
         private static bool IsInside(float sample, float isoValue) => sample <= isoValue;
 
-        private static float3? CellVertex(
+        private static int CellFlatIndex(int cx, int cy, int cz, int cellCountY, int cellCountZ) =>
+            ((cx * cellCountY) + cy) * cellCountZ + cz;
+
+        private static void TryEmitQuad(
+            int x,
+            int y,
+            int z,
+            byte axis,
+            float startSample,
+            float endSample,
+            float isoValue,
+            int[] vertexIndices,
+            int c0,
+            int c1,
+            int c2,
+            int c3,
+            List<uint> quads,
+            List<CultGeometryGridEdge> quadEdges)
+        {
+            var inside = IsInside(startSample, isoValue);
+            var otherInside = IsInside(endSample, isoValue);
+            if (inside == otherInside)
+            {
+                return;
+            }
+
+            var v0 = (uint)vertexIndices[c0];
+            var v1 = (uint)vertexIndices[c1];
+            var v2 = (uint)vertexIndices[c2];
+            var v3 = (uint)vertexIndices[c3];
+
+            // Orientation comes only from which endpoint is inside and the axis's fixed handedness
+            // (OrientationSign) - never from the quad's own geometry, so degenerate (zero-area)
+            // quads still orient consistently with their neighbours.
+            if (inside == (OrientationSign[axis] < 0))
+            {
+                (v1, v3) = (v3, v1);
+            }
+
+            quads.Add(v0);
+            quads.Add(v1);
+            quads.Add(v2);
+            quads.Add(v3);
+            quadEdges.Add(new CultGeometryGridEdge(x, y, z, axis));
+        }
+
+        private static bool TryComputeCellVertex(
             float[,,] samples,
-            int[] cellCoord,
+            int cx,
+            int cy,
+            int cz,
             float isoValue,
             float3 origin,
-            float cellSize)
+            float cellSize,
+            out float3 vertex)
         {
             var sum = float3.zero;
             var count = 0;
 
-            for (byte axis = 0; axis < 3; axis++)
+            AccumulateAxisEdgesX(samples, cx, cy, cz, isoValue, ref sum, ref count);
+            AccumulateAxisEdgesY(samples, cx, cy, cz, isoValue, ref sum, ref count);
+            AccumulateAxisEdgesZ(samples, cx, cy, cz, isoValue, ref sum, ref count);
+
+            if (count == 0)
             {
-                AccumulateAxisEdges(samples, cellCoord, axis, isoValue, origin, cellSize, ref sum, ref count);
+                vertex = float3.zero;
+                return false;
             }
 
-            return count == 0 ? null : sum / count;
+            vertex = origin + (sum / count) * cellSize;
+            return true;
         }
 
-        private static void AccumulateAxisEdges(
+        private static void AccumulateAxisEdgesX(
             float[,,] samples,
-            int[] cellCoord,
-            byte axis,
+            int cx,
+            int cy,
+            int cz,
             float isoValue,
-            float3 origin,
-            float cellSize,
             ref float3 sum,
             ref int count)
         {
-            var (u, v) = PerpAxes[axis];
-
             for (var i = 0; i < 4; i++)
             {
-                var start = (int[])cellCoord.Clone();
-                start[u] += PerimeterLoop[i].U;
-                start[v] += PerimeterLoop[i].V;
-
-                var end = (int[])start.Clone();
-                end[axis] += 1;
-
-                var startValue = samples[start[0], start[1], start[2]];
-                var endValue = samples[end[0], end[1], end[2]];
+                var sy = cy + PerimeterLoop[i].U;
+                var sz = cz + PerimeterLoop[i].V;
+                var startValue = samples[cx, sy, sz];
+                var endValue = samples[cx + 1, sy, sz];
                 if (IsInside(startValue, isoValue) == IsInside(endValue, isoValue)) continue;
 
-                var startPosition = origin + new float3(start[0], start[1], start[2]) * cellSize;
-                var endPosition = origin + new float3(end[0], end[1], end[2]) * cellSize;
-                sum += Interpolate(startPosition, startValue, endPosition, endValue, isoValue);
+                var t = InterpolateFactor(startValue, endValue, isoValue);
+                sum += new float3(cx + t, sy, sz);
                 count++;
             }
         }
 
-        private static float3 Interpolate(float3 first, float firstValue, float3 second, float secondValue, float isoValue)
+        private static void AccumulateAxisEdgesY(
+            float[,,] samples,
+            int cx,
+            int cy,
+            int cz,
+            float isoValue,
+            ref float3 sum,
+            ref int count)
         {
-            // A straddling edge has exactly one endpoint <= isoValue and the other > isoValue, so
-            // delta is always non-zero (.NET preserves subnormals; there is no value of delta for
-            // which a fallback produces a better answer than the exact interpolation).
-            var amount = (isoValue - firstValue) / (secondValue - firstValue);
-            return math.lerp(first, second, amount);
-        }
-
-        // The four cells that share the grid edge from (x, y, z) to (x, y, z) + e_axis, listed as a
-        // perimeter loop around the edge (not crossed diagonally) so the caller can build a quad
-        // directly from them. The edge's own coordinate is unchanged for all four cells: it is
-        // guaranteed to already index a valid cell there because the caller's own loop bound
-        // already verified coord[axis] < cellCounts[axis].
-        private static bool TryGetQuadCells(int[] cellCounts, int[] coord, byte axis, out (int, int, int)[] cells)
-        {
-            cells = Array.Empty<(int, int, int)>();
-            var (u, v) = PerpAxes[axis];
-
-            if (!InRange(coord[u] - 1, cellCounts[u]) || !InRange(coord[u], cellCounts[u]) ||
-                !InRange(coord[v] - 1, cellCounts[v]) || !InRange(coord[v], cellCounts[v]))
-            {
-                return false;
-            }
-
-            var result = new (int, int, int)[4];
             for (var i = 0; i < 4; i++)
             {
-                var cell = (int[])coord.Clone();
-                cell[u] += PerimeterLoop[i].U - 1;
-                cell[v] += PerimeterLoop[i].V - 1;
-                result[i] = (cell[0], cell[1], cell[2]);
-            }
+                var sx = cx + PerimeterLoop[i].U;
+                var sz = cz + PerimeterLoop[i].V;
+                var startValue = samples[sx, cy, sz];
+                var endValue = samples[sx, cy + 1, sz];
+                if (IsInside(startValue, isoValue) == IsInside(endValue, isoValue)) continue;
 
-            cells = result;
-            return true;
+                var t = InterpolateFactor(startValue, endValue, isoValue);
+                sum += new float3(sx, cy + t, sz);
+                count++;
+            }
         }
 
-        private static bool InRange(int value, int count) => value >= 0 && value < count;
+        private static void AccumulateAxisEdgesZ(
+            float[,,] samples,
+            int cx,
+            int cy,
+            int cz,
+            float isoValue,
+            ref float3 sum,
+            ref int count)
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                var sx = cx + PerimeterLoop[i].U;
+                var sy = cy + PerimeterLoop[i].V;
+                var startValue = samples[sx, sy, cz];
+                var endValue = samples[sx, sy, cz + 1];
+                if (IsInside(startValue, isoValue) == IsInside(endValue, isoValue)) continue;
+
+                var t = InterpolateFactor(startValue, endValue, isoValue);
+                sum += new float3(sx, sy, cz + t);
+                count++;
+            }
+        }
+
+        private static float InterpolateFactor(float firstValue, float secondValue, float isoValue)
+        {
+            // A straddling edge has exactly one endpoint <= isoValue and the other > isoValue, so
+            // delta is always non-zero. Compute in double so secondValue - firstValue cannot overflow.
+            return (float)(((double)isoValue - firstValue) / ((double)secondValue - firstValue));
+        }
 
         private static void Append(float3 value, List<float> destination)
         {

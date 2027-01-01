@@ -608,4 +608,31 @@ public sealed class ExprTests
         Assert.Equal(new[] { ExprNodeKind.Input, ExprNodeKind.Param, ExprNodeKind.Const, ExprNodeKind.Pick },
             new[] { "input", "param", "const", "pick" }.Select(name => ExprNode.FromWire(name, Array.Empty<int>(), 0).Kind));
     }
+
+    [Fact]
+    public void SubstituteConflictLeavesBuilderStateUnchanged()
+    {
+        var stencilBuilder = new ExprBuilder();
+        var sx = stencilBuilder.Input("sx");
+        var sp = stencilBuilder.Param("p", 2.0f);
+        var sy = stencilBuilder.Input("unmapped");
+        stencilBuilder.Output("out", stencilBuilder.Call("add", stencilBuilder.Call("add", sx, sp), sy));
+        var stencil = stencilBuilder.Build();
+
+        var host = new ExprBuilder();
+        var hx = host.Input("hx");
+        var hp = host.Param("p", 1.0f);
+        var baseline = host.Call("add", hx, hp);
+
+        var ex = Assert.Throws<ExprGraphException>(() =>
+            host.Substitute(stencil, new Dictionary<string, ExprValue> { ["sx"] = baseline }));
+        Assert.Equal("port-conflict", ex.Rule);
+
+        // Neither "unmapped" nor the stencil's intermediate nodes were added to host.
+        host.Output("out", baseline);
+        var built = host.Build();
+        Assert.Equal(new[] { "hx" }, built.InputNames);
+        Assert.Equal(new[] { "p" }, built.ParamNames);
+        Assert.Equal(new[] { BitConverter.SingleToInt32Bits(1.0f) }, built.ParamDefaultBits);
+    }
 }

@@ -1,6 +1,6 @@
 using System;
+using System.Buffers;
 using System.Globalization;
-using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using GameCult.Caching;
@@ -48,9 +48,9 @@ namespace GameCult.Geometry
         {
             if (domain == null) throw new ArgumentNullException(nameof(domain));
             return new CultRecordKey("geometry:domain:" + StableHash(
-                domain.RootKey,
-                domain.SourceRuntime,
-                domain.Root.StableFingerprint()));
+                domain.RootKey ?? string.Empty,
+                domain.SourceRuntime ?? string.Empty,
+                domain.Root?.StableFingerprint() ?? string.Empty));
         }
     }
 
@@ -87,17 +87,26 @@ namespace GameCult.Geometry
 
         public string StableFingerprint()
         {
-            var parts = new[]
+            var claims = Claims ?? Array.Empty<CultGeometryFeatureClaim>();
+            var children = Children ?? Array.Empty<CultGeometryDomainNode>();
+            var parts = new string[5 + claims.Length + children.Length];
+            parts[0] = Name ?? string.Empty;
+            parts[1] = Kind ?? string.Empty;
+            parts[2] = StableVector(Translation);
+            parts[3] = StableVector(RotationXyzw);
+            parts[4] = Seed.ToString(CultureInfo.InvariantCulture);
+
+            var offset = 5;
+            for (var i = 0; i < claims.Length; i++)
             {
-                Name,
-                Kind,
-                StableVector(Translation),
-                StableVector(RotationXyzw),
-                Seed.ToString(CultureInfo.InvariantCulture)
+                parts[offset + i] = claims[i]?.StableFingerprint() ?? string.Empty;
             }
-                .Concat(Claims.Select(claim => claim.StableFingerprint()))
-                .Concat(Children.Select(child => child.StableFingerprint()))
-                .ToArray();
+
+            offset += claims.Length;
+            for (var i = 0; i < children.Length; i++)
+            {
+                parts[offset + i] = children[i]?.StableFingerprint() ?? string.Empty;
+            }
 
             return StableArray(parts);
         }
@@ -138,14 +147,14 @@ namespace GameCult.Geometry
         public string LoweringPolicy { get; set; } = string.Empty;
 
         public string StableFingerprint() => StableArray([
-            Name,
+            Name ?? string.Empty,
             StableVector(Translation),
             StableVector(RotationXyzw),
             StableVector(SupportCenter),
             StableVector(SupportSize),
-            Kind,
+            Kind ?? string.Empty,
             Material.ToString(CultureInfo.InvariantCulture),
-            LoweringPolicy
+            LoweringPolicy ?? string.Empty
         ]);
     }
 
@@ -207,8 +216,8 @@ namespace GameCult.Geometry
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             return new CultRecordKey("geometry:request:" + StableHash(
-                request.DomainKey.Key.Value,
-                request.WorkerGroup,
+                request.DomainKey.Key.Value ?? string.Empty,
+                request.WorkerGroup ?? string.Empty,
                 StableVector(request.CameraPosition),
                 StableVector(request.FrustumMin),
                 StableVector(request.FrustumMax),
@@ -253,8 +262,8 @@ namespace GameCult.Geometry
         {
             if (cut == null) throw new ArgumentNullException(nameof(cut));
             return new CultRecordKey("geometry:cut:" + StableHash(
-                cut.RequestKey.Key.Value,
-                cut.CutId,
+                cut.RequestKey.Key.Value ?? string.Empty,
+                cut.CutId ?? string.Empty,
                 StableArray(cut.SelectedNodes),
                 StableArray(cut.DeferredChildRequests),
                 StableArray(cut.ParentFallbackNodes)));
@@ -366,12 +375,12 @@ namespace GameCult.Geometry
         {
             if (chunk == null) throw new ArgumentNullException(nameof(chunk));
             return new CultRecordKey("geometry:chunk:" + StableHash(
-                chunk.CutKey.Key.Value,
-                chunk.ChunkId,
-                chunk.SelectedCutId,
+                chunk.CutKey.Key.Value ?? string.Empty,
+                chunk.ChunkId ?? string.Empty,
+                chunk.SelectedCutId ?? string.Empty,
                 StableArray(chunk.SourceDomainKeys),
                 StableArray(chunk.SourceClaimKeys),
-                chunk.RenderMesh.StableFingerprint(),
+                chunk.RenderMesh?.StableFingerprint() ?? string.Empty,
                 chunk.ColliderMesh?.StableFingerprint() ?? string.Empty));
         }
     }
@@ -398,40 +407,156 @@ namespace GameCult.Geometry
         public uint[] TriangleMaterials { get; set; } = Array.Empty<uint>();
 
         [IgnoreMember]
-        public int TriangleCount => Indices.Length / 3;
+        public int TriangleCount => (Indices?.Length ?? 0) / 3;
 
         public string StableFingerprint() => StableHash(
             StableVector(Positions),
             StableVector(Normals),
             StableVector(Uvs),
-            string.Join(",", Indices.Select(value => value.ToString(CultureInfo.InvariantCulture))),
-            string.Join(",", TriangleMaterials.Select(value => value.ToString(CultureInfo.InvariantCulture))));
+            StableUIntVector(Indices),
+            StableUIntVector(TriangleMaterials));
     }
 
     internal static class CultGeometryDocuments
     {
-        public static string StableHash(params string[] parts)
+        private const string HexDigits = "0123456789abcdef";
+
+        public static string StableHash(params string?[] parts)
         {
-            using var sha = SHA256.Create();
-            var canonical = string.Join("\u001f", parts);
-            var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(canonical));
-            return string.Concat(bytes.Select(value => value.ToString("x2")));
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            ReadOnlySpan<byte> separator = stackalloc byte[] { 0x1f };
+            for (var i = 0; i < parts.Length; i++)
+            {
+                if (i > 0)
+                {
+                    hash.AppendData(separator);
+                }
+
+                AppendUtf8(hash, parts[i] ?? string.Empty);
+            }
+
+            Span<byte> digest = stackalloc byte[32];
+            hash.TryGetHashAndReset(digest, out _);
+            Span<char> hex = stackalloc char[64];
+            for (var i = 0; i < digest.Length; i++)
+            {
+                var b = digest[i];
+                hex[i * 2] = HexDigits[b >> 4];
+                hex[i * 2 + 1] = HexDigits[b & 0x0f];
+            }
+
+            return new string(hex);
         }
 
-        public static string StableVector(float[] values)
+        public static string StableVector(float[]? values)
         {
-            return string.Join(",", values.Select(StableFloat));
+            if (values == null || values.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            var length = values.Length * 9 - 1;
+            return string.Create(length, values, static (chars, items) =>
+            {
+                var pos = 0;
+                for (var i = 0; i < items.Length; i++)
+                {
+                    if (i > 0)
+                    {
+                        chars[pos++] = ',';
+                    }
+
+                    WriteStableFloat(chars.Slice(pos, 8), items[i]);
+                    pos += 8;
+                }
+            });
         }
 
         public static string StableFloat(float value)
         {
-            return BitConverter.ToUInt32(BitConverter.GetBytes(value), 0)
-                .ToString("x8", CultureInfo.InvariantCulture);
+            Span<char> chars = stackalloc char[8];
+            WriteStableFloat(chars, value);
+            return new string(chars);
         }
 
-        public static string StableArray(string[] values)
+        public static string StableArray(string?[]? values)
         {
-            return string.Join("\u001e", values);
+            if (values == null || values.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            var builder = new StringBuilder();
+            for (var i = 0; i < values.Length; i++)
+            {
+                if (i > 0)
+                {
+                    builder.Append('\u001e');
+                }
+
+                builder.Append(values[i] ?? string.Empty);
+            }
+
+            return builder.ToString();
+        }
+
+        public static string StableUIntVector(uint[]? values)
+        {
+            if (values == null || values.Length == 0)
+            {
+                return string.Empty;
+            }
+
+            var builder = new StringBuilder();
+            for (var i = 0; i < values.Length; i++)
+            {
+                if (i > 0)
+                {
+                    builder.Append(',');
+                }
+
+                builder.Append(values[i].ToString(CultureInfo.InvariantCulture));
+            }
+
+            return builder.ToString();
+        }
+
+        private static void WriteStableFloat(Span<char> destination, float value)
+        {
+            var bits = unchecked((uint)BitConverter.SingleToInt32Bits(value == 0f ? 0f : value));
+            for (var i = 7; i >= 0; i--)
+            {
+                destination[i] = HexDigits[(int)(bits & 0xfu)];
+                bits >>= 4;
+            }
+        }
+
+        private static void AppendUtf8(IncrementalHash hash, string value)
+        {
+            if (value.Length == 0)
+            {
+                return;
+            }
+
+            var maxBytes = Encoding.UTF8.GetMaxByteCount(value.Length);
+            if (maxBytes <= 512)
+            {
+                Span<byte> stackBuffer = stackalloc byte[512];
+                var written = Encoding.UTF8.GetBytes(value.AsSpan(), stackBuffer);
+                hash.AppendData(stackBuffer.Slice(0, written));
+                return;
+            }
+
+            var rented = ArrayPool<byte>.Shared.Rent(maxBytes);
+            try
+            {
+                var written = Encoding.UTF8.GetBytes(value.AsSpan(), rented);
+                hash.AppendData(rented.AsSpan(0, written));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
         }
     }
 }

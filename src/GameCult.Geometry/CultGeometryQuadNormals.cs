@@ -17,8 +17,20 @@ namespace GameCult.Geometry
         public static float[] FaceWeighted(CultGeometryQuadMesh mesh)
         {
             if (mesh == null) throw new ArgumentNullException(nameof(mesh));
+            if (mesh.Positions == null) throw new ArgumentException("Mesh positions cannot be null.", nameof(mesh));
+            if (mesh.Quads == null) throw new ArgumentException("Mesh quads cannot be null.", nameof(mesh));
+            if (mesh.Positions.Length % 3 != 0)
+            {
+                throw new ArgumentException("Positions length must be a multiple of 3.", nameof(mesh));
+            }
 
-            var sums = new float3[mesh.VertexCount];
+            if (mesh.Quads.Length % 4 != 0)
+            {
+                throw new ArgumentException("Quads length must be a multiple of 4.", nameof(mesh));
+            }
+
+            var vertexCount = mesh.VertexCount;
+            var sums = new double3[vertexCount];
             for (var quad = 0; quad < mesh.QuadCount; quad++)
             {
                 var baseIndex = quad * 4;
@@ -27,12 +39,22 @@ namespace GameCult.Geometry
                 var i2 = mesh.Quads[baseIndex + 2];
                 var i3 = mesh.Quads[baseIndex + 3];
 
+                if (i0 >= (uint)vertexCount || i1 >= (uint)vertexCount || i2 >= (uint)vertexCount || i3 >= (uint)vertexCount)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(mesh), "Quad vertex index exceeds vertex count.");
+                }
+
                 var p0 = Position(mesh.Positions, i0);
                 var p1 = Position(mesh.Positions, i1);
                 var p2 = Position(mesh.Positions, i2);
                 var p3 = Position(mesh.Positions, i3);
 
-                var faceVector = math.cross(p2 - p0, p3 - p1);
+                var d1 = p2 - p0;
+                var d2 = p3 - p1;
+                var faceVector = new double3(
+                    d1.y * d2.z - d1.z * d2.y,
+                    d1.z * d2.x - d1.x * d2.z,
+                    d1.x * d2.y - d1.y * d2.x);
 
                 sums[i0] += faceVector;
                 sums[i1] += faceVector;
@@ -40,14 +62,25 @@ namespace GameCult.Geometry
                 sums[i3] += faceVector;
             }
 
-            var normals = new float[mesh.VertexCount * 3];
+            var normals = new float[checked(vertexCount * 3)];
             for (var vertex = 0; vertex < sums.Length; vertex++)
             {
                 var sum = sums[vertex];
+                var maxAbs = Math.Max(Math.Abs(sum.x), Math.Max(Math.Abs(sum.y), Math.Abs(sum.z)));
+                var normal = float3.zero;
+                if (maxAbs > 0.0 && double.IsFinite(maxAbs))
+                {
+                    var scaled = sum / maxAbs;
+                    var length = Math.Sqrt(scaled.x * scaled.x + scaled.y * scaled.y + scaled.z * scaled.z);
+                    if (length > 0.0 && double.IsFinite(length))
+                    {
+                        normal = new float3(
+                            (float)(scaled.x / length),
+                            (float)(scaled.y / length),
+                            (float)(scaled.z / length));
+                    }
+                }
 
-                // A vertex whose contributions cancel or were all zero-area gets a zero normal;
-                // normalize follows HLSL and would return NaN for it (matches Extract's degenerate rule).
-                var normal = math.dot(sum, sum) > 0f ? math.normalize(sum) : float3.zero;
                 normals[vertex * 3] = normal.x;
                 normals[vertex * 3 + 1] = normal.y;
                 normals[vertex * 3 + 2] = normal.z;
@@ -56,10 +89,10 @@ namespace GameCult.Geometry
             return normals;
         }
 
-        private static float3 Position(float[] positions, uint index)
+        private static double3 Position(float[] positions, uint index)
         {
-            var offset = (int)index * 3;
-            return new float3(positions[offset], positions[offset + 1], positions[offset + 2]);
+            var offset = checked((int)((ulong)index * 3UL));
+            return new double3(positions[offset], positions[offset + 1], positions[offset + 2]);
         }
     }
 }

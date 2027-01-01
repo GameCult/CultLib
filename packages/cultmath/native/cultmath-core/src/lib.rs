@@ -18,7 +18,47 @@ pub unsafe extern "C" fn cultmath_apollonian_voronoi_tones(
     frame_index: i32,
     out_colors: *mut CultMathColor32,
 ) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+
     if xs.is_null() || ys.is_null() || tones.is_null() || spans.is_null() || out_colors.is_null() {
+        return -1;
+    }
+
+    if !is_aligned(xs)
+        || !is_aligned(ys)
+        || !is_aligned(tones)
+        || !is_aligned(spans)
+        || !is_aligned(out_colors)
+    {
+        return -1;
+    }
+
+    let Some(f32_bytes) = count.checked_mul(std::mem::size_of::<f32>()) else {
+        return -1;
+    };
+    let Some(u8_bytes) = count.checked_mul(std::mem::size_of::<u8>()) else {
+        return -1;
+    };
+    let Some(out_bytes) = count.checked_mul(std::mem::size_of::<CultMathColor32>()) else {
+        return -1;
+    };
+
+    let max_isize = isize::MAX as usize;
+    if f32_bytes > max_isize || u8_bytes > max_isize || out_bytes > max_isize {
+        return -1;
+    }
+
+    let out_start = out_colors as usize;
+    let Some(out_end) = out_start.checked_add(out_bytes) else {
+        return -1;
+    };
+    if overlaps(xs as usize, f32_bytes, out_start, out_end)
+        || overlaps(ys as usize, f32_bytes, out_start, out_end)
+        || overlaps(tones as usize, u8_bytes, out_start, out_end)
+        || overlaps(spans as usize, f32_bytes, out_start, out_end)
+    {
         return -1;
     }
 
@@ -39,6 +79,17 @@ pub unsafe extern "C" fn cultmath_apollonian_voronoi_tones(
     }
 
     0
+}
+
+fn is_aligned<T>(ptr: *const T) -> bool {
+    ptr.align_offset(std::mem::align_of::<T>()) == 0
+}
+
+fn overlaps(in_start: usize, in_bytes: usize, out_start: usize, out_end: usize) -> bool {
+    match in_start.checked_add(in_bytes) {
+        Some(in_end) => in_start < out_end && out_start < in_end,
+        None => true,
+    }
 }
 
 fn tone_color(px: f32, py: f32, resolution_y: f32, frame_index: i32, tone: u8, span: f32) -> CultMathColor32 {
@@ -75,11 +126,20 @@ fn stable_sample(px: f32, py: f32, resolution_y: f32, frame_index: i32, tone: u8
     voronoi(px + jitter_x, py + jitter_y, resolution_y, frame_index)
 }
 
+fn max_nan(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else {
+        a.max(b)
+    }
+}
+
 fn voronoi(px: f32, py: f32, resolution_y: f32, frame_index: i32) -> (f32, f32, f32) {
     let time = frame_index as f32 / 120.0;
     let scale = 6.0;
-    let x = scale * px / resolution_y.max(1.0);
-    let y = scale * py / resolution_y.max(1.0);
+    let resolution_y = max_nan(1.0, resolution_y);
+    let x = scale * px / resolution_y;
+    let y = scale * py / resolution_y;
     let nx = x.floor();
     let ny = y.floor();
     let fx = frac(x);
@@ -100,7 +160,7 @@ fn voronoi(px: f32, py: f32, resolution_y: f32, frame_index: i32) -> (f32, f32, 
             oy = 0.5 + 0.5 * (time + 6.2831 * oy).sin();
             let dx = (gx - fx + ox).abs();
             let dy = (gy - fy + oy).abs();
-            let d = dx.max(dy) * weight;
+            let d = max_nan(dx, dy) * weight;
             let seed = hash1((nx + gx) * 7.0 + (ny + gy) * 113.0);
             let hue = frac((nx + gx) * 0.173 + (ny + gy) * 0.379 + seed * 0.431);
             let (candidate_red, candidate_green, candidate_blue) = pastel_spectrum(hue);
@@ -115,9 +175,9 @@ fn voronoi(px: f32, py: f32, resolution_y: f32, frame_index: i32) -> (f32, f32, 
 
     let edge_dimming = 1.0 - 0.1 * smoothstep(0.04, 0.05, distance);
     (
-        (red * edge_dimming).max(0.0),
-        (green * edge_dimming).max(0.0),
-        (blue * edge_dimming).max(0.0),
+        saturate(red * edge_dimming),
+        saturate(green * edge_dimming),
+        saturate(blue * edge_dimming),
     )
 }
 
@@ -137,7 +197,11 @@ fn frac(value: f32) -> f32 {
 }
 
 fn saturate(value: f32) -> f32 {
-    value.clamp(0.0, 1.0)
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
 }
 
 fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
@@ -177,10 +241,18 @@ fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> (f32, f32, f32) {
 
 fn color(r: f32, g: f32, b: f32) -> CultMathColor32 {
     CultMathColor32 {
-        r: r.clamp(0.0, 255.0) as u8,
-        g: g.clamp(0.0, 255.0) as u8,
-        b: b.clamp(0.0, 255.0) as u8,
+        r: clamp_byte(r),
+        g: clamp_byte(g),
+        b: clamp_byte(b),
         a: 255,
+    }
+}
+
+fn clamp_byte(value: f32) -> u8 {
+    if value.is_nan() {
+        0
+    } else {
+        value.clamp(0.0, 255.0) as u8
     }
 }
 
@@ -209,5 +281,173 @@ mod tests {
         };
         assert_eq!(rc, 0);
         assert!(out.iter().any(|color| color.r != 0 || color.g != 0 || color.b != 0));
+    }
+
+    #[test]
+    fn zero_count_returns_zero_even_with_null_pointers() {
+        let rc = unsafe {
+            cultmath_apollonian_voronoi_tones(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                1080.0,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+
+    #[test]
+    fn rejects_null_misaligned_overflowing_and_overlapping_buffers() {
+        let xs = [0.0f32; 4];
+        let ys = [0.0f32; 4];
+        let tones = [0u8; 4];
+        let spans = [8.0f32; 4];
+        let mut out = [CultMathColor32::default(); 4];
+
+        // Null pointer with non-zero count
+        assert_eq!(
+            unsafe {
+                cultmath_apollonian_voronoi_tones(
+                    std::ptr::null(),
+                    ys.as_ptr(),
+                    tones.as_ptr(),
+                    spans.as_ptr(),
+                    1,
+                    1080.0,
+                    0,
+                    out.as_mut_ptr(),
+                )
+            },
+            -1
+        );
+
+        // Misaligned f32 pointer
+        let unaligned_bytes = [0u8; 16];
+        let unaligned_f32 = unsafe { unaligned_bytes.as_ptr().add(1) as *const f32 };
+        assert_eq!(
+            unsafe {
+                cultmath_apollonian_voronoi_tones(
+                    unaligned_f32,
+                    ys.as_ptr(),
+                    tones.as_ptr(),
+                    spans.as_ptr(),
+                    1,
+                    1080.0,
+                    0,
+                    out.as_mut_ptr(),
+                )
+            },
+            -1
+        );
+
+        // Overflowing count (> isize::MAX bytes)
+        assert_eq!(
+            unsafe {
+                cultmath_apollonian_voronoi_tones(
+                    xs.as_ptr(),
+                    ys.as_ptr(),
+                    tones.as_ptr(),
+                    spans.as_ptr(),
+                    (isize::MAX as usize) / std::mem::size_of::<f32>() + 1,
+                    1080.0,
+                    0,
+                    out.as_mut_ptr(),
+                )
+            },
+            -1
+        );
+
+        // Overlapping input and output buffers
+        let mut shared = [CultMathColor32::default(); 4];
+        let shared_f32 = shared.as_ptr() as *const f32;
+        assert_eq!(
+            unsafe {
+                cultmath_apollonian_voronoi_tones(
+                    shared_f32,
+                    ys.as_ptr(),
+                    tones.as_ptr(),
+                    spans.as_ptr(),
+                    2,
+                    1080.0,
+                    0,
+                    shared.as_mut_ptr(),
+                )
+            },
+            -1
+        );
+    }
+
+    #[test]
+    fn nan_inputs_clamp_cleanly_to_bytes() {
+        let xs = [f32::NAN, f32::INFINITY];
+        let ys = [f32::NAN, -f32::INFINITY];
+        let tones = [0u8, 3u8];
+        let spans = [f32::NAN, 8.0];
+        let mut out = [CultMathColor32::default(); 2];
+        let rc = unsafe {
+            cultmath_apollonian_voronoi_tones(
+                xs.as_ptr(),
+                ys.as_ptr(),
+                tones.as_ptr(),
+                spans.as_ptr(),
+                xs.len(),
+                1080.0,
+                1,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(out[0].a, 255);
+        assert_eq!(out[1].a, 255);
+    }
+
+    #[test]
+    fn nan_resolution_y_and_partial_nan_coordinates_match_managed_output() {
+        let xs = [f32::NAN, f32::INFINITY, 10.0, 10.0];
+        let ys = [f32::NAN, -f32::INFINITY, 20.0, f32::NAN];
+        let tones = [0u8, 3u8, 4u8, 0u8];
+        let spans = [f32::NAN, 8.0, 8.0, 8.0];
+        let mut out = [CultMathColor32::default(); 4];
+        let rc = unsafe {
+            cultmath_apollonian_voronoi_tones(
+                xs.as_ptr(),
+                ys.as_ptr(),
+                tones.as_ptr(),
+                spans.as_ptr(),
+                xs.len(),
+                f32::NAN,
+                1,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(out[0], CultMathColor32 { r: 4, g: 4, b: 4, a: 255 });
+        assert_eq!(out[1], CultMathColor32 { r: 158, g: 59, b: 8, a: 255 });
+        assert_eq!(out[2], CultMathColor32 { r: 166, g: 168, b: 171, a: 255 });
+
+        let mut partial_out = [CultMathColor32::default(); 2];
+        let pxs = [f32::NAN, 10.0];
+        let pys = [10.0, f32::NAN];
+        let ptones = [0u8, 0u8];
+        let pspans = [8.0, 8.0];
+        let rc2 = unsafe {
+            cultmath_apollonian_voronoi_tones(
+                pxs.as_ptr(),
+                pys.as_ptr(),
+                ptones.as_ptr(),
+                pspans.as_ptr(),
+                pxs.len(),
+                1080.0,
+                1,
+                partial_out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc2, 0);
+        assert_eq!(partial_out[0], CultMathColor32 { r: 4, g: 4, b: 4, a: 255 });
+        assert_eq!(partial_out[1], CultMathColor32 { r: 4, g: 4, b: 4, a: 255 });
     }
 }

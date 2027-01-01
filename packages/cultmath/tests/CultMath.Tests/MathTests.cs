@@ -523,4 +523,83 @@ public sealed class MathTests
             previous = current;
         }
     }
+
+    [Fact]
+    public void NormalizeQuaternionPropagatesNaNInsteadOfReturningIdentity()
+    {
+        foreach (var q in new[]
+        {
+            new quaternion(float.NaN, 0.0f, 0.0f, 1.0f),
+            new quaternion(0.0f, float.NaN, 0.0f, 0.0f),
+            new quaternion(0.0f, 0.0f, float.NaN, 0.0f),
+            new quaternion(0.0f, 0.0f, 0.0f, float.NaN),
+            new quaternion(float.NaN, float.NaN, float.NaN, float.NaN),
+        })
+        {
+            var n = math.normalize(q);
+            Assert.True(float.IsNaN(n.x) && float.IsNaN(n.y) && float.IsNaN(n.z) && float.IsNaN(n.w), $"{q} -> {n}");
+        }
+    }
+
+    [Fact]
+    public void RandomCreateFromIndexAvalanchesAndRejectsZeroState()
+    {
+        var seen = new HashSet<uint>();
+        foreach (var index in new[] { 0u, 1u, 2u, 3u, unchecked(0u - 0x9E3779B9u), uint.MaxValue })
+        {
+            var rng = Random.CreateFromIndex(index);
+            Assert.NotEqual(0u, rng.state);
+            Assert.True(seen.Add(rng.state), $"duplicate state for index {index}");
+        }
+    }
+
+    [Fact]
+    public void CyclesModuloGuardsNonFiniteWithoutStallingAndPreservesCyclesZeroAndInfinity()
+    {
+        Assert.True(float.IsNaN(math.cycles_modulo(float.PositiveInfinity, 1.0f)));
+        Assert.True(float.IsNaN(math.cycles_modulo(float.NegativeInfinity, 1.0f)));
+        Assert.True(float.IsNaN(math.cycles_modulo(float.NaN, 1.0f)));
+        Assert.True(float.IsNaN(math.cycles_modulo(5.0f, float.NaN)));
+        Assert.Equal(0.0f, math.cycles_modulo(5.0f, 0.0f));
+        Assert.Equal(5.0f, math.cycles_modulo(5.0f, float.PositiveInfinity));
+    }
+
+    [Fact]
+    public void CyclesRampIndexGuardsNonPositiveSize()
+    {
+        Assert.Equal(new float2(0.0f, 0.0f), math.cycles_ramp_index(0.5f, 0));
+        Assert.Equal(new float2(0.0f, 0.0f), math.cycles_ramp_index(0.5f, -4));
+    }
+
+    [Fact]
+    public void VoronoiHandlesNaNInputsAndClampsBytesCleanly()
+    {
+        var xs = new[] { float.NaN, float.PositiveInfinity, 10.0f };
+        var ys = new[] { float.NaN, float.NegativeInfinity, 20.0f };
+        var tones = new[] { CultMathTone.Background, CultMathTone.Header, CultMathTone.Body };
+        var spans = new[] { float.NaN, 8.0f, 8.0f };
+        var colors = new Color32[3];
+
+        Voronoi.SampleTones(xs, ys, tones, spans, float.NaN, 1, colors);
+
+        Assert.All(colors, c => Assert.Equal(255, c.a));
+        Assert.Equal(new Color32(4, 4, 4, 255), colors[0]);
+        Assert.Equal(new Color32(158, 59, 8, 255), colors[1]);
+        Assert.Equal(new Color32(166, 168, 171, 255), colors[2]);
+    }
+
+    [Fact]
+    public void VoronoiRejectsOverlappingOutputBuffer()
+    {
+        var buffer = new float[4];
+        var ys = new float[4];
+        var tones = new CultMathTone[4];
+        var spans = new float[4];
+
+        Assert.Throws<ArgumentException>(() =>
+        {
+            var colors = System.Runtime.InteropServices.MemoryMarshal.Cast<float, Color32>(buffer.AsSpan());
+            Voronoi.SampleTones(buffer, ys, tones, spans, 1080.0f, 1, colors);
+        });
+    }
 }

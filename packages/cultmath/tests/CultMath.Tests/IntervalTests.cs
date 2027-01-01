@@ -309,4 +309,27 @@ public sealed class IntervalTests
         Assert.True(expWorst <= 1, $"exp steps down by {expWorst} ulp; one ulp of widening is not enough");
         Assert.True(smoothWorst <= 1, $"smoothstep steps down by {smoothWorst} ulp; one ulp of widening is not enough");
     }
+
+    [Fact]
+    public void SqrPropagatesNaNAndSnoiseBallGuardsNegativeRadius()
+    {
+        foreach (var bad in new[]
+        {
+            new float2(float.NaN, 1.0f),
+            new float2(-1.0f, float.NaN),
+            new float2(float.NaN, float.NaN),
+        })
+        {
+            var sq = iv_sqr(bad);
+            Assert.True(float.IsNaN(sq.x) && float.IsNaN(sq.y), $"iv_sqr({bad}) = {sq}");
+        }
+
+        var b3 = iv_snoise_ball(new float3(0.5f, -0.25f, 0.75f), -2.0f);
+        Assert.True(b3.x <= b3.y);
+        Assert.Equal(snoise(new float3(0.5f, -0.25f, 0.75f)), b3.x, precision: 6);
+
+        var b2 = iv_snoise_ball(new float2(0.5f, -0.25f), -2.0f);
+        Assert.True(b2.x <= b2.y);
+        Assert.Equal(snoise(new float2(0.5f, -0.25f)), b2.x, precision: 6);
+    }
 }

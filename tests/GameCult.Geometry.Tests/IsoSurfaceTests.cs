@@ -95,6 +95,57 @@ namespace GameCult.Geometry.Tests
             act.Should().Throw<ArgumentException>();
         }
 
+        [TestCase(float.NaN)]
+        [TestCase(float.PositiveInfinity)]
+        [TestCase(float.NegativeInfinity)]
+        public void Non_finite_samples_isovalue_and_origin_are_rejected(float bad)
+        {
+            var samples = Filled(2, 1f);
+            samples[0, 0, 0] = bad;
+            Action badSample = () => CultGeometryIsoSurface.Extract(samples);
+            badSample.Should().Throw<ArgumentException>();
+
+            var valid = Filled(2, 1f);
+            Action badIso = () => CultGeometryIsoSurface.Extract(valid, isoValue: bad);
+            badIso.Should().Throw<ArgumentException>();
+
+            Action badOrigin = () => CultGeometryIsoSurface.Extract(valid, origin: new float3(bad, 0f, 0f));
+            badOrigin.Should().Throw<ArgumentException>();
+        }
+
+        [Test]
+        public void Extreme_float_span_interpolates_without_overflow()
+        {
+            var samples = Filled(2, float.MaxValue);
+            samples[0, 0, 0] = -float.MaxValue;
+
+            var mesh = CultGeometryIsoSurface.Extract(samples, isoValue: 0f);
+
+            mesh.TriangleCount.Should().BeGreaterThan(0);
+            mesh.Positions.Should().OnlyContain(value => float.IsFinite(value));
+            mesh.Normals.Should().OnlyContain(value => float.IsFinite(value));
+        }
+
+        [Test]
+        public void Tiny_delta_edge_uses_exact_interpolation()
+        {
+            var samples = new float[2, 2, 2];
+            for (var y = 0; y < 2; y++)
+            for (var z = 0; z < 2; z++)
+            {
+                samples[0, y, z] = -1e-22f;
+                samples[1, y, z] = 3e-22f;
+            }
+
+            var mesh = CultGeometryIsoSurface.Extract(samples, isoValue: 0f);
+
+            mesh.TriangleCount.Should().BeGreaterThan(0);
+            for (var index = 0; index < mesh.Positions.Length; index += 3)
+            {
+                mesh.Positions[index].Should().BeApproximately(0.25f, 1e-6f);
+            }
+        }
+
         private static float[,,] Filled(int size, float value)
         {
             var samples = new float[size, size, size];

@@ -48,6 +48,24 @@ namespace GameCult.Geometry
                 throw new ArgumentException("An isosurface field requires at least two samples on every axis.", nameof(samples));
             }
 
+            foreach (var sample in samples)
+            {
+                if (!float.IsFinite(sample))
+                {
+                    throw new ArgumentException("An isosurface field requires every sample to be finite.", nameof(samples));
+                }
+            }
+
+            if (!float.IsFinite(isoValue))
+            {
+                throw new ArgumentException("The isovalue must be finite.", nameof(isoValue));
+            }
+
+            if (!float.IsFinite(origin.x) || !float.IsFinite(origin.y) || !float.IsFinite(origin.z))
+            {
+                throw new ArgumentException("The origin must be finite.", nameof(origin));
+            }
+
             if (!(cellSize > 0f) || float.IsInfinity(cellSize))
             {
                 throw new ArgumentOutOfRangeException(nameof(cellSize), "Cell size must be finite and positive.");
@@ -143,8 +161,7 @@ namespace GameCult.Geometry
 
         private static float3 Interpolate(float3 first, float firstValue, float3 second, float secondValue, float isoValue)
         {
-            var delta = secondValue - firstValue;
-            var amount = math.abs(delta) <= 1e-20f ? 0.5f : (isoValue - firstValue) / delta;
+            var amount = (float)(((double)isoValue - firstValue) / ((double)secondValue - firstValue));
             return math.lerp(first, second, amount);
         }
 

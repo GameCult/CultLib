@@ -542,6 +542,20 @@ ivec4 cultmath_pcg4d(vec4 value) { return cultmath_pcg4d(ivec4(int(floatBitsToUi
 // math.smin_grad's comment (math.cs) for why the gradient blend is exact, not an approximation.
 vec4 cultmath_smin_grad(vec4 a, vec4 b, float k)
 {
+    if ((floatBitsToUint(a.w) & 0x7fffffffu) > 0x7f800000u ||
+        (floatBitsToUint(b.w) & 0x7fffffffu) > 0x7f800000u ||
+        (floatBitsToUint(k) & 0x7fffffffu) > 0x7f800000u ||
+        floatBitsToUint(k) == 0x7f800000u)
+    {
+        float qnan = uintBitsToFloat(0x7fc00000u);
+        return vec4(qnan, qnan, qnan, qnan);
+    }
+
+    if (k <= 0.0)
+    {
+        return a.w < b.w ? a : b;
+    }
+
     float h = clamp(0.5 + 0.5 * (b.w - a.w) / k, 0.0, 1.0);
     float value = mix(b.w, a.w, h) - k * h * (1.0 - h);
     vec3 gradient = mix(b.xyz, a.xyz, h);
@@ -646,7 +660,7 @@ vec4 cultmath_multiplicative_score(vec3 p, vec4 site)
 {
     vec3 offset = p - site.xyz;
     float r = length(offset);
-    vec3 gradient = r > 0.0 ? offset / (r * site.w) : vec3(0.0, 0.0, 0.0);
+    vec3 gradient = r > 0.0 ? (offset / r) / site.w : vec3(0.0, 0.0, 0.0);
     return vec4(gradient, r / site.w);
 }
 
@@ -899,6 +913,11 @@ vec2 cultmath_iv_max(vec2 a, vec2 b) { return vec2(max(a.x, b.x), max(a.y, b.y))
 
 vec2 cultmath_iv_sqr(vec2 a)
 {
+    if ((floatBitsToUint(a.x) & 0x7fffffffu) > 0x7f800000u || (floatBitsToUint(a.y) & 0x7fffffffu) > 0x7f800000u)
+    {
+        return vec2(uintBitsToFloat(0x7fc00000u), uintBitsToFloat(0x7fc00000u));
+    }
+
     float l = a.x * a.x;
     float h = a.y * a.y;
     if (a.x >= 0.0)
@@ -942,6 +961,11 @@ vec2 cultmath_iv_lerp(vec2 a, vec2 b, float amount) { return cultmath_iv_add(a, 
 // [n - L r, n + L r] intersected with [-1, 1], n = cultmath_snoise(centre). One snoise, value only.
 vec2 cultmath_iv_snoise_ball(vec3 centre, float radius)
 {
+    if (radius < 0.0)
+    {
+        radius = 0.0;
+    }
+
     float n = cultmath_snoise(centre);
     float e = CULTMATH_SNOISE_LIPSCHITZ * radius;
     return vec2(max(n - e, -1.0), min(n + e, 1.0));
@@ -950,6 +974,11 @@ vec2 cultmath_iv_snoise_ball(vec3 centre, float radius)
 // The 2D overload: [n - L2 r, n + L2 r] intersected with [-1, 1], n = cultmath_snoise(centre). One snoise, value only.
 vec2 cultmath_iv_snoise_ball(vec2 centre, float radius)
 {
+    if (radius < 0.0)
+    {
+        radius = 0.0;
+    }
+
     float n = cultmath_snoise(centre);
     float e = CULTMATH_SNOISE2_LIPSCHITZ * radius;
     return vec2(max(n - e, -1.0), min(n + e, 1.0));

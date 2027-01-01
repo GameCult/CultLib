@@ -71,4 +71,4 @@ gradient and the exact pruning are new here.
   carries the MPL-2.0 header and this attribution. The rest of CultMath, the
   generated GLSL library included, is MIT, so the `GameCult.Math` NuGet
   package and the `org.gamecult.cultmath` Unity package both declare
-  `MIT AND MPL-2.0` and ship this file.
+  `MIT AND MPL-2.0 AND Apache-2.0` and ship this file.

@@ -179,4 +179,81 @@ public sealed class FirstOrderInterceptTests
         Assert.Equal(targetPositionAtTime.y, shotPositionAtTime.y, Precision);
         Assert.Equal(targetPositionAtTime.z, shotPositionAtTime.z, Precision);
     }
+
+    [Theory]
+    [InlineData(0.0f)]
+    [InlineData(-10.0f)]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    public void RejectsNonPositiveAndNonFiniteShotSpeed(float badSpeed)
+    {
+        var time = math.first_order_intercept_time(
+            badSpeed,
+            new float3(10.0f, 0.0f, 0.0f),
+            new float3(-2.0f, 0.0f, 0.0f));
+
+        Assert.Equal(0.0f, time);
+    }
+
+    [Fact]
+    public void LinearBranchWithOrthogonalVelocityReturnsZeroWithoutDivByZero()
+    {
+        // |relV| == shotSpeed => a == 0, and relV perpendicular to relP => dot(relV, relP) == 0.
+        var time = math.first_order_intercept_time(
+            5.0f,
+            new float3(10.0f, 0.0f, 0.0f),
+            new float3(0.0f, 5.0f, 0.0f));
+
+        Assert.Equal(0.0f, time);
+        Assert.True(float.IsFinite(time));
+    }
+
+    [Fact]
+    public void QuadraticAvoidsCatastrophicCancellationWhenFourAcIsTinyRelativeToBSquared()
+    {
+        // a > 0, b < 0, and 4ac << b^2: naive (-b - sqrt(b^2 - 4ac)) / (2a) cancels heavily.
+        var shooterPosition = float3.zero;
+        var shooterVelocity = float3.zero;
+        var shotSpeed = 1.0f;
+        var targetRelativePosition = new float3(0.01f, 0.0f, 0.0f);
+        var targetRelativeVelocity = new float3(-1000.0f, 0.0f, 0.0f);
+
+        var time = math.first_order_intercept_time(shotSpeed, targetRelativePosition, targetRelativeVelocity);
+        var expected = 0.01f / 1001.0f;
+        Assert.True(MathF.Abs(time - expected) <= 1e-8f, $"expected {expected:R}, got {time:R}");
+    }
+
+    [Fact]
+    public void ExtremeDistanceOverflowReturnsZeroInsteadOfPositiveInfinity()
+    {
+        var time = math.first_order_intercept_time(
+            1.0f,
+            new float3(1e38f, 0.0f, 0.0f),
+            new float3(-1e-3f, 1.0f, 0.0f));
+
+        Assert.Equal(0.0f, time);
+        Assert.True(float.IsFinite(time));
+    }
+
+    [Fact]
+    public void SmallShotSpeedUsesScaledNearLinearThresholdAndSolvesSlowMovingTargets()
+    {
+        // Previously hardcoded |a| < 0.001 falsely routed this to the linear branch (2.14 error).
+        var shotSpeedSmall = 0.02f;
+        var relPSmall = new float3(10.0f, 0.0f, 0.0f);
+        var relVSmall = new float3(-0.035f, 0.0f, 0.0f);
+        var tSmall = math.first_order_intercept_time(shotSpeedSmall, relPSmall, relVSmall);
+        var expectedSmall = 10.0f / (0.02f + 0.035f);
+        Assert.True(MathF.Abs(tSmall - expectedSmall) <= 1e-3f, $"expected {expectedSmall:R}, got {tSmall:R}");
+        AssertShotAndTargetCoincideAtTime(float3.zero, float3.zero, shotSpeedSmall, relPSmall + tSmall * relVSmall, relPSmall, relVSmall, tSmall);
+
+        // Previously hardcoded velocitySquared < 0.001 falsely zeroed out slow moving targets.
+        var shotSpeedSlow = 1.0f;
+        var relPSlow = new float3(10.0f, 0.0f, 0.0f);
+        var relVSlow = new float3(-0.02f, 0.0f, 0.0f);
+        var tSlow = math.first_order_intercept_time(shotSpeedSlow, relPSlow, relVSlow);
+        var expectedSlow = 10.0f / 1.02f;
+        Assert.True(MathF.Abs(tSlow - expectedSlow) <= 1e-4f, $"expected {expectedSlow:R}, got {tSlow:R}");
+        AssertShotAndTargetCoincideAtTime(float3.zero, float3.zero, shotSpeedSlow, relPSlow + tSlow * relVSlow, relPSlow, relVSlow, tSlow);
+    }
 }

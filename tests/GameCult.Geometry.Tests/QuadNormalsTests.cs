@@ -111,6 +111,60 @@ namespace GameCult.Geometry.Tests
             act.Should().Throw<ArgumentNullException>();
         }
 
+        [Test]
+        public void Invalid_array_lengths_and_out_of_range_indices_are_rejected()
+        {
+            Action badPositions = () => CultGeometryQuadNormals.FaceWeighted(new CultGeometryQuadMesh
+            {
+                Positions = new float[5],
+                Quads = Array.Empty<uint>(),
+            });
+            badPositions.Should().Throw<ArgumentException>();
+
+            Action badQuads = () => CultGeometryQuadNormals.FaceWeighted(new CultGeometryQuadMesh
+            {
+                Positions = new float[12],
+                Quads = new uint[3],
+            });
+            badQuads.Should().Throw<ArgumentException>();
+
+            Action oobIndex = () => CultGeometryQuadNormals.FaceWeighted(new CultGeometryQuadMesh
+            {
+                Positions = new float[12],
+                Quads = new[] { 0u, 1u, 2u, 4u },
+            });
+            oobIndex.Should().Throw<ArgumentOutOfRangeException>();
+
+            Action hugeIndex = () => CultGeometryQuadNormals.FaceWeighted(new CultGeometryQuadMesh
+            {
+                Positions = new float[12],
+                Quads = new[] { 0u, 1u, 2u, 0x60000000u },
+            });
+            hugeIndex.Should().Throw<ArgumentOutOfRangeException>();
+        }
+
+        [TestCase(1e19f)]
+        [TestCase(1e-19f)]
+        public void Extreme_scales_avoid_dot_overflow_and_underflow(float scale)
+        {
+            var mesh = Cube();
+            for (var i = 0; i < mesh.Positions.Length; i++)
+            {
+                mesh.Positions[i] *= scale;
+            }
+
+            var normals = CultGeometryQuadNormals.FaceWeighted(mesh);
+
+            normals.Should().OnlyContain(value => float.IsFinite(value));
+            var oneOverRoot3 = 1f / MathF.Sqrt(3f);
+            for (var vertex = 0; vertex < mesh.VertexCount; vertex++)
+            {
+                MathF.Abs(normals[vertex * 3]).Should().BeApproximately(oneOverRoot3, 1e-5f);
+                MathF.Abs(normals[vertex * 3 + 1]).Should().BeApproximately(oneOverRoot3, 1e-5f);
+                MathF.Abs(normals[vertex * 3 + 2]).Should().BeApproximately(oneOverRoot3, 1e-5f);
+            }
+        }
+
         private static CultGeometryQuadMesh Cube()
         {
             // 0..7: (0,0,0) (1,0,0) (1,1,0) (0,1,0) (0,0,1) (1,0,1) (1,1,1) (0,1,1)

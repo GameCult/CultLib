@@ -79,6 +79,11 @@ public static partial class math
     /// </summary>
     public static float2 iv_sqr(float2 a)
     {
+        if (float.IsNaN(a.x) || float.IsNaN(a.y))
+        {
+            return new(float.NaN, float.NaN);
+        }
+
         var l = a.x * a.x;
         var h = a.y * a.y;
         if (a.x >= 0.0f)
@@ -145,6 +150,11 @@ public static partial class math
     /// </summary>
     public static float2 iv_snoise_ball(float3 centre, float radius)
     {
+        if (radius < 0.0f)
+        {
+            radius = 0.0f;
+        }
+
         var n = snoise(centre);
         var e = SNOISE_LIPSCHITZ * radius;
         return new(max(n - e, -1.0f), min(n + e, 1.0f));
@@ -161,6 +171,11 @@ public static partial class math
     /// </summary>
     public static float2 iv_snoise_ball(float2 centre, float radius)
     {
+        if (radius < 0.0f)
+        {
+            radius = 0.0f;
+        }
+
         var n = snoise(centre);
         var e = SNOISE2_LIPSCHITZ * radius;
         return new(max(n - e, -1.0f), min(n + e, 1.0f));

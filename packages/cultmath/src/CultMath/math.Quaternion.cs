@@ -141,13 +141,46 @@ public static partial class math
     /// </summary>
     public static quaternion clamp_cone(quaternion swing, float3 unitAxis, float maxAngle)
     {
+        if (float.IsNaN(maxAngle))
+        {
+            return new quaternion(float.NaN, float.NaN, float.NaN, float.NaN);
+        }
+
+        if (maxAngle < 0.0f)
+        {
+            maxAngle = 0.0f;
+        }
+
         var d = rotate(swing, unitAxis);
         var c = cross(unitAxis, d);
         var cosine = dot(unitAxis, d);
-        var angle = atan2(length(c), cosine);
+        var cLen = length(c);
+        var angle = atan2(cLen, cosine);
+        if (float.IsNaN(angle))
+        {
+            return new quaternion(float.NaN, float.NaN, float.NaN, float.NaN);
+        }
+
         if (angle <= maxAngle) return swing;
 
-        var axis = cosine < 0.0f && dot(c, c) < 1e-12f ? normalize(vec(swing)) : normalize(c);
+        if (maxAngle == 0.0f)
+        {
+            return quaternion.identity;
+        }
+
+        if (cosine < 0.0f && cLen < 1e-6f)
+        {
+            return quaternion.AxisAngle(normalize(vec(swing)), maxAngle);
+        }
+
+        var m = max(abs(c.x), max(abs(c.y), abs(c.z)));
+        if (m <= 0.0f)
+        {
+            return quaternion.identity;
+        }
+
+        var scaled = c / m;
+        var axis = scaled / sqrt(dot(scaled, scaled));
         return quaternion.AxisAngle(axis, maxAngle);
     }
 }

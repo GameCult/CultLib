@@ -70,6 +70,21 @@ float cultmath_cycles_inverse_sqrt(float a) { return a > 0.0 ? 1.0 / sqrt(a) : 0
 // binades a float spans.
 float cultmath_cycles_modulo(float a, float b)
 {
+    if (b == 0.0)
+    {
+        return 0.0;
+    }
+
+    if ((asuint(a) & 0x7fffffffu) >= 0x7f800000u || (asuint(b) & 0x7fffffffu) > 0x7f800000u)
+    {
+        return asfloat(0x7fc00000u);
+    }
+
+    if ((asuint(b) & 0x7fffffffu) == 0x7f800000u)
+    {
+        return a == 0.0 ? 0.0 : a;
+    }
+
     float remainder = abs(a);
     float divisor = abs(b);
     for (int steps = 0; steps < 300 && remainder >= divisor && divisor > 0.0; steps++)
@@ -79,7 +94,7 @@ float cultmath_cycles_modulo(float a, float b)
             multiple = multiple * 2.0;
         remainder = remainder - multiple;
     }
-    return b != 0.0 ? (a < 0.0 ? -remainder : remainder) : 0.0;
+    return a < 0.0 ? -remainder : remainder;
 }
 
 // safe_floored_modulo; a build that contracts it differs by a bound stated at cycles_floored_modulo in math.Cycles.cs and the README
@@ -354,6 +369,11 @@ float cultmath_cycles_rgb_to_bw(float3 color)
 // otherwise. The ramp table itself is the caller's; Blender's holds 257 entries, the ramp sampled at i / 256.
 float2 cultmath_cycles_ramp_index(float t, int size)
 {
+    if (size <= 0)
+    {
+        return float2(0.0, 0.0);
+    }
+
     float f = (t > 0.0 ? (t < 1.0 ? t : 1.0) : 0.0) * (float)(size - 1);
     int index = clamp((int)f, 0, size - 1);
     float lower = (float)index;

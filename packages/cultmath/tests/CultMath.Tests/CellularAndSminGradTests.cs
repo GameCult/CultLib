@@ -148,6 +148,50 @@ public sealed class CellularAndSminGradTests
         Assert.Equal(-3.0f, result.w, precision: 5);
     }
 
+    [Theory]
+    [InlineData(0.0f)]
+    [InlineData(-0.5f)]
+    public void SminGradWithNonPositiveKReturnsExactHardMinWithoutNaN(float k)
+    {
+        var a = new float4(1.0f, 2.0f, 3.0f, -2.0f);
+        var b = new float4(-1.0f, 4.0f, 5.0f, 1.0f);
+        Assert.Equal(a, math.smin_grad(a, b, k));
+        Assert.Equal(a, math.smin_grad(b, a, k));
+
+        // Equal .w with k == 0 used to produce 0/0 NaN.
+        var tieA = new float4(1.0f, 0.0f, 0.0f, 2.0f);
+        var tieB = new float4(0.0f, 1.0f, 0.0f, 2.0f);
+        var tieResult = math.smin_grad(tieA, tieB, k);
+        Assert.Equal(tieB, tieResult);
+        Assert.True(float.IsFinite(tieResult.x) && float.IsFinite(tieResult.w));
+    }
+
+    [Theory]
+    [InlineData(0.0f)]
+    [InlineData(-0.5f)]
+    [InlineData(0.5f)]
+    public void SminGradPropagatesNaNSymmetricallyAcrossAllK(float k)
+    {
+        var nanW = new float4(1.0f, 2.0f, 3.0f, float.NaN);
+        var finite = new float4(4.0f, 5.0f, 6.0f, 1.0f);
+
+        foreach (var r in new[] { math.smin_grad(nanW, finite, k), math.smin_grad(finite, nanW, k) })
+        {
+            Assert.True(float.IsNaN(r.x) && float.IsNaN(r.y) && float.IsNaN(r.z) && float.IsNaN(r.w), $"expected all-NaN, got {r}");
+        }
+    }
+
+    [Theory]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    public void SminGradWithNaNOrPositiveInfinityKReturnsAllNaN(float k)
+    {
+        var a = new float4(1.0f, 0.0f, 0.0f, 1.0f);
+        var b = new float4(0.0f, 1.0f, 0.0f, 2.0f);
+        var r = math.smin_grad(a, b, k);
+        Assert.True(float.IsNaN(r.x) && float.IsNaN(r.y) && float.IsNaN(r.z) && float.IsNaN(r.w), $"expected all-NaN for k={k}, got {r}");
+    }
+
     // ---- cellular ----
 
     [Fact]

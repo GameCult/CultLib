@@ -460,4 +460,44 @@ public sealed class QuaternionTests
         var c = clamp_cone(swing, z, 1e-8f);
         Assert.True(abs(c.x - 5e-9f) <= 1e-9f && abs(c.z) <= 1e-12f, $"{c}");
     }
+
+    [Fact]
+    public void LookRotationGuardsZeroNonFiniteAndParallelAxes()
+    {
+        foreach (var (fwd, up) in new[]
+        {
+            (float3.zero, new float3(0, 1, 0)),
+            (new float3(float.NaN, 0, 1), new float3(0, 1, 0)),
+            (new float3(0, 0, float.PositiveInfinity), new float3(0, 1, 0)),
+            (new float3(0, 0, 1), new float3(0, float.NaN, 0)),
+            (new float3(0, 0, 1), float3.zero),
+            (new float3(0, 1, 0), new float3(0, 1, 0)),
+            (new float3(0, 1, 0), new float3(0, -1, 0)),
+        })
+        {
+            var q = quaternion.LookRotation(fwd, up);
+            var len = length((float4)q);
+            Assert.True(float.IsFinite(len) && abs(len - 1.0f) <= 1e-5f, $"LookRotation({fwd}, {up}) = {q}");
+        }
+
+        // Parallel and antiparallel up with valid forward still points +Z along forward.
+        var parallel = quaternion.LookRotation(new float3(0, 1, 0), new float3(0, 1, 0));
+        AssertVec(new float3(0, 1, 0), rotate(parallel, new float3(0, 0, 1)), 1e-5f);
+        var antiParallel = quaternion.LookRotation(new float3(0, 1, 0), new float3(0, -1, 0));
+        AssertVec(new float3(0, 1, 0), rotate(antiParallel, new float3(0, 0, 1)), 1e-5f);
+    }
+
+    [Fact]
+    public void ClampConeGuardsNegativeMaxAngleAndTinySwingUnderflow()
+    {
+        var z = new float3(0, 0, 1);
+        var swing = quaternion.AxisAngle(new float3(1, 0, 0), 0.5f);
+        Assert.Equal(quaternion.identity, clamp_cone(swing, z, -0.25f));
+        Assert.Equal(quaternion.identity, clamp_cone(quaternion.identity, z, -0.25f));
+
+        var tiny = quaternion.AxisAngle(new float3(1, 0, 0), 1e-25f);
+        var clamped = clamp_cone(tiny, z, 1e-30f);
+        Assert.True(float.IsFinite(clamped.x) && float.IsFinite(clamped.w));
+        Assert.True(abs(length((float4)clamped) - 1.0f) <= 1e-5f);
+    }
 }

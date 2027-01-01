@@ -25,10 +25,28 @@ public struct quaternion : IEquatable<quaternion>
 
     public static quaternion LookRotation(float3 forward, float3 up)
     {
-        forward = math.normalize(forward);
-        up = math.normalize(up);
+        if (!TryNormalizeSafe(forward, out forward))
+        {
+            return identity;
+        }
 
-        var right = math.normalize(math.cross(up, forward));
+        if (!float.IsFinite(up.x) || !float.IsFinite(up.y) || !float.IsFinite(up.z))
+        {
+            return identity;
+        }
+
+        float3 right;
+        if (!TryNormalizeSafe(up, out var upUnit) || !TryNormalizeSafe(math.cross(upUnit, forward), out right))
+        {
+            var fallback = math.abs(forward.y) < 0.99f
+                ? new float3(0.0f, 1.0f, 0.0f)
+                : new float3(1.0f, 0.0f, 0.0f);
+            if (!TryNormalizeSafe(math.cross(fallback, forward), out right))
+            {
+                return identity;
+            }
+        }
+
         up = math.cross(forward, right);
 
         var m00 = right.x;
@@ -54,7 +72,8 @@ public struct quaternion : IEquatable<quaternion>
 
         if (m00 > m11 && m00 > m22)
         {
-            var s = math.sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+            var s = math.sqrt(math.max(0.0f, 1.0f + m00 - m11 - m22)) * 2.0f;
+            if (s <= 0.0f) return identity;
             return math.normalize(new quaternion(
                 0.25f * s,
                 (m01 + m10) / s,
@@ -64,7 +83,8 @@ public struct quaternion : IEquatable<quaternion>
 
         if (m11 > m22)
         {
-            var s = math.sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+            var s = math.sqrt(math.max(0.0f, 1.0f + m11 - m00 - m22)) * 2.0f;
+            if (s <= 0.0f) return identity;
             return math.normalize(new quaternion(
                 (m01 + m10) / s,
                 0.25f * s,
@@ -73,13 +93,41 @@ public struct quaternion : IEquatable<quaternion>
         }
 
         {
-            var s = math.sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+            var s = math.sqrt(math.max(0.0f, 1.0f + m22 - m00 - m11)) * 2.0f;
+            if (s <= 0.0f) return identity;
             return math.normalize(new quaternion(
                 (m02 + m20) / s,
                 (m12 + m21) / s,
                 0.25f * s,
                 (m10 - m01) / s));
         }
+    }
+
+    private static bool TryNormalizeSafe(float3 value, out float3 unit)
+    {
+        if (!float.IsFinite(value.x) || !float.IsFinite(value.y) || !float.IsFinite(value.z))
+        {
+            unit = float3.zero;
+            return false;
+        }
+
+        var maxAbs = math.max(math.abs(value.x), math.max(math.abs(value.y), math.abs(value.z)));
+        if (maxAbs <= 0.0f)
+        {
+            unit = float3.zero;
+            return false;
+        }
+
+        var scaled = value / maxAbs;
+        var len = math.sqrt(math.dot(scaled, scaled));
+        if (!(len > 0.0f) || !float.IsFinite(len))
+        {
+            unit = float3.zero;
+            return false;
+        }
+
+        unit = scaled / len;
+        return true;
     }
 
     /// <summary>

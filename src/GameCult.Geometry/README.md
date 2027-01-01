@@ -76,9 +76,18 @@ using var chunks = node.Database
 
 The record key is part of the contract. Rust and C# must compute the same key
 for the same geometry record, so stable fingerprints use the Rust canonical
-field order and invariant float text. If this drifts, the same chunk becomes two
-different chunks depending on which runtime touched it first. That is not a
-cache miss; that is split-brain geometry.
+field order and encoding: vector/mesh float arrays hash as lowercase 8-character
+IEEE-754 float32 hex bits (normalizing `-0.0f` to `+0.0f`), `CultGeometryBuildRequest`
+scalar floats (`ViewportHeightPixels`, `VerticalFovRadians`, `TargetError`) hash
+as round-trip `"R"` invariant text, array elements are `\u001e`-delimited, and
+document hash parts are `\u001f`-delimited into lowercase hex SHA-256.
+`CultGeometryChunkArtifact.CreateRecordKey` hashes `CutKey`, `ChunkId`,
+`SelectedCutId`, `SourceDomainKeys`, `SourceClaimKeys`, `RenderMesh`, and
+`ColliderMesh` (omitting chunk bounds, counters, `StableClipSeed`, and
+`SupportsParentChildCoexistence` to match the Rust CSG canonical key). If this
+drifts between runtimes, the same chunk becomes two different chunks depending
+on which runtime touched it first. That is not a cache miss; that is
+split-brain geometry.
 
 ## Documents
 
