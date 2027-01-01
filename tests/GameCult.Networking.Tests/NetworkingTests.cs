@@ -1150,7 +1150,8 @@ namespace GameCult.Networking.Tests
             {
                 ConnectionId = 0x464c4f57,
                 InitialSequence = initialSequence,
-                ResendDelayMs = 25
+                ResendDelayMs = 25,
+                MaxPendingReliablePackets = 8192
             });
 
         // A sender and a receiver that have shaken hands: the receiver's watermark is seeded by the sender's
@@ -7374,7 +7375,7 @@ namespace GameCult.Networking.Tests
 
             Assert.That(client.LogSensitivePayloads, Is.False);
             Assert.That(productionServer.LogSensitivePayloads, Is.False);
-            Assert.That(developmentServer.LogSensitivePayloads, Is.True);
+            Assert.That(developmentServer.LogSensitivePayloads, Is.False);
         }
 
         // Records the flag each PushAll took, and holds nothing: a flush that decided soft itself and never asked the store records nothing.

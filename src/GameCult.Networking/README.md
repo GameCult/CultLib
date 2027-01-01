@@ -53,9 +53,20 @@ Keep the distinction clean:
   - the newer schema-first contract family for discovery, raw document puts,
     raw snapshot replication, and cross-runtime shared-state work
 
-There is no inbound autodetect priesthood here. Pick the contract on purpose,
-keep the schema stable, and let peers discover what they can exchange before
-they start lobbing bytes at each other.
+There is no silent payload coercion across wire contracts: pick the contract
+explicitly on the connection or channel (`schema` vs `legacy`). Note that
+`LiteNetLibTransportConnection.Receive` inspects inbound bytes to route
+`cultnet.schema.v0` payloads onto the `schema` channel and falls back to
+`gamecult.networking.v0` legacy union frames on `legacy`.
+
+## Transport Security Boundary
+
+Plaintext custom RUDP (`cultnet.rudp`) and shared-key LiteNetLib (including
+`ServerSecurityOptions.Development()` / `ClientSecurityOptions.Development()`
+and `CultNetLocal` defaults) provide **no transport-level TLS or peer identity
+authentication** and MUST only be used on **trusted loopback or private WireGuard
+networks**. For any untrusted or public network, use `GameCult.Networking.Quic`
+(`cultnet-quic` — TLS 1.3 with mutual Ed25519 Raw Public Key verification).
 
 Modern schema-v0 helpers live in:
 
@@ -296,7 +307,7 @@ var security = new ClientSecurityOptions("<matching-connection-key>");
 var client = new Client(security);
 ```
 
-Use `ServerSecurityOptions.Development()` only for local development and tests. `Client` does not read environment variables.
+Use `ServerSecurityOptions.Development()` only for trusted loopback or private WireGuard local development and tests — never on untrusted networks. `Client` does not read environment variables.
 
 ## Basic Server Usage
 

@@ -16,11 +16,9 @@ not yet claiming sainthood on the public internet.
 
 ### Transport posture
 
-- LiteNetLib remains the transport substrate.
-- There is no transport-level TLS story in this library today.
-- Before internet exposure, decide whether LiteNetLib stays and gains a real
-  outer protection model, or whether another transport becomes the canonical
-  public edge.
+- Plaintext custom RUDP and shared-key LiteNetLib remain strictly for **trusted loopback or private WireGuard networks**; neither provides transport-level TLS or asymmetric peer identity.
+- For untrusted networks, **`cultnet-quic`** (`GameCult.Networking.Quic`, TLS 1.3 with mutual Ed25519 RPK) is the sole supported transport.
+- Browser edges must terminate TLS (`wss://`) and enforce explicit `AllowedOrigins` (CSWSH protection) plus `AuthorizeAsync` in `GameCult.Networking.WebSockets`.
 
 ### Credential and replay posture
 

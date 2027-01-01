@@ -1,0 +1,462 @@
+#nullable enable
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using GameCult.Caching;
+using LiteNetLib;
+using NUnit.Framework;
+
+namespace GameCult.Networking.Tests
+{
+    [TestFixture]
+    public sealed class SecurityHardeningTests
+    {
+        private static readonly TimeSpan WaitCap = TimeSpan.FromSeconds(10);
+
+        [Test]
+        public void DeriveFieldNonce_ProducesDistinctNoncesPerDomain()
+        {
+            var master = Secret.NewNonce;
+            var auth = Secret.DeriveFieldNonce(master, "login.auth");
+            var password = Secret.DeriveFieldNonce(master, "login.password");
+            var email = Secret.DeriveFieldNonce(master, "register.email");
+
+            Assert.That(auth, Has.Length.EqualTo(12));
+            Assert.That(password, Has.Length.EqualTo(12));
+            Assert.That(auth, Is.Not.EqualTo(master));
+            Assert.That(password, Is.Not.EqualTo(auth));
+            Assert.That(email, Is.Not.EqualTo(auth));
+            Assert.That(email, Is.Not.EqualTo(password));
+        }
+
+        [Test]
+        public void Client_ValidatesPasswordBounds_8To1024()
+        {
+            var errors = new ConcurrentQueue<string>();
+            using var client = new Client(ClientSecurityOptions.Development());
+            client.OnError += errors.Enqueue;
+
+            client.Login("alice@example.test", "short");
+            Assert.That(errors.TryDequeue(out var shortErr), Is.True);
+            Assert.That(shortErr, Does.Contain("at least 8 characters"));
+
+            client.Login("alice@example.test", new string('a', 1025));
+            Assert.That(errors.TryDequeue(out var longErr), Is.True);
+            Assert.That(longErr, Does.Contain("at most 1024 characters"));
+
+            client.Register("alice@example.test", "alice", new string('a', 1025));
+            Assert.That(errors.TryDequeue(out var regLongErr), Is.True);
+            Assert.That(regLongErr, Does.Contain("at most 1024 characters"));
+        }
+
+        [Test]
+        public void Server_IsValidEmail_IsLinearTimeOnBacktrackingInput()
+        {
+            using var server = new Server(new CultCache(), ServerSecurityOptions.Development());
+            var evil = new string('a', 100_000) + "!";
+            var sw = Stopwatch.StartNew();
+            var result = server.IsValidEmail(evil);
+            sw.Stop();
+
+            Assert.That(result, Is.False);
+            Assert.That(sw.ElapsedMilliseconds, Is.LessThan(200));
+            Assert.That(server.IsValidEmail("alice.smith+tag@sub.example.com"), Is.True);
+            Assert.That(server.IsValidEmail("bad..dot@example.com"), Is.False);
+            Assert.That(server.IsValidEmail("bad@example"), Is.False);
+        }
+
+        [Test]
+        public async Task Server_RegisterLoginDisconnect_SupportsLongPasswords_And_GenericLoginError()
+        {
+            var cache = new CultCache();
+            var security = new ServerSecurityOptions("test-conn-key-1", "test-sign-secret-1");
+            var serverLogger = new TestLogger();
+            using var server = new Server(cache, security) { Port = 0, Logger = serverLogger };
+            server.Start();
+
+            using var client1 = new Client(security.ToClientOptions());
+            using var client2 = new Client(security.ToClientOptions());
+            var client1Errors = new ConcurrentQueue<string>();
+            var client2Errors = new ConcurrentQueue<string>();
+            var login1 = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var login2 = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            client1.OnError += client1Errors.Enqueue;
+            client2.OnError += client2Errors.Enqueue;
+            client1.On<LoginSuccessMessage>(msg => login1.TrySetResult(msg));
+            client2.On<LoginSuccessMessage>(msg => login2.TrySetResult(msg));
+
+            // Two clients on the same machine both bind ephemeral UDP port 0 cleanly.
+            client1.Connect("127.0.0.1", server.Port);
+            client2.Connect("127.0.0.1", server.Port);
+            await WaitUntilAsync(() => client1.Connected && client2.Connected);
+
+            var longPassword = new string('P', 48); // > 32 chars (previously rejected) and <= 1024.
+            client1.Register("alice@example.test", "alice_one", longPassword);
+            var completed = await Task.WhenAny(login1.Task, Task.Delay(WaitCap));
+            if (completed != login1.Task)
+            {
+                Assert.Fail($"Register timed out. client1Errors=[{string.Join("; ", client1Errors)}], serverLogs=[{string.Join("; ", serverLogger.Messages)}]");
+            }
+            Assert.That(client1.Verified, Is.True);
+
+            client1.Disconnect();
+            Assert.That(client1.Verified, Is.False);
+
+            // Wrong username and wrong password must both return generic "Invalid credentials".
+            client2.Login("nobody@example.test", longPassword);
+            await WaitUntilAsync(() => client2Errors.TryPeek(out _));
+            Assert.That(client2Errors.TryDequeue(out var errMissing), Is.True);
+            Assert.That(errMissing, Is.EqualTo("Invalid credentials"));
+
+            client2.Login("alice@example.test", new string('X', 48));
+            await WaitUntilAsync(() => client2Errors.TryPeek(out _));
+            Assert.That(client2Errors.TryDequeue(out var errWrongPw), Is.True);
+            Assert.That(errWrongPw, Is.EqualTo("Invalid credentials"));
+
+            client2.Login("alice@example.test", longPassword);
+            await login2.Task.WaitAsync(WaitCap);
+            Assert.That(client2.Verified, Is.True);
+        }
+
+        [Test]
+        public async Task Server_FailsClosed_ForUnauthenticatedDatabaseMessages_ByDefault()
+        {
+            var cache = new CultCache();
+            var database = new CultNetDatabase(cache);
+            await database.PutAsync(new CultRecordKey("secret:1"), new NetworkingTests.NetworkSchemaNote
+            {
+                Schema = "tests.networking_note.v1",
+                Text = "classified"
+            });
+
+            var security = ServerSecurityOptions.Development();
+            using var server = new Server(cache, security) { Port = 0 };
+            using var databaseServer = new CultNetDatabaseServer(server, database);
+            server.Start();
+
+            var rawManager = StartRawClient(server.Port, security.ConnectionKey, out var peer, out var received);
+            try
+            {
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetSnapshotRequestMessage
+                {
+                    MessageId = "unauth-snap"
+                }), DeliveryMethod.ReliableOrdered);
+                var err1 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+                Assert.That(err1.Error, Is.EqualTo("User Not Verified"));
+
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetSnapshotRequestV1Message
+                {
+                    MessageId = "unauth-snap-v1",
+                    Selection = new CultNetSelection()
+                }), DeliveryMethod.ReliableOrdered);
+                var err2 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+                Assert.That(err2.Error, Is.EqualTo("User Not Verified"));
+
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                {
+                    MessageId = "unauth-sub",
+                    SubscriptionId = "s1",
+                    IncludeSnapshot = true
+                }), DeliveryMethod.ReliableOrdered);
+                var err3 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+                Assert.That(err3.Error, Is.EqualTo("User Not Verified"));
+
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
+                {
+                    MessageId = "unauth-sub-v1",
+                    SubscriptionId = "s2",
+                    Selection = new CultNetSelection()
+                }), DeliveryMethod.ReliableOrdered);
+                var err4 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+                Assert.That(err4.Error, Is.EqualTo("User Not Verified"));
+            }
+            finally
+            {
+                rawManager.Stop();
+            }
+        }
+
+        [Test]
+        public async Task CultNetDatabaseServer_CleansUpSubscriptionsOnDisconnect_AndEnforcesMaxPerPeer()
+        {
+            var cache = new CultCache();
+            var database = new CultNetDatabase(cache);
+            var security = ServerSecurityOptions.Development();
+            using var server = new Server(cache, security)
+            {
+                Port = 0,
+                AllowUnauthenticatedDatabaseMessages = true
+            };
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                MaxSubscriptionsPerPeer = 2
+            });
+            server.Start();
+
+            var rawManager = StartRawClient(server.Port, security.ConnectionKey, out var peer, out var received);
+            var subscriptionsField = typeof(CultNetDatabaseServer).GetField(
+                "_subscriptions",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var subscriptions = (ConcurrentDictionary<string, IDisposable>)subscriptionsField.GetValue(databaseServer)!;
+            try
+            {
+                for (var i = 0; i < 2; i++)
+                {
+                    peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                    {
+                        MessageId = $"m-{i}",
+                        SubscriptionId = $"sub-{i}",
+                        IncludeSnapshot = false
+                    }), DeliveryMethod.ReliableOrdered);
+                    _ = await NextSchemaMessageAsync<CultNetSnapshotResponseRawMessage>(received);
+                }
+
+                // 3rd distinct subscription exceeds MaxSubscriptionsPerPeer=2.
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                {
+                    MessageId = "m-2",
+                    SubscriptionId = "sub-2",
+                    IncludeSnapshot = false
+                }), DeliveryMethod.ReliableOrdered);
+                var limitError = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+                Assert.That(limitError.Error, Does.Contain("subscription limit"));
+
+                Assert.That(subscriptions.Count, Is.EqualTo(2));
+            }
+            finally
+            {
+                rawManager.Stop();
+            }
+
+            await WaitUntilAsync(() => subscriptions.IsEmpty);
+        }
+
+        [Test]
+        public void Server_VerifyMessage_IsRateLimited_And_StartDoesNotDuplicateChangeName()
+        {
+            using var server = new Server(new CultCache(), ServerSecurityOptions.Development());
+            for (var i = 0; i < 5; i++)
+            {
+                Assert.That(server.CheckAuthRateLimit("10.0.0.99"), Is.True);
+            }
+            Assert.That(server.CheckAuthRateLimit("10.0.0.99"), Is.False);
+
+            // Repeated Start() calls must not multiply ChangeNameMessage delegates.
+            server.Port = 0;
+            server.Start();
+            server.Start();
+            var delegatesField = typeof(Server).GetField("_messageDelegates", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var delegates = (ConcurrentDictionary<Type, Delegate>)delegatesField.GetValue(server)!;
+            Assert.That(delegates[typeof(ChangeNameMessage)].GetInvocationList(), Has.Length.EqualTo(1));
+        }
+
+        [Test]
+        public void RudpCultNetSchemaClient_RejectsUnresolvableHost_WithSocketException()
+        {
+            using var client = new RudpCultNetSchemaClient();
+            Assert.Throws<SocketException>(() => client.Connect("nonexistent.invalid.gamecult.example", 9999));
+        }
+
+        [Test]
+        public void RudpSession_EnforcesBounds_EvictsStaleFragments_CapsAcceptResends_AndWraps32BitSequences()
+        {
+            Assert.That(new CultNetRudpSessionOptions().MaxPendingReliablePackets, Is.EqualTo(256));
+
+            var client = new CultNetRudpSession(new CultNetRudpSessionOptions
+            {
+                ConnectionId = 42,
+                InitialSequence = uint.MaxValue - 1
+            });
+            var server = new CultNetRudpSession(new CultNetRudpSessionOptions
+            {
+                ConnectionId = 42,
+                InitialSequence = 10,
+                ResendDelayMs = 10,
+                MaxOrderedBufferedFrames = 4,
+                MaxOrderedBufferedBytes = 64
+            });
+
+            var connect = client.CreateConnect(0);
+            var accept = server.AcceptConnect(connect, 0);
+            client.Receive(accept, 0);
+
+            // Accept resends are capped at 8 retries.
+            var acceptResends = 0;
+            for (var t = 10; t <= 200; t += 10)
+            {
+                acceptResends += server.DueResends(t).Count;
+            }
+            Assert.That(acceptResends, Is.EqualTo(8));
+
+            // Far-ahead reliable packet (> 1024 ahead) is refused without advancing highest sequence.
+            var farRes = server.Receive(new CultNetRudpPacket
+            {
+                PacketType = CultNetRudpPacketType.Data,
+                ConnectionId = 42,
+                Sequence = unchecked(accept.Sequence + 5000),
+                ChannelId = "schema",
+                Reliable = true,
+                Ordered = true,
+                Payload = new byte[] { 9 }
+            }, 1);
+            Assert.That(farRes.Delivered, Is.Empty);
+
+            // 32-bit wraparound across uint.MaxValue -> 0 -> 1 -> 2.
+            var p1 = client.Send("schema", new byte[] { 1 }, new CultNetRudpSendOptions { Reliable = true, Ordered = true, NowMs = 2 });
+            var p2 = client.Send("schema", new byte[] { 2 }, new CultNetRudpSendOptions { Reliable = true, Ordered = true, NowMs = 2 });
+            var p3 = client.Send("schema", new byte[] { 3 }, new CultNetRudpSendOptions { Reliable = true, Ordered = true, NowMs = 2 });
+            var p4 = client.Send("schema", new byte[] { 4 }, new CultNetRudpSendOptions { Reliable = true, Ordered = true, NowMs = 2 });
+            Assert.That(p1.Sequence, Is.EqualTo(uint.MaxValue));
+            Assert.That(p2.Sequence, Is.EqualTo(0u));
+            Assert.That(p3.Sequence, Is.EqualTo(1u));
+            Assert.That(p4.Sequence, Is.EqualTo(2u));
+
+            Assert.That(server.Receive(p2, 3).Delivered, Is.Empty);
+            Assert.That(server.Receive(p3, 3).Delivered, Is.Empty);
+            Assert.That(server.Receive(p4, 3).Delivered, Is.Empty);
+            var delivered = server.Receive(p1, 4).Delivered;
+            Assert.That(delivered.Select(f => f.Payload[0]).ToArray(), Is.EqualTo(new byte[] { 1, 2, 3, 4 }));
+
+            // Stranded fragment sets are capped at 64 and evict oldest.
+            for (ushort fragId = 1; fragId <= 70; fragId++)
+            {
+                var fragSeq = client.Send("realtime", new byte[] { 1 }, new CultNetRudpSendOptions { Reliable = false, NowMs = 5 }).Sequence;
+                server.Receive(new CultNetRudpPacket
+                {
+                    PacketType = CultNetRudpPacketType.Data,
+                    ConnectionId = 42,
+                    Sequence = fragSeq,
+                    ChannelId = "realtime",
+                    Reliable = false,
+                    FragmentId = fragId,
+                    FragmentIndex = 0,
+                    FragmentCount = 2,
+                    Payload = new byte[] { 0xAA }
+                }, 5);
+            }
+            Assert.That(server.PendingFragmentSetCount, Is.EqualTo(64));
+            Assert.That(server.FragmentSetsEvicted, Is.EqualTo(6));
+
+            // Ordered hold buffer cap is enforced.
+            _ = client.Send("schema", new byte[] { 5 }, new CultNetRudpSendOptions { Reliable = true, Ordered = true, NowMs = 6 }); // gap (3)
+            for (var i = 0; i < 4; i++)
+            {
+                var held = client.Send("schema", new byte[] { (byte)(10 + i) }, new CultNetRudpSendOptions { Reliable = true, Ordered = true, NowMs = 6 });
+                server.Receive(held, 7);
+            }
+            var overflow = client.Send("schema", new byte[] { 99 }, new CultNetRudpSendOptions { Reliable = true, Ordered = true, NowMs = 6 });
+            Assert.Throws<InvalidOperationException>(() => server.Receive(overflow, 7));
+        }
+
+        [Test]
+        public async Task RudpServer_EnforcesMaxPeersAndTimeout_And_TcpFramedRejectsOversizeBeforeAllocation()
+        {
+            using var srvSock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            srvSock.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            srvSock.ReceiveTimeout = 20;
+            var srvPort = ((IPEndPoint)srvSock.LocalEndPoint!).Port;
+
+            using var rudpServer = new CultNetRudpSocketTransportServer(new CultNetRudpSocketTransportServerOptions
+            {
+                RuntimeId = "cs-hardening-rudp",
+                Socket = srvSock,
+                ConnectionId = 777,
+                MaxPeers = 1,
+                PeerTimeoutMs = 50
+            });
+            using var c1 = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            using var c2 = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            c1.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            c2.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+
+            var s1 = new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = 777, InitialSequence = 1 });
+            var s2 = new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = 777, InitialSequence = 2 });
+            c1.SendTo(CultNetRudpPacketCodec.Encode(s1.CreateConnect(0)), new IPEndPoint(IPAddress.Loopback, srvPort));
+            rudpServer.TryReceiveOnce(out _);
+            Assert.That(rudpServer.Peers, Has.Count.EqualTo(1));
+
+            c2.SendTo(CultNetRudpPacketCodec.Encode(s2.CreateConnect(0)), new IPEndPoint(IPAddress.Loopback, srvPort));
+            rudpServer.TryReceiveOnce(out _);
+            Assert.That(rudpServer.Peers, Has.Count.EqualTo(1));
+
+            await Task.Delay(80);
+            rudpServer.PollResends();
+            Assert.That(rudpServer.Peers, Is.Empty);
+
+            // TCP framed rejects > maxPayloadBytes header cleanly before allocating.
+            using var ms = new System.IO.MemoryStream();
+            var header = new byte[4];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(header, 0x7FFF_FFFFu);
+            ms.Write(header, 0, 4);
+            ms.Position = 0;
+            var tcp = new TcpFramedTransportConnection(
+                ms,
+                CultNetTransportProfiles.CreateTcpFramed("test", new TcpFramedTransportProfileOptions { MaxPayloadBytes = 1024 }));
+            Assert.ThrowsAsync<InvalidOperationException>(async () => await tcp.ReceiveAsync());
+        }
+
+        private static NetManager StartRawClient(
+            int port,
+            string key,
+            out NetPeer peer,
+            out BlockingCollection<ICultNetSchemaMessage> received)
+        {
+            var queue = new BlockingCollection<ICultNetSchemaMessage>();
+            var listener = new EventBasedNetListener();
+            var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var decoder = new LiteNetLibTransportConnection();
+            listener.PeerConnectedEvent += _ => connected.TrySetResult(true);
+            listener.NetworkReceiveEvent += (_, reader, _, _) =>
+                queue.Add(LiteNetLibTransportConnection.DecodeSchema(decoder.Receive(reader.GetRemainingBytes())));
+            var manager = new NetManager(listener) { UnsyncedEvents = true };
+            manager.Start(0);
+            peer = manager.Connect("127.0.0.1", port, key);
+            if (!connected.Task.Wait(WaitCap)) Assert.Fail("raw client did not connect");
+            received = queue;
+            return manager;
+        }
+
+        private static async Task<T> NextSchemaMessageAsync<T>(BlockingCollection<ICultNetSchemaMessage> received)
+            where T : ICultNetSchemaMessage
+        {
+            var deadline = DateTime.UtcNow + WaitCap;
+            while (DateTime.UtcNow < deadline)
+            {
+                if (received.TryTake(out var msg, 25))
+                {
+                    Assert.That(msg, Is.InstanceOf<T>());
+                    return (T)msg;
+                }
+                await Task.Delay(5);
+            }
+            Assert.Fail($"No {typeof(T).Name} arrived within {WaitCap}");
+            throw new InvalidOperationException();
+        }
+
+        private static async Task WaitUntilAsync(Func<bool> predicate)
+        {
+            var deadline = DateTime.UtcNow + WaitCap;
+            while (DateTime.UtcNow < deadline)
+            {
+                if (predicate()) return;
+                await Task.Delay(10);
+            }
+            Assert.Fail("Condition was not satisfied before timeout.");
+        }
+
+        private sealed class TestLogger : GameCult.Logging.ILogger
+        {
+            public readonly ConcurrentQueue<string> Messages = new();
+            public void LogDebug(string message) => Messages.Enqueue("DEBUG: " + message);
+            public void LogInfo(string message) => Messages.Enqueue("INFO: " + message);
+            public void LogWarning(string message) => Messages.Enqueue("WARN: " + message);
+            public void LogError(string message) => Messages.Enqueue("ERROR: " + message);
+        }
+    }
+}
