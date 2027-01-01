@@ -180,7 +180,7 @@ Same shape with `derive(DatabaseEntry)`: slots are `#[cultcache(key = N)]`, so t
 slot-indexed array the C# runtime writes. The source is
 [`packages/cultcache-rs/tests/first_call.rs`](../../packages/cultcache-rs/tests/first_call.rs), run by
 `cargo test --locked --test first_call` in `packages/cultcache-rs`; a second test in that file fails if the block
-below stops matching the file. The Rust runtime has no name lookup, so the read-back is by key. More:
+below stops matching the file. This example reads back by key (Rust also supports `#[cultcache(name)]` and `get_by_name`). More:
 `packages/cultcache-rs/README.md`.
 
 ```rust

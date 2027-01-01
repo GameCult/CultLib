@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use crate::emit::{EmitConfig, GeneratedFile, domain_map, normalize_lf};
+use crate::emit::{EmitConfig, GeneratedFile, IntBoundCheck, domain_map, int_max_bound, int_min_bound, normalize_lf};
 use crate::ir::{
     ConstructorMode, DefaultValue, DomainBase, DomainDef, DomainRule, NormalizedDocument,
     NormalizedIr, NormalizedRecord, NormalizedSlot, NormalizedUnion, TypeRef, to_camel_case,
@@ -222,11 +222,27 @@ fn emit_domain_ts(ir: &NormalizedIr, cfg: &EmitConfig) -> String {
     normalize_lf(buf)
 }
 
+fn ts_ident_param(snake_name: &str) -> String {
+    let camel = to_camel_case(snake_name);
+    match camel.as_str() {
+        "await" | "break" | "case" | "catch" | "class" | "const" | "continue"
+        | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "export"
+        | "extends" | "false" | "finally" | "for" | "function" | "if" | "implements"
+        | "import" | "in" | "instanceof" | "interface" | "let" | "new" | "null"
+        | "package" | "private" | "protected" | "public" | "return" | "static"
+        | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof"
+        | "var" | "void" | "while" | "with" | "yield" | "arguments" | "eval" => {
+            format!("_{camel}")
+        }
+        _ => camel,
+    }
+}
+
 fn format_ts_num(v: f64) -> String {
-    if v.fract() == 0.0 {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() <= 9_007_199_254_740_991.0 {
         format!("{}", v as i64)
     } else {
-        format!("{v}")
+        format!("{v:?}")
     }
 }
 
@@ -318,27 +334,62 @@ fn emit_one_domain_ts(buf: &mut String, domain: &DomainDef) {
                             "  if (v < 0n) throw new Error(\"{name}: must be non-negative\");"
                         );
                     }
-                    DomainRule::Min(m) => {
-                        let b = (*m).ceil() as i64;
-                        let _ = writeln!(
-                            buf,
-                            "  if (v < {b}n) throw new Error(\"{name}: below minimum {m}\");"
-                        );
-                    }
-                    DomainRule::Max(m) => {
-                        let b = (*m).floor() as i64;
-                        let _ = writeln!(
-                            buf,
-                            "  if (v > {b}n) throw new Error(\"{name}: exceeds maximum {m}\");"
-                        );
-                    }
+                    DomainRule::Min(m) => match int_min_bound(*m) {
+                        IntBoundCheck::AlwaysPasses => {}
+                        IntBoundCheck::AlwaysFails => {
+                            let _ = writeln!(buf, "  throw new Error(\"{name}: below minimum {m}\");");
+                        }
+                        IntBoundCheck::Compare(b) => {
+                            let _ = writeln!(
+                                buf,
+                                "  if (v < {b}n) throw new Error(\"{name}: below minimum {m}\");"
+                            );
+                        }
+                    },
+                    DomainRule::Max(m) => match int_max_bound(*m) {
+                        IntBoundCheck::AlwaysPasses => {}
+                        IntBoundCheck::AlwaysFails => {
+                            let _ = writeln!(buf, "  throw new Error(\"{name}: exceeds maximum {m}\");");
+                        }
+                        IntBoundCheck::Compare(b) => {
+                            let _ = writeln!(
+                                buf,
+                                "  if (v > {b}n) throw new Error(\"{name}: exceeds maximum {m}\");"
+                            );
+                        }
+                    },
                     DomainRule::Range { min, max } => {
-                        let lo = (*min).ceil() as i64;
-                        let hi = (*max).floor() as i64;
-                        let _ = writeln!(
-                            buf,
-                            "  if (v < {lo}n || v > {hi}n) throw new Error(\"{name}: outside range {min}..={max}\");"
-                        );
+                        let lo_check = match int_min_bound(*min) {
+                            IntBoundCheck::AlwaysPasses => None,
+                            IntBoundCheck::AlwaysFails => Some("true".to_string()),
+                            IntBoundCheck::Compare(lo) => Some(format!("v < {lo}n")),
+                        };
+                        let hi_check = match int_max_bound(*max) {
+                            IntBoundCheck::AlwaysPasses => None,
+                            IntBoundCheck::AlwaysFails => Some("true".to_string()),
+                            IntBoundCheck::Compare(hi) => Some(format!("v > {hi}n")),
+                        };
+                        match (lo_check, hi_check) {
+                            (Some(a), Some(b)) if a == "true" || b == "true" => {
+                                let _ = writeln!(buf, "  throw new Error(\"{name}: outside range {min}..={max}\");");
+                            }
+                            (Some(a), None) if a == "true" => {
+                                let _ = writeln!(buf, "  throw new Error(\"{name}: outside range {min}..={max}\");");
+                            }
+                            (None, Some(b)) if b == "true" => {
+                                let _ = writeln!(buf, "  throw new Error(\"{name}: outside range {min}..={max}\");");
+                            }
+                            (Some(a), Some(b)) => {
+                                let _ = writeln!(buf, "  if ({a} || {b}) throw new Error(\"{name}: outside range {min}..={max}\");");
+                            }
+                            (Some(a), None) => {
+                                let _ = writeln!(buf, "  if ({a}) throw new Error(\"{name}: outside range {min}..={max}\");");
+                            }
+                            (None, Some(b)) => {
+                                let _ = writeln!(buf, "  if ({b}) throw new Error(\"{name}: outside range {min}..={max}\");");
+                            }
+                            (None, None) => {}
+                        }
                     }
                     _ => {}
                 }
@@ -354,6 +405,11 @@ fn emit_one_domain_ts(buf: &mut String, domain: &DomainDef) {
                 let _ = writeln!(
                     buf,
                     "  if (typeof value !== \"number\" || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) throw new Error(\"{name}: expected an int32\");"
+                );
+            } else if domain.base == DomainBase::F64 {
+                let _ = writeln!(
+                    buf,
+                    "  if (typeof value !== \"number\") throw new Error(\"{name}: expected a number\");"
                 );
             }
             for rule in &domain.rules {
@@ -655,6 +711,102 @@ fn collect_composite_deps_ordered(
     }
 }
 
+fn emit_ts_value_check(
+    buf: &mut String,
+    indent: &str,
+    expr: &str,
+    ctx: &str,
+    ty: &TypeRef,
+    domains: &BTreeMap<&str, &DomainDef>,
+    depth: usize,
+) {
+    match ty {
+        TypeRef::Bool => {
+            let _ = writeln!(
+                buf,
+                "{indent}if (typeof {expr} !== \"boolean\") throw new Error({:?});",
+                format!("{ctx}: expected a boolean")
+            );
+        }
+        TypeRef::I32 => {
+            let _ = writeln!(
+                buf,
+                "{indent}if (typeof {expr} !== \"number\" || !Number.isInteger({expr}) || {expr} < -2147483648 || {expr} > 2147483647) throw new Error({:?});",
+                format!("{ctx}: expected an int32")
+            );
+        }
+        TypeRef::I64 | TypeRef::I64Bits | TypeRef::U64 => {
+            let _ = writeln!(
+                buf,
+                "{indent}if (typeof {expr} !== \"bigint\" && (typeof {expr} !== \"number\" || !Number.isSafeInteger({expr}))) throw new Error({:?});",
+                format!("{ctx}: expected an int64")
+            );
+            let _ = writeln!(
+                buf,
+                "{indent}if (typeof {expr} === \"bigint\" && ({expr} < -9223372036854775808n || {expr} > 9223372036854775807n)) throw new Error({:?});",
+                format!("{ctx}: int64 out of range")
+            );
+        }
+        TypeRef::F64 => {
+            let _ = writeln!(
+                buf,
+                "{indent}if (typeof {expr} !== \"number\") throw new Error({:?});",
+                format!("{ctx}: expected a float64")
+            );
+        }
+        TypeRef::String => {
+            let _ = writeln!(
+                buf,
+                "{indent}if (typeof {expr} !== \"string\") throw new Error({:?});",
+                format!("{ctx}: expected a string")
+            );
+        }
+        TypeRef::Bytes => {
+            let _ = writeln!(
+                buf,
+                "{indent}if (!({expr} instanceof Uint8Array)) throw new Error({:?});",
+                format!("{ctx}: expected bytes")
+            );
+        }
+        TypeRef::Option(inner) => {
+            let _ = writeln!(buf, "{indent}if ({expr} !== null) {{");
+            emit_ts_value_check(
+                buf,
+                &format!("{indent}  "),
+                expr,
+                ctx,
+                inner,
+                domains,
+                depth,
+            );
+            let _ = writeln!(buf, "{indent}}}");
+        }
+        TypeRef::List(inner) | TypeRef::ImmutableArray(inner) => {
+            let _ = writeln!(
+                buf,
+                "{indent}if (!Array.isArray({expr})) throw new Error({:?});",
+                format!("{ctx}: expected an array")
+            );
+            let item = format!("__item_{depth}");
+            let _ = writeln!(buf, "{indent}for (const {item} of {expr}) {{");
+            emit_ts_value_check(
+                buf,
+                &format!("{indent}  "),
+                &item,
+                ctx,
+                inner,
+                domains,
+                depth + 1,
+            );
+            let _ = writeln!(buf, "{indent}}}");
+        }
+        TypeRef::Named(name) | TypeRef::Ref(name) => {
+            let _ = writeln!(buf, "{indent}assert{name}({expr});");
+        }
+        TypeRef::Var(_) => {}
+    }
+}
+
 fn emit_codecs_ts(
     ir: &NormalizedIr,
     domains: &BTreeMap<&str, &DomainDef>,
@@ -780,6 +932,35 @@ fn emit_codecs_ts(
         );
     }
 
+    let has_validated_arm = ir.unions.iter().any(|u| {
+        u.arms.iter().any(|a| {
+            a.payload_record
+                .as_deref()
+                .and_then(|n| rec_map.get(n))
+                .is_some_and(|r| r.validate)
+        })
+    });
+    if has_validated_arm {
+        body.push_str(
+            "function validatedArm<T extends object>(raw: SlotsCodec<T>, validate: (value: T) => void): SlotsCodec<T> {\n\
+             \x20 return {\n\
+             \x20   get members() { return raw.members; },\n\
+             \x20   get names() { return raw.names; },\n\
+             \x20   typeName: raw.typeName,\n\
+             \x20   encode(value) {\n\
+             \x20     validate(value);\n\
+             \x20     return raw.encode(value);\n\
+             \x20   },\n\
+             \x20   decode(bytes) {\n\
+             \x20     const value = raw.decode(bytes);\n\
+             \x20     validate(value);\n\
+             \x20     return value;\n\
+             \x20   },\n\
+             \x20 };\n\
+             }\n\n",
+        );
+    }
+
     for item in ordered_items {
         match item {
             CodecItem::Union(union) => {
@@ -802,11 +983,16 @@ fn emit_codecs_ts(
                             owner_scc,
                             &node_to_scc,
                         );
-                        let arm_codec = format!(
+                        let raw_arm_codec = format!(
                             "codecs.slots({{\n    {}\n  }}, {:?})",
                             entries.join(",\n    "),
                             full_arm_cs
                         );
+                        let arm_codec = if rec.validate {
+                            format!("validatedArm({raw_arm_codec}, validate{})", rec.name)
+                        } else {
+                            raw_arm_codec
+                        };
                         arm_entries.push(format!(
                             "[{}]: [{:?}, {arm_codec}]",
                             arm.key, arm.variant_name
@@ -826,6 +1012,47 @@ fn emit_codecs_ts(
                     union.name,
                     arm_entries.join(",\n  "),
                     full_cs
+                );
+                let _ = writeln!(
+                    body,
+                    "export function assert{}(value: unknown): {} {{\n\
+                     \x20 if (value === null || typeof value !== \"object\" || Array.isArray(value)) throw new Error(\"expected a {} union value\");\n\
+                     \x20 const __u = value as Record<string, unknown>;\n\
+                     \x20 switch (__u[{tag:?}]) {{",
+                    union.name, union.name, union.name
+                );
+                for arm in &union.arms {
+                    let _ = writeln!(body, "    case {:?}: {{", arm.variant_name);
+                    for slot in &arm.flattened_slots {
+                        let fname = to_camel_case(&slot.name);
+                        emit_ts_value_check(
+                            &mut body,
+                            "      ",
+                            &format!("__u[{fname:?}]"),
+                            &format!("{}.{}.{}", union.name, arm.variant_name, fname),
+                            &slot.ty,
+                            domains,
+                            0,
+                        );
+                    }
+                    if let Some(payload_name) = &arm.payload_record
+                        && rec_map[payload_name.as_str()].validate
+                    {
+                        let _ = writeln!(
+                            body,
+                            "      validate{payload_name}(value as unknown as {payload_name});"
+                        );
+                    }
+                    body.push_str("      break;\n    }\n");
+                }
+                let _ = writeln!(
+                    body,
+                    "    default:\n\
+                     \x20     throw new Error(\"Union {}: unknown arm kind\");\n\
+                     \x20 }}\n\
+                     \x20 return value as {};\n\
+                     }}\n",
+                    union.name, union.name
                 );
             }
             CodecItem::Record(rec) => {
@@ -876,6 +1103,29 @@ fn emit_codecs_ts(
                         full_cs
                     );
                 }
+                let _ = writeln!(
+                    body,
+                    "export function assert{}(value: unknown): {} {{\n\
+                     \x20 if (value === null || typeof value !== \"object\" || Array.isArray(value)) throw new Error(\"expected a {} object\");\n\
+                     \x20 const __r = value as Record<string, unknown>;",
+                    rec.name, rec.name, rec.name
+                );
+                for slot in &rec.slots {
+                    let fname = to_camel_case(&slot.name);
+                    emit_ts_value_check(
+                        &mut body,
+                        "  ",
+                        &format!("__r[{fname:?}]"),
+                        &format!("{}.{fname}", rec.name),
+                        &slot.ty,
+                        domains,
+                        0,
+                    );
+                }
+                if rec.validate {
+                    let _ = writeln!(body, "  validate{}(value as {});", rec.name, rec.name);
+                }
+                let _ = writeln!(body, "  return value as {};\n}}\n", rec.name);
             }
         }
     }
@@ -912,6 +1162,10 @@ fn emit_codecs_ts(
         let cname = format!("{}Codec", to_camel_case(&d.name));
         if body.contains(&cname) {
             domain_imports.insert(cname);
+        }
+        let aname = format!("assert{}", d.name);
+        if body.contains(&format!("{aname}(")) {
+            domain_imports.insert(aname);
         }
     }
     if !domain_imports.is_empty() {
@@ -1198,7 +1452,7 @@ fn emit_factory_doc_ts(
 
         for p in &factory.params {
             param_map.insert(p.name.as_str(), p);
-            let pname = to_camel_case(&p.name);
+            let pname = ts_ident_param(&p.name);
             let pty = ts_type(&p.ty, domains);
             ts_params.push(format!("{pname}: {pty}"));
             if !p.copy_to.is_empty() {
@@ -1225,7 +1479,7 @@ fn emit_factory_doc_ts(
                 kvs.push(format!(
                     "{}: {}",
                     to_camel_case(&arm_slot.name),
-                    to_camel_case(arg_name)
+                    ts_ident_param(arg_name)
                 ));
             }
             format!("{{ {} }}", kvs.join(", "))
@@ -1239,7 +1493,7 @@ fn emit_factory_doc_ts(
         );
         for p in &factory.params {
             if !p.copy_to.is_empty() {
-                let pname = to_camel_case(&p.name);
+                let pname = ts_ident_param(&p.name);
                 let pascal_param = to_pascal_case(&p.name);
                 let _ = writeln!(
                     body,
@@ -1424,6 +1678,23 @@ fn emit_documents_ts(
         let _ = writeln!(body, "export const {upper}_SCHEMA_NAME = {:?};", doc.type_id);
         let _ = writeln!(body, "export const {upper}_SCHEMA_VERSION = {:?};\n", doc.version);
 
+        let mut parse_checks = String::new();
+        for slot in &doc.slots {
+            let fname = to_camel_case(&slot.name);
+            emit_ts_value_check(
+                &mut parse_checks,
+                "        ",
+                &format!("__doc.{fname}"),
+                &format!("{doc_name}.{fname}"),
+                &slot.ty,
+                domains,
+                0,
+            );
+        }
+        if doc.validate {
+            let _ = writeln!(parse_checks, "        validate{doc_name}(__doc);");
+        }
+
         let _ = writeln!(
             body,
             "export const {camel}Document = defineDocumentType({{\n\
@@ -1434,9 +1705,10 @@ fn emit_documents_ts(
              \x20 global: {},\n\
              \x20 schema: {{\n\
              \x20   parse(input: unknown): {doc_name} {{\n\
-             \x20     if (input === null || typeof input !== \"object\") throw new Error(\"expected a {doc_name} object\");\n\
-             \x20     const checked = {camel}Codec.decode({camel}Codec.encode(input as {doc_name}));\n\
-             \x20     return checked;\n\
+             \x20     if (input === null || typeof input !== \"object\" || Array.isArray(input)) throw new Error(\"expected a {doc_name} object\");\n\
+             \x20     const __doc = input as {doc_name};\n\
+             {parse_checks}\
+             \x20     return __doc;\n\
              \x20   }},\n\
              \x20 }},\n\
              \x20 codec: {camel}Codec,\n\
@@ -1474,6 +1746,10 @@ fn emit_documents_ts(
             if body.contains(&cname) {
                 dom_imp.insert(cname);
             }
+            let aname = format!("assert{}", d.name);
+            if body.contains(&format!("{aname}(")) {
+                dom_imp.insert(aname);
+            }
         }
         if !dom_imp.is_empty() {
             let _ = writeln!(
@@ -1497,10 +1773,25 @@ fn emit_documents_ts(
         }
 
         let used_comp_types: Vec<String> = std_docs.iter().map(|d| d.name.clone()).collect();
-        let used_codecs: Vec<String> = codec_imports
-            .into_iter()
-            .filter(|c| body.contains(c))
-            .collect();
+        let mut all_codec_syms = BTreeSet::new();
+        for c in codec_imports {
+            if body.contains(&c) {
+                all_codec_syms.insert(c);
+            }
+        }
+        for rec in &ir.records {
+            let aname = format!("assert{}", rec.name);
+            if body.contains(&format!("{aname}(")) {
+                all_codec_syms.insert(aname);
+            }
+        }
+        for union in &ir.unions {
+            let aname = format!("assert{}", union.name);
+            if body.contains(&format!("{aname}(")) {
+                all_codec_syms.insert(aname);
+            }
+        }
+        let used_codecs: Vec<String> = all_codec_syms.into_iter().collect();
 
         if !used_comp_types.is_empty() {
             let _ = writeln!(
