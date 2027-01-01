@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.WebSockets;
 using GameCult.Networking.WebSockets;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -18,6 +19,7 @@ public sealed class CultNetWebSocketSchemaServerTests
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
         await using var server = new CultNetWebSocketSchemaServer();
+        var secondHandlerCalled = false;
         server.OnCultNet<CultNetHelloMessage>((message, peer) =>
         {
             peer.SendCultNet(new CultNetHelloMessage
@@ -26,6 +28,11 @@ public sealed class CultNetWebSocketSchemaServerTests
                 RuntimeKind = "provider",
                 DisplayName = message.RuntimeId
             });
+            return Task.CompletedTask;
+        });
+        server.OnCultNet<CultNetHelloMessage>((_, _) =>
+        {
+            secondHandlerCalled = true;
             return Task.CompletedTask;
         });
         var app = builder.Build();
@@ -57,6 +64,7 @@ public sealed class CultNetWebSocketSchemaServerTests
             {
                 Assert.That(response.RuntimeId, Is.EqualTo("csharp-websocket-provider"));
                 Assert.That(response.DisplayName, Is.EqualTo("browser-consumer"));
+                Assert.That(secondHandlerCalled, Is.True);
                 Assert.That(server.PeerCount, Is.EqualTo(1));
             });
             client.Dispose();
@@ -78,6 +86,166 @@ public sealed class CultNetWebSocketSchemaServerTests
         Assert.That(
             () => app.MapCultNetWebSocket("/cultmesh", server.Value, new CultNetWebSocketEndpointOptions()),
             Throws.InvalidOperationException.With.Message.Contains("AuthorizeAsync"));
+    }
+
+    [Test]
+    public async Task Endpoint_EnforcesOriginAllowlist_And_FailsClosedByDefault()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        await using var server = new CultNetWebSocketSchemaServer();
+        var app = builder.Build();
+        app.UseWebSockets();
+        app.MapCultNetWebSocket("/strict", server, new CultNetWebSocketEndpointOptions
+        {
+            AllowAnonymousDevelopment = true,
+            AllowedOrigins = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "https://app.gamecult.org"
+            }
+        });
+        app.MapCultNetWebSocket("/failclosed", server, new CultNetWebSocketEndpointOptions
+        {
+            AllowAnonymousDevelopment = true
+        });
+        await app.StartAsync();
+        try
+        {
+            var address = app.Services.GetRequiredService<IServer>()
+                .Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+            var wsBase = address.Replace("http://", "ws://", StringComparison.Ordinal);
+
+            // Disallowed Origin fails with 403 -> WebSocketException on upgrade.
+            using (var evilClient = new CultNetWebSocketSchemaClient(opts =>
+                opts.SetRequestHeader("Origin", "https://evil.example")))
+            {
+                Assert.ThrowsAsync<WebSocketException>(async () =>
+                    await evilClient.ConnectAsync(new Uri(wsBase + "/strict")));
+            }
+
+            // Null/empty AllowedOrigins fails closed whenever Origin header is sent.
+            using (var originWhenEmpty = new CultNetWebSocketSchemaClient(opts =>
+                opts.SetRequestHeader("Origin", "https://app.gamecult.org")))
+            {
+                Assert.ThrowsAsync<WebSocketException>(async () =>
+                    await originWhenEmpty.ConnectAsync(new Uri(wsBase + "/failclosed")));
+            }
+
+            // Allowed Origin succeeds.
+            using var allowedClient = new CultNetWebSocketSchemaClient(opts =>
+                opts.SetRequestHeader("Origin", "https://app.gamecult.org"));
+            await allowedClient.ConnectAsync(new Uri(wsBase + "/strict"));
+            Assert.That(allowedClient.Connected, Is.True);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Test]
+    public async Task Endpoint_EnforcesMaxConnections_And_RejectsOversizeFrames()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        await using var server = new CultNetWebSocketSchemaServer(maxConnections: 1);
+        var app = builder.Build();
+        app.UseWebSockets();
+        app.MapCultNetWebSocket("/bounded", server, new CultNetWebSocketEndpointOptions
+        {
+            AllowAnonymousDevelopment = true,
+            MaxMessageBytes = 128,
+            MaxConnections = 1
+        });
+        await app.StartAsync();
+        try
+        {
+            var address = app.Services.GetRequiredService<IServer>()
+                .Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+            var endpoint = new Uri(address.Replace("http://", "ws://", StringComparison.Ordinal) + "/bounded");
+
+            using var first = new CultNetWebSocketSchemaClient(maxMessageBytes: 1024);
+            await first.ConnectAsync(endpoint);
+            await WaitUntilAsync(() => server.PeerCount == 1);
+
+            // Second concurrent connection is rejected cleanly (503 -> WebSocketException).
+            using (var second = new CultNetWebSocketSchemaClient())
+            {
+                Assert.ThrowsAsync<WebSocketException>(async () => await second.ConnectAsync(endpoint));
+            }
+
+            // Oversize frame (> 128 bytes) closes the connection with MessageTooBig.
+            first.SendCultNet(new CultNetHelloMessage
+            {
+                RuntimeId = new string('A', 256),
+                RuntimeKind = "browser"
+            });
+            await WaitUntilAsync(() => server.PeerCount == 0);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Test]
+    public async Task ConcurrentSendsAndDispose_DoNotDeadlockOrThrowSemaphoreErrors()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        await using var server = new CultNetWebSocketSchemaServer();
+        var serverPeerTcs = new TaskCompletionSource<ICultNetSchemaServerPeer>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        server.OnCultNet<CultNetHelloMessage>((_, peer) =>
+        {
+            serverPeerTcs.TrySetResult(peer);
+            return Task.CompletedTask;
+        });
+        var app = builder.Build();
+        app.UseWebSockets();
+        app.MapCultNetWebSocket("/race", server, new CultNetWebSocketEndpointOptions
+        {
+            AllowAnonymousDevelopment = true
+        });
+        await app.StartAsync();
+        try
+        {
+            var address = app.Services.GetRequiredService<IServer>()
+                .Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+            var endpoint = new Uri(address.Replace("http://", "ws://", StringComparison.Ordinal) + "/race");
+
+            using var client = new CultNetWebSocketSchemaClient();
+            await client.ConnectAsync(endpoint);
+            client.SendCultNet(new CultNetHelloMessage { RuntimeId = "c", RuntimeKind = "test" });
+            var serverPeer = await serverPeerTcs.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            // Blast concurrent sends while disposing both client and server peer.
+            var sendTasks = Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+            {
+                for (var i = 0; i < 40; i++)
+                {
+                    try
+                    {
+                        client.SendCultNet(new CultNetHelloMessage { RuntimeId = "burst", RuntimeKind = "test" });
+                        serverPeer.SendCultNet(new CultNetHelloMessage { RuntimeId = "reply", RuntimeKind = "test" });
+                    }
+                    catch (InvalidOperationException)
+                    {
+                    }
+                }
+            })).ToArray();
+
+            await Task.Delay(5);
+            client.Dispose();
+            await Task.WhenAll(sendTasks).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)
