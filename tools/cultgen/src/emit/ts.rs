@@ -353,7 +353,7 @@ fn emit_one_domain_ts(buf: &mut String, domain: &DomainDef) {
             } else if domain.base == DomainBase::I32 {
                 let _ = writeln!(
                     buf,
-                    "  if (typeof value !== \"number\" || !Number.isInteger(value)) throw new Error(\"{name}: expected an integer\");"
+                    "  if (typeof value !== \"number\" || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) throw new Error(\"{name}: expected an int32\");"
                 );
             }
             for rule in &domain.rules {
