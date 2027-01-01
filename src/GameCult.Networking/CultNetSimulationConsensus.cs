@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -85,6 +86,10 @@ namespace GameCult.Networking
         /// Gets or sets the fraction of observed weight required for quorum.
         /// </summary>
         public double QuorumRatio { get; set; } = 0.5d;
+        /// <summary>
+        /// Gets or sets the maximum number of recent observations retained by an observation hub.
+        /// </summary>
+        public int MaxObservations { get; set; } = 16_384;
     }
 
     /// <summary>
@@ -196,10 +201,7 @@ namespace GameCult.Networking
             var clean = observations
                 .Where(IsValid)
                 .GroupBy(DeduplicationKey)
-                .Select(group => group
-                    .OrderByDescending(observation => observation.Weight)
-                    .ThenBy(observation => observation.WitnessRuntimeId, StringComparer.Ordinal)
-                    .First())
+                .Select(group => group.First())
                 .ToArray();
 
             return clean
@@ -216,16 +218,29 @@ namespace GameCult.Networking
         private CultNetSimulationConsensusCandidate BuildCandidate(
             IGrouping<string, CultNetSimulationObservation> subjectGroup)
         {
-            var totalWeight = subjectGroup.Sum(WeightOf);
+            var rawTotalWeight = subjectGroup.Sum(WeightOf);
+            var maxWeight = subjectGroup.Max(WeightOf);
+            var normalizedTotalWeight = maxWeight > 0d
+                ? subjectGroup.Sum(observation => WeightOf(observation) / maxWeight)
+                : 0d;
+
             var bestClaim = subjectGroup
                 .GroupBy(observation => observation.ClaimHash, StringComparer.Ordinal)
-                .Select(group => new
+                .Select(group =>
                 {
-                    ClaimHash = group.Key,
-                    Observations = group.ToArray(),
-                    Weight = group.Sum(WeightOf)
+                    var rawWeight = group.Sum(WeightOf);
+                    var normalizedWeight = maxWeight > 0d
+                        ? group.Sum(observation => WeightOf(observation) / maxWeight)
+                        : 0d;
+                    return new
+                    {
+                        ClaimHash = group.Key,
+                        Observations = group.ToArray(),
+                        RawWeight = rawWeight,
+                        NormalizedWeight = normalizedWeight
+                    };
                 })
-                .OrderByDescending(candidate => candidate.Weight)
+                .OrderByDescending(candidate => candidate.NormalizedWeight)
                 .ThenBy(candidate => candidate.ClaimHash, StringComparer.Ordinal)
                 .First();
             var first = bestClaim.Observations
@@ -236,9 +251,13 @@ namespace GameCult.Networking
                 .Distinct(StringComparer.Ordinal)
                 .Count();
             var hasQuorum = witnessCount >= _options.MinimumWitnesses &&
-                            bestClaim.Weight >= _options.MinimumWeight &&
-                            totalWeight > 0d &&
-                            bestClaim.Weight / totalWeight >= _options.QuorumRatio;
+                            bestClaim.RawWeight >= _options.MinimumWeight &&
+                            normalizedTotalWeight > 0d &&
+                            bestClaim.NormalizedWeight / normalizedTotalWeight >= _options.QuorumRatio;
+
+            var reportNormalized = double.IsInfinity(rawTotalWeight) || double.IsInfinity(bestClaim.RawWeight);
+            var reportedSupportWeight = reportNormalized ? bestClaim.NormalizedWeight : bestClaim.RawWeight;
+            var reportedTotalWeight = reportNormalized ? normalizedTotalWeight : rawTotalWeight;
 
             return new CultNetSimulationConsensusCandidate(
                 first.ShardId,
@@ -249,12 +268,12 @@ namespace GameCult.Networking
                 bestClaim.ClaimHash,
                 first.ClaimSummary,
                 witnessCount,
-                bestClaim.Weight,
-                totalWeight,
+                reportedSupportWeight,
+                reportedTotalWeight,
                 hasQuorum);
         }
 
-        private static bool IsValid(CultNetSimulationObservation observation)
+        internal static bool IsValid(CultNetSimulationObservation observation)
         {
             return observation != null &&
                    !string.IsNullOrWhiteSpace(observation.WitnessRuntimeId) &&
@@ -262,33 +281,54 @@ namespace GameCult.Networking
                    !string.IsNullOrWhiteSpace(observation.SubjectId) &&
                    !string.IsNullOrWhiteSpace(observation.ClaimKind) &&
                    !string.IsNullOrWhiteSpace(observation.ClaimHash) &&
+                   !double.IsNaN(observation.Weight) &&
+                   !double.IsInfinity(observation.Weight) &&
                    observation.Weight > 0d;
         }
 
         private static double WeightOf(CultNetSimulationObservation observation)
         {
-            return observation.Weight <= 0d ? 0d : observation.Weight;
+            return double.IsNaN(observation.Weight) ||
+                   double.IsInfinity(observation.Weight) ||
+                   observation.Weight <= 0d
+                ? 0d
+                : observation.Weight;
         }
 
         private static string DeduplicationKey(CultNetSimulationObservation observation)
         {
-            return string.Join("|",
+            return EncodeKey(
                 observation.WitnessRuntimeId,
                 observation.ShardId,
-                observation.ShardEpoch,
-                observation.Frame,
+                observation.ShardEpoch.ToString(CultureInfo.InvariantCulture),
+                observation.Frame.ToString(CultureInfo.InvariantCulture),
                 observation.SubjectId,
                 observation.ClaimKind);
         }
 
         private static string SubjectKey(CultNetSimulationObservation observation)
         {
-            return string.Join("|",
+            return EncodeKey(
                 observation.ShardId,
-                observation.ShardEpoch,
-                observation.Frame,
+                observation.ShardEpoch.ToString(CultureInfo.InvariantCulture),
+                observation.Frame.ToString(CultureInfo.InvariantCulture),
                 observation.SubjectId,
                 observation.ClaimKind);
+        }
+
+        private static string EncodeKey(params string[] parts)
+        {
+            var builder = new StringBuilder();
+            foreach (var part in parts)
+            {
+                var value = part ?? string.Empty;
+                builder.Append(value.Length.ToString(CultureInfo.InvariantCulture))
+                    .Append(':')
+                    .Append(value)
+                    .Append('|');
+            }
+
+            return builder.ToString();
         }
     }
 
@@ -297,24 +337,44 @@ namespace GameCult.Networking
     /// </summary>
     public sealed class CultNetSimulationObservationHub : IDisposable
     {
-        private readonly List<CultNetSimulationObservation> _observations = new();
+        private readonly object _gate = new();
+        private readonly Queue<CultNetSimulationObservation> _observations = new();
+        private readonly int _maxObservations;
         private readonly CultNetSimulationConsensus _consensus;
         private readonly Subject<CultNetSimulationObservation> _observationStream = new();
         private readonly Subject<CultNetSimulationConsensusCandidate> _candidateStream = new();
-        private bool _disposed;
+        private volatile bool _disposed;
 
         /// <summary>
         /// Creates an observation hub.
         /// </summary>
         public CultNetSimulationObservationHub(CultNetSimulationConsensusOptions? options = null)
         {
+            options ??= new CultNetSimulationConsensusOptions();
+            if (options.MaxObservations <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(options),
+                    "MaxObservations must be positive.");
+            }
+
+            _maxObservations = options.MaxObservations;
             _consensus = new CultNetSimulationConsensus(options);
         }
 
         /// <summary>
-        /// Gets all observations currently held by the hub.
+        /// Gets a snapshot of observations currently held by the hub.
         /// </summary>
-        public IReadOnlyList<CultNetSimulationObservation> Observations => _observations;
+        public IReadOnlyList<CultNetSimulationObservation> Observations
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _observations.ToArray();
+                }
+            }
+        }
 
         /// <summary>
         /// Watches accepted witness observations.
@@ -341,15 +401,46 @@ namespace GameCult.Networking
         {
             ThrowIfDisposed();
             if (observation == null) throw new ArgumentNullException(nameof(observation));
-            _observations.Add(observation);
-            _observationStream.OnNext(observation);
+            if (!CultNetSimulationConsensus.IsValid(observation))
+            {
+                return Array.Empty<CultNetSimulationConsensusCandidate>();
+            }
 
-            var candidates = _consensus.BuildCandidates(_observations)
+            CultNetSimulationObservation[] snapshot;
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                while (_observations.Count >= _maxObservations)
+                {
+                    _observations.Dequeue();
+                }
+
+                _observations.Enqueue(observation);
+                snapshot = _observations.ToArray();
+            }
+
+            try
+            {
+                _observationStream.OnNext(observation);
+            }
+            catch (ObjectDisposedException)
+            {
+                return Array.Empty<CultNetSimulationConsensusCandidate>();
+            }
+
+            var candidates = _consensus.BuildCandidates(snapshot)
                 .Where(candidate => MatchesSubject(candidate, observation))
                 .ToArray();
             foreach (var candidate in candidates)
             {
-                _candidateStream.OnNext(candidate);
+                try
+                {
+                    _candidateStream.OnNext(candidate);
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
             }
 
             return candidates;
@@ -367,12 +458,17 @@ namespace GameCult.Networking
         /// <inheritdoc />
         public void Dispose()
         {
-            if (_disposed)
+            lock (_gate)
             {
-                return;
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                _observations.Clear();
             }
 
-            _disposed = true;
             _observationStream.Dispose();
             _candidateStream.Dispose();
         }

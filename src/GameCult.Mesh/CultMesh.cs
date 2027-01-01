@@ -164,6 +164,9 @@ namespace GameCult.Mesh
 
         /// <summary>Gets or sets the resend delay used by endpoint-created RUDP clients.</summary>
         public long RudpResendDelayMs { get; set; } = 25;
+
+        /// <summary>Gets or sets the document registry used to resolve schema metadata and aliases.</summary>
+        public CultDocumentRegistry? Registry { get; set; }
     }
 
     /// <summary>
@@ -1537,6 +1540,7 @@ namespace GameCult.Mesh
                 route);
             return new CultMeshDocumentHandle<TDocument>(
                 BindLiveFeed(context, feed),
+                descriptor,
                 async value => await cache.UpsertAsync(value, new CultRecordHandle<TDocument>(key)).ConfigureAwait(false),
                 () => cache.WatchRecord<TDocument>(key),
                 () =>
@@ -1618,13 +1622,24 @@ namespace GameCult.Mesh
                 async (_parameters, queryContext) => await latest(queryContext).ConfigureAwait(false),
                 new CultMeshPollingWatchOptions<TDocument>(resolvedOptions.PollInterval));
 
-            return Document<TDocument>(
+            var feed = LiveFeed<CultMeshDocumentQueryParameters, TDocument>(
                 documentId,
-                context,
-                latest,
-                queryContext => watch(CultMeshDocumentQueryParameters.Empty, queryContext),
+                (_parameters, queryContext) => latest(queryContext),
+                (_parameters, queryContext) => watch(CultMeshDocumentQueryParameters.Empty, queryContext),
                 sources,
                 route);
+            return BindDocumentWithDescriptor(context, feed, descriptor);
+        }
+
+        private static CultMeshDocumentHandle<TDocument> BindDocumentWithDescriptor<TDocument>(
+            CultMeshVerseContext context,
+            CultMeshLiveFeed<CultMeshDocumentQueryParameters, TDocument> feed,
+            CultDocumentDescriptor descriptor)
+            where TDocument : class
+        {
+            return new CultMeshDocumentHandle<TDocument>(
+                BindLiveFeed(context, feed),
+                descriptor);
         }
 
         /// <summary>
@@ -1974,7 +1989,7 @@ namespace GameCult.Mesh
             if (database == null) throw new ArgumentNullException(nameof(database));
             if (context == null) throw new ArgumentNullException(nameof(context));
 
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var descriptor = database.Cache.Registry.GetRequired<TDocument>();
             var sourceList = sources?.ToArray()
                 ?? new[] { ProjectionSource(key.Value, descriptor.SchemaId, "CultNet database record") };
             var route = routeHint ?? new CultMeshRouteHint(CultMeshLocalityKind.Automatic, "CultNet database document");
@@ -1992,6 +2007,7 @@ namespace GameCult.Mesh
                 : null;
             return new CultMeshDocumentHandle<TDocument>(
                 BindLiveFeed(context, feed),
+                descriptor,
                 replace,
                 submitPrediction);
         }
@@ -2026,8 +2042,9 @@ namespace GameCult.Mesh
             if (string.IsNullOrWhiteSpace(recordKey)) throw new ArgumentException("Value must be non-empty.", nameof(recordKey));
             if (context == null) throw new ArgumentNullException(nameof(context));
 
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
             var resolvedOptions = options ?? new CultMeshPeerSnapshotDocumentOptions();
+            var registry = resolvedOptions.Registry ?? CultDocumentRegistry.Shared;
+            var descriptor = registry.GetRequired<TDocument>();
             var documentId = string.IsNullOrWhiteSpace(resolvedOptions.DocumentId)
                 ? recordKey
                 : resolvedOptions.DocumentId!;
@@ -2040,21 +2057,22 @@ namespace GameCult.Mesh
                     "CultNet snapshot")
             };
             Func<CultMeshQueryContext, Task<TDocument>> latest = async queryContext =>
-                ReadDocumentFromSnapshotResponse<TDocument>(
+                ReadDocumentFromSnapshotResponseWithRegistry<TDocument>(
                     await snapshot(queryContext).ConfigureAwait(false),
                     descriptor.SchemaId,
-                    recordKey);
+                    recordKey,
+                    registry);
             var watch = PollingQueryWatcher<CultMeshDocumentQueryParameters, TDocument>(
                 async (_parameters, queryContext) => await latest(queryContext).ConfigureAwait(false),
                 new CultMeshPollingWatchOptions<TDocument>(resolvedOptions.PollInterval));
 
-            return Document<TDocument>(
+            var peerFeed = LiveFeed<CultMeshDocumentQueryParameters, TDocument>(
                 documentId,
-                context,
-                latest,
-                queryContext => watch(CultMeshDocumentQueryParameters.Empty, queryContext),
+                (_parameters, queryContext) => latest(queryContext),
+                (_parameters, queryContext) => watch(CultMeshDocumentQueryParameters.Empty, queryContext),
                 sources,
                 route);
+            return BindDocumentWithDescriptor(context, peerFeed, descriptor);
         }
 
         /// <summary>
@@ -2283,6 +2301,7 @@ namespace GameCult.Mesh
                 CollectionId(collectionId, descriptor),
                 () => Task.FromResult<IReadOnlyList<TDocument>>(cache.GetAll<TDocument>().ToArray()),
                 () => cache.Watch<TDocument>().Select(change => ToCollectionChange(change, descriptor.SchemaId)),
+                descriptor,
                 sourceList,
                 route);
         }
@@ -2312,6 +2331,7 @@ namespace GameCult.Mesh
                 () => cache.Watch<TDocument>()
                     .Where(change => MatchesName(cache, name, change))
                     .Select(change => ToCollectionChange(change, descriptor.SchemaId)),
+                descriptor,
                 sourceList,
                 route);
         }
@@ -2343,6 +2363,7 @@ namespace GameCult.Mesh
                 () => cache.Watch<TDocument>()
                     .Where(change => MatchesIndex(cache, alias, value, change))
                     .Select(change => ToCollectionChange(change, descriptor.SchemaId)),
+                descriptor,
                 sourceList,
                 route);
         }
@@ -2359,7 +2380,7 @@ namespace GameCult.Mesh
         {
             if (database == null) throw new ArgumentNullException(nameof(database));
 
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var descriptor = database.Cache.Registry.GetRequired<TDocument>();
             var sourceList = sources?.ToArray()
                 ?? new[] { ProjectionSource(CollectionId(collectionId, descriptor), descriptor.SchemaId, "CultNet database collection") };
             var route = routeHint ?? new CultMeshRouteHint(CultMeshLocalityKind.Automatic, "CultNet database collection");
@@ -2367,6 +2388,7 @@ namespace GameCult.Mesh
                 CollectionId(collectionId, descriptor),
                 () => Task.FromResult<IReadOnlyList<TDocument>>(database.GetAll<TDocument>().ToArray()),
                 () => database.Watch<TDocument>().Select(ToCollectionChange),
+                descriptor,
                 sourceList,
                 route);
         }
@@ -2385,7 +2407,7 @@ namespace GameCult.Mesh
             if (database == null) throw new ArgumentNullException(nameof(database));
             if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Value must be non-empty.", nameof(name));
 
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var descriptor = database.Cache.Registry.GetRequired<TDocument>();
             var resolvedId = collectionId ?? $"{descriptor.SchemaId}:name:{name}";
             var sourceList = sources?.ToArray()
                 ?? new[] { ProjectionSource(resolvedId, descriptor.SchemaId, "CultNet database named collection") };
@@ -2394,6 +2416,7 @@ namespace GameCult.Mesh
                 resolvedId,
                 () => Task.FromResult<IReadOnlyList<TDocument>>(Optional(database.GetByName<TDocument>(name))),
                 () => database.WatchByName<TDocument>(name).Select(ToCollectionChange),
+                descriptor,
                 sourceList,
                 route);
         }
@@ -2414,7 +2437,7 @@ namespace GameCult.Mesh
             if (string.IsNullOrWhiteSpace(alias)) throw new ArgumentException("Value must be non-empty.", nameof(alias));
             if (string.IsNullOrWhiteSpace(value)) throw new ArgumentException("Value must be non-empty.", nameof(value));
 
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var descriptor = database.Cache.Registry.GetRequired<TDocument>();
             var resolvedId = collectionId ?? $"{descriptor.SchemaId}:index:{alias}:{value}";
             var sourceList = sources?.ToArray()
                 ?? new[] { ProjectionSource(resolvedId, descriptor.SchemaId, "CultNet database indexed collection") };
@@ -2423,6 +2446,7 @@ namespace GameCult.Mesh
                 resolvedId,
                 () => Task.FromResult<IReadOnlyList<TDocument>>(Optional(database.GetByIndex<TDocument>(alias, value))),
                 () => database.WatchByIndex<TDocument>(alias, value).Select(ToCollectionChange),
+                descriptor,
                 sourceList,
                 route);
         }
@@ -2697,7 +2721,8 @@ namespace GameCult.Mesh
             CultMeshPeerSnapshotDocumentOptions options)
             where TDocument : class
         {
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var registry = options.Registry ?? CultDocumentRegistry.Shared;
+            var descriptor = registry.GetRequired<TDocument>();
             var selection = new CultNetSelection
             {
                 Schemas = options.Selection?.Schemas ?? new[] { descriptor.SchemaId },
@@ -2742,10 +2767,19 @@ namespace GameCult.Mesh
             CultNetSnapshotResponseRawMessage response,
             string schemaId,
             string recordKey)
+            where TDocument : class =>
+            ReadDocumentFromSnapshotResponseWithRegistry<TDocument>(response, schemaId, recordKey, null);
+
+        private static TDocument ReadDocumentFromSnapshotResponseWithRegistry<TDocument>(
+            CultNetSnapshotResponseRawMessage response,
+            string schemaId,
+            string recordKey,
+            CultDocumentRegistry? registry)
             where TDocument : class
         {
             if (response == null) throw new ArgumentNullException(nameof(response));
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var resolvedRegistry = registry ?? CultDocumentRegistry.Shared;
+            var descriptor = resolvedRegistry.GetRequired<TDocument>();
 
             CultNetRawDocumentRecord? exact = null;
             CultNetRawDocumentRecord? aliased = null;
@@ -2777,7 +2811,7 @@ namespace GameCult.Mesh
                     $"CultNet raw document payloadEncoding must be \"messagepack\", not \"{record.PayloadEncoding}\".");
             }
 
-            return (TDocument)CultDocumentMessagePackSerialization.DeserializeUntyped(typeof(TDocument), record.Payload);
+            return (TDocument)CultDocumentMessagePackSerialization.DeserializeUntyped(typeof(TDocument), record.Payload, resolvedRegistry);
         }
 
         /// <summary>
@@ -3402,8 +3436,8 @@ namespace GameCult.Mesh
 
             // Through the database, which serves only what its shards own; the cache behind it may hold more.
             var untyped = await database.GetAsync<object>(key).ConfigureAwait(false);
-            if (untyped != null && IsSameCultDocumentSchema<TDocument>(untyped.GetType()))
-                return ConvertUntypedDocument<TDocument>(untyped);
+            if (untyped != null && IsSameCultDocumentSchema<TDocument>(untyped.GetType(), database.Cache.Registry))
+                return ConvertUntypedDocument<TDocument>(untyped, database.Cache.Registry);
 
             throw new KeyNotFoundException(
                 $"CultMesh document '{key.Value}' was not found as {typeof(TDocument).FullName}.");
@@ -3414,12 +3448,13 @@ namespace GameCult.Mesh
             CultRecordKey key)
             where TDocument : class
         {
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var registry = database.Cache.Registry;
+            var descriptor = registry.GetRequired<TDocument>();
             return database.WatchAllChanges()
-                .Where(change => TryConvertDatabaseChange(change, key, descriptor, out TDocument? _))
+                .Where(change => TryConvertDatabaseChange(change, key, descriptor, registry, out TDocument? _))
                 .Select(change =>
                 {
-                    TryConvertDatabaseChange(change, key, descriptor, out TDocument? document);
+                    TryConvertDatabaseChange(change, key, descriptor, registry, out TDocument? document);
                     return document!;
                 });
         }
@@ -3428,6 +3463,7 @@ namespace GameCult.Mesh
             object change,
             CultRecordKey key,
             CultDocumentDescriptor descriptor,
+            CultDocumentRegistry registry,
             out TDocument? document)
             where TDocument : class
         {
@@ -3446,19 +3482,23 @@ namespace GameCult.Mesh
                 return false;
 
             var schemaId = changeType.GetProperty("SchemaId")?.GetValue(change) as string;
-            if (!IsSameCultDocumentSchema(current.GetType(), descriptor, schemaId))
+            if (!IsSameCultDocumentSchema(current.GetType(), descriptor, registry, schemaId))
                 return false;
 
-            document = current as TDocument ?? ConvertUntypedDocument<TDocument>(current);
+            document = current as TDocument ?? ConvertUntypedDocument<TDocument>(current, registry);
             return true;
         }
 
-        private static bool IsSameCultDocumentSchema<TDocument>(Type documentType)
+        private static bool IsSameCultDocumentSchema<TDocument>(
+            Type documentType,
+            CultDocumentRegistry? registry = null)
             where TDocument : class
         {
+            var resolved = registry ?? CultDocumentRegistry.Shared;
             return IsSameCultDocumentSchema(
                 documentType,
-                CultDocumentRegistry.Shared.GetRequired<TDocument>());
+                resolved.GetRequired<TDocument>(),
+                resolved);
         }
 
         // The one schema-alias matcher (docs/cultnet-selection-cut.md, D4): every runtime-side
@@ -3466,6 +3506,7 @@ namespace GameCult.Mesh
         private static bool IsSameCultDocumentSchema(
             Type documentType,
             CultDocumentDescriptor descriptor,
+            CultDocumentRegistry? registry = null,
             string? schemaId = null)
         {
             if (!string.IsNullOrWhiteSpace(schemaId) &&
@@ -3477,7 +3518,7 @@ namespace GameCult.Mesh
             CultDocumentDescriptor storedDescriptor;
             try
             {
-                storedDescriptor = CultDocumentRegistry.Shared.GetRequired(documentType);
+                storedDescriptor = (registry ?? CultDocumentRegistry.Shared).GetRequired(documentType);
             }
             catch (Exception)
             {
@@ -3487,17 +3528,24 @@ namespace GameCult.Mesh
             return CultNetSchemaAliasMatching.Matches(storedDescriptor.SchemaVersion, descriptor);
         }
 
-        private static TDocument ConvertUntypedDocument<TDocument>(object document)
+        private static TDocument ConvertUntypedDocument<TDocument>(
+            object document,
+            CultDocumentRegistry? registry = null)
             where TDocument : class
         {
-            var payload = CultDocumentMessagePackSerialization.SerializeUntyped(document, document.GetType());
-            return (TDocument)CultDocumentMessagePackSerialization.DeserializeUntyped(typeof(TDocument), payload);
+            var resolved = registry ?? CultDocumentRegistry.Shared;
+            var payload = CultDocumentMessagePackSerialization.SerializeUntyped(document, document.GetType(), resolved);
+            return (TDocument)CultDocumentMessagePackSerialization.DeserializeUntyped(typeof(TDocument), payload, resolved);
         }
 
-        private static object ConvertUntypedDocument(object document, Type targetType)
+        private static object ConvertUntypedDocument(
+            object document,
+            Type targetType,
+            CultDocumentRegistry? registry = null)
         {
-            var payload = CultDocumentMessagePackSerialization.SerializeUntyped(document, document.GetType());
-            return CultDocumentMessagePackSerialization.DeserializeUntyped(targetType, payload);
+            var resolved = registry ?? CultDocumentRegistry.Shared;
+            var payload = CultDocumentMessagePackSerialization.SerializeUntyped(document, document.GetType(), resolved);
+            return CultDocumentMessagePackSerialization.DeserializeUntyped(targetType, payload, resolved);
         }
 
         private static async Task PutDatabaseDocumentAsync<TDocument>(
@@ -3507,14 +3555,15 @@ namespace GameCult.Mesh
             bool predicted)
             where TDocument : class
         {
+            var registry = database.Cache.Registry;
             var stored = database.Cache.Get(key);
             object outgoing = value;
             var outgoingType = typeof(TDocument);
             if (stored != null &&
                 !outgoingType.IsInstanceOfType(stored) &&
-                IsSameCultDocumentSchema(stored.GetType(), CultDocumentRegistry.Shared.GetRequired<TDocument>()))
+                IsSameCultDocumentSchema(stored.GetType(), registry.GetRequired<TDocument>(), registry))
             {
-                outgoing = ConvertUntypedDocument(value, stored.GetType());
+                outgoing = ConvertUntypedDocument(value, stored.GetType(), registry);
                 outgoingType = stored.GetType();
             }
 

@@ -86,6 +86,39 @@ public sealed class CultMeshAuthorityProofTests
         remoteAttempt.Should().Throw<CultMeshSessionException>();
     }
 
+    [TestCase("fakequic://provider.example/mesh", false)]
+    [TestCase("quic-untrusted://provider.example/mesh", false)]
+    [TestCase("ws://provider.example/mesh", false)]
+    [TestCase("http://provider.example/mesh", false)]
+    [TestCase("wss://provider.example/mesh", true)]
+    [TestCase("https://provider.example/mesh", true)]
+    [TestCase("quic://provider.example/mesh", true)]
+    [TestCase("cultnet-quic://provider.example/mesh", true)]
+    [TestCase("cultnet+quic://provider.example/mesh", true)]
+    [TestCase("cultmesh-state+quic://provider.example/mesh", true)]
+    public void AuthenticatedRemoteTrust_EnforcesExactProtectedSchemeAllowlist(string endpoint, bool expectedAllowed)
+    {
+        using var odin = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var provider = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var route = CultMeshAuthorityProof.CreateSignedRoute(
+            "aetheria", "aetheria-daemon", endpoint,
+            new[] { CultMeshProtocols.Documents.Value }, 0, "generation-1",
+            CultMeshEcdsaP256PublicKey.From("provider-1", provider), "odin-root-1",
+            Now.AddMinutes(-1), Now.AddMinutes(5), odin);
+        var trust = Trust(odin);
+
+        Action validate = () => trust.Validate("aetheria", route, Now);
+        if (expectedAllowed)
+        {
+            validate.Should().NotThrow();
+        }
+        else
+        {
+            validate.Should().Throw<CultMeshSessionException>()
+                .Which.Failure.Reason.Should().Be(CultMeshSessionFailureReason.Authentication);
+        }
+    }
+
     [Test]
     public void ProviderProofRejectsCredentialFreeEchoAndNonceReplay()
     {

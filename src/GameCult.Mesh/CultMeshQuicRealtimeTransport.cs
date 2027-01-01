@@ -2,6 +2,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -37,6 +38,11 @@ namespace GameCult.Mesh
         /// Optional provider-aware RPK validator invoked after TLS 1.3 RPK verification.
         /// </summary>
         public Func<CultMeshRuntimeId, QuicPeerId, bool>? ValidateRemotePeer { get; set; }
+
+        /// <summary>
+        /// Maximum number of <c>(channelId, bodyId)</c> generations retained for LatestOnly deduplication per connection.
+        /// </summary>
+        public int MaxTrackedGenerations { get; set; } = 8192;
     }
 
     /// <summary>Creates quinn/RPK-backed realtime state connections for .NET and Unity runtimes.</summary>
@@ -58,6 +64,8 @@ namespace GameCult.Mesh
                 throw new ArgumentOutOfRangeException(nameof(options), "QUIC handshake timeout must be positive.");
             if (string.IsNullOrWhiteSpace(_options.ApplicationProtocol))
                 throw new ArgumentException("QUIC application protocol is required.", nameof(options));
+            if (_options.MaxTrackedGenerations <= 0)
+                throw new ArgumentOutOfRangeException(nameof(options), "MaxTrackedGenerations must be positive.");
         }
 
         /// <inheritdoc />
@@ -187,7 +195,8 @@ namespace GameCult.Mesh
                     runtimeLease,
                     observer: null,
                     target: target,
-                    routeGeneration: candidate.Generation);
+                    routeGeneration: candidate.Generation,
+                    maxTrackedGenerations: _options.MaxTrackedGenerations);
                 connection = null;
                 endpoint = null;
                 runtimeLease = null;
@@ -545,7 +554,7 @@ namespace GameCult.Mesh
         public QuicRpkIdentity ServerIdentity { get; set; } = null!;
 
         /// <summary>
-        /// Inbound client RPK trust policy. Defaults to <see cref="QuicTrustPolicy.AllowAnyRpkInsecureOptIn"/> when omitted.
+        /// Inbound client RPK trust policy. Defaults to fail-closed <see cref="QuicTrustPolicy.Default"/> (empty allowlist) when omitted.
         /// </summary>
         public QuicTrustPolicy? ClientTrust { get; set; }
 
@@ -554,6 +563,15 @@ namespace GameCult.Mesh
 
         /// <summary>Maximum time permitted for connection establishment.</summary>
         public TimeSpan HandshakeTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+        /// <summary>Maximum number of retained LatestOnly <c>(channelId, bodyId)</c> entries held for late joiners.</summary>
+        public int MaxRetainedKeys { get; set; } = 4096;
+
+        /// <summary>Maximum number of <c>(channelId, bodyId)</c> generations tracked per accepted connection.</summary>
+        public int MaxTrackedGenerations { get; set; } = 8192;
+
+        /// <summary>Bounded per-client reliable outbound queue capacity used by <see cref="CultMeshQuicRealtimeServer.BroadcastAsync"/>.</summary>
+        public int OutboundReliableCapacity { get; set; } = 1024;
     }
 
     /// <summary>
@@ -567,25 +585,37 @@ namespace GameCult.Mesh
         private readonly CancellationTokenSource _shutdown = new();
         private readonly ConcurrentDictionary<CultMeshQuicRealtimeTransport, byte> _clients = new();
         private readonly CultMeshRealtimeInbox _received = new();
-        /// <summary>Guards <see cref="_retained"/> together with client registration, so a newly
-        /// accepted client's seed and a concurrent broadcast's retained update are totally ordered:
-        /// a client only ever becomes visible to <see cref="BroadcastAsync"/> already carrying the
-        /// newest retained generation, and can never be seeded with a frame older than one it already
+        /// <summary>Guards <see cref="_retainedMap"/> and <see cref="_retainedOrder"/> together with client
+        /// registration, so a newly accepted client's seed and a concurrent broadcast's retained update are
+        /// totally ordered: a client only ever becomes visible to <see cref="BroadcastAsync"/> already carrying
+        /// the newest retained generation, and can never be seeded with a frame older than one it already
         /// received via broadcast.</summary>
         private readonly object _retainedGate = new();
-        /// <summary>The newest `latest-only` frame broadcast so far per `(channel, body)` key, seeded
-        /// into every client accepted after that broadcast. Reliable-ordered and unreliable frames are
+        /// <summary>The newest `latest-only` frame broadcast so far per `(channel, body)` key (bounded LRU),
+        /// seeded into every client accepted after that broadcast. Reliable-ordered and unreliable frames are
         /// never retained.</summary>
-        private readonly Dictionary<string, CultMeshRealtimeFrame> _retained = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, LinkedListNode<RetainedEntry>> _retainedMap = new(StringComparer.Ordinal);
+        private readonly LinkedList<RetainedEntry> _retainedOrder = new();
+        private readonly int _maxRetainedKeys;
+        private readonly int _maxTrackedGenerations;
+        private readonly int _outboundReliableCapacity;
         private readonly TaskCompletionSource<Exception> _backgroundFailure = new(
             TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Task _acceptLoop;
         private int _disposed;
 
-        private CultMeshQuicRealtimeServer(QuicRuntime runtime, QuicEndpoint endpoint)
+        private CultMeshQuicRealtimeServer(
+            QuicRuntime runtime,
+            QuicEndpoint endpoint,
+            int maxRetainedKeys,
+            int maxTrackedGenerations,
+            int outboundReliableCapacity)
         {
             _runtime = runtime;
             _endpoint = endpoint;
+            _maxRetainedKeys = maxRetainedKeys;
+            _maxTrackedGenerations = maxTrackedGenerations;
+            _outboundReliableCapacity = outboundReliableCapacity;
             _acceptLoop = AcceptLoopAsync(_shutdown.Token);
         }
 
@@ -600,6 +630,26 @@ namespace GameCult.Mesh
 
         /// <summary>Number of active physical client connections.</summary>
         public int ConnectionCount => _clients.Count;
+
+        /// <summary>Number of retained LatestOnly entries currently cached for late joiners.</summary>
+        internal int RetainedCount
+        {
+            get
+            {
+                lock (_retainedGate)
+                {
+                    return _retainedMap.Count;
+                }
+            }
+        }
+
+        /// <summary>Number of inbound ReliableOrdered frames rejected due to server inbox capacity.</summary>
+        public long DroppedReliableCount => _received.DroppedReliableCount;
+
+        /// <summary>Number of inbound Unreliable frames dropped due to server inbox capacity.</summary>
+        public long DroppedUnreliableCount => _received.DroppedUnreliableCount;
+
+        internal int TotalBufferedClientInboxItems => _clients.Keys.Sum(client => client.ReceivedInbox.BufferedCount);
 
         /// <summary>Completes if the listener's background accept loop fails.</summary>
         public Task<Exception> BackgroundFailure => _backgroundFailure.Task;
@@ -618,20 +668,31 @@ namespace GameCult.Mesh
                 throw new ArgumentOutOfRangeException(nameof(options), "QUIC handshake timeout must be positive.");
             if (string.IsNullOrWhiteSpace(options.ApplicationProtocol))
                 throw new ArgumentException("QUIC application protocol is required.", nameof(options));
+            if (options.MaxRetainedKeys <= 0)
+                throw new ArgumentOutOfRangeException(nameof(options), "MaxRetainedKeys must be positive.");
+            if (options.MaxTrackedGenerations <= 0)
+                throw new ArgumentOutOfRangeException(nameof(options), "MaxTrackedGenerations must be positive.");
+            if (options.OutboundReliableCapacity <= 0)
+                throw new ArgumentOutOfRangeException(nameof(options), "OutboundReliableCapacity must be positive.");
 
             cancellationToken.ThrowIfCancellationRequested();
 
             var runtime = new QuicRuntime();
             try
             {
-                var trust = options.ClientTrust ?? QuicTrustPolicy.AllowAnyRpkInsecureOptIn();
+                var trust = options.ClientTrust ?? QuicTrustPolicy.Default;
                 var endpoint = QuicEndpoint.BindServer(
                     runtime,
                     options.ListenEndPoint,
                     options.ServerIdentity,
                     trust,
                     options.ApplicationProtocol);
-                return Task.FromResult(new CultMeshQuicRealtimeServer(runtime, endpoint));
+                return Task.FromResult(new CultMeshQuicRealtimeServer(
+                    runtime,
+                    endpoint,
+                    options.MaxRetainedKeys,
+                    options.MaxTrackedGenerations,
+                    options.OutboundReliableCapacity));
             }
             catch
             {
@@ -640,8 +701,45 @@ namespace GameCult.Mesh
             }
         }
 
+        /// <summary>Removes any retained LatestOnly frame for the specified channel and body.</summary>
+        public bool RemoveRetained(string channelId, string bodyId)
+        {
+            if (string.IsNullOrWhiteSpace(channelId))
+                throw new ArgumentException("Realtime channel identity is required.", nameof(channelId));
+            if (string.IsNullOrWhiteSpace(bodyId))
+                throw new ArgumentException("Realtime body identity is required.", nameof(bodyId));
+
+            var key = BuildChannelBodyKey(channelId, bodyId);
+            lock (_retainedGate)
+            {
+                if (!_retainedMap.TryGetValue(key, out var node))
+                    return false;
+                _retainedOrder.Remove(node);
+                _retainedMap.Remove(key);
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Clears retained LatestOnly frames and resets generation tracking across active connections so
+        /// a restarted producer starting at epoch 0 is not suppressed by stale high-watermark generations.
+        /// </summary>
+        public void ResetGenerations()
+        {
+            lock (_retainedGate)
+            {
+                _retainedMap.Clear();
+                _retainedOrder.Clear();
+                _received.ResetGenerations();
+                foreach (var client in _clients.Keys)
+                {
+                    client.ResetGenerations();
+                }
+            }
+        }
+
         /// <summary>Broadcasts one state frame to the currently connected clients.</summary>
-        public async Task BroadcastAsync(
+        public Task BroadcastAsync(
             CultMeshRealtimeFrame frame,
             CancellationToken cancellationToken = default)
         {
@@ -649,53 +747,113 @@ namespace GameCult.Mesh
             frame.Validate();
             cancellationToken.ThrowIfCancellationRequested();
 
+            var encoded = CultMeshRealtimeWireProtocol.EncodeFrame(frame);
+
             if (frame.Delivery == CultMeshRealtimeDelivery.LatestOnly)
             {
-                var key = frame.ChannelId + "\u001f" + frame.BodyId;
+                var key = BuildChannelBodyKey(frame.ChannelId, frame.BodyId);
                 var candidate = new CultMeshQuicRealtimeTransport.CultMeshGeneration(frame.ProducerEpoch, frame.Sequence);
+                List<CultMeshQuicRealtimeTransport>? deadClients = null;
                 lock (_retainedGate)
                 {
-                    if (!_retained.TryGetValue(key, out var current) ||
-                        candidate.CompareTo(new CultMeshQuicRealtimeTransport.CultMeshGeneration(
-                            current.ProducerEpoch, current.Sequence)) > 0)
+                    if (_retainedMap.TryGetValue(key, out var node))
                     {
-                        _retained[key] = frame;
+                        var current = node.Value.Frame;
+                        if (candidate.CompareTo(new CultMeshQuicRealtimeTransport.CultMeshGeneration(
+                                current.ProducerEpoch, current.Sequence)) > 0)
+                        {
+                            node.Value = new RetainedEntry(key, frame, encoded);
+                            _retainedOrder.Remove(node);
+                            _retainedOrder.AddLast(node);
+                        }
+                    }
+                    else
+                    {
+                        while (_retainedMap.Count >= _maxRetainedKeys && _retainedOrder.First != null)
+                        {
+                            var oldest = _retainedOrder.First;
+                            _retainedOrder.RemoveFirst();
+                            _retainedMap.Remove(oldest.Value.Key);
+                        }
+
+                        var inserted = new LinkedListNode<RetainedEntry>(new RetainedEntry(key, frame, encoded));
+                        _retainedOrder.AddLast(inserted);
+                        _retainedMap[key] = inserted;
                     }
 
                     foreach (var client in _clients.Keys)
                     {
-                        if (client.TryPublishLatest(frame)) continue;
-                        if (_clients.TryRemove(client, out _)) client.Dispose();
+                        if (client.TryPublishLatest(frame, encoded)) continue;
+                        if (_clients.TryRemove(client, out _))
+                        {
+                            (deadClients ??= new List<CultMeshQuicRealtimeTransport>()).Add(client);
+                        }
                     }
                 }
-                return;
+
+                if (deadClients != null)
+                {
+                    foreach (var dead in deadClients)
+                    {
+                        dead.Dispose();
+                    }
+                }
+
+                return Task.CompletedTask;
             }
 
-            var sends = _clients.Keys.Select(client => SendToConnectedClientAsync(client, frame, cancellationToken)).ToArray();
-            if (sends.Length > 0) await Task.WhenAll(sends).ConfigureAwait(false);
-        }
+            if (frame.Delivery == CultMeshRealtimeDelivery.Unreliable)
+            {
+                ArgumentOutOfRangeException? sizeError = null;
+                foreach (var client in _clients.Keys)
+                {
+                    try
+                    {
+                        client.SendEncodedUnreliable(encoded);
+                    }
+                    catch (ArgumentOutOfRangeException ex)
+                    {
+                        sizeError ??= ex;
+                    }
+                    catch
+                    {
+                        if (_clients.TryRemove(client, out _))
+                            client.Dispose();
+                    }
+                }
 
-        private async Task SendToConnectedClientAsync(
-            CultMeshQuicRealtimeTransport client,
-            CultMeshRealtimeFrame frame,
-            CancellationToken cancellationToken)
-        {
-            try
-            {
-                await client.SendAsync(frame, cancellationToken).ConfigureAwait(false);
+                if (sizeError != null)
+                {
+                    throw sizeError;
+                }
+
+                return Task.CompletedTask;
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+
+            foreach (var client in _clients.Keys)
             {
-                throw;
-            }
-            catch (ArgumentOutOfRangeException)
-            {
-                throw;
-            }
-            catch
-            {
+                if (client.TryPublishReliable(encoded)) continue;
                 if (_clients.TryRemove(client, out _))
                     client.Dispose();
+            }
+
+            return Task.CompletedTask;
+        }
+
+        internal static string BuildChannelBodyKey(string channelId, string bodyId) =>
+            channelId.Length.ToString(CultureInfo.InvariantCulture) + ":" + channelId + "\u001f" + bodyId;
+
+        private readonly struct RetainedEntry
+        {
+            public readonly string Key;
+            public readonly CultMeshRealtimeFrame Frame;
+            public readonly byte[] Encoded;
+
+            public RetainedEntry(string key, CultMeshRealtimeFrame frame, byte[] encoded)
+            {
+                Key = key;
+                Frame = frame;
+                Encoded = encoded;
             }
         }
 
@@ -740,14 +898,17 @@ namespace GameCult.Mesh
                         connection,
                         ownedEndpoint: null,
                         runtimeLease: null,
-                        observer: frame => _received.Publish(frame));
+                        observer: frame => _received.Publish(frame),
+                        maxTrackedGenerations: _maxTrackedGenerations,
+                        outboundReliableCapacity: _outboundReliableCapacity);
                     var registered = false;
                     lock (_retainedGate)
                     {
                         if (Volatile.Read(ref _disposed) == 0)
                         {
                             _clients.TryAdd(transport, 0);
-                            foreach (var retainedFrame in _retained.Values) transport.TryPublishLatest(retainedFrame);
+                            foreach (var retainedEntry in _retainedOrder)
+                                transport.TryPublishLatest(retainedEntry.Frame, retainedEntry.Encoded);
                             registered = true;
                         }
                     }
@@ -789,12 +950,16 @@ namespace GameCult.Mesh
         private readonly IDisposable? _runtimeLease;
         private readonly CancellationTokenSource _shutdown = new();
         private readonly object _lifecycleGate = new();
-        private readonly CultMeshRealtimeInbox _received = new();
-        private readonly ConcurrentDictionary<string, CultMeshGeneration> _latestGenerations = new(StringComparer.Ordinal);
+        private readonly object _generationsGate = new();
+        private readonly CultMeshRealtimeInbox _received;
+        private readonly Dictionary<string, LinkedListNode<GenerationEntry>> _latestGenerations = new(StringComparer.Ordinal);
+        private readonly LinkedList<GenerationEntry> _latestGenerationOrder = new();
+        private readonly int _maxTrackedGenerations;
         private readonly ConcurrentDictionary<int, Task> _streamReaders = new();
         private readonly SemaphoreSlim _reliableSendGate = new(1, 1);
-        private readonly CultMeshRealtimeInbox _outbound = new();
-        private readonly Action<CultMeshRealtimeFrame>? _observer;
+        private readonly CultMeshRealtimeInbox _outbound;
+        private readonly Channel<byte[]> _reliableOutboundQueue;
+        private readonly Func<CultMeshRealtimeFrame, bool>? _observer;
         private readonly CultMeshSessionTarget? _target;
         private readonly string _routeGeneration;
         private Task _completion = Task.CompletedTask;
@@ -805,16 +970,26 @@ namespace GameCult.Mesh
         private bool _shutdownDisposed;
 
         internal int ActiveStreamReaderCount => _streamReaders.Count;
+        internal CultMeshRealtimeInbox ReceivedInbox => _received;
+        internal long DroppedReliableCount => _received.DroppedReliableCount;
+        internal long DroppedUnreliableCount => _received.DroppedUnreliableCount;
 
         public CultMeshQuicRealtimeTransport(
             string endpoint,
             QuicConnection connection,
             QuicEndpoint? ownedEndpoint = null,
             IDisposable? runtimeLease = null,
-            Action<CultMeshRealtimeFrame>? observer = null,
+            Func<CultMeshRealtimeFrame, bool>? observer = null,
             CultMeshSessionTarget? target = null,
-            string routeGeneration = "")
+            string routeGeneration = "",
+            int maxTrackedGenerations = 8192,
+            int outboundReliableCapacity = 1024)
         {
+            if (maxTrackedGenerations <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxTrackedGenerations));
+            if (outboundReliableCapacity <= 0)
+                throw new ArgumentOutOfRangeException(nameof(outboundReliableCapacity));
+
             Endpoint = endpoint;
             _connection = connection;
             _ownedEndpoint = ownedEndpoint;
@@ -822,6 +997,15 @@ namespace GameCult.Mesh
             _observer = observer;
             _target = target;
             _routeGeneration = routeGeneration ?? string.Empty;
+            _maxTrackedGenerations = maxTrackedGenerations;
+            _received = new CultMeshRealtimeInbox(latestCapacity: maxTrackedGenerations);
+            _outbound = new CultMeshRealtimeInbox(latestCapacity: maxTrackedGenerations);
+            _reliableOutboundQueue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(outboundReliableCapacity)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.Wait
+            });
         }
 
         internal void Start()
@@ -840,7 +1024,8 @@ namespace GameCult.Mesh
             var acceptLoop = AcceptStreamsAsync(token);
             var datagramLoop = ReceiveDatagramsAsync(token);
             var outboundLoop = SendPublishedFramesAsync(token);
-            var completion = Task.WhenAll(acceptLoop, datagramLoop, outboundLoop);
+            var reliableOutboundLoop = SendReliableOutboundFramesAsync(token);
+            var completion = Task.WhenAll(acceptLoop, datagramLoop, outboundLoop, reliableOutboundLoop);
             _completion = completion;
             _ = completion.ContinueWith(
                 static (completed, state) =>
@@ -870,11 +1055,44 @@ namespace GameCult.Mesh
             string.Equals(CultMeshProtocols.RealtimeState.Value, protocolId, StringComparison.Ordinal) &&
             string.Equals(_routeGeneration, routeGeneration, StringComparison.Ordinal);
 
-        internal bool TryPublishLatest(CultMeshRealtimeFrame frame)
+        internal void ResetGenerations()
+        {
+            lock (_generationsGate)
+            {
+                _latestGenerations.Clear();
+                _latestGenerationOrder.Clear();
+            }
+
+            _received.ResetGenerations();
+            _outbound.ResetGenerations();
+        }
+
+        internal bool TryPublishLatest(CultMeshRealtimeFrame frame, byte[]? preEncoded = null)
         {
             if (Volatile.Read(ref _disposed) != 0 || frame.Delivery != CultMeshRealtimeDelivery.LatestOnly)
                 return false;
-            return _outbound.Publish(frame);
+            return _outbound.Publish(frame, preEncoded);
+        }
+
+        internal bool TryPublishReliable(byte[] encodedFrame)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return false;
+            return _reliableOutboundQueue.Writer.TryWrite(encodedFrame);
+        }
+
+        internal void SendEncodedUnreliable(byte[] encodedFrame)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                throw new ObjectDisposedException(nameof(CultMeshQuicRealtimeTransport));
+            var maxDatagramSize = _connection.MaxDatagramSize;
+            if (encodedFrame.Length > maxDatagramSize)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(encodedFrame),
+                    $"Unreliable realtime frame ({encodedFrame.Length} bytes) exceeds QUIC MaxDatagramSize ({maxDatagramSize} bytes).");
+            }
+            _connection.SendDatagram(encodedFrame);
         }
 
         public Task SendAsync(CultMeshRealtimeFrame frame, CancellationToken cancellationToken = default)
@@ -885,31 +1103,36 @@ namespace GameCult.Mesh
                 throw new ArgumentNullException(nameof(frame));
             cancellationToken.ThrowIfCancellationRequested();
 
+            var payload = CultMeshRealtimeWireProtocol.EncodeFrame(frame);
             if (frame.Delivery == CultMeshRealtimeDelivery.Unreliable)
             {
-                var datagram = CultMeshRealtimeWireProtocol.EncodeFrame(frame);
                 var maxDatagramSize = _connection.MaxDatagramSize;
-                if (datagram.Length > maxDatagramSize)
+                if (payload.Length > maxDatagramSize)
                 {
                     throw new ArgumentOutOfRangeException(
                         nameof(frame),
-                        $"Unreliable realtime frame ({datagram.Length} bytes) exceeds QUIC MaxDatagramSize ({maxDatagramSize} bytes).");
+                        $"Unreliable realtime frame ({payload.Length} bytes) exceeds QUIC MaxDatagramSize ({maxDatagramSize} bytes).");
                 }
-                _connection.SendDatagram(datagram);
+                _connection.SendDatagram(payload);
                 return Task.CompletedTask;
             }
 
-            return SendStreamFrameAsync(frame, cancellationToken);
+            return SendEncodedStreamFrameAsync(frame.Delivery, payload, cancellationToken);
         }
 
-        private async Task SendStreamFrameAsync(CultMeshRealtimeFrame frame, CancellationToken cancellationToken)
+        private async Task SendEncodedStreamFrameAsync(
+            CultMeshRealtimeDelivery delivery,
+            byte[] payload,
+            CancellationToken cancellationToken)
         {
-            var payload = CultMeshRealtimeWireProtocol.EncodeFrame(frame);
-            if (frame.Delivery == CultMeshRealtimeDelivery.ReliableOrdered)
+            if (delivery == CultMeshRealtimeDelivery.ReliableOrdered)
             {
                 await _reliableSendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
+                    if (Volatile.Read(ref _disposed) != 0)
+                        throw new ObjectDisposedException(nameof(CultMeshQuicRealtimeTransport));
+
                     if (_reliableOutbound == null)
                     {
                         var stream = await _connection.OpenUnidirectionalStreamAsync(cancellationToken).ConfigureAwait(false);
@@ -948,9 +1171,19 @@ namespace GameCult.Mesh
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             _outbound.Complete();
+            _reliableOutboundQueue.Writer.TryComplete();
             CancelShutdown();
-            _reliableOutbound?.Dispose();
             _connection.Dispose();
+            _reliableSendGate.Wait();
+            try
+            {
+                _reliableOutbound?.Dispose();
+                _reliableOutbound = null;
+            }
+            finally
+            {
+                _reliableSendGate.Release();
+            }
             _ownedEndpoint?.Dispose();
             _received.Complete();
             _runtimeLease?.Dispose();
@@ -1012,8 +1245,10 @@ namespace GameCult.Mesh
             {
                 while (!cancellationToken.IsCancellationRequested)
                 {
-                    var frame = await _outbound.ReceiveAsync(cancellationToken).ConfigureAwait(false);
-                    await SendStreamFrameAsync(frame, cancellationToken).ConfigureAwait(false);
+                    var (frame, preEncoded) = await _outbound.ReceiveOutboundAsync(cancellationToken).ConfigureAwait(false);
+                    var payload = preEncoded ?? CultMeshRealtimeWireProtocol.EncodeFrame(frame);
+                    await SendEncodedStreamFrameAsync(CultMeshRealtimeDelivery.LatestOnly, payload, cancellationToken)
+                        .ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1024,11 +1259,48 @@ namespace GameCult.Mesh
             }
             catch (Exception error)
             {
-                if (Volatile.Read(ref _disposed) == 0)
+                FaultTransport(error);
+            }
+        }
+
+        private void FaultTransport(Exception error)
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                _received.Complete(error);
+            }
+
+            try
+            {
+                _connection.Close(1, "transport faulted");
+            }
+            catch
+            {
+            }
+
+            CancelShutdown();
+        }
+
+        private async Task SendReliableOutboundFramesAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                while (!cancellationToken.IsCancellationRequested)
                 {
-                    _received.Complete(error);
+                    var payload = await _reliableOutboundQueue.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    await SendEncodedStreamFrameAsync(CultMeshRealtimeDelivery.ReliableOrdered, payload, cancellationToken)
+                        .ConfigureAwait(false);
                 }
-                CancelShutdown();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+            }
+            catch (ChannelClosedException)
+            {
+            }
+            catch (Exception error)
+            {
+                FaultTransport(error);
             }
         }
 
@@ -1075,6 +1347,17 @@ namespace GameCult.Mesh
                     acceptError ??= error;
                 }
 
+                if (acceptError != null)
+                {
+                    try
+                    {
+                        _connection.Close(1, "transport faulted");
+                    }
+                    catch
+                    {
+                    }
+                }
+
                 if (acceptError == null && Volatile.Read(ref _disposed) == 0 && _connection.IsClosed)
                 {
                     acceptError = CreateConnectionClosedException();
@@ -1082,6 +1365,7 @@ namespace GameCult.Mesh
 
                 _received.Complete(acceptError);
                 _outbound.Complete();
+                _reliableOutboundQueue.Writer.TryComplete();
             }
         }
 
@@ -1109,8 +1393,7 @@ namespace GameCult.Mesh
             }
             catch (Exception error)
             {
-                _received.Complete(error);
-                CancelShutdown();
+                FaultTransport(error);
             }
         }
 
@@ -1130,8 +1413,7 @@ namespace GameCult.Mesh
                     return;
                 }
 
-                _received.Complete(error);
-                CancelShutdown();
+                FaultTransport(error);
             }
             finally
             {
@@ -1182,24 +1464,52 @@ namespace GameCult.Mesh
         {
             if (frame.Delivery == CultMeshRealtimeDelivery.LatestOnly)
             {
-                var key = frame.ChannelId + "\u001f" + frame.BodyId;
+                var key = CultMeshQuicRealtimeServer.BuildChannelBodyKey(frame.ChannelId, frame.BodyId);
                 var generation = new CultMeshGeneration(frame.ProducerEpoch, frame.Sequence);
-                while (true)
+                lock (_generationsGate)
                 {
-                    if (_latestGenerations.TryGetValue(key, out var current))
+                    if (_latestGenerations.TryGetValue(key, out var node))
                     {
-                        if (generation.CompareTo(current) <= 0) return;
-                        if (!_latestGenerations.TryUpdate(key, generation, current)) continue;
+                        if (generation.CompareTo(node.Value.Generation) <= 0) return;
+                        node.Value = new GenerationEntry(key, generation);
+                        _latestGenerationOrder.Remove(node);
+                        _latestGenerationOrder.AddLast(node);
                     }
-                    else if (!_latestGenerations.TryAdd(key, generation))
+                    else
                     {
-                        continue;
+                        while (_latestGenerations.Count >= _maxTrackedGenerations && _latestGenerationOrder.First != null)
+                        {
+                            var oldest = _latestGenerationOrder.First;
+                            _latestGenerationOrder.RemoveFirst();
+                            _latestGenerations.Remove(oldest.Value.Key);
+                        }
+
+                        var inserted = new LinkedListNode<GenerationEntry>(new GenerationEntry(key, generation));
+                        _latestGenerationOrder.AddLast(inserted);
+                        _latestGenerations[key] = inserted;
                     }
-                    break;
                 }
             }
-            _observer?.Invoke(frame);
-            _received.Publish(frame);
+
+            var accepted = _observer != null
+                ? _observer(frame)
+                : _received.Publish(frame);
+            if (!accepted && frame.Delivery == CultMeshRealtimeDelivery.ReliableOrdered)
+            {
+                throw new IOException("Realtime receive inbox reliable capacity exceeded.");
+            }
+        }
+
+        private readonly struct GenerationEntry
+        {
+            public readonly string Key;
+            public readonly CultMeshGeneration Generation;
+
+            public GenerationEntry(string key, CultMeshGeneration generation)
+            {
+                Key = key;
+                Generation = generation;
+            }
         }
 
         internal readonly struct CultMeshGeneration : IComparable<CultMeshGeneration>
@@ -1291,53 +1601,168 @@ namespace GameCult.Mesh
     internal sealed class CultMeshRealtimeInbox
     {
         private readonly object _gate = new();
-        private readonly Channel<InboxToken> _ready = Channel.CreateUnbounded<InboxToken>(
-            new UnboundedChannelOptions { SingleReader = false, SingleWriter = false });
-        private readonly Dictionary<string, CultMeshRealtimeFrame> _latest = new(StringComparer.Ordinal);
+        private readonly Channel<byte> _wakeup = Channel.CreateBounded<byte>(
+            new BoundedChannelOptions(1)
+            {
+                SingleReader = false,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.DropOldest
+            });
+        private readonly Queue<CultMeshRealtimeFrame> _reliable = new();
+        private readonly Queue<CultMeshRealtimeFrame> _unreliable = new();
+        private readonly Dictionary<string, LinkedListNode<LatestEntry>> _latestMap = new(StringComparer.Ordinal);
+        private readonly LinkedList<LatestEntry> _latestOrder = new();
+        private readonly int _reliableCapacity;
+        private readonly int _unreliableCapacity;
+        private readonly int _latestCapacity;
+        private long _droppedReliableCount;
+        private long _droppedUnreliableCount;
+        private Exception? _completionError;
         private bool _completed;
 
-        public bool Publish(CultMeshRealtimeFrame frame)
+        public CultMeshRealtimeInbox(
+            int reliableCapacity = 1024,
+            int unreliableCapacity = 1024,
+            int latestCapacity = 4096)
         {
-            if (frame.Delivery != CultMeshRealtimeDelivery.LatestOnly)
+            _reliableCapacity = reliableCapacity > 0 ? reliableCapacity : throw new ArgumentOutOfRangeException(nameof(reliableCapacity));
+            _unreliableCapacity = unreliableCapacity > 0 ? unreliableCapacity : throw new ArgumentOutOfRangeException(nameof(unreliableCapacity));
+            _latestCapacity = latestCapacity > 0 ? latestCapacity : throw new ArgumentOutOfRangeException(nameof(latestCapacity));
+        }
+
+        public long DroppedReliableCount => Interlocked.Read(ref _droppedReliableCount);
+        public long DroppedUnreliableCount => Interlocked.Read(ref _droppedUnreliableCount);
+        public int BufferedCount { get { lock (_gate) return _reliable.Count + _unreliable.Count + _latestMap.Count; } }
+
+        public void ResetGenerations()
+        {
+            lock (_gate)
             {
-                return _ready.Writer.TryWrite(new InboxToken(frame, null));
+                _latestMap.Clear();
+                _latestOrder.Clear();
+            }
+        }
+
+        public bool Publish(CultMeshRealtimeFrame frame, byte[]? preEncoded = null)
+        {
+            if (frame.Delivery == CultMeshRealtimeDelivery.ReliableOrdered)
+            {
+                lock (_gate)
+                {
+                    if (_completed) return false;
+                    if (_reliable.Count >= _reliableCapacity)
+                    {
+                        Interlocked.Increment(ref _droppedReliableCount);
+                        return false;
+                    }
+
+                    _reliable.Enqueue(frame);
+                }
+
+                _wakeup.Writer.TryWrite(1);
+                return true;
             }
 
-            var key = frame.ChannelId + "\u001f" + frame.BodyId;
+            if (frame.Delivery == CultMeshRealtimeDelivery.Unreliable)
+            {
+                lock (_gate)
+                {
+                    if (_completed) return false;
+                    while (_unreliable.Count >= _unreliableCapacity)
+                    {
+                        _unreliable.Dequeue();
+                        Interlocked.Increment(ref _droppedUnreliableCount);
+                    }
+
+                    _unreliable.Enqueue(frame);
+                }
+
+                _wakeup.Writer.TryWrite(1);
+                return true;
+            }
+
+            var key = CultMeshQuicRealtimeServer.BuildChannelBodyKey(frame.ChannelId, frame.BodyId);
             var candidate = new CultMeshQuicRealtimeTransport.CultMeshGeneration(frame.ProducerEpoch, frame.Sequence);
+            var signal = false;
             lock (_gate)
             {
                 if (_completed) return false;
-                if (_latest.TryGetValue(key, out var existing))
+                if (_latestMap.TryGetValue(key, out var node))
                 {
+                    var existing = node.Value.Frame;
                     var existingGen = new CultMeshQuicRealtimeTransport.CultMeshGeneration(
                         existing.ProducerEpoch, existing.Sequence);
                     if (candidate.CompareTo(existingGen) <= 0)
                     {
                         return true;
                     }
-                    _latest[key] = frame;
+
+                    node.Value = new LatestEntry(key, frame, preEncoded);
+                    _latestOrder.Remove(node);
+                    _latestOrder.AddLast(node);
                     return true;
                 }
 
-                _latest[key] = frame;
-                return _ready.Writer.TryWrite(new InboxToken(null, key));
+                while (_latestMap.Count >= _latestCapacity && _latestOrder.First != null)
+                {
+                    var oldest = _latestOrder.First;
+                    _latestOrder.RemoveFirst();
+                    _latestMap.Remove(oldest.Value.Key);
+                }
+
+                var inserted = new LinkedListNode<LatestEntry>(new LatestEntry(key, frame, preEncoded));
+                _latestOrder.AddLast(inserted);
+                _latestMap[key] = inserted;
+                signal = true;
             }
+
+            if (signal)
+            {
+                _wakeup.Writer.TryWrite(1);
+            }
+
+            return true;
         }
 
         public async Task<CultMeshRealtimeFrame> ReceiveAsync(CancellationToken cancellationToken)
         {
+            var (frame, _) = await ReceiveOutboundAsync(cancellationToken).ConfigureAwait(false);
+            return frame;
+        }
+
+        public async Task<(CultMeshRealtimeFrame Frame, byte[]? PreEncoded)> ReceiveOutboundAsync(
+            CancellationToken cancellationToken)
+        {
             while (true)
             {
+                bool hasMore = false;
+                lock (_gate)
+                {
+                    if (TryDequeueLocked(out var item))
+                    {
+                        hasMore = HasItemsLocked();
+                        if (hasMore)
+                        {
+                            _wakeup.Writer.TryWrite(1);
+                        }
+
+                        return item;
+                    }
+
+                    if (_completed)
+                    {
+                        if (_completionError != null)
+                        {
+                            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(_completionError).Throw();
+                        }
+
+                        throw new ChannelClosedException();
+                    }
+                }
+
                 try
                 {
-                    var token = await _ready.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-                    if (token.Frame != null) return token.Frame;
-                    lock (_gate)
-                    {
-                        if (token.LatestKey != null && _latest.Remove(token.LatestKey, out var latest))
-                            return latest;
-                    }
+                    await _wakeup.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
                 }
                 catch (ChannelClosedException ex) when (ex.InnerException != null)
                 {
@@ -1349,19 +1774,57 @@ namespace GameCult.Mesh
 
         public void Complete(Exception? error = null)
         {
-            lock (_gate) _completed = true;
-            _ready.Writer.TryComplete(error);
+            lock (_gate)
+            {
+                if (_completed) return;
+                _completed = true;
+                _completionError = error;
+            }
+
+            _wakeup.Writer.TryComplete(error);
         }
 
-        private sealed class InboxToken
+        private bool TryDequeueLocked(out (CultMeshRealtimeFrame Frame, byte[]? PreEncoded) item)
         {
-            public readonly CultMeshRealtimeFrame? Frame;
-            public readonly string? LatestKey;
-
-            public InboxToken(CultMeshRealtimeFrame? frame, string? latestKey)
+            if (_reliable.Count > 0)
             {
+                item = (_reliable.Dequeue(), null);
+                return true;
+            }
+
+            if (_latestOrder.First != null)
+            {
+                var node = _latestOrder.First;
+                _latestOrder.RemoveFirst();
+                _latestMap.Remove(node.Value.Key);
+                item = (node.Value.Frame, node.Value.PreEncoded);
+                return true;
+            }
+
+            if (_unreliable.Count > 0)
+            {
+                item = (_unreliable.Dequeue(), null);
+                return true;
+            }
+
+            item = default;
+            return false;
+        }
+
+        private bool HasItemsLocked() =>
+            _reliable.Count > 0 || _latestOrder.Count > 0 || _unreliable.Count > 0;
+
+        private readonly struct LatestEntry
+        {
+            public readonly string Key;
+            public readonly CultMeshRealtimeFrame Frame;
+            public readonly byte[]? PreEncoded;
+
+            public LatestEntry(string key, CultMeshRealtimeFrame frame, byte[]? preEncoded)
+            {
+                Key = key;
                 Frame = frame;
-                LatestKey = latestKey;
+                PreEncoded = preEncoded;
             }
         }
     }

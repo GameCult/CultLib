@@ -918,9 +918,7 @@ namespace GameCult.Mesh
     public sealed class CultMeshDocumentHandle<TDocument> : ICultMeshDocumentHandle
         where TDocument : class
     {
-        private static readonly CultDocumentDescriptor Descriptor =
-            CultDocumentRegistry.Shared.GetRequired<TDocument>();
-
+        private readonly CultDocumentDescriptor? _descriptor;
         private readonly CultMeshBoundLiveFeed<CultMeshDocumentQueryParameters, TDocument> _feed;
         private readonly Func<TDocument, Task>? _replace;
         private readonly Func<TDocument, Task>? _submitPrediction;
@@ -928,23 +926,51 @@ namespace GameCult.Mesh
         private readonly Func<Observable<CultCacheDocumentChange<TDocument>>>? _recordChanges;
         private readonly Func<(TDocument Document, long Sequence)>? _sequencedLatest;
 
+        private CultDocumentDescriptor Descriptor =>
+            _descriptor ?? CultDocumentRegistry.Shared.GetRequired<TDocument>();
+
         /// <summary>Creates a document handle from a Verse-bound live feed.</summary>
         public CultMeshDocumentHandle(
             CultMeshBoundLiveFeed<CultMeshDocumentQueryParameters, TDocument> feed,
             Func<TDocument, Task>? replace = null,
             Func<TDocument, Task>? submitPrediction = null)
+            : this(feed, (CultDocumentDescriptor?)null, replace, submitPrediction)
+        {
+        }
+
+        /// <summary>Creates a document handle from a Verse-bound live feed using an isolated document registry.</summary>
+        public CultMeshDocumentHandle(
+            CultMeshBoundLiveFeed<CultMeshDocumentQueryParameters, TDocument> feed,
+            CultDocumentRegistry registry,
+            Func<TDocument, Task>? replace = null,
+            Func<TDocument, Task>? submitPrediction = null)
+            : this(
+                feed,
+                (registry ?? throw new ArgumentNullException(nameof(registry))).GetRequired<TDocument>(),
+                replace,
+                submitPrediction)
+        {
+        }
+
+        internal CultMeshDocumentHandle(
+            CultMeshBoundLiveFeed<CultMeshDocumentQueryParameters, TDocument> feed,
+            CultDocumentDescriptor? descriptor,
+            Func<TDocument, Task>? replace = null,
+            Func<TDocument, Task>? submitPrediction = null)
         {
             _feed = feed ?? throw new ArgumentNullException(nameof(feed));
+            _descriptor = descriptor;
             _replace = replace;
             _submitPrediction = submitPrediction;
         }
 
         internal CultMeshDocumentHandle(
             CultMeshBoundLiveFeed<CultMeshDocumentQueryParameters, TDocument> feed,
+            CultDocumentDescriptor? descriptor,
             Func<TDocument, Task> replace,
             Func<Observable<CultCacheDocumentChange<TDocument>>> recordChanges,
             Func<(TDocument Document, long Sequence)> sequencedLatest)
-            : this(feed, replace)
+            : this(feed, descriptor, replace)
         {
             _recordChanges = recordChanges;
             _sequencedLatest = sequencedLatest;
@@ -2172,11 +2198,12 @@ namespace GameCult.Mesh
     public sealed class CultMeshCollectionHandle<TDocument> : ICultMeshCollectionHandle
         where TDocument : class
     {
-        private static readonly CultDocumentDescriptor Descriptor =
-            CultDocumentRegistry.Shared.GetRequired<TDocument>();
-
+        private readonly CultDocumentDescriptor? _descriptor;
         private readonly Func<Task<IReadOnlyList<TDocument>>> _latest;
         private readonly Func<Observable<CultMeshCollectionChange<TDocument>>> _watchChanges;
+
+        private CultDocumentDescriptor Descriptor =>
+            _descriptor ?? CultDocumentRegistry.Shared.GetRequired<TDocument>();
 
         /// <summary>Creates a collection handle.</summary>
         public CultMeshCollectionHandle(
@@ -2185,12 +2212,42 @@ namespace GameCult.Mesh
             Func<Observable<CultMeshCollectionChange<TDocument>>> watchChanges,
             IEnumerable<CultMeshProjectionSource>? sources = null,
             CultMeshRouteHint? routeHint = null)
+            : this(collectionId, latest, watchChanges, (CultDocumentDescriptor?)null, sources, routeHint)
+        {
+        }
+
+        /// <summary>Creates a collection handle using an isolated document registry.</summary>
+        public CultMeshCollectionHandle(
+            string collectionId,
+            Func<Task<IReadOnlyList<TDocument>>> latest,
+            Func<Observable<CultMeshCollectionChange<TDocument>>> watchChanges,
+            CultDocumentRegistry registry,
+            IEnumerable<CultMeshProjectionSource>? sources = null,
+            CultMeshRouteHint? routeHint = null)
+            : this(
+                collectionId,
+                latest,
+                watchChanges,
+                (registry ?? throw new ArgumentNullException(nameof(registry))).GetRequired<TDocument>(),
+                sources,
+                routeHint)
+        {
+        }
+
+        internal CultMeshCollectionHandle(
+            string collectionId,
+            Func<Task<IReadOnlyList<TDocument>>> latest,
+            Func<Observable<CultMeshCollectionChange<TDocument>>> watchChanges,
+            CultDocumentDescriptor? descriptor,
+            IEnumerable<CultMeshProjectionSource>? sources = null,
+            CultMeshRouteHint? routeHint = null)
         {
             CollectionId = string.IsNullOrWhiteSpace(collectionId)
                 ? throw new ArgumentException("Value must be non-empty.", nameof(collectionId))
                 : collectionId;
             _latest = latest ?? throw new ArgumentNullException(nameof(latest));
             _watchChanges = watchChanges ?? throw new ArgumentNullException(nameof(watchChanges));
+            _descriptor = descriptor;
             Sources = sources?.ToArray() ?? Array.Empty<CultMeshProjectionSource>();
             RouteHint = routeHint ?? CultMeshRouteHint.Automatic;
         }

@@ -574,6 +574,10 @@ namespace GameCult.Mesh
                 }
 
                 var ring = new CultMeshSharedMemoryFrameRing(streamId, slotCount, slotByteLength);
+                if (_rings.TryGetValue(streamId, out var existing))
+                {
+                    existing.Dispose();
+                }
                 _rings[streamId] = ring;
                 return ring;
             }

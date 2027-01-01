@@ -351,6 +351,10 @@ namespace GameCult.Networking
         /// </summary>
         public int? MaxPendingReliablePackets { get; set; } = 256;
         /// <summary>
+        /// Gets or sets the maximum number of fragments allowed in a single incomplete fragment set. Defaults to 4096.
+        /// </summary>
+        public int MaxFragmentsPerSet { get; set; } = 4096;
+        /// <summary>
         /// Gets or sets the advertised reconnect policy for this RUDP transport.
         /// </summary>
         public CultNetReconnectPolicy? ReconnectPolicy { get; set; }
@@ -820,9 +824,9 @@ namespace GameCult.Networking
         public int MaxOrderedBufferedBytes { get; set; } = 1024 * 1024;
 
         /// <summary>
-        /// Gets or sets the maximum number of fragments allowed in a single incomplete fragment set. Defaults to 256.
+        /// Gets or sets the maximum number of fragments allowed in a single incomplete fragment set. Defaults to 4096.
         /// </summary>
-        public int MaxFragmentsPerSet { get; set; } = 256;
+        public int MaxFragmentsPerSet { get; set; } = 4096;
 
         /// <summary>
         /// Gets or sets the maximum total payload bytes buffered across incomplete fragment sets. Defaults to 4 MiB.
@@ -920,6 +924,10 @@ namespace GameCult.Networking
         /// </summary>
         public int? MaxPendingReliablePackets { get; set; } = 256;
         /// <summary>
+        /// Gets or sets the maximum number of fragments allowed in a single incomplete fragment set. Defaults to 4096.
+        /// </summary>
+        public int MaxFragmentsPerSet { get; set; } = 4096;
+        /// <summary>
         /// Gets or sets the advertised reconnect policy for this RUDP transport.
         /// </summary>
         public CultNetReconnectPolicy? ReconnectPolicy { get; set; }
@@ -939,7 +947,7 @@ namespace GameCult.Networking
         private const int ReceivedSequenceWindow = 4096;
         private const int DefaultMaxPendingReliablePackets = 256;
         private const int MaxPendingFragmentSets = 64;
-        private const int DefaultMaxFragmentsPerSet = 256;
+        private const int DefaultMaxFragmentsPerSet = 4096;
         private const int DefaultMaxPendingFragmentBytes = 4 * 1024 * 1024;
         private const int MaxTrackedChannels = 64;
         private const int ReceiveAheadWindow = 1024;
@@ -2296,7 +2304,8 @@ namespace GameCult.Networking
                 ConnectionId = options.ConnectionId,
                 InitialSequence = options.InitialSequence,
                 ResendDelayMs = options.ResendDelayMs,
-                MaxPendingReliablePackets = options.MaxPendingReliablePackets
+                MaxPendingReliablePackets = options.MaxPendingReliablePackets,
+                MaxFragmentsPerSet = options.MaxFragmentsPerSet
             });
 
             var local = _socket.LocalEndPoint as IPEndPoint;
@@ -2949,6 +2958,10 @@ namespace GameCult.Networking
         /// </summary>
         public int? MaxPendingReliablePackets { get; set; } = 256;
         /// <summary>
+        /// Gets or sets the maximum number of fragments allowed in a single incomplete fragment set. Defaults to 4096.
+        /// </summary>
+        public int MaxFragmentsPerSet { get; set; } = 4096;
+        /// <summary>
         /// Gets or sets the maximum number of simultaneous remote peers tracked by this listener. Defaults to 1024.
         /// </summary>
         public int MaxPeers { get; set; } = 1024;
@@ -3042,6 +3055,7 @@ namespace GameCult.Networking
         private readonly long _resendDelayMs;
         private readonly int? _maxFragmentBytes;
         private readonly int? _maxPendingReliablePackets;
+        private readonly int _maxFragmentsPerSet;
         private readonly int _maxPeers;
         private readonly long _peerTimeoutMs;
         private long _lastTimeoutSweepMs;
@@ -3071,6 +3085,8 @@ namespace GameCult.Networking
                 _socket.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any,
                 0);
             CultNetRudpSession.ValidateLimits(options.InitialSequence, options.MaxPendingReliablePackets);
+            if (options.MaxFragmentsPerSet <= 0)
+                throw new ArgumentOutOfRangeException(nameof(options.MaxFragmentsPerSet), "RUDP server MaxFragmentsPerSet must be greater than zero.");
             if (options.MaxPeers <= 0)
                 throw new ArgumentOutOfRangeException(nameof(options.MaxPeers), "RUDP server MaxPeers must be greater than zero.");
             if (options.PeerTimeoutMs <= 0)
@@ -3080,6 +3096,7 @@ namespace GameCult.Networking
             _resendDelayMs = options.ResendDelayMs;
             _maxFragmentBytes = options.MaxFragmentBytes;
             _maxPendingReliablePackets = options.MaxPendingReliablePackets;
+            _maxFragmentsPerSet = options.MaxFragmentsPerSet;
             _maxPeers = options.MaxPeers;
             _peerTimeoutMs = options.PeerTimeoutMs;
             _lastTimeoutSweepMs = NowMs();
@@ -3311,7 +3328,8 @@ namespace GameCult.Networking
                         ConnectionId = _connectionId,
                         InitialSequence = _initialSequence,
                         ResendDelayMs = _resendDelayMs,
-                        MaxPendingReliablePackets = _maxPendingReliablePackets
+                        MaxPendingReliablePackets = _maxPendingReliablePackets,
+                        MaxFragmentsPerSet = _maxFragmentsPerSet
                     }));
                 SocketException? unsendableAccept;
                 lock (peer.SessionGate)

@@ -191,7 +191,7 @@ namespace GameCult.Mesh
             IReadOnlyList<string>? schemaIds = null)
             where TDocument : class
         {
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var descriptor = CultMesh.ResolveSnapshotDescriptor<TDocument>(_registry);
             var selection = CultMesh.ResolveDefaultSelection(schemaIds, recordKeys, descriptor);
             var snapshot = await FetchSnapshotAsync(selection.Schemas, selection.Keys).ConfigureAwait(false);
             return CultMesh.DecodeSnapshotDocuments<TDocument>(snapshot, _registry);
@@ -459,7 +459,7 @@ namespace GameCult.Mesh
             IReadOnlyList<string>? schemaIds = null)
             where TDocument : class
         {
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var descriptor = CultMesh.ResolveSnapshotDescriptor<TDocument>(DocumentRegistry);
             var selection = CultMesh.ResolveDefaultSelection(schemaIds, recordKeys, descriptor);
             return CultMesh.FetchSnapshotDocumentsAsync<TDocument>(
                 Endpoint,
@@ -477,7 +477,7 @@ namespace GameCult.Mesh
         {
             if (node == null) throw new ArgumentNullException(nameof(node));
 
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var descriptor = node.Cache.Registry.GetRequired<TDocument>();
             var selection = CultMesh.ResolveDefaultSelection(schemaIds, recordKeys, descriptor);
             var result = await SyncSnapshotAsync(
                     node,
@@ -524,7 +524,7 @@ namespace GameCult.Mesh
         {
             if (node == null) throw new ArgumentNullException(nameof(node));
             if (string.IsNullOrWhiteSpace(recordKey)) throw new ArgumentException("Value must be non-empty.", nameof(recordKey));
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var descriptor = node.Cache.Registry.GetRequired<TDocument>();
             var sources = new[]
             {
                 CultMesh.ProjectionSource($"{SourceId}:{recordKey}", descriptor.SchemaId, "synced CultNet snapshot endpoint")
@@ -533,13 +533,16 @@ namespace GameCult.Mesh
                 async (_parameters, _context) => await SyncDocumentAsync<TDocument>(node, recordKey, flush).ConfigureAwait(false),
                 new CultMeshPollingWatchOptions<TDocument>(PollInterval));
 
-            return CultMesh.Document<TDocument>(
-                string.IsNullOrWhiteSpace(documentId) ? recordKey : documentId!,
-                Context,
-                _ => SyncDocumentAsync<TDocument>(node, recordKey, flush),
-                queryContext => watch(CultMeshDocumentQueryParameters.Empty, queryContext),
-                sources,
-                RouteHint);
+            return new CultMeshDocumentHandle<TDocument>(
+                CultMesh.BindLiveFeed(
+                    Context,
+                    CultMesh.LiveFeed<CultMeshDocumentQueryParameters, TDocument>(
+                        string.IsNullOrWhiteSpace(documentId) ? recordKey : documentId!,
+                        (_parameters, _context) => SyncDocumentAsync<TDocument>(node, recordKey, flush),
+                        (_parameters, queryContext) => watch(CultMeshDocumentQueryParameters.Empty, queryContext),
+                        sources,
+                        RouteHint)),
+                descriptor);
         }
 
         /// <summary>Creates a typed document handle over one remote endpoint record.</summary>
@@ -549,7 +552,7 @@ namespace GameCult.Mesh
             where TDocument : class
         {
             if (string.IsNullOrWhiteSpace(recordKey)) throw new ArgumentException("Value must be non-empty.", nameof(recordKey));
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var descriptor = CultMesh.ResolveSnapshotDescriptor<TDocument>(DocumentRegistry);
             var sources = new[]
             {
                 CultMesh.ProjectionSource($"{SourceId}:{recordKey}", descriptor.SchemaId, "CultNet snapshot endpoint")
@@ -558,13 +561,16 @@ namespace GameCult.Mesh
                 async (_parameters, _context) => await FetchDocumentAsync<TDocument>(recordKey).ConfigureAwait(false),
                 new CultMeshPollingWatchOptions<TDocument>(PollInterval));
 
-            return CultMesh.Document<TDocument>(
-                string.IsNullOrWhiteSpace(documentId) ? recordKey : documentId!,
-                Context,
-                _ => FetchDocumentAsync<TDocument>(recordKey),
-                queryContext => watch(CultMeshDocumentQueryParameters.Empty, queryContext),
-                sources,
-                RouteHint);
+            return new CultMeshDocumentHandle<TDocument>(
+                CultMesh.BindLiveFeed(
+                    Context,
+                    CultMesh.LiveFeed<CultMeshDocumentQueryParameters, TDocument>(
+                        string.IsNullOrWhiteSpace(documentId) ? recordKey : documentId!,
+                        (_parameters, _context) => FetchDocumentAsync<TDocument>(recordKey),
+                        (_parameters, queryContext) => watch(CultMeshDocumentQueryParameters.Empty, queryContext),
+                        sources,
+                        RouteHint)),
+                descriptor);
         }
 
         /// <summary>Creates a schema-aware catalog over endpoint-backed document handles.</summary>
@@ -960,6 +966,18 @@ namespace GameCult.Mesh
             return await responseTask.ConfigureAwait(false);
         }
 
+        internal static CultDocumentDescriptor ResolveSnapshotDescriptor<TDocument>(CultNetDocumentRegistry? registry)
+            where TDocument : class
+        {
+            var binding = registry?.GetByDocumentType(typeof(TDocument));
+            if (binding != null)
+            {
+                return CultDocumentRegistry.ForTypes(new[] { typeof(TDocument) }).GetRequired<TDocument>();
+            }
+
+            return CultDocumentRegistry.Shared.GetRequired<TDocument>();
+        }
+
         internal static IReadOnlyList<TDocument> DecodeSnapshotDocuments<TDocument>(
             CultNetSnapshotResponseRawMessage snapshot,
             CultNetDocumentRegistry registry)
@@ -968,7 +986,7 @@ namespace GameCult.Mesh
             if (snapshot == null) throw new ArgumentNullException(nameof(snapshot));
             if (registry == null) throw new ArgumentNullException(nameof(registry));
 
-            var descriptor = CultDocumentRegistry.Shared.GetRequired<TDocument>();
+            var descriptor = ResolveSnapshotDescriptor<TDocument>(registry);
             var documents = new List<TDocument>(snapshot.Documents.Length);
             foreach (var record in snapshot.Documents)
             {
