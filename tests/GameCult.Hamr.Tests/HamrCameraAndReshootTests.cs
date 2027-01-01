@@ -198,7 +198,8 @@ namespace GameCult.Hamr.Tests
                 InitialSettleFrames = 1,
                 WindowEndSettleFrames = 1,
                 EnableVideoEncoding = false,
-                DefaultCaptureMode = HamrCaptureMode.FrameOnly
+                DefaultCaptureMode = HamrCaptureMode.FrameOnly,
+                PrivilegedSeatIds = { "p1" }
             };
             var session = new HamrSession(host, options, EinherjarRegistry.Default, new FfmpegFrameRecorder(probeOnInit: false));
 

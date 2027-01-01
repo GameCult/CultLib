@@ -318,36 +318,29 @@ namespace GameCult.Hamr.Tests
             session.StepProcessFrame(1.0 / 60.0);
             session.Phase.Should().Be(HamrSessionPhase.IdleWaitingForCommand);
             session.IsSimulationPaused.Should().BeTrue();
-            session.NextStepIndex.Should().Be(3);
+            session.GetSeatNextStepIndex("beta").Should().Be(3);
+            session.GetSeatNextStepIndex("alpha").Should().Be(2);
 
-            // Zero DevOps and zero ticks ran.
+            // Zero DevOps and zero ticks ran; alpha's cmd_0002 is NOT consumed.
             host.AdvanceTicks.Should().Be(ticksAfterStep1);
             host.SeatList[0].DevOpsApplied.Should().BeEmpty();
             host.SeatList[1].DevOpsApplied.Should().BeEmpty();
+            File.Exists(Path.Combine(session.GetSeatDir("alpha"), "state_0002.json")).Should().BeFalse();
 
-            HamrStepState alpha2 = ReadSeatState(session, "alpha", 2);
             HamrStepState beta2 = ReadSeatState(session, "beta", 2);
-
             beta2.WindowEndReason.Should().Be(HamrWindowEndReason.PolicyCompileError);
             beta2.PolicyTelemetry.Should().NotBeNull();
             beta2.PolicyTelemetry!.CompileError.Should().NotBeNullOrEmpty();
 
-            alpha2.WindowEndReason.Should().Be(HamrWindowEndReason.PeerWindowEnded);
-            alpha2.PolicyTelemetry.Should().BeNull();
-            alpha2.Events.Should().BeEmpty();
-            string alphaRaw = File.ReadAllText(Path.Combine(session.GetSeatDir("alpha"), "state_0002.json"));
-            alphaRaw.Should().NotContain("nonexistent_sensor");
-            alphaRaw.Should().NotContain("compile_error");
-
-            // Step 3: Prior policies are preserved on both seats when resuming without payload.
-            WriteSeatCmd(session, "alpha", 3, new HamrStepCommand { DurationS = 0.1, Mode = HamrMode.Policy });
-            WriteSeatCmd(session, "beta", 3, new HamrStepCommand { DurationS = 0.1, Mode = HamrMode.Policy });
+            // Step 3: Beta repairs its command at cmd_0003 while alpha's staged cmd_0002 remains queued at the barrier.
+            WriteSeatCmd(session, "beta", 3, new HamrStepCommand { DurationS = 0.5, Mode = HamrMode.Policy });
             PumpStep(session, host, simDt: 1.0 / 60.0);
 
-            HamrStepState alpha3 = ReadSeatState(session, "alpha", 3);
+            host.SeatList[0].DevOpsApplied.Should().ContainSingle(op => op.CustomOp == "should_not_run");
+            HamrStepState alpha2 = ReadSeatState(session, "alpha", 2);
             HamrStepState beta3 = ReadSeatState(session, "beta", 3);
-            alpha3.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
-            alpha3.PolicyTelemetry!.PolicyName.Should().Be("steady");
+            alpha2.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+            alpha2.PolicyTelemetry!.PolicyName.Should().Be("steady");
             beta3.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
             beta3.PolicyTelemetry!.PolicyName.Should().Be("steady");
         }
@@ -1043,7 +1036,8 @@ namespace GameCult.Hamr.Tests
                 new HamrSessionOptions(_tempDir)
                 {
                     DefaultCaptureMode = HamrCaptureMode.None,
-                    EnableVideoEncoding = false
+                    EnableVideoEncoding = false,
+                    PrivilegedSeatIds = { "alpha", "beta" }
                 },
                 registry,
                 new FfmpegFrameRecorder(probeOnInit: false));
@@ -1629,7 +1623,13 @@ namespace GameCult.Hamr.Tests
             var host = new FakeFullMultiSeatHost(new[] { alpha, beta });
             var session = new HamrSession(
                 host,
-                new HamrSessionOptions(dir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = true, WindowEndSettleFrames = 0 },
+                new HamrSessionOptions(dir)
+                {
+                    DefaultCaptureMode = HamrCaptureMode.None,
+                    EnableVideoEncoding = true,
+                    WindowEndSettleFrames = 0,
+                    PrivilegedSeatIds = { "beta" }
+                },
                 EinherjarRegistry.Default,
                 new FfmpegFrameRecorder(probeOnInit: false));
             session.BeginSession();
@@ -1703,7 +1703,12 @@ namespace GameCult.Hamr.Tests
                 var host = new FakeFullMultiSeatHost(new[] { alpha, beta });
                 var session = new HamrSession(
                     host,
-                    new HamrSessionOptions(dir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = false },
+                    new HamrSessionOptions(dir)
+                {
+                    DefaultCaptureMode = HamrCaptureMode.None,
+                    EnableVideoEncoding = false,
+                    PrivilegedSeatIds = { "beta" }
+                },
                     EinherjarRegistry.Default,
                     new FfmpegFrameRecorder(probeOnInit: false));
                 session.BeginSession();
@@ -1781,7 +1786,12 @@ namespace GameCult.Hamr.Tests
                 var host = new FakeFullMultiSeatHost(new[] { alpha, beta });
                 var session = new HamrSession(
                     host,
-                    new HamrSessionOptions(dir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = false },
+                    new HamrSessionOptions(dir)
+                {
+                    DefaultCaptureMode = HamrCaptureMode.None,
+                    EnableVideoEncoding = false,
+                    PrivilegedSeatIds = { "beta" }
+                },
                     EinherjarRegistry.Default,
                     new FfmpegFrameRecorder(probeOnInit: false));
                 session.BeginSession();
@@ -2104,6 +2114,105 @@ namespace GameCult.Hamr.Tests
             stratCmd2Raw.Should().NotContain("\"duration_s\"");
         }
 
+        [Test]
+        public void MultiSeat_PrivilegeIsolation_ScenarioPathTraversal_AndStepPyLargeStepAndInflightGuard()
+        {
+            // 1. Non-privileged multi-seat participants cannot execute global director/rewind/camera/reset ops.
+            string privDir = Path.Combine(_tempDir, "priv_isolation");
+            string scenariosDir = Path.Combine(_tempDir, "scenarios");
+            Directory.CreateDirectory(scenariosDir);
+
+            var director = new FakePrivilegedHamrSeat("director", actorId: 1u, teamId: 1u, allowDirectorOps: true);
+            var player = new FakeHamrSeat("player", actorId: 2u, teamId: 2u);
+            var host = new FakeFullMultiSeatHost(new[] { director, player });
+            var registry = new EinherjarRegistry();
+            var countingBrain = new CountingBrain(EinherjarBrains.Goap);
+            registry.Register(() => countingBrain, EinherjarBrainArchitecture.Goap, EinherjarBrains.Goap.WireName);
+
+            var session = new HamrSession(
+                host,
+                new HamrSessionOptions(privDir)
+                {
+                    DefaultCaptureMode = HamrCaptureMode.None,
+                    EnableVideoEncoding = false,
+                    ScenarioBaseDir = scenariosDir
+                },
+                registry,
+                new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            // Step 1: director starts Brain("goap"); player tries ALL global ops without privilege -> ALL rejected!
+            WriteSeatCmd(session, "director", 1, new HamrStepCommand { DurationS = 0.1, Mode = HamrMode.Brain, BrainId = "goap" });
+            WriteSeatCmd(session, "player", 1, new HamrStepCommand
+            {
+                DurationS = 0.1,
+                Mode = HamrMode.Intent,
+                ScenarioPath = "valid.json",
+                Rewind = new HamrRewindRequestDto { Bookmark = "start" },
+                Cues = new List<HamrTimelineCueDto> { new HamrTimelineCueDto { Kind = "wave" } },
+                CameraRig = new HamrCameraRigDto { Name = "hijack", Mode = "free" },
+                Reshoot = new HamrReshootRequestDto { TakeId = "take_01" },
+                DevOps = new List<HamrDevOp> { new HamrDevOp { Reset = true } }
+            });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+
+            host.ApplyScenarioCalls.Should().Be(0);
+            host.RewindCalls.Should().Be(0);
+            host.ScheduleCuesCalls.Should().Be(0);
+            host.SetCameraRigCalls.Should().Be(0);
+            host.ReshootCalls.Should().Be(0);
+            player.DevOpsApplied.Should().BeEmpty();
+            countingBrain.ResetCount.Should().Be(1, "unprivileged player Reset must not reset director's brain");
+
+            HamrStepState player1 = ReadSeatState(session, "player", 1);
+            player1.Events.Should().Contain(e => e.Contains("Unauthorized:") && e.Contains("scenario"));
+            player1.Events.Should().Contain(e => e.Contains("Unauthorized:") && e.Contains("rewind"));
+            player1.Events.Should().Contain(e => e.Contains("Unauthorized:") && e.Contains("cues"));
+            player1.Events.Should().Contain(e => e.Contains("Unauthorized:") && e.Contains("camera_rig"));
+            player1.Events.Should().Contain(e => e.Contains("Unauthorized:") && e.Contains("reshoot"));
+            player1.Events.Should().Contain(e => e.Contains("Unauthorized:") && e.Contains("reset"));
+
+            // Step 2: Privileged director seat rejects path traversal & rooted escape in ScenarioPath, accepts safe relative path.
+            WriteSeatCmd(session, "director", 2, new HamrStepCommand { DurationS = 0.0, ScenarioPath = "../escape.json" });
+            WriteSeatCmd(session, "player", 2, new HamrStepCommand { DurationS = 0.0 });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+            host.ApplyScenarioCalls.Should().Be(0);
+            ReadSeatState(session, "director", 2).Events.Should().Contain(e => e.Contains("Invalid scenario_path") && e.Contains(".."));
+
+            string rootedOutside = Path.Combine(_tempDir, "outside.json");
+            WriteSeatCmd(session, "director", 3, new HamrStepCommand { DurationS = 0.0, ScenarioPath = rootedOutside });
+            WriteSeatCmd(session, "player", 3, new HamrStepCommand { DurationS = 0.0 });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+            host.ApplyScenarioCalls.Should().Be(0);
+            ReadSeatState(session, "director", 3).Events.Should().Contain(e => e.Contains("Invalid scenario_path"));
+
+            WriteSeatCmd(session, "director", 4, new HamrStepCommand { DurationS = 0.0, ScenarioPath = "arena/level1.json" });
+            WriteSeatCmd(session, "player", 4, new HamrStepCommand { DurationS = 0.0 });
+            PumpStep(session, host, simDt: 1.0 / 60.0);
+            host.ApplyScenarioCalls.Should().Be(1);
+            host.LastScenarioPath.Should().Be(Path.GetFullPath(Path.Combine(scenariosDir, "arena/level1.json")));
+
+            // 2. hamr_step.py: _next_step_index handles >9999 and avoids overwriting in-flight cmd_NNNN.json.
+            string scriptPath = LocateHamrStepPy();
+            string pyDir = Path.Combine(_tempDir, "step_py_overflow");
+            Directory.CreateDirectory(pyDir);
+            File.WriteAllText(Path.Combine(pyDir, "ready.json"), "{\"step\":0}");
+            File.WriteAllText(Path.Combine(pyDir, "state_10000.json"), "{\"step\":10000}");
+            File.WriteAllText(Path.Combine(pyDir, "cmd_10001.json"), "{\"duration_s\":0}");
+
+            var pyTask = Task.Run(() => RunPython(scriptPath, $"--session-dir \"{pyDir}\" --mode intent --intent hold --duration 0 --timeout 10"));
+            string expectedCmd = Path.Combine(pyDir, "cmd_10002.json");
+            DateTime waitDeadline = DateTime.UtcNow.AddSeconds(10);
+            while (!File.Exists(expectedCmd) && DateTime.UtcNow < waitDeadline)
+            {
+                Thread.Sleep(10);
+            }
+            File.Exists(expectedCmd).Should().BeTrue("step index after state_10000 + in-flight cmd_10001 must be 10002");
+            File.WriteAllText(Path.Combine(pyDir, "state_10002.json"), "{\"step\":10002}");
+            pyTask.GetAwaiter().GetResult().ExitCode.Should().Be(0);
+            File.ReadAllText(Path.Combine(pyDir, "cmd_10001.json")).Should().Be("{\"duration_s\":0}");
+        }
+
         private static FakeMultiSeatHost CreateTwoSeatHost()
         {
             var alpha = new FakeHamrSeat("alpha", actorId: 10u, teamId: 1u);
@@ -2257,14 +2366,27 @@ namespace GameCult.Hamr.Tests
             private static readonly byte[] TinyPng = new byte[] { 0x89, 0x50, 0x4E, 0x47 };
             public List<string> RecordedBookmarks { get; } = new List<string>();
             public List<HamrBookmarkDto> BookmarkList { get; } = new List<HamrBookmarkDto>();
+            public int ApplyScenarioCalls { get; private set; }
+            public string? LastScenarioPath { get; private set; }
+            public int ScheduleCuesCalls { get; private set; }
+            public int RewindCalls { get; private set; }
+            public int SetCameraRigCalls { get; private set; }
+            public int ReshootCalls { get; private set; }
 
             public FakeFullMultiSeatHost(IEnumerable<FakeHamrSeat> seats) : base(seats) { }
 
-            public HamrDirectorResult ApplyScenario(string? scenarioPath, JsonElement? inlineScenario) =>
-                HamrDirectorResult.Ok();
+            public HamrDirectorResult ApplyScenario(string? scenarioPath, JsonElement? inlineScenario)
+            {
+                ApplyScenarioCalls++;
+                LastScenarioPath = scenarioPath;
+                return HamrDirectorResult.Ok();
+            }
 
-            public HamrDirectorResult ScheduleCues(IReadOnlyList<HamrTimelineCueDto> cues) =>
-                HamrDirectorResult.Ok();
+            public HamrDirectorResult ScheduleCues(IReadOnlyList<HamrTimelineCueDto> cues)
+            {
+                ScheduleCuesCalls++;
+                return HamrDirectorResult.Ok();
+            }
 
             public string? ActiveTakeId => "take_01";
             public IReadOnlyList<HamrBookmarkDto> Bookmarks => BookmarkList;
@@ -2277,10 +2399,16 @@ namespace GameCult.Hamr.Tests
                 return dto;
             }
 
-            public HamrRewindResult Rewind(HamrRewindRequestDto request) =>
-                HamrRewindResult.Ok(ActiveTakeId, 0, 0.0);
+            public HamrRewindResult Rewind(HamrRewindRequestDto request)
+            {
+                RewindCalls++;
+                return HamrRewindResult.Ok(ActiveTakeId, 0, 0.0);
+            }
 
-            public void SetCameraRig(HamrCameraRigDto? rig) { }
+            public void SetCameraRig(HamrCameraRigDto? rig)
+            {
+                SetCameraRigCalls++;
+            }
 
             public IReadOnlyList<byte[]?> CaptureCameraBatchPng(IReadOnlyList<HamrCameraRigDto> rigs)
             {
@@ -2292,8 +2420,22 @@ namespace GameCult.Hamr.Tests
                 return result;
             }
 
-            public HamrReshootResult Reshoot(HamrReshootRequestDto request, string outputDir) =>
-                HamrReshootResult.Ok(new List<HamrCameraClipDto>());
+            public HamrReshootResult Reshoot(HamrReshootRequestDto request, string outputDir)
+            {
+                ReshootCalls++;
+                return HamrReshootResult.Ok(new List<HamrCameraClipDto>());
+            }
+        }
+
+        private sealed class FakePrivilegedHamrSeat : FakeHamrSeat, IHamrPrivilegedSeat
+        {
+            public bool AllowDirectorOps { get; }
+
+            public FakePrivilegedHamrSeat(string seatId, uint actorId, uint teamId, bool allowDirectorOps)
+                : base(seatId, actorId, teamId)
+            {
+                AllowDirectorOps = allowDirectorOps;
+            }
         }
 
         private class FakeHamrSeat : IHamrSeat
