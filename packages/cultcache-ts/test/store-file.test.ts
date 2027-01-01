@@ -960,6 +960,12 @@ test("inspectCultCacheBytes rejects duplicate keys in v1 snapshot and negative m
   const badMemberCatalog = ["s1", "note", "note.v1", "s1", "{}", ["s1"], [[-1, "title", "System.String", false, false, null, false, null]]];
   const badMemberBytes = encode(["cultcache.store.v1", [badMemberCatalog], []]);
   assert.throws(() => inspectCultCacheBytes("bad-member.cc", badMemberBytes), /invalid slot/);
+
+  const legacyDupBytes = encode([
+    { key: "k1", type: "note", storedAt: "2026-10-20T00:00:00Z", payload: Uint8Array.of(0x91, 0xa1, 0x61) },
+    { key: "k1", type: "note", storedAt: "2026-10-20T00:00:01Z", payload: Uint8Array.of(0x91, 0xa1, 0x62) },
+  ]);
+  assert.throws(() => inspectCultCacheBytes("legacy-dup.cc", legacyDupBytes), /appears more than once/);
 });
 
 test("withStoreWriteLock refuses a linked .lock file", async () => {

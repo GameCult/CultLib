@@ -25,6 +25,22 @@ fn contains_ts_ident(haystack: &str, ident: &str) -> bool {
     false
 }
 
+fn contains_ts_call(haystack: &str, ident: &str) -> bool {
+    let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(ident) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !is_ident_char(bytes[idx - 1]);
+        let after_idx = idx + ident.len();
+        if before_ok && bytes.get(after_idx) == Some(&b'(') {
+            return true;
+        }
+        start = idx + ident.len();
+    }
+    false
+}
+
 pub fn emit_ts(ir: &NormalizedIr, cfg: &EmitConfig) -> Vec<GeneratedFile> {
     let domains = domain_map(ir);
     let rec_map: BTreeMap<&str, &NormalizedRecord> =
@@ -1214,7 +1230,7 @@ fn emit_codecs_ts(
         "present",
         "withTypeName",
     ] {
-        if contains_ts_ident(&body, helper) && body.contains(&format!("{helper}(")) {
+        if contains_ts_call(&body, helper) {
             domain_imports.insert(helper.to_string());
         }
     }
@@ -1227,7 +1243,7 @@ fn emit_codecs_ts(
             domain_imports.insert(cname);
         }
         let aname = format!("assert{}", d.name);
-        if contains_ts_ident(&body, &aname) && body.contains(&format!("{aname}(")) {
+        if contains_ts_call(&body, &aname) {
             domain_imports.insert(aname);
         }
     }
@@ -1813,7 +1829,7 @@ fn emit_documents_ts(
             "present",
             "withTypeName",
         ] {
-            if contains_ts_ident(&body, helper) && body.contains(&format!("{helper}(")) {
+            if contains_ts_call(&body, helper) {
                 dom_imp.insert(helper.to_string());
             }
         }
@@ -1826,7 +1842,7 @@ fn emit_documents_ts(
                 dom_imp.insert(cname);
             }
             let aname = format!("assert{}", d.name);
-            if contains_ts_ident(&body, &aname) && body.contains(&format!("{aname}(")) {
+            if contains_ts_call(&body, &aname) {
                 dom_imp.insert(aname);
             }
         }
@@ -1860,13 +1876,13 @@ fn emit_documents_ts(
         }
         for rec in &ir.records {
             let aname = format!("assert{}", rec.name);
-            if contains_ts_ident(&body, &aname) && body.contains(&format!("{aname}(")) {
+            if contains_ts_call(&body, &aname) {
                 all_codec_syms.insert(aname);
             }
         }
         for union in &ir.unions {
             let aname = format!("assert{}", union.name);
-            if contains_ts_ident(&body, &aname) && body.contains(&format!("{aname}(")) {
+            if contains_ts_call(&body, &aname) {
                 all_codec_syms.insert(aname);
             }
         }

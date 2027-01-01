@@ -687,10 +687,10 @@ class CultCache:
                 if status == "mismatch":
                     return "mismatch"
                 if status == "changed":
-                    reload_error: BaseException | None = None
+                    reload_error: Exception | None = None
                     try:
                         self._pull_all_backing_stores()
-                    except BaseException as exc:
+                    except Exception as exc:
                         reload_error = exc
                     if reload_error is not None:
                         record_keys = sorted({envelope.key for envelope, _ in records}, key=_utf16_order)
@@ -708,10 +708,10 @@ class CultCache:
             if push_unchanged is not None:
                 status, payload_res = push_unchanged([envelope for envelope, _ in records])
                 if status == "changed":
-                    reload_error: BaseException | None = None
+                    reload_error: Exception | None = None
                     try:
                         self._pull_all_backing_stores()
-                    except BaseException as exc:
+                    except Exception as exc:
                         reload_error = exc
                     record_keys = sorted({envelope.key for envelope, _ in records}, key=_utf16_order)
                     raise WriteConflictError(

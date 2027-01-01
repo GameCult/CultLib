@@ -98,6 +98,7 @@ function inspectV1Snapshot(filePath: string, fileSizeBytes: number, decoded: [St
 
 function inspectLegacyEnvelopeArray(filePath: string, fileSizeBytes: number, decoded: unknown[]): CultCacheInspection {
   const records = decoded.map((entry) => decodeLegacyEnvelope(entry));
+  requireUniqueKeys(records);
   const schemaNames = new Set(records.map((record) => record.schemaName));
   const catalog = [...schemaNames].sort(compareOrdinal).map((schemaName) => ({
     schemaId: schemaName,

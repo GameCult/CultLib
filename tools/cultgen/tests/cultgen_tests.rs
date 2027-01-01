@@ -2486,9 +2486,27 @@ fn r3_cultgen_hardening_checks() {
         type_name: None,
         doc: None,
     });
-    // 2. C# string escaping for \0, \u{2028}, \u{2029}
     schema.documents[1].slots.push(SlotDef {
         key: 4,
+        name: "opt_opt_list".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::List(Box::new(TypeRef::Option(Box::new(TypeRef::Bytes)))))),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 5,
+        name: "opt_opt_imm".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::ImmutableArray(Box::new(TypeRef::Option(Box::new(TypeRef::Bytes)))))),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    // 2. C# string escaping for \0, \u{2028}, \u{2029}
+    schema.documents[1].slots.push(SlotDef {
+        key: 6,
         name: "escaped_def".to_string(),
         ty: TypeRef::String,
         default: Some(DefaultValue::String("a\0b\u{2028}c\u{2029}d".to_string())),
@@ -2502,9 +2520,13 @@ fn r3_cultgen_hardening_checks() {
         .map(|f| (f.rel_path, f.content))
         .collect();
     assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictNullableBytesElemListFormatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictNullableBytesElemNullableListFormatter"));
     assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictNullableBytesElemImmutableArrayFormatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictNullableBytesElemNullableImmutableArrayFormatter"));
     assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictNullableBytesElemListFormatter))]"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictNullableBytesElemNullableListFormatter))]"));
     assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictNullableBytesElemImmutableArrayFormatter))]"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictNullableBytesElemNullableImmutableArrayFormatter))]"));
     assert!(cs_files["Documents.g.cs"].contains("\"a\\0b\\u2028c\\u2029d\""));
 
     // 3. camelCase / PascalCase slot collisions are refused by validate.rs

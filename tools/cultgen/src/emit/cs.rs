@@ -322,8 +322,10 @@ struct StrictBytesFormatters {
     nullable_bytes: bool,
     bytes_list: bool,
     nullable_bytes_elem_list: bool,
+    nullable_bytes_elem_nullable_list: bool,
     bytes_imm_arr: bool,
     nullable_bytes_elem_imm_arr: bool,
+    nullable_bytes_elem_nullable_imm_arr: bool,
     nullable_bytes_list: bool,
     nullable_bytes_imm_arr: bool,
 }
@@ -345,6 +347,12 @@ impl StrictBytesFormatters {
                 self.nullable_bytes = true;
                 self.nullable_bytes_elem_list = true;
             }
+            Some("__CultgenStrictNullableBytesElemNullableListFormatter") => {
+                self.bytes = true;
+                self.nullable_bytes = true;
+                self.nullable_bytes_elem_list = true;
+                self.nullable_bytes_elem_nullable_list = true;
+            }
             Some("__CultgenStrictBytesImmutableArrayFormatter") => {
                 self.bytes = true;
                 self.bytes_imm_arr = true;
@@ -353,6 +361,12 @@ impl StrictBytesFormatters {
                 self.bytes = true;
                 self.nullable_bytes = true;
                 self.nullable_bytes_elem_imm_arr = true;
+            }
+            Some("__CultgenStrictNullableBytesElemNullableImmutableArrayFormatter") => {
+                self.bytes = true;
+                self.nullable_bytes = true;
+                self.nullable_bytes_elem_imm_arr = true;
+                self.nullable_bytes_elem_nullable_imm_arr = true;
             }
             Some("__CultgenStrictNullableBytesListFormatter") => {
                 self.bytes = true;
@@ -393,8 +407,18 @@ fn cs_strict_bytes_formatter(ty: &TypeRef) -> Option<&'static str> {
             TypeRef::List(elem) if matches!(elem.as_ref(), TypeRef::Bytes) => {
                 Some("__CultgenStrictNullableBytesListFormatter")
             }
+            TypeRef::List(elem)
+                if matches!(elem.as_ref(), TypeRef::Option(b) if matches!(b.as_ref(), TypeRef::Bytes)) =>
+            {
+                Some("__CultgenStrictNullableBytesElemNullableListFormatter")
+            }
             TypeRef::ImmutableArray(elem) if matches!(elem.as_ref(), TypeRef::Bytes) => {
                 Some("__CultgenStrictNullableBytesImmutableArrayFormatter")
+            }
+            TypeRef::ImmutableArray(elem)
+                if matches!(elem.as_ref(), TypeRef::Option(b) if matches!(b.as_ref(), TypeRef::Bytes)) =>
+            {
+                Some("__CultgenStrictNullableBytesElemNullableImmutableArrayFormatter")
             }
             _ => None,
         },
@@ -662,6 +686,25 @@ fn emit_cs_strict_bytes_formatters(buf: &mut String, ir: &NormalizedIr) {
         buf.push_str(
             "\n    internal sealed class __CultgenStrictNullableBytesElemListFormatter : global::MessagePack.Formatters.IMessagePackFormatter<List<ReadOnlyMemory<byte>?>>\n\
              \x20   {\n\
+             \x20       internal static List<ReadOnlyMemory<byte>?> ReadStrictNullableList(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
+             \x20       {\n\
+             \x20           var count = reader.ReadArrayHeader();\n\
+             \x20           options.Security.DepthStep(ref reader);\n\
+             \x20           try\n\
+             \x20           {\n\
+             \x20               var list = new List<ReadOnlyMemory<byte>?>(Math.Min(count, 4096));\n\
+             \x20               for (var i = 0; i < count; i++)\n\
+             \x20               {\n\
+             \x20                   list.Add(__CultgenStrictNullableBytesFormatter.ReadStrictNullable(ref reader));\n\
+             \x20               }\n\
+             \x20               return list;\n\
+             \x20           }\n\
+             \x20           finally\n\
+             \x20           {\n\
+             \x20               reader.Depth--;\n\
+             \x20           }\n\
+             \x20       }\n\
+             \n\
              \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, List<ReadOnlyMemory<byte>?> value, global::MessagePack.MessagePackSerializerOptions options)\n\
              \x20       {\n\
              \x20           if (value is null)\n\
@@ -682,21 +725,38 @@ fn emit_cs_strict_bytes_formatters(buf: &mut String, ir: &NormalizedIr) {
              \x20           {\n\
              \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional List<Option<Bytes>>.\");\n\
              \x20           }\n\
-             \x20           var count = reader.ReadArrayHeader();\n\
-             \x20           options.Security.DepthStep(ref reader);\n\
-             \x20           try\n\
+             \x20           return ReadStrictNullableList(ref reader, options);\n\
+             \x20       }\n\
+             \x20   }\n",
+        );
+    }
+
+    if set.nullable_bytes_elem_nullable_list {
+        buf.push_str(
+            "\n    internal sealed class __CultgenStrictNullableBytesElemNullableListFormatter : global::MessagePack.Formatters.IMessagePackFormatter<List<ReadOnlyMemory<byte>?>?>\n\
+             \x20   {\n\
+             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, List<ReadOnlyMemory<byte>?>? value, global::MessagePack.MessagePackSerializerOptions options)\n\
+             \x20       {\n\
+             \x20           if (value is null)\n\
              \x20           {\n\
-             \x20               var list = new List<ReadOnlyMemory<byte>?>(Math.Min(count, 4096));\n\
-             \x20               for (var i = 0; i < count; i++)\n\
-             \x20               {\n\
-             \x20                   list.Add(__CultgenStrictNullableBytesFormatter.ReadStrictNullable(ref reader));\n\
-             \x20               }\n\
-             \x20               return list;\n\
+             \x20               writer.WriteNil();\n\
+             \x20               return;\n\
              \x20           }\n\
-             \x20           finally\n\
+             \x20           writer.WriteArrayHeader(value.Count);\n\
+             \x20           for (var i = 0; i < value.Count; i++)\n\
              \x20           {\n\
-             \x20               reader.Depth--;\n\
+             \x20               var item = value[i];\n\
+             \x20               if (!item.HasValue) writer.WriteNil(); else writer.Write(item.Value.Span);\n\
              \x20           }\n\
+             \x20       }\n\
+             \n\
+             \x20       public List<ReadOnlyMemory<byte>?>? Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
+             \x20       {\n\
+             \x20           if (reader.TryReadNil())\n\
+             \x20           {\n\
+             \x20               return null;\n\
+             \x20           }\n\
+             \x20           return __CultgenStrictNullableBytesElemListFormatter.ReadStrictNullableList(ref reader, options);\n\
              \x20       }\n\
              \x20   }\n",
         );
@@ -706,6 +766,25 @@ fn emit_cs_strict_bytes_formatters(buf: &mut String, ir: &NormalizedIr) {
         buf.push_str(
             "\n    internal sealed class __CultgenStrictNullableBytesElemImmutableArrayFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>?>>\n\
              \x20   {\n\
+             \x20       internal static ImmutableArray<ReadOnlyMemory<byte>?> ReadStrictNullableImmutableArray(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
+             \x20       {\n\
+             \x20           var count = reader.ReadArrayHeader();\n\
+             \x20           options.Security.DepthStep(ref reader);\n\
+             \x20           try\n\
+             \x20           {\n\
+             \x20               var builder = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>?>(Math.Min(count, 4096));\n\
+             \x20               for (var i = 0; i < count; i++)\n\
+             \x20               {\n\
+             \x20                   builder.Add(__CultgenStrictNullableBytesFormatter.ReadStrictNullable(ref reader));\n\
+             \x20               }\n\
+             \x20               return builder.Count == builder.Capacity ? builder.MoveToImmutable() : builder.ToImmutable();\n\
+             \x20           }\n\
+             \x20           finally\n\
+             \x20           {\n\
+             \x20               reader.Depth--;\n\
+             \x20           }\n\
+             \x20       }\n\
+             \n\
              \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, ImmutableArray<ReadOnlyMemory<byte>?> value, global::MessagePack.MessagePackSerializerOptions options)\n\
              \x20       {\n\
              \x20           if (value.IsDefault)\n\
@@ -726,21 +805,43 @@ fn emit_cs_strict_bytes_formatters(buf: &mut String, ir: &NormalizedIr) {
              \x20           {\n\
              \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional ImmutableArray<Option<Bytes>>.\");\n\
              \x20           }\n\
-             \x20           var count = reader.ReadArrayHeader();\n\
-             \x20           options.Security.DepthStep(ref reader);\n\
-             \x20           try\n\
+             \x20           return ReadStrictNullableImmutableArray(ref reader, options);\n\
+             \x20       }\n\
+             \x20   }\n",
+        );
+    }
+
+    if set.nullable_bytes_elem_nullable_imm_arr {
+        buf.push_str(
+            "\n    internal sealed class __CultgenStrictNullableBytesElemNullableImmutableArrayFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>?>?>\n\
+             \x20   {\n\
+             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, ImmutableArray<ReadOnlyMemory<byte>?>? value, global::MessagePack.MessagePackSerializerOptions options)\n\
+             \x20       {\n\
+             \x20           if (!value.HasValue)\n\
              \x20           {\n\
-             \x20               var builder = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>?>(Math.Min(count, 4096));\n\
-             \x20               for (var i = 0; i < count; i++)\n\
-             \x20               {\n\
-             \x20                   builder.Add(__CultgenStrictNullableBytesFormatter.ReadStrictNullable(ref reader));\n\
-             \x20               }\n\
-             \x20               return builder.Count == builder.Capacity ? builder.MoveToImmutable() : builder.ToImmutable();\n\
+             \x20               writer.WriteNil();\n\
+             \x20               return;\n\
              \x20           }\n\
-             \x20           finally\n\
+             \x20           var arr = value.Value;\n\
+             \x20           if (arr.IsDefault)\n\
              \x20           {\n\
-             \x20               reader.Depth--;\n\
+             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Non-optional ImmutableArray<Option<Bytes>> cannot be default.\");\n\
              \x20           }\n\
+             \x20           writer.WriteArrayHeader(arr.Length);\n\
+             \x20           for (var i = 0; i < arr.Length; i++)\n\
+             \x20           {\n\
+             \x20               var item = arr[i];\n\
+             \x20               if (!item.HasValue) writer.WriteNil(); else writer.Write(item.Value.Span);\n\
+             \x20           }\n\
+             \x20       }\n\
+             \n\
+             \x20       public ImmutableArray<ReadOnlyMemory<byte>?>? Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
+             \x20       {\n\
+             \x20           if (reader.TryReadNil())\n\
+             \x20           {\n\
+             \x20               return null;\n\
+             \x20           }\n\
+             \x20           return __CultgenStrictNullableBytesElemImmutableArrayFormatter.ReadStrictNullableImmutableArray(ref reader, options);\n\
              \x20       }\n\
              \x20   }\n",
         );

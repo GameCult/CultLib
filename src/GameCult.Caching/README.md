@@ -180,7 +180,7 @@ If you want the explicit assembly rite, the lower-level `CultCache` +
 
 ## Typed Documents And Backing Operations
 
-Callers author plain `[MessagePackObject]` POCOs and read/mutate them through `CultCache` (`Get<T>`, `Update<T>`, `UpsertAsync`, `DeleteAsync`, `FlushAsync`) rather than per-record wrappers:
+Callers author plain `[MessagePackObject]` POCOs and read/mutate them through `CultCache` (`Get<T>`, `Update<T>`, `UpsertAsync`, `Remove`, `FlushAsync`) rather than per-record wrappers:
 
 ```csharp
 [MessagePackObject]

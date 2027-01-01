@@ -293,6 +293,25 @@ namespace GameCult.Caching.Tests
             }
         }
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool LockFileEx(
+            Microsoft.Win32.SafeHandles.SafeFileHandle hFile,
+            uint dwFlags,
+            uint dwReserved,
+            uint nNumberOfBytesToLockLow,
+            uint nNumberOfBytesToLockHigh,
+            ref System.Threading.NativeOverlapped lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnlockFileEx(
+            Microsoft.Win32.SafeHandles.SafeFileHandle hFile,
+            uint dwReserved,
+            uint nNumberOfBytesToUnlockLow,
+            uint nNumberOfBytesToUnlockHigh,
+            ref System.Threading.NativeOverlapped lpOverlapped);
+
         [Test]
         public void IsLockHeldDoesNotAcquireExclusiveLockAndDetectsContendedWriter()
         {
@@ -309,6 +328,34 @@ namespace GameCult.Caching.Tests
             using (var uncontended = new FileStream(lockPath, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
             {
                 Assert.That((bool)isLockHeld.Invoke(null, new object[] { lockPath })!, Is.False);
+
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                {
+                    // Exclusive LockFileEx (LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY = 0x3) as Rust/TS/Py hold:
+                    // IsLockHeld must detect contention via ERROR_LOCK_VIOLATION.
+                    var overlapped = new System.Threading.NativeOverlapped();
+                    Assert.That(LockFileEx(uncontended.SafeFileHandle, 0x3, 0, uint.MaxValue, uint.MaxValue, ref overlapped), Is.True);
+                    try
+                    {
+                        Assert.That((bool)isLockHeld.Invoke(null, new object[] { lockPath })!, Is.True);
+                    }
+                    finally
+                    {
+                        UnlockFileEx(uncontended.SafeFileHandle, 0, uint.MaxValue, uint.MaxValue, ref overlapped);
+                    }
+
+                    // Shared LockFileEx (LOCKFILE_FAIL_IMMEDIATELY = 0x1): IsLockHeld must NOT contend and returns false.
+                    var sharedOverlapped = new System.Threading.NativeOverlapped();
+                    Assert.That(LockFileEx(uncontended.SafeFileHandle, 0x1, 0, uint.MaxValue, uint.MaxValue, ref sharedOverlapped), Is.True);
+                    try
+                    {
+                        Assert.That((bool)isLockHeld.Invoke(null, new object[] { lockPath })!, Is.False);
+                    }
+                    finally
+                    {
+                        UnlockFileEx(uncontended.SafeFileHandle, 0, uint.MaxValue, uint.MaxValue, ref sharedOverlapped);
+                    }
+                }
             }
 
             // A C# writer holding FileShare.None IS detected as held.
