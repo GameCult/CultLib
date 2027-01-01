@@ -9,19 +9,37 @@ namespace GameCult.Logging
     public class FileLogger : ILogger
     {
         private readonly string _logPath;
+        private readonly bool _enableDebug;
+        private readonly object _gate = new();
 
         /// <summary>
         /// Initializes a new file-backed logger.
         /// </summary>
         /// <param name="logPath">The path to the log file to append to.</param>
-        public FileLogger(string logPath = "server.log")
+        /// <param name="enableDebug">Whether <see cref="LogDebug"/> entries are written.</param>
+        public FileLogger(string logPath = "server.log", bool enableDebug = false)
         {
             _logPath = logPath;
+            _enableDebug = enableDebug;
+            EnsureParentDirectory();
+        }
+
+        private void EnsureParentDirectory()
+        {
+            var directory = Path.GetDirectoryName(Path.GetFullPath(_logPath));
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
         }
 
         private void Append(string level, string message)
         {
-            File.AppendAllText(_logPath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{level}] {message}\n");
+            lock (_gate)
+            {
+                EnsureParentDirectory();
+                File.AppendAllText(_logPath, $"[{DateTimeOffset.UtcNow:O}] [{level}] {message}\n");
+            }
         }
 
         /// <inheritdoc />
@@ -34,6 +52,12 @@ namespace GameCult.Logging
         public void LogError(string message) => Append("ERROR", message);
 
         /// <inheritdoc />
-        public void LogDebug(string message) => Append("DEBUG", message);
+        public void LogDebug(string message)
+        {
+            if (_enableDebug)
+            {
+                Append("DEBUG", message);
+            }
+        }
     }
 }

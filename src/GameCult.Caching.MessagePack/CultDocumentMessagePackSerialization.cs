@@ -233,13 +233,14 @@ public static class CultDocumentMessagePackSerialization
     /// </summary>
     public static byte[] OverlaySlots(byte[] payload, IReadOnlyList<KeyValuePair<int, byte[]>> slots)
     {
+        CultPayloadDepth.Check(payload, "CultDocumentOverlay", PayloadDirection.Read);
         var reader = new MessagePackReader(payload);
         if (reader.NextMessagePackType != MessagePackType.Array)
         {
             throw new InvalidOperationException("A document payload is a MessagePack array; this one is not, so its slots cannot be overridden.");
         }
 
-        var count = reader.ReadArrayHeader();
+        var count = ReadBoundedArrayHeader(ref reader, "document slots");
         var elements = new List<byte[]>(count);
         for (var index = 0; index < count; index++)
         {
@@ -281,6 +282,7 @@ public static class CultDocumentMessagePackSerialization
 
     public static CultPersistedRecord DeserializePersistedRecord(byte[] payload)
     {
+        CultPayloadDepth.Check(payload, "CultPersistedRecord", PayloadDirection.Read);
         var reader = new MessagePackReader(payload);
         return ReadPersistedRecord(ref reader);
     }
@@ -358,7 +360,7 @@ public static class CultDocumentMessagePackSerialization
 
             snapshot.FormatVersion = reader.ReadString()!;
 
-            var catalogCount = reader.ReadArrayHeader();
+            var catalogCount = ReadBoundedArrayHeader(ref reader, "schema catalog");
             snapshot.SchemaCatalog = new CultSchemaCatalogEntry[catalogCount];
             var catalogBytes = new byte[catalogCount][];
             for (var index = 0; index < catalogCount; index++)
@@ -368,7 +370,7 @@ public static class CultDocumentMessagePackSerialization
                 catalogBytes[index] = reader.Sequence.Slice(start, reader.Position).ToArray();
             }
 
-            var recordCount = reader.ReadArrayHeader();
+            var recordCount = ReadBoundedArrayHeader(ref reader, "records");
             snapshot.Records = new CultPersistedRecord[recordCount];
             var recordBytes = new byte[recordCount][];
             for (var index = 0; index < recordCount; index++)
@@ -454,6 +456,16 @@ public static class CultDocumentMessagePackSerialization
         {
             if (whole.NextMessagePackType != MessagePackType.Array)
                 throw new CultStoreUnreadableException($"The store is a MessagePack {whole.NextMessagePackType}, not an array.");
+        }
+        catch (Exception ex) when (ex is EndOfStreamException or MessagePackSerializationException or InvalidOperationException)
+        {
+            throw new CultStoreUnreadableException("The store is not one complete MessagePack array.", innerException: ex);
+        }
+
+        CultPayloadDepth.Check(bytes, "CultStore", PayloadDirection.Read);
+
+        try
+        {
             whole.Skip();
         }
         catch (Exception ex) when (ex is EndOfStreamException or MessagePackSerializationException or InvalidOperationException)
@@ -463,6 +475,19 @@ public static class CultDocumentMessagePackSerialization
 
         if (!whole.End)
             throw new CultStoreUnreadableException("The store has bytes after its MessagePack array.");
+    }
+
+    private static int ReadBoundedArrayHeader(ref MessagePackReader reader, string section)
+    {
+        var count = reader.ReadArrayHeader();
+        var remaining = reader.Sequence.Length - reader.Consumed;
+        if (count < 0 || count > remaining)
+        {
+            throw new InvalidDataException(
+                $"MessagePack {section} declares {count} elements, exceeding the {remaining} remaining payload bytes.");
+        }
+
+        return count;
     }
 
     /// <summary>Refuses a single-file snapshot this runtime cannot read, naming the format or record it found.</summary>
@@ -558,7 +583,7 @@ public static class CultDocumentMessagePackSerialization
         }
 
         var baseKey = reader.ReadString() ?? string.Empty;
-        var count = reader.ReadArrayHeader();
+        var count = ReadBoundedArrayHeader(ref reader, "variant overrides");
         var overrides = new CultVariantOverride[count];
         for (var index = 0; index < count; index++)
         {
@@ -575,7 +600,7 @@ public static class CultDocumentMessagePackSerialization
                 throw new NotSupportedException($"Record '{key}' (schema '{schemaId}') has an override with unknown op {op}.");
             }
 
-            var stepCount = reader.ReadArrayHeader();
+            var stepCount = ReadBoundedArrayHeader(ref reader, "variant path");
             var path = new CultPathStep[stepCount];
             for (var step = 0; step < stepCount; step++)
             {
@@ -706,7 +731,7 @@ public static class CultDocumentMessagePackSerialization
 
         if (fieldCount > 5)
         {
-            var compatibleCount = reader.ReadArrayHeader();
+            var compatibleCount = ReadBoundedArrayHeader(ref reader, "compatible schemas");
             entry.CompatibleSchemaIds = new string[compatibleCount];
             for (var index = 0; index < compatibleCount; index++)
             {
@@ -716,7 +741,7 @@ public static class CultDocumentMessagePackSerialization
 
         if (fieldCount > 6)
         {
-            var memberCount = reader.ReadArrayHeader();
+            var memberCount = ReadBoundedArrayHeader(ref reader, "schema catalog members");
             entry.Members = new CultSchemaMemberCatalogEntry[memberCount];
             for (var index = 0; index < memberCount; index++)
             {
