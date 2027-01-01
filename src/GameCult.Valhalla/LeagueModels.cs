@@ -28,8 +28,7 @@ namespace GameCult.Valhalla
         /// <summary>Einherjar Pythonic Policy DSL source/bytecode.</summary>
         PolicyDsl = 0,
 
-        /// <summary>Audited compiled C# assembly DLL.</summary>
-        CompiledDll = 1,
+        // Discriminant 1 is intentionally retired and never reused so persisted records fail closed.
 
         /// <summary>Built-in reference brain registered by the host.</summary>
         BuiltIn = 2
@@ -663,6 +662,10 @@ namespace GameCult.Valhalla
             IReadOnlyDictionary<string, double> metrics,
             string? ontologyDigest = null)
         {
+            if (!Enum.IsDefined(typeof(SubmissionKind), sourceKind))
+            {
+                throw new ArgumentOutOfRangeException(nameof(sourceKind), "Invalid SubmissionKind.");
+            }
             BotId = botId ?? string.Empty;
             ArchitectureId = architectureId ?? string.Empty;
             StrategyId = strategyId ?? string.Empty;
