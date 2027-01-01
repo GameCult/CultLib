@@ -977,7 +977,11 @@ namespace GameCult.Valhalla.Tests
                 ValhallaTournamentRunner.Run(
                     "par-oce", BenchmarkTrack.Dev, cfgDefault, seeds, bots, metaDslOk,
                     () => new PipelineTestHost(cfgDefault, 3),
-                    id => new TestBrain(id, 0, (t, s) => throw new OperationCanceledException(innerCts.Token)),
+                    id => new TestBrain(id, 0, (t, s) =>
+                    {
+                        outerCts.Cancel();
+                        throw new OperationCanceledException(innerCts.Token);
+                    }),
                     ts, mirrors: 2, maxParallelism: 2, cancellationToken: outerCts.Token));
 
             // 5. Finding 5: BenchmarkReportWriter escapes backslashes before pipes, backticks, newlines & SubmissionCardMarkdown
@@ -1183,6 +1187,404 @@ namespace GameCult.Valhalla.Tests
                 });
             badPlacementRes.EndReason.Should().Be(MatchEndReason.Faulted);
             badPlacementRes.FaultMessage.Should().Contain(">= 1");
+        }
+
+        [Test]
+        public void Round3_HostFaultPropagation_RogueOceIsolation_AnchorWarning_AndNonSeekableCap()
+        {
+            var hc = HostDeterminismClass.Current();
+            var roster = VerseRosterSpec.Symmetric(2);
+            var cfg = new VerseConfig("duel", 1, "duel", "c1", "k1", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide);
+            var seeds = new[] { new ScenarioSeedSpec("s1", 1) };
+            var bots = new[] { "a", "b" };
+            var meta = bots.ToDictionary(x => x, x => new BotEntryMeta("arch", "strat", SubmissionKind.BuiltIn, Sha(x)), StringComparer.Ordinal);
+            var ts = new DateTimeOffset(2027, 1, 1, 16, 0, 0, TimeSpan.Zero);
+            var fixture = new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), bots);
+
+            // 1. Host exceptions in ReadMetrics, SimTime, TickCount, ComputeStateDigest, DrainRecordedCommands
+            //    propagate MatchEndReason.Faulted, preserve frame TickCount >= maxFrameTick, mark status Faulted, and fail PromotionGate.
+            foreach (HostFaultMode mode in new[]
+            {
+                HostFaultMode.ReadMetricsThrow,
+                HostFaultMode.SimTimeThrow,
+                HostFaultMode.TickCountThrow,
+                HostFaultMode.ComputeDigestThrow,
+                HostFaultMode.DrainCommandsThrow
+            })
+            {
+                var brains = new[]
+                {
+                    new TestBrain("a", 0, (t, s) => new[] { (byte)t }),
+                    new TestBrain("b", 0, (t, s) => new[] { (byte)t })
+                };
+                MatchFixtureResult res = ValhallaMatchRunner.Run(new HostFaultProbeHost(cfg, mode), fixture, brains, captureReplay: true);
+                res.EndReason.Should().Be(MatchEndReason.Faulted, $"mode {mode} must fault");
+                res.SideResults.Should().OnlyContain(sr => !sr.Faulted, $"host fault {mode} should not blame a side brain");
+                res.Replay.Should().NotBeNull();
+                res.Replay!.EndReason.Should().Be(MatchEndReason.Faulted);
+                res.Replay.TickCount.Should().BeGreaterThanOrEqualTo(2L);
+
+                BenchmarkRunResult tourney = ValhallaTournamentRunner.Run(
+                    $"r3-host-{mode}", BenchmarkTrack.Eval, cfg, seeds, bots, meta,
+                    () => new HostFaultProbeHost(cfg, mode),
+                    id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                    ts, mirrors: 1);
+                tourney.Leaderboard.Should().OnlyContain(e => e.Status == CompetitorStatus.Faulted);
+                PromotionGate.Evaluate(tourney, "a", minCompletionRate: 0.0).Accepted.Should().BeFalse();
+            }
+
+            // 2. Non-token OperationCanceledException thrown by host or brainFactory isolates fixture as Faulted instead of aborting tournament.
+            using var activeCts = new CancellationTokenSource();
+            foreach (HostFaultMode oceMode in new[]
+            {
+                HostFaultMode.InitRogueOce,
+                HostFaultMode.StepRogueOce,
+                HostFaultMode.DrainCommandsRogueOce,
+                HostFaultMode.ComputeDigestRogueOce,
+                HostFaultMode.GetPlacementsRogueOce,
+                HostFaultMode.ReadMetricsRogueOce,
+                HostFaultMode.SimTimeRogueOce
+            })
+            {
+                BenchmarkRunResult oceRun = ValhallaTournamentRunner.Run(
+                    $"r3-oce-{oceMode}", BenchmarkTrack.Dev, cfg, seeds, bots, meta,
+                    () => new HostFaultProbeHost(cfg, oceMode),
+                    id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                    ts, mirrors: 1, cancellationToken: activeCts.Token);
+                oceRun.Fixtures[0].EndReason.Should().Be(MatchEndReason.Faulted, $"rogue OCE in {oceMode} must isolate as Faulted");
+                oceRun.Leaderboard.Should().OnlyContain(e => e.Status == CompetitorStatus.Faulted);
+            }
+
+            BenchmarkRunResult factoryOceRun = ValhallaTournamentRunner.Run(
+                "r3-factory-oce", BenchmarkTrack.Dev, cfg, seeds, bots, meta,
+                () => new HostFaultProbeHost(cfg, HostFaultMode.None),
+                id => id == "b"
+                    ? throw new OperationCanceledException()
+                    : new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts, mirrors: 1, cancellationToken: activeCts.Token);
+            factoryOceRun.Fixtures[0].EndReason.Should().Be(MatchEndReason.Faulted);
+            factoryOceRun.Leaderboard.First(e => e.BotId == "b").Status.Should().Be(CompetitorStatus.Faulted);
+
+            // 3. Missing anchorBotId emits a clear warning in result.Warnings
+            BenchmarkRunResult missingAnchorRun = ValhallaTournamentRunner.Run(
+                "r3-missing-anchor", BenchmarkTrack.Dev, cfg, seeds, bots, meta,
+                () => new PipelineTestHost(cfg, completeAtTick: 2),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts, mirrors: 1, anchorBotId: "typo_anchor_bot");
+            missingAnchorRun.Warnings.Should().Contain(w => w.Contains("typo_anchor_bot") && w.Contains("AnchorBotId"));
+
+            // 4. Non-seekable stream exceeding MaxNonSeekableEnvelopeBytes is rejected cleanly without OOM
+            using var oversizeStream = new StreamingOversizeEnvelopeStream(cfg);
+            Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(oversizeStream));
+
+            // 5. Loop-header host.IsCompleted and host.TickCount throws/rogue-OCE isolate as host Faulted
+            foreach (HostFaultMode loopHeaderMode in new[]
+            {
+                HostFaultMode.IsCompletedThrow,
+                HostFaultMode.IsCompletedRogueOce,
+                HostFaultMode.LoopHeaderTickCountThrow,
+                HostFaultMode.LoopHeaderTickCountRogueOce
+            })
+            {
+                var brains = new[]
+                {
+                    new TestBrain("a", 0, (t, s) => new[] { (byte)t }),
+                    new TestBrain("b", 0, (t, s) => new[] { (byte)t })
+                };
+                MatchFixtureResult loopRes = ValhallaMatchRunner.Run(new HostFaultProbeHost(cfg, loopHeaderMode), fixture, brains, cancellationToken: activeCts.Token);
+                loopRes.EndReason.Should().Be(MatchEndReason.Faulted, $"loop-header mode {loopHeaderMode} must fault");
+                loopRes.SideResults.Should().OnlyContain(sr => !sr.Faulted);
+            }
+
+            // 6. Recovered Measure() fault on tick 1 followed by host.Step exception on tick 2 does NOT misattribute to side
+            var recoveredBrains = new[]
+            {
+                new TestBrain("a", 0, (t, s) => t == 1 ? throw new InvalidOperationException("recovered tick 1") : new[] { (byte)t }),
+                new TestBrain("b", 0, (t, s) => new[] { (byte)t })
+            };
+            MatchFixtureResult stickyRes = ValhallaMatchRunner.Run(
+                new HostFaultProbeHost(cfg, HostFaultMode.RecoverTick1AndHostThrowTick2Step),
+                fixture,
+                recoveredBrains);
+            stickyRes.EndReason.Should().Be(MatchEndReason.Faulted);
+            stickyRes.FaultMessage.Should().Contain("tick 2 host step boom");
+            stickyRes.SideResults.Should().OnlyContain(sr => !sr.Faulted);
+
+            BenchmarkRunResult stickyTourney = ValhallaTournamentRunner.Run(
+                "r3-sticky-reset", BenchmarkTrack.Eval, cfg, seeds, bots, meta,
+                () => new HostFaultProbeHost(cfg, HostFaultMode.RecoverTick1AndHostThrowTick2Step),
+                id => id == "a"
+                    ? new TestBrain(id, 0, (t, s) => t == 1 ? throw new InvalidOperationException("recovered tick 1") : new[] { (byte)t })
+                    : new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts, mirrors: 1);
+            stickyTourney.Leaderboard.Should().OnlyContain(e => e.Status == CompetitorStatus.Faulted);
+            PromotionGate.Evaluate(stickyTourney, "b", minCompletionRate: 0.0).Accepted.Should().BeFalse();
+
+            // 7. SimTime throw when TickCount is valid (> maxRecordedTick) preserves valid TickCount
+            MatchFixtureResult simThrowValidTickRes = ValhallaMatchRunner.Run(
+                new HostFaultProbeHost(cfg, HostFaultMode.SimTimeThrowWithValidHigherTick),
+                fixture,
+                new[]
+                {
+                    new TestBrain("a", 0, (t, s) => new[] { (byte)t }),
+                    new TestBrain("b", 0, (t, s) => new[] { (byte)t })
+                },
+                captureReplay: true);
+            simThrowValidTickRes.EndReason.Should().Be(MatchEndReason.Faulted);
+            simThrowValidTickRes.TickCount.Should().Be(5L);
+            simThrowValidTickRes.Replay!.TickCount.Should().Be(5L);
+        }
+
+        private enum HostFaultMode
+        {
+            None,
+            ReadMetricsThrow,
+            SimTimeThrow,
+            TickCountThrow,
+            ComputeDigestThrow,
+            DrainCommandsThrow,
+            InitRogueOce,
+            StepRogueOce,
+            DrainCommandsRogueOce,
+            ComputeDigestRogueOce,
+            GetPlacementsRogueOce,
+            ReadMetricsRogueOce,
+            SimTimeRogueOce,
+            IsCompletedThrow,
+            IsCompletedRogueOce,
+            LoopHeaderTickCountThrow,
+            LoopHeaderTickCountRogueOce,
+            RecoverTick1AndHostThrowTick2Step,
+            SimTimeThrowWithValidHigherTick
+        }
+
+        private sealed class HostFaultProbeHost : IVerseHost<TestBrain>
+        {
+            private readonly HostFaultMode _mode;
+            private IReadOnlyList<TestBrain> _brains = Array.Empty<TestBrain>();
+            private long _tick;
+            private bool _placementsRead;
+
+            public HostFaultProbeHost(VerseConfig config, HostFaultMode mode)
+            {
+                Config = config;
+                _mode = mode;
+            }
+
+            public VerseConfig Config { get; }
+            public bool IsCompleted
+            {
+                get
+                {
+                    if (_mode == HostFaultMode.IsCompletedThrow) throw new InvalidOperationException("IsCompleted boom");
+                    if (_mode == HostFaultMode.IsCompletedRogueOce) throw new OperationCanceledException();
+                    return _tick >= 2;
+                }
+            }
+            public double SimTime
+            {
+                get
+                {
+                    if (_mode == HostFaultMode.SimTimeThrow || _mode == HostFaultMode.SimTimeThrowWithValidHigherTick) throw new InvalidOperationException("SimTime boom");
+                    if (_mode == HostFaultMode.SimTimeRogueOce) throw new OperationCanceledException();
+                    return _tick * Config.FixedDt;
+                }
+            }
+            public long TickCount
+            {
+                get
+                {
+                    if (_mode == HostFaultMode.TickCountThrow && _placementsRead) throw new InvalidOperationException("TickCount boom");
+                    if (_mode == HostFaultMode.LoopHeaderTickCountThrow) throw new InvalidOperationException("Loop TickCount boom");
+                    if (_mode == HostFaultMode.LoopHeaderTickCountRogueOce) throw new OperationCanceledException();
+                    if (_mode == HostFaultMode.SimTimeThrowWithValidHigherTick && _placementsRead) return 5L;
+                    return _tick;
+                }
+            }
+
+            public void InitializeForFixture(MatchFixture fixture, IReadOnlyList<TestBrain> sideBrains)
+            {
+                if (_mode == HostFaultMode.InitRogueOce) throw new OperationCanceledException();
+                _brains = sideBrains;
+                _tick = 0;
+                _placementsRead = false;
+            }
+
+            public void Step(double fixedDt, SlotDecisionMeter? decisionMeter = null)
+            {
+                if (_mode == HostFaultMode.StepRogueOce) throw new OperationCanceledException();
+                _tick++;
+                if (_mode == HostFaultMode.RecoverTick1AndHostThrowTick2Step && _tick == 2)
+                {
+                    throw new InvalidOperationException("tick 2 host step boom");
+                }
+                for (int s = 0; s < _brains.Count; s++)
+                {
+                    int captured = s;
+                    if (_mode == HostFaultMode.RecoverTick1AndHostThrowTick2Step && _tick == 1)
+                    {
+                        try
+                        {
+                            if (decisionMeter != null) decisionMeter.Measure(s, () => _brains[captured].Decide(_tick, captured));
+                            else _brains[s].Decide(_tick, s);
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // host swallows & recovers from side decision exception on tick 1
+                        }
+                        continue;
+                    }
+                    if (decisionMeter != null) decisionMeter.Measure(s, () => _brains[captured].Decide(_tick, captured));
+                    else _brains[s].Decide(_tick, s);
+                }
+            }
+
+            public void OnSideForfeited(int sideId) { }
+
+            public IReadOnlyList<int> GetPlacements()
+            {
+                if (_mode == HostFaultMode.GetPlacementsRogueOce) throw new OperationCanceledException();
+                _placementsRead = true;
+                return new[] { 1, 2 };
+            }
+
+            public ulong ComputeStateDigest()
+            {
+                if (_mode == HostFaultMode.ComputeDigestThrow && _tick >= 2) throw new InvalidOperationException("Digest boom");
+                if (_mode == HostFaultMode.ComputeDigestRogueOce) throw new OperationCanceledException();
+                return (ulong)_tick;
+            }
+
+            public IReadOnlyDictionary<string, double> ReadMetrics(int sideId)
+            {
+                if (_mode == HostFaultMode.ReadMetricsThrow) throw new InvalidOperationException("ReadMetrics boom");
+                if (_mode == HostFaultMode.ReadMetricsRogueOce) throw new OperationCanceledException();
+                return new Dictionary<string, double>(StringComparer.Ordinal);
+            }
+
+            public IReadOnlyList<RecordedSideCommand> DrainRecordedCommands()
+            {
+                if (_mode == HostFaultMode.DrainCommandsThrow && _tick >= 2) throw new InvalidOperationException("Drain boom");
+                if (_mode == HostFaultMode.DrainCommandsRogueOce) throw new OperationCanceledException();
+                return new[] { new RecordedSideCommand(0, new byte[] { 1 }) };
+            }
+
+            public IReadOnlyList<RecordedSystemEvent> DrainSystemEvents() => Array.Empty<RecordedSystemEvent>();
+        }
+
+        private sealed class StreamingOversizeEnvelopeStream : Stream
+        {
+            private readonly byte[] _prefix;
+            private readonly byte[] _frameHeader;
+            private readonly int _payloadSize = ValhallaReplayEnvelope.MaxPayloadBytes;
+            private int _prefixPos;
+            private int _frameIdx;
+            private int _framePos;
+            private const int TotalFrames = 6; // 6 * 16 MiB = 96 MiB > MaxNonSeekableEnvelopeBytes (64 MiB)
+
+            public StreamingOversizeEnvelopeStream(VerseConfig cfg)
+            {
+                using (var ms = new MemoryStream())
+                using (var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
+                {
+                    bw.Write(ValhallaReplayEnvelope.BinaryMagic);
+                    bw.Write(ValhallaReplayEnvelope.FormatVersion);
+                    bw.Write(cfg.VerseId);
+                    bw.Write(cfg.Revision);
+                    bw.Write(cfg.LeagueId);
+                    bw.Write(cfg.CodeRev);
+                    bw.Write(cfg.CatalogRev);
+                    bw.Write(cfg.OntologyDigest);
+                    bw.Write("s1");
+                    bw.Write(1);
+                    bw.Write("");
+                    bw.Write(cfg.HostClass.ToString());
+                    bw.Write((int)MatchEndReason.Completed);
+                    bw.Write(cfg.MaxSimSeconds);
+                    bw.Write(0.2);
+                    bw.Write(2L);
+                    bw.Write(cfg.FixedDt);
+                    bw.Write(cfg.CpuBudgetMs);
+                    bw.Write((int)cfg.CpuPolicy);
+                    bw.Write(2);
+                    bw.Write("contender");
+                    bw.Write(1);
+                    bw.Write("contender");
+                    bw.Write(1);
+                    bw.Write("a");
+                    bw.Write("b");
+                    bw.Write(0);
+                    bw.Write(TotalFrames);
+                    bw.Flush();
+                    _prefix = ms.ToArray();
+                }
+
+                using (var ms = new MemoryStream(16))
+                using (var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
+                {
+                    bw.Write(1L);
+                    bw.Write(0);
+                    bw.Write(_payloadSize);
+                    bw.Flush();
+                    _frameHeader = ms.ToArray();
+                }
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                int total = 0;
+                if (_prefixPos < _prefix.Length)
+                {
+                    int n = Math.Min(count, _prefix.Length - _prefixPos);
+                    Buffer.BlockCopy(_prefix, _prefixPos, buffer, offset, n);
+                    _prefixPos += n;
+                    offset += n;
+                    count -= n;
+                    total += n;
+                }
+                while (count > 0 && _frameIdx < TotalFrames)
+                {
+                    if (_framePos < _frameHeader.Length)
+                    {
+                        int n = Math.Min(count, _frameHeader.Length - _framePos);
+                        Buffer.BlockCopy(_frameHeader, _framePos, buffer, offset, n);
+                        _framePos += n;
+                        offset += n;
+                        count -= n;
+                        total += n;
+                    }
+                    else
+                    {
+                        int payloadRemaining = _frameHeader.Length + _payloadSize - _framePos;
+                        if (payloadRemaining > 0)
+                        {
+                            int n = Math.Min(count, payloadRemaining);
+                            Array.Clear(buffer, offset, n);
+                            _framePos += n;
+                            offset += n;
+                            count -= n;
+                            total += n;
+                        }
+                        if (_framePos >= _frameHeader.Length + _payloadSize)
+                        {
+                            _frameIdx++;
+                            _framePos = 0;
+                        }
+                    }
+                }
+                return total;
+            }
         }
 
         private sealed class CustomPlacementsHost : IVerseHost<TestBrain>

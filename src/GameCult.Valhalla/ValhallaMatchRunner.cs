@@ -193,6 +193,11 @@ namespace GameCult.Valhalla
             }
         }
 
+        internal void ResetStepFault()
+        {
+            _faultedSide = -1;
+        }
+
         /// <summary>
         /// Invokes <paramref name="decide"/> for <paramref name="sideId"/> under <see cref="Stopwatch"/> measurement.
         /// </summary>
@@ -487,7 +492,7 @@ namespace GameCult.Valhalla
                 host.InitializeForFixture(fixture, sideBrains);
                 initialized = true;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
@@ -497,22 +502,45 @@ namespace GameCult.Valhalla
                 faultMessage = ex.Message;
             }
 
-            while (initialized && !host.IsCompleted)
+            while (initialized)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                if (host.TickCount >= maxTicks)
+                bool isCompleted;
+                long tickBeforeStep;
+                try
+                {
+                    isCompleted = host.IsCompleted;
+                    if (isCompleted)
+                    {
+                        break;
+                    }
+
+                    tickBeforeStep = host.TickCount;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    endReason = MatchEndReason.Faulted;
+                    faultMessage = ex.Message;
+                    break;
+                }
+
+                if (tickBeforeStep >= maxTicks)
                 {
                     endReason = MatchEndReason.Timeout;
                     break;
                 }
 
-                long tickBeforeStep = host.TickCount;
+                meter.ResetStepFault();
                 try
                 {
                     host.Step(fixedDt, meter);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
@@ -614,7 +642,7 @@ namespace GameCult.Valhalla
                         break;
                     }
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
@@ -637,7 +665,7 @@ namespace GameCult.Valhalla
                 {
                     finalDigest = host.ComputeStateDigest();
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
@@ -670,7 +698,7 @@ namespace GameCult.Valhalla
                     }
                     placements = rawPlacements;
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
@@ -712,7 +740,7 @@ namespace GameCult.Valhalla
                     {
                         rawMetrics = host.ReadMetrics(s) ?? EmptyMetrics;
                     }
-                    catch (OperationCanceledException)
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
                         throw;
                     }
@@ -751,23 +779,80 @@ namespace GameCult.Valhalla
                     postWarmupDecisionCalls: meter.GetPostWarmupCalls(s));
             }
 
+            long maxRecordedTick = 0L;
+            if (commandFrames != null)
+            {
+                for (int i = 0; i < commandFrames.Count; i++)
+                {
+                    if (commandFrames[i].Tick > maxRecordedTick) maxRecordedTick = commandFrames[i].Tick;
+                }
+            }
+            if (digestFrames != null)
+            {
+                for (int i = 0; i < digestFrames.Count; i++)
+                {
+                    if (digestFrames[i].Tick > maxRecordedTick) maxRecordedTick = digestFrames[i].Tick;
+                }
+            }
+            if (systemEvents != null)
+            {
+                for (int i = 0; i < systemEvents.Count; i++)
+                {
+                    if (systemEvents[i].Tick > maxRecordedTick) maxRecordedTick = systemEvents[i].Tick;
+                }
+            }
+
             double simTime = 0.0;
-            long tickCount = 0L;
+            long tickCount = maxRecordedTick;
             if (initialized)
             {
+                bool hasValidTickCount = false;
                 try
                 {
-                    simTime = host.SimTime;
-                    tickCount = host.TickCount;
+                    long rawTickCount = host.TickCount;
+                    if (rawTickCount < maxRecordedTick)
+                    {
+                        throw new InvalidOperationException($"Host returned TickCount {rawTickCount} < max recorded frame tick {maxRecordedTick}.");
+                    }
+                    tickCount = rawTickCount;
+                    hasValidTickCount = true;
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    simTime = 0.0;
-                    tickCount = 0L;
+                    if (endReason != MatchEndReason.Faulted)
+                    {
+                        endReason = MatchEndReason.Faulted;
+                        faultMessage = ex.Message;
+                    }
+                    tickCount = maxRecordedTick;
+                }
+
+                try
+                {
+                    double rawSimTime = host.SimTime;
+                    if (!double.IsFinite(rawSimTime) || rawSimTime < 0.0)
+                    {
+                        throw new InvalidOperationException($"Host returned invalid SimTime {rawSimTime}.");
+                    }
+                    simTime = rawSimTime;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    if (endReason != MatchEndReason.Faulted)
+                    {
+                        endReason = MatchEndReason.Faulted;
+                        faultMessage = ex.Message;
+                    }
+                    double fallbackSimTime = (hasValidTickCount ? tickCount : maxRecordedTick) * fixedDt;
+                    simTime = double.IsFinite(fallbackSimTime) && fallbackSimTime >= 0.0 ? fallbackSimTime : 0.0;
                 }
             }
 

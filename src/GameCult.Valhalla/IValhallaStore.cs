@@ -45,7 +45,7 @@ namespace GameCult.Valhalla
             double mu,
             double sigma);
 
-        /// <summary>Saves or updates a candidate bot specification.</summary>
+        /// <summary>Persists a candidate bot specification (idempotent when identical; throws if conflicting content exists).</summary>
         void SaveCandidate(BotCandidateSpec candidate);
 
         /// <summary>Retrieves a candidate bot specification by <paramref name="botId"/>, or null if absent.</summary>
@@ -54,7 +54,7 @@ namespace GameCult.Valhalla
         /// <summary>Lists all candidates in <paramref name="verseId"/> and <paramref name="leagueId"/>.</summary>
         IReadOnlyList<BotCandidateSpec> ListCandidates(string verseId, string leagueId);
 
-        /// <summary>Appends or updates a hypothesis record.</summary>
+        /// <summary>Appends a hypothesis record (idempotent when identical; throws if conflicting content exists).</summary>
         void AppendHypothesis(HypothesisRecord hypothesis);
 
         /// <summary>Lists all hypotheses in <paramref name="verseId"/> and <paramref name="leagueId"/>.</summary>
@@ -84,7 +84,7 @@ namespace GameCult.Valhalla
         /// <summary>Lists sorted fixture indices that have stored replays for <paramref name="runId"/>.</summary>
         IReadOnlyList<int> ListReplayFixtures(string verseId, string leagueId, string runId);
 
-        /// <summary>Persists a benchmark submission report.</summary>
+        /// <summary>Persists a benchmark submission report (idempotent when identical; throws if conflicting content exists).</summary>
         void SaveSubmission(BenchmarkSubmissionReport report);
 
         /// <summary>Retrieves a benchmark submission report by <paramref name="submissionId"/>, or null if absent.</summary>

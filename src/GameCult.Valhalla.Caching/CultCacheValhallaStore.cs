@@ -45,6 +45,10 @@ namespace GameCult.Valhalla.Caching
             string fullDir = Path.GetFullPath(directoryPath);
             ValidateDirectoryMarkers(fullDir, forbiddenStoreMarkers);
 
+            if (readOnly && !Directory.Exists(fullDir))
+            {
+                throw new DirectoryNotFoundException($"Valhalla store directory does not exist: '{fullDir}'.");
+            }
             if (!readOnly && !Directory.Exists(fullDir))
             {
                 Directory.CreateDirectory(fullDir);
@@ -186,13 +190,15 @@ namespace GameCult.Valhalla.Caching
             {
                 throw new ArgumentException("hypothesis scope does not match verseId/leagueId.", nameof(hypothesis));
             }
+            if (string.IsNullOrWhiteSpace(nextChampion.EvalRunId))
+            {
+                throw new ArgumentException("nextChampion.EvalRunId cannot be null or whitespace for promotion.", nameof(nextChampion));
+            }
 
             var champKey = new CultRecordKey(ValhallaKeyEncoding.ChampionKey(verseId, leagueId, architectureId, strategyId));
             var hypKey = new CultRecordKey(ValhallaKeyEncoding.HypothesisKey(verseId, leagueId, hypothesis.HypothesisId));
             var candKey = new CultRecordKey(ValhallaKeyEncoding.CandidateKey(verseId, leagueId, nextChampion.BotId));
-            CultRecordKey? runKey = !string.IsNullOrWhiteSpace(nextChampion.EvalRunId)
-                ? new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey(verseId, leagueId, nextChampion.EvalRunId))
-                : (CultRecordKey?)null;
+            var runKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey(verseId, leagueId, nextChampion.EvalRunId));
 
             lock (_commitLock)
             {
@@ -203,9 +209,7 @@ namespace GameCult.Valhalla.Caching
                     ValhallaChampionDocument? currentChamp = _cache.Get<ValhallaChampionDocument>(champKey);
                     ValhallaHypothesisDocument? currentHyp = _cache.Get<ValhallaHypothesisDocument>(hypKey);
                     ValhallaCandidateDocument? currentCand = _cache.Get<ValhallaCandidateDocument>(candKey);
-                    ValhallaRunSummaryDocument? evalRun = runKey.HasValue
-                        ? _cache.Get<ValhallaRunSummaryDocument>(runKey.Value)
-                        : null;
+                    ValhallaRunSummaryDocument? evalRun = _cache.Get<ValhallaRunSummaryDocument>(runKey);
 
                     if (string.IsNullOrWhiteSpace(expectedIncumbentBotId))
                     {
@@ -230,7 +234,8 @@ namespace GameCult.Valhalla.Caching
 
                     if (currentCand != null)
                     {
-                        bool isPolicyDsl = (SubmissionKind)currentCand.SourceKind == SubmissionKind.PolicyDsl;
+                        SubmissionKind candKind = ValidatePersistedSubmissionKind(currentCand.SourceKind, $"Candidate '{nextChampion.BotId}'");
+                        bool isPolicyDsl = candKind == SubmissionKind.PolicyDsl;
                         if (isPolicyDsl && string.IsNullOrWhiteSpace(currentCand.OntologyDigest))
                         {
                             throw new InvalidOperationException(
@@ -249,20 +254,84 @@ namespace GameCult.Valhalla.Caching
                         }
                     }
 
-                    if (evalRun != null)
+                    if (evalRun == null)
                     {
-                        if (!string.Equals(evalRun.OntologyDigest, nextChampion.OntologyDigest, StringComparison.Ordinal))
+                        throw new InvalidOperationException(
+                            $"Referenced EvalRun '{nextChampion.EvalRunId}' does not exist in ({verseId}, {leagueId}); refusing promotion.");
+                    }
+                    if (!Enum.IsDefined(typeof(BenchmarkTrack), evalRun.Track) ||
+                        (BenchmarkTrack)evalRun.Track != BenchmarkTrack.Eval)
+                    {
+                        throw new InvalidOperationException(
+                            $"Referenced run '{nextChampion.EvalRunId}' has track {(BenchmarkTrack)evalRun.Track} (expected BenchmarkTrack.Eval); refusing promotion.");
+                    }
+                    ValhallaLeaderboardEntryDto? evalEntry = null;
+                    int evalMatchCount = 0;
+                    for (int i = 0; i < evalRun.Leaderboard.Count; i++)
+                    {
+                        if (string.Equals(evalRun.Leaderboard[i].BotId, nextChampion.BotId, StringComparison.Ordinal))
+                        {
+                            evalEntry = evalRun.Leaderboard[i];
+                            evalMatchCount++;
+                        }
+                    }
+                    if (evalMatchCount == 0 || evalEntry == null)
+                    {
+                        throw new InvalidOperationException(
+                            $"Candidate '{nextChampion.BotId}' is not present in EvalRun '{nextChampion.EvalRunId}'; refusing promotion.");
+                    }
+                    if (evalMatchCount > 1)
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' contains duplicate Leaderboard entries for '{nextChampion.BotId}'; refusing promotion.");
+                    }
+                    if (!string.Equals(evalEntry.SourceSha256, nextChampion.SourceSha256, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' SourceSha256 '{evalEntry.SourceSha256}' != nextChampion SourceSha256 '{nextChampion.SourceSha256}'.");
+                    }
+                    if (!Enum.IsDefined(typeof(CompetitorStatus), evalEntry.Status) ||
+                        (CompetitorStatus)evalEntry.Status != CompetitorStatus.Ok)
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' has status {(CompetitorStatus)evalEntry.Status} (expected Ok); refusing promotion.");
+                    }
+                    SubmissionKind evalKind = ValidatePersistedSubmissionKind(evalEntry.SourceKind, $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}'");
+                    if (evalKind == SubmissionKind.PolicyDsl)
+                    {
+                        if (string.IsNullOrWhiteSpace(evalRun.OntologyDigest))
                         {
                             throw new InvalidOperationException(
-                                $"EvalRun '{nextChampion.EvalRunId}' OntologyDigest '{evalRun.OntologyDigest}' != nextChampion OntologyDigest '{nextChampion.OntologyDigest}'.");
+                                $"EvalRun '{nextChampion.EvalRunId}' has empty OntologyDigest for PolicyDsl candidate '{nextChampion.BotId}'.");
                         }
-                        if (currentCand != null &&
-                            !string.IsNullOrWhiteSpace(currentCand.OntologyDigest) &&
-                            !string.Equals(currentCand.OntologyDigest, evalRun.OntologyDigest, StringComparison.Ordinal))
+                        if (string.IsNullOrWhiteSpace(nextChampion.OntologyDigest))
                         {
                             throw new InvalidOperationException(
-                                $"Candidate '{nextChampion.BotId}' OntologyDigest '{currentCand.OntologyDigest}' != EvalRun '{nextChampion.EvalRunId}' OntologyDigest '{evalRun.OntologyDigest}'.");
+                                $"ChampionSlot for PolicyDsl candidate '{nextChampion.BotId}' must specify a non-empty OntologyDigest.");
                         }
+                        if (string.IsNullOrWhiteSpace(evalEntry.OntologyDigest))
+                        {
+                            throw new InvalidOperationException(
+                                $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' (PolicyDsl) has empty OntologyDigest.");
+                        }
+                    }
+                    if (!string.Equals(evalRun.OntologyDigest, nextChampion.OntologyDigest, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' OntologyDigest '{evalRun.OntologyDigest}' != nextChampion OntologyDigest '{nextChampion.OntologyDigest}'.");
+                    }
+                    if (!string.IsNullOrWhiteSpace(evalEntry.OntologyDigest) &&
+                        !string.Equals(evalEntry.OntologyDigest, evalRun.OntologyDigest, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' OntologyDigest '{evalEntry.OntologyDigest}' != run OntologyDigest '{evalRun.OntologyDigest}'.");
+                    }
+                    if (currentCand != null &&
+                        !string.IsNullOrWhiteSpace(currentCand.OntologyDigest) &&
+                        !string.Equals(currentCand.OntologyDigest, evalRun.OntologyDigest, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(
+                            $"Candidate '{nextChampion.BotId}' OntologyDigest '{currentCand.OntologyDigest}' != EvalRun '{nextChampion.EvalRunId}' OntologyDigest '{evalRun.OntologyDigest}'.");
                     }
 
                     List<ValhallaChampionHistoryDto> mergedHistory = MergeChampionHistory(currentChamp, nextChampion);
@@ -277,10 +346,7 @@ namespace GameCult.Valhalla.Caching
                             batch.Expect(champKey, currentChamp);
                             batch.Expect(hypKey, currentHyp);
                             batch.Expect(candKey, currentCand);
-                            if (runKey.HasValue)
-                            {
-                                batch.Expect(runKey.Value, evalRun);
-                            }
+                            batch.Expect(runKey, evalRun);
                             batch.Upsert(nextDoc, new CultRecordHandle<ValhallaChampionDocument>(champKey));
                             batch.Upsert(hypDoc, new CultRecordHandle<ValhallaHypothesisDocument>(hypKey));
                         });
@@ -385,11 +451,24 @@ namespace GameCult.Valhalla.Caching
             ThrowIfReadOnly();
 
             var key = new CultRecordKey(ValhallaKeyEncoding.CandidateKey(candidate.VerseId, candidate.LeagueId, candidate.BotId));
+            ValhallaCandidateDocument nextDoc = MapCandidateToDoc(candidate);
             lock (_commitLock)
             {
                 CultUpdateResult<ValhallaCandidateDocument> result = _cache.Update<ValhallaCandidateDocument>(
                     key,
-                    _ => MapCandidateToDoc(candidate),
+                    existing =>
+                    {
+                        if (existing != null)
+                        {
+                            if (CandidateContentEquals(existing, nextDoc))
+                            {
+                                return null;
+                            }
+                            throw new InvalidOperationException(
+                                $"Candidate '{candidate.BotId}' already exists in ({candidate.VerseId}, {candidate.LeagueId}) with different content; refusing to overwrite.");
+                        }
+                        return nextDoc;
+                    },
                     maxAttempts: MaxCommitAttempts);
 
                 if (result.Outcome == CultUpdateOutcome.LostRace)
@@ -753,11 +832,24 @@ namespace GameCult.Valhalla.Caching
             ThrowIfReadOnly();
 
             var key = new CultRecordKey(ValhallaKeyEncoding.SubmissionKey(report.VerseId, report.LeagueId, report.SubmissionId));
+            ValhallaSubmissionDocument nextDoc = MapSubmissionToDoc(report);
             lock (_commitLock)
             {
                 CultUpdateResult<ValhallaSubmissionDocument> result = _cache.Update<ValhallaSubmissionDocument>(
                     key,
-                    _ => MapSubmissionToDoc(report),
+                    existing =>
+                    {
+                        if (existing != null)
+                        {
+                            if (SubmissionContentEquals(existing, nextDoc))
+                            {
+                                return null;
+                            }
+                            throw new InvalidOperationException(
+                                $"Submission '{report.SubmissionId}' already exists in ({report.VerseId}, {report.LeagueId}) with different content; refusing to overwrite.");
+                        }
+                        return nextDoc;
+                    },
                     maxAttempts: MaxCommitAttempts);
 
                 if (result.Outcome == CultUpdateOutcome.LostRace)
@@ -866,6 +958,113 @@ namespace GameCult.Valhalla.Caching
             return a.EnvelopeBytes.AsSpan().SequenceEqual(b.EnvelopeBytes);
         }
 
+        private static bool CandidateContentEquals(ValhallaCandidateDocument a, ValhallaCandidateDocument b)
+        {
+            return string.Equals(a.VerseId, b.VerseId, StringComparison.Ordinal)
+                && string.Equals(a.LeagueId, b.LeagueId, StringComparison.Ordinal)
+                && string.Equals(a.BotId, b.BotId, StringComparison.Ordinal)
+                && string.Equals(a.ArchitectureId, b.ArchitectureId, StringComparison.Ordinal)
+                && string.Equals(a.StrategyId, b.StrategyId, StringComparison.Ordinal)
+                && a.SourceKind == b.SourceKind
+                && string.Equals(a.SourceSha256, b.SourceSha256, StringComparison.Ordinal)
+                && string.Equals(a.PolicyDslSource, b.PolicyDslSource, StringComparison.Ordinal)
+                && string.Equals(a.Notes, b.Notes, StringComparison.Ordinal)
+                && a.CreatedUtcTicks == b.CreatedUtcTicks
+                && a.CreatedOffsetMinutes == b.CreatedOffsetMinutes
+                && string.Equals(a.OntologyDigest, b.OntologyDigest, StringComparison.Ordinal);
+        }
+
+        private static bool SubmissionContentEquals(ValhallaSubmissionDocument a, ValhallaSubmissionDocument b)
+        {
+            if (!string.Equals(a.SubmissionId, b.SubmissionId, StringComparison.Ordinal) ||
+                !string.Equals(a.RunId, b.RunId, StringComparison.Ordinal) ||
+                a.TimestampUtcTicks != b.TimestampUtcTicks ||
+                a.TimestampOffsetMinutes != b.TimestampOffsetMinutes ||
+                a.Track != b.Track ||
+                !string.Equals(a.VerseId, b.VerseId, StringComparison.Ordinal) ||
+                !string.Equals(a.LeagueId, b.LeagueId, StringComparison.Ordinal) ||
+                !string.Equals(a.HostClass, b.HostClass, StringComparison.Ordinal) ||
+                !string.Equals(a.CandidateBotId, b.CandidateBotId, StringComparison.Ordinal) ||
+                !string.Equals(a.IncumbentBotId, b.IncumbentBotId, StringComparison.Ordinal) ||
+                !string.Equals(a.CandidateSourceSha256, b.CandidateSourceSha256, StringComparison.Ordinal) ||
+                !string.Equals(a.IncumbentSourceSha256, b.IncumbentSourceSha256, StringComparison.Ordinal) ||
+                a.Accepted != b.Accepted ||
+                BitConverter.DoubleToInt64Bits(a.ConservativeLift) != BitConverter.DoubleToInt64Bits(b.ConservativeLift) ||
+                !string.Equals(a.SummaryMarkdown, b.SummaryMarkdown, StringComparison.Ordinal) ||
+                a.Reasons.Count != b.Reasons.Count ||
+                !LeaderboardEntryDtoEquals(a.CandidateEntry, b.CandidateEntry) ||
+                !LeaderboardEntryDtoEquals(a.IncumbentEntry, b.IncumbentEntry))
+            {
+                return false;
+            }
+            for (int i = 0; i < a.Reasons.Count; i++)
+            {
+                if (a.Reasons[i].Index != b.Reasons[i].Index ||
+                    !string.Equals(a.Reasons[i].Message, b.Reasons[i].Message, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool LeaderboardEntryDtoEquals(ValhallaLeaderboardEntryDto? a, ValhallaLeaderboardEntryDto? b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null) return false;
+            if (!string.Equals(a.BotId, b.BotId, StringComparison.Ordinal) ||
+                !string.Equals(a.ArchitectureId, b.ArchitectureId, StringComparison.Ordinal) ||
+                !string.Equals(a.StrategyId, b.StrategyId, StringComparison.Ordinal) ||
+                a.SourceKind != b.SourceKind ||
+                !string.Equals(a.SourceSha256, b.SourceSha256, StringComparison.Ordinal) ||
+                a.Status != b.Status ||
+                a.Matches != b.Matches ||
+                a.Wins != b.Wins ||
+                a.Losses != b.Losses ||
+                a.Draws != b.Draws ||
+                a.Disqualified != b.Disqualified ||
+                a.Faulted != b.Faulted ||
+                a.DecisionCalls != b.DecisionCalls ||
+                BitConverter.DoubleToInt64Bits(a.AvgCpuMs) != BitConverter.DoubleToInt64Bits(b.AvgCpuMs) ||
+                BitConverter.DoubleToInt64Bits(a.MaxCpuMs) != BitConverter.DoubleToInt64Bits(b.MaxCpuMs) ||
+                BitConverter.DoubleToInt64Bits(a.ConservativeScore) != BitConverter.DoubleToInt64Bits(b.ConservativeScore) ||
+                BitConverter.DoubleToInt64Bits(a.Elo) != BitConverter.DoubleToInt64Bits(b.Elo) ||
+                BitConverter.DoubleToInt64Bits(a.Mu) != BitConverter.DoubleToInt64Bits(b.Mu) ||
+                BitConverter.DoubleToInt64Bits(a.Sigma) != BitConverter.DoubleToInt64Bits(b.Sigma) ||
+                !string.Equals(a.OntologyDigest, b.OntologyDigest, StringComparison.Ordinal) ||
+                a.RoleCounts.Count != b.RoleCounts.Count ||
+                a.Metrics.Count != b.Metrics.Count)
+            {
+                return false;
+            }
+            for (int i = 0; i < a.RoleCounts.Count; i++)
+            {
+                if (!string.Equals(a.RoleCounts[i].RoleId, b.RoleCounts[i].RoleId, StringComparison.Ordinal) ||
+                    a.RoleCounts[i].Count != b.RoleCounts[i].Count)
+                {
+                    return false;
+                }
+            }
+            for (int i = 0; i < a.Metrics.Count; i++)
+            {
+                if (!string.Equals(a.Metrics[i].Key, b.Metrics[i].Key, StringComparison.Ordinal) ||
+                    BitConverter.DoubleToInt64Bits(a.Metrics[i].Value) != BitConverter.DoubleToInt64Bits(b.Metrics[i].Value))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static SubmissionKind ValidatePersistedSubmissionKind(int rawSourceKind, string context)
+        {
+            if (!Enum.IsDefined(typeof(SubmissionKind), rawSourceKind))
+            {
+                throw new InvalidDataException($"{context} has unsupported or retired SourceKind {rawSourceKind}.");
+            }
+            return (SubmissionKind)rawSourceKind;
+        }
+
         private void ThrowIfReadOnly()
         {
             if (_readOnly)
@@ -947,6 +1146,10 @@ namespace GameCult.Valhalla.Caching
             DateTimeOffset? replacedUtc,
             ChampionSlot slot)
         {
+            if (string.IsNullOrWhiteSpace(slot.EvalRunId))
+            {
+                throw new ArgumentException("ChampionSlot.EvalRunId cannot be null or whitespace in promotion history.", nameof(slot));
+            }
             string elemKey = sequence.ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
             return new ValhallaChampionHistoryDto
             {
@@ -1087,7 +1290,7 @@ namespace GameCult.Valhalla.Caching
             leagueId: doc.LeagueId,
             architectureId: doc.ArchitectureId,
             strategyId: doc.StrategyId,
-            sourceKind: (SubmissionKind)doc.SourceKind,
+            sourceKind: ValidatePersistedSubmissionKind(doc.SourceKind, $"Candidate '{doc.BotId}'"),
             sourceSha256: doc.SourceSha256,
             createdUtc: FromTicksAndOffset(doc.CreatedUtcTicks, doc.CreatedOffsetMinutes),
             policyDslSource: doc.PolicyDslSource,
@@ -1201,11 +1404,12 @@ namespace GameCult.Valhalla.Caching
             {
                 metrics[d.Metrics[i].Key] = d.Metrics[i].Value;
             }
+            SubmissionKind sourceKind = ValidatePersistedSubmissionKind(d.SourceKind, $"LeaderboardEntry '{d.BotId}'");
             return new LeaderboardEntry(
                 botId: d.BotId,
                 architectureId: d.ArchitectureId,
                 strategyId: d.StrategyId,
-                sourceKind: (SubmissionKind)d.SourceKind,
+                sourceKind: sourceKind,
                 sourceSha256: d.SourceSha256,
                 status: (CompetitorStatus)d.Status,
                 matches: d.Matches,

@@ -243,6 +243,9 @@ namespace GameCult.Valhalla
         /// <summary>Maximum allowed byte length of any single command or event payload.</summary>
         public const int MaxPayloadBytes = 16 * 1024 * 1024;
 
+        /// <summary>Maximum cumulative decoded bytes permitted when reading an envelope from a non-seekable stream.</summary>
+        public const long MaxNonSeekableEnvelopeBytes = 64L * 1024 * 1024;
+
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
         /// <summary>Verse identifier.</summary>
@@ -651,16 +654,17 @@ namespace GameCult.Valhalla
                 throw new InvalidDataException($"Unsupported ValhallaReplayEnvelope version {version} (expected {FormatVersion} or 2).");
             }
 
-            string verseId = ReadBoundedString(reader, MaxStringBytes);
+            long nonSeekableDecodedBytes = 0L;
+            string verseId = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
             int verseRev = reader.ReadInt32();
-            string leagueId = ReadBoundedString(reader, MaxStringBytes);
-            string codeRev = ReadBoundedString(reader, MaxStringBytes);
-            string catalogRev = ReadBoundedString(reader, MaxStringBytes);
-            string ontologyDigest = ReadBoundedString(reader, MaxStringBytes);
-            string scenarioId = ReadBoundedString(reader, MaxStringBytes);
+            string leagueId = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
+            string codeRev = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
+            string catalogRev = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
+            string ontologyDigest = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
+            string scenarioId = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
             int seed = reader.ReadInt32();
-            string variantTag = ReadBoundedString(reader, MaxStringBytes);
-            string hostClassRaw = ReadBoundedString(reader, MaxStringBytes);
+            string variantTag = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
+            string hostClassRaw = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
             int endReasonRaw = reader.ReadInt32();
             double maxSimSeconds = reader.ReadDouble();
             double simTime = reader.ReadDouble();
@@ -702,7 +706,7 @@ namespace GameCult.Valhalla
             var sides = new SideSpec[sideCount];
             for (int i = 0; i < sideCount; i++)
             {
-                string roleId = ReadBoundedString(reader, MaxStringBytes);
+                string roleId = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
                 int unitCount = reader.ReadInt32();
                 if (string.IsNullOrWhiteSpace(roleId))
                 {
@@ -720,7 +724,7 @@ namespace GameCult.Valhalla
             var sideBotIds = new string[sideCount];
             for (int i = 0; i < sideCount; i++)
             {
-                string botId = ReadBoundedString(reader, MaxStringBytes);
+                string botId = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
                 if (string.IsNullOrWhiteSpace(botId))
                 {
                     throw new InvalidDataException($"Replay SideBotIds[{i}] cannot be empty.");
@@ -737,7 +741,7 @@ namespace GameCult.Valhalla
             var subs = new List<string>(Math.Min(subCount, 64));
             for (int i = 0; i < subCount; i++)
             {
-                string hash = ReadBoundedString(reader, MaxStringBytes);
+                string hash = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
                 if (!IsValidSha256Hex(hash))
                 {
                     throw new InvalidDataException($"Replay SubmissionHashes[{i}] is not a 64-hex lowercase SHA-256.");
@@ -767,6 +771,7 @@ namespace GameCult.Valhalla
                 {
                     throw new InvalidDataException($"Invalid command payload length {payloadLen}.");
                 }
+                AccountNonSeekableBytes(reader, ref nonSeekableDecodedBytes, 16L + payloadLen);
                 if (reader.BaseStream.CanSeek && payloadLen > RemainingBytes(reader))
                 {
                     throw new EndOfStreamException("Command payload length exceeds remaining stream bytes.");
@@ -781,6 +786,7 @@ namespace GameCult.Valhalla
             long prevDigTick = 0;
             for (int i = 0; i < digCount; i++)
             {
+                AccountNonSeekableBytes(reader, ref nonSeekableDecodedBytes, 16L);
                 long tick = reader.ReadInt64();
                 ulong digest = reader.ReadUInt64();
                 if (tick < 0 || tick > tickCount || tick < prevDigTick)
@@ -813,6 +819,7 @@ namespace GameCult.Valhalla
                 {
                     throw new InvalidDataException($"Invalid system event payload length {payloadLen}.");
                 }
+                AccountNonSeekableBytes(reader, ref nonSeekableDecodedBytes, 16L + payloadLen);
                 if (reader.BaseStream.CanSeek && payloadLen > RemainingBytes(reader))
                 {
                     throw new EndOfStreamException("System event payload length exceeds remaining stream bytes.");
@@ -896,7 +903,7 @@ namespace GameCult.Valhalla
             }
         }
 
-        private static string ReadBoundedString(BinaryReader reader, int maxBytes)
+        private static string ReadBoundedString(BinaryReader reader, int maxBytes, ref long nonSeekableDecodedBytes)
         {
             int byteCount = Read7BitEncodedLength(reader);
             if (byteCount < 0 || byteCount > maxBytes)
@@ -907,6 +914,7 @@ namespace GameCult.Valhalla
             {
                 return string.Empty;
             }
+            AccountNonSeekableBytes(reader, ref nonSeekableDecodedBytes, byteCount);
             if (reader.BaseStream.CanSeek && byteCount > RemainingBytes(reader))
             {
                 throw new EndOfStreamException("String length exceeds remaining stream bytes.");
@@ -920,6 +928,20 @@ namespace GameCult.Valhalla
             {
                 throw new InvalidDataException("Invalid UTF-8 byte sequence in replay string.", ex);
             }
+        }
+
+        private static void AccountNonSeekableBytes(BinaryReader reader, ref long nonSeekableDecodedBytes, long deltaBytes)
+        {
+            if (reader.BaseStream.CanSeek)
+            {
+                return;
+            }
+            if (deltaBytes < 0 || nonSeekableDecodedBytes > MaxNonSeekableEnvelopeBytes - deltaBytes)
+            {
+                throw new InvalidDataException(
+                    $"Non-seekable ValhallaReplayEnvelope exceeded maximum decoded byte budget ({MaxNonSeekableEnvelopeBytes} bytes).");
+            }
+            nonSeekableDecodedBytes += deltaBytes;
         }
 
         private static int Read7BitEncodedLength(BinaryReader reader)
