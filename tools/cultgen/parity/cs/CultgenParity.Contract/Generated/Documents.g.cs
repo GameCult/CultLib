@@ -41,6 +41,7 @@ namespace CultgenParity.Contract
         [MessagePackFormatter(typeof(__CultgenStrictBytesFormatter))]
         public ReadOnlyMemory<byte> Raw { get; }
         [Key(10)]
+        [MessagePackFormatter(typeof(__CultgenStrictNullableBytesFormatter))]
         public ReadOnlyMemory<byte>? OptRaw { get; }
         [Key(11)]
         public SelectNode Select { get; }
@@ -306,6 +307,7 @@ namespace CultgenParity.Contract
         [MessagePackFormatter(typeof(__CultgenStrictBytesFormatter))]
         public ReadOnlyMemory<byte> Payload { get; }
         [Key(2)]
+        [MessagePackFormatter(typeof(__CultgenStrictNullableBytesFormatter))]
         public ReadOnlyMemory<byte>? Extra { get; }
 
         [SerializationConstructor]

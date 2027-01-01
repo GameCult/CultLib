@@ -136,6 +136,8 @@ fn validate_slots_pre(
 ) {
     let mut seen_keys = BTreeSet::new();
     let mut seen_names = BTreeSet::new();
+    let mut seen_camel: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_pascal: BTreeMap<String, String> = BTreeMap::new();
 
     for &r in reserved {
         if !(0..=MAX_SLOT_KEY).contains(&r) {
@@ -173,6 +175,28 @@ fn validate_slots_pre(
                 path: slot_path.clone(),
                 message: format!("duplicate slot name `{}`", slot.name),
             });
+        } else if !slot.name.is_empty() {
+            let camel = to_camel_case(&slot.name);
+            let pascal = to_pascal_case(&slot.name);
+            if let Some(prev) = seen_camel.get(&camel) {
+                out.push(Diagnostic {
+                    path: slot_path.clone(),
+                    message: format!(
+                        "slot name `{}` collides with `{prev}` in camelCase (`{camel}`)",
+                        slot.name
+                    ),
+                });
+            } else if let Some(prev) = seen_pascal.get(&pascal) {
+                out.push(Diagnostic {
+                    path: slot_path.clone(),
+                    message: format!(
+                        "slot name `{}` collides with `{prev}` in PascalCase (`{pascal}`)",
+                        slot.name
+                    ),
+                });
+            }
+            seen_camel.entry(camel).or_insert_with(|| slot.name.clone());
+            seen_pascal.entry(pascal).or_insert_with(|| slot.name.clone());
         }
         check_non_blank_opt(&slot.type_name, &slot_path, "slot type_name", out);
         check_non_blank_opt(&slot.doc, &slot_path, "slot doc", out);
