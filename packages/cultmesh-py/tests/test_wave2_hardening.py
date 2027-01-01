@@ -6,7 +6,12 @@ import time
 import unittest
 
 from cultcache_py import define_database_entry_type
-from cultnet_py import CultNetClientAuthorityScope, CultNetSimulationConsensusOptions
+from cultnet_py import (
+    CultNetClientAuthorityScope,
+    CultNetSimulationConsensusOptions,
+    compute_simulation_claim_hash,
+    simulation_observation,
+)
 from cultmesh_py import (
     LOCAL_DEVELOPMENT,
     AuthorityResolver,
@@ -72,6 +77,71 @@ class Wave2PythonHardeningTests(unittest.TestCase):
         self.assertTrue(session.is_peer_authorized(peer, "shard-primary", at=now))
         self.assertEqual(session.authorized_peers("local", "shard-primary", at=now), [peer])
 
+    def test_game_session_mutations_fail_closed_without_verified_authority_lease(self) -> None:
+        note_doc = define_database_entry_type(
+            "mesh.fail_closed",
+            [("body", 0)],
+            schema_id="mesh.fail_closed.v1",
+        )
+        node = CultMesh.create_node(runtime_id="untrusted-client")
+        node.register_document(note_doc)
+        default_session = CultMesh.create_game_session(
+            node,
+            CultMeshGameSessionOptions(
+                client_authority_scopes=(
+                    CultNetClientAuthorityScope(
+                        "untrusted-client",
+                        schema_ids=("mesh.fail_closed.v1",),
+                        key_prefix="input:untrusted-client",
+                    ),
+                ),
+            ),
+        )
+        obs = simulation_observation(
+            message_id="obs-denied",
+            witness_runtime_id="untrusted-client",
+            shard_id="arena",
+            shard_epoch=1,
+            frame=1,
+            subject_id="bob",
+            claim_kind="hit",
+            claim_hash=compute_simulation_claim_hash("hit", "alice", "bob", "frame:1"),
+        ).to_wire()
+        candidate = {
+            "shardId": "arena",
+            "shardEpoch": 1,
+            "frame": 1,
+            "subjectId": "bob",
+            "claimKind": "hit",
+            "claimHash": "hash-denied",
+            "witnessCount": 1,
+            "supportWeight": 1.0,
+            "totalWeight": 1.0,
+            "confidence": 1.0,
+            "hasQuorum": True,
+        }
+        shard_log = {
+            "schemaVersion": "cultnet.shard_log_response.v0",
+            "messageId": "log-denied",
+            "shardId": "arena",
+            "shardEpoch": 1,
+            "entries": [],
+            "resyncRequired": False,
+        }
+
+        with self.assertRaises(PermissionError):
+            default_session.predict(note_doc, "input:untrusted-client:pos", {"body": "x"})
+        with self.assertRaises(PermissionError):
+            default_session.submit_observation_candidates(obs)
+        with self.assertRaises(PermissionError):
+            default_session.submit_observation(obs)
+        with self.assertRaises(PermissionError):
+            default_session.submit_and_commit(obs)
+        with self.assertRaises(PermissionError):
+            default_session.commit_quorum_candidates([candidate])
+        with self.assertRaises(PermissionError):
+            default_session.apply_shard_log_response(shard_log)
+
     def test_double_predict_before_rollback_preserves_original_authoritative_previous_value(self) -> None:
         note_doc = define_database_entry_type(
             "mesh.double_predict",
@@ -82,9 +152,31 @@ class Wave2PythonHardeningTests(unittest.TestCase):
         node.register_document(note_doc)
         node.put(note_doc, "input:client-double-predict:pos", {"body": "authoritative-origin"})
 
+        verifier = CultMeshHmacAuthorityLeaseVerifier({"odin": b"secret-key"})
+        leases = CultMeshAuthorityLeaseCatalog(signature_verifier=verifier.verify, require_verified_signatures=True)
+        now = datetime.now(UTC)
+        local_peer = CultMeshPeerCard(
+            peer_id="client-double-predict",
+            verse_id="local",
+            endpoints=("rudp://127.0.0.1:0",),
+            roles=("client-prediction",),
+            authority_lease_id="lease:client-double-predict",
+        )
+        leases.upsert(verifier.issue(CultMeshAuthorityLease(
+            lease_id="lease:client-double-predict",
+            verse_id="local",
+            peer_id="client-double-predict",
+            roles=("client-prediction",),
+            valid_from=now - timedelta(seconds=5),
+            expires_at=now + timedelta(seconds=60),
+            issuer_runtime_id="odin",
+        )))
+
         session = CultMesh.create_game_session(
             node,
             CultMeshGameSessionOptions(
+                authority_leases=leases,
+                local_peer=local_peer,
                 client_authority_scopes=(
                     CultNetClientAuthorityScope(
                         "client-double-predict",
@@ -120,9 +212,30 @@ class Wave2PythonHardeningTests(unittest.TestCase):
 
     def test_committed_fact_ids_are_bounded_by_max_committed_fact_ids(self) -> None:
         node = CultMesh.create_node(runtime_id="fact-bound-host")
+        verifier = CultMeshHmacAuthorityLeaseVerifier({"odin": b"secret-key"})
+        leases = CultMeshAuthorityLeaseCatalog(signature_verifier=verifier.verify, require_verified_signatures=True)
+        now = datetime.now(UTC)
+        local_peer = CultMeshPeerCard(
+            peer_id="fact-bound-host",
+            verse_id="local",
+            endpoints=("rudp://127.0.0.1:0",),
+            roles=("simulation-authority",),
+            authority_lease_id="lease:fact-bound-host",
+        )
+        leases.upsert(verifier.issue(CultMeshAuthorityLease(
+            lease_id="lease:fact-bound-host",
+            verse_id="local",
+            peer_id="fact-bound-host",
+            roles=("simulation-authority",),
+            valid_from=now - timedelta(seconds=5),
+            expires_at=now + timedelta(seconds=60),
+            issuer_runtime_id="odin",
+        )))
         session = CultMesh.create_game_session(
             node,
             CultMeshGameSessionOptions(
+                authority_leases=leases,
+                local_peer=local_peer,
                 max_committed_fact_ids=3,
                 consensus_options=CultNetSimulationConsensusOptions(minimum_witnesses=1, quorum_ratio=1.0),
             ),

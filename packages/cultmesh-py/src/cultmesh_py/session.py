@@ -106,6 +106,7 @@ class CultMeshGameSessionOptions:
     peer_catalog: CultMeshPeerCatalog | None = None
     authority_leases: CultMeshAuthorityLeaseCatalog | None = None
     authority_resolver: AuthorityResolver | None = None
+    local_peer: CultMeshPeerCard | None = None
     require_verified_authority_leases: bool = True
     max_committed_fact_ids: int = DEFAULT_MAX_COMMITTED_FACT_IDS
     consensus_options: CultNetSimulationConsensusOptions | None = None
@@ -126,6 +127,7 @@ class CultMeshGameSession:
             raise ValueError("max_committed_fact_ids must be greater than zero")
         self.verse_catalog = options.verse_catalog or CultMeshVerseCatalog()
         self.peer_catalog = options.peer_catalog or CultMeshPeerCatalog()
+        self.local_peer = options.local_peer
         if options.authority_leases is not None:
             self.authority_leases = options.authority_leases
         else:
@@ -204,7 +206,49 @@ class CultMeshGameSession:
             max_snapshot_bytes=max_snapshot_bytes,
         ).start()
 
-    def predict(self, document: DocumentDefinition[Any], key: str, value: Any) -> CultMeshPrediction:
+    def _resolve_peer_for_authority(
+        self,
+        peer: CultMeshPeerCard | None = None,
+        peer_id: str | None = None,
+    ) -> CultMeshPeerCard | None:
+        if peer is not None:
+            return peer
+        if peer_id:
+            found = self.peer_catalog.get(peer_id)
+            if found is not None:
+                return found
+        if self.local_peer is not None:
+            return self.local_peer
+        return self.peer_catalog.get(self.node.runtime_id)
+
+    def _require_session_authority(
+        self,
+        *,
+        role: str,
+        peer: CultMeshPeerCard | None = None,
+        peer_id: str | None = None,
+        shard_id: str | None = None,
+        at: datetime | None = None,
+    ) -> None:
+        target_peer = self._resolve_peer_for_authority(peer=peer, peer_id=peer_id)
+        if target_peer is None:
+            raise PermissionError(
+                f"Runtime {self.node.runtime_id!r} has no peer card or authority lease for role {role!r}"
+            )
+        self.require_peer_authorized(target_peer, role, shard_id=shard_id, at=at)
+
+    def predict(
+        self,
+        document: DocumentDefinition[Any],
+        key: str,
+        value: Any,
+        *,
+        peer: CultMeshPeerCard | None = None,
+        role: str = "client-prediction",
+        shard_id: str | None = None,
+        at: datetime | None = None,
+    ) -> CultMeshPrediction:
+        self._require_session_authority(role=role, peer=peer, shard_id=shard_id, at=at)
         schema_id = document.catalog_entry().schema_id
         if not any(scope.matches(self.node.runtime_id, schema_id, key) for scope in self._client_authority_scopes):
             raise ValueError(
@@ -284,7 +328,20 @@ class CultMeshGameSession:
     def apply_shard_log_response(
         self,
         response: dict[str, Any] | CultNetShardLogResponse,
+        *,
+        peer: CultMeshPeerCard | None = None,
+        role: str = "shard-primary",
+        shard_id: str | None = None,
+        at: datetime | None = None,
     ) -> list[CultMeshSessionChange]:
+        resolved_shard = shard_id
+        if resolved_shard is None:
+            if isinstance(response, CultNetShardLogResponse):
+                resolved_shard = response.shard_id
+            elif isinstance(response, dict):
+                raw_shard = response.get("shardId")
+                resolved_shard = str(raw_shard) if raw_shard else None
+        self._require_session_authority(role=role, peer=peer, shard_id=resolved_shard, at=at)
         applied = self.node.database.apply_shard_log_response(response)
         return self._reconcile_applied(applied)
 
@@ -296,34 +353,147 @@ class CultMeshGameSession:
         shard_epoch: int | None = None,
         after_sequence: int = 0,
         limit: int | None = None,
+        peer: CultMeshPeerCard | None = None,
+        role: str = "shard-primary",
+        at: datetime | None = None,
     ) -> list[CultMeshSessionChange]:
+        self._require_session_authority(role=role, peer=peer, shard_id=shard_id, at=at)
         response = client.fetch_shard_log_response(
             shard_id=shard_id,
             shard_epoch=shard_epoch,
             after_sequence=after_sequence,
             limit=limit,
         )
-        return self.apply_shard_log_response(response)
+        return self.apply_shard_log_response(response, peer=peer, role=role, shard_id=shard_id, at=at)
+
+    def _observation_context(
+        self,
+        observation_or_message: dict[str, Any] | CultNetSimulationObservation,
+    ) -> tuple[str | None, str | None]:
+        if isinstance(observation_or_message, CultNetSimulationObservation):
+            return observation_or_message.witness_runtime_id, observation_or_message.shard_id
+        payload: Any = (
+            observation_or_message.to_wire()
+            if hasattr(observation_or_message, "to_wire")
+            else observation_or_message
+        )
+        if isinstance(payload, dict):
+            observation = payload.get("observation", payload)
+            if isinstance(observation, dict):
+                witness = observation.get("witnessRuntimeId")
+                shard = observation.get("shardId")
+                return (str(witness) if witness else None, str(shard) if shard else None)
+        return (None, None)
 
     def submit_observation_candidates(
         self,
         observation_or_message: dict[str, Any] | CultNetSimulationObservation,
+        *,
+        peer: CultMeshPeerCard | None = None,
+        role: str = "simulation-observer",
+        shard_id: str | None = None,
+        at: datetime | None = None,
     ) -> list[CultNetSimulationConsensusCandidate]:
+        witness_id, obs_shard = self._observation_context(observation_or_message)
+        self._require_session_authority(
+            role=role,
+            peer=peer,
+            peer_id=witness_id,
+            shard_id=shard_id or obs_shard,
+            at=at,
+        )
         return self.observation_hub.submit_candidate_objects(observation_or_message)
 
-    def submit_observation(self, observation_or_message: dict[str, Any] | CultNetSimulationObservation) -> list[dict[str, Any]]:
+    def submit_observation(
+        self,
+        observation_or_message: dict[str, Any] | CultNetSimulationObservation,
+        *,
+        peer: CultMeshPeerCard | None = None,
+        role: str = "simulation-observer",
+        shard_id: str | None = None,
+        at: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        witness_id, obs_shard = self._observation_context(observation_or_message)
+        self._require_session_authority(
+            role=role,
+            peer=peer,
+            peer_id=witness_id,
+            shard_id=shard_id or obs_shard,
+            at=at,
+        )
         return self.observation_hub.submit(observation_or_message)
 
-    def submit_and_commit(self, observation_or_message: dict[str, Any] | CultNetSimulationObservation) -> list[CultMeshSimulationFactCommit]:
-        return self.commit_quorum_candidates(self.submit_observation(observation_or_message))
+    def submit_and_commit(
+        self,
+        observation_or_message: dict[str, Any] | CultNetSimulationObservation,
+        *,
+        peer: CultMeshPeerCard | None = None,
+        observation_role: str = "simulation-observer",
+        commit_role: str = "simulation-authority",
+        shard_id: str | None = None,
+        at: datetime | None = None,
+    ) -> list[CultMeshSimulationFactCommit]:
+        witness_id, obs_shard = self._observation_context(observation_or_message)
+        resolved_shard = shard_id or obs_shard
+        self._require_session_authority(
+            role=commit_role,
+            peer=peer,
+            peer_id=witness_id,
+            shard_id=resolved_shard,
+            at=at,
+        )
+        return self.commit_quorum_candidates(
+            self.submit_observation(
+                observation_or_message,
+                peer=peer,
+                role=observation_role,
+                shard_id=resolved_shard,
+                at=at,
+            ),
+            peer=peer,
+            role=commit_role,
+            shard_id=resolved_shard,
+            at=at,
+        )
 
     def commit_quorum_candidate_objects(
         self,
         candidates: list[CultNetSimulationConsensusCandidate],
+        *,
+        peer: CultMeshPeerCard | None = None,
+        role: str = "simulation-authority",
+        shard_id: str | None = None,
+        at: datetime | None = None,
     ) -> list[CultMeshSimulationFactCommit]:
-        return self.commit_quorum_candidates([candidate.to_wire() for candidate in candidates])
+        return self.commit_quorum_candidates(
+            [candidate.to_wire() for candidate in candidates],
+            peer=peer,
+            role=role,
+            shard_id=shard_id,
+            at=at,
+        )
 
-    def commit_quorum_candidates(self, candidates: list[dict[str, Any]]) -> list[CultMeshSimulationFactCommit]:
+    def commit_quorum_candidates(
+        self,
+        candidates: list[dict[str, Any]],
+        *,
+        peer: CultMeshPeerCard | None = None,
+        role: str = "simulation-authority",
+        shard_id: str | None = None,
+        at: datetime | None = None,
+    ) -> list[CultMeshSimulationFactCommit]:
+        candidate_shards = {
+            str(candidate.get("shardId"))
+            for candidate in candidates
+            if candidate.get("shardId")
+        }
+        if shard_id is not None:
+            self._require_session_authority(role=role, peer=peer, shard_id=shard_id, at=at)
+        elif candidate_shards:
+            for candidate_shard in sorted(candidate_shards):
+                self._require_session_authority(role=role, peer=peer, shard_id=candidate_shard, at=at)
+        else:
+            self._require_session_authority(role=role, peer=peer, shard_id=None, at=at)
         commits: list[CultMeshSimulationFactCommit] = []
         for candidate in candidates:
             if not bool(candidate.get("hasQuorum")):
