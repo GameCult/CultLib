@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
@@ -10,7 +10,7 @@ use cultnet_quic::{
     CULTNET_QUIC_ALPN, CultNetQuicError, DEFAULT_MAX_FRAME_BYTES, PeerId, QuicConfig,
     QuicConnection, QuicEndpoint, RpkIdentity, TrustPolicy, read_framed, write_framed,
 };
-use tokio::sync::{Mutex as TokioMutex, Semaphore, mpsc as tokio_mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc as tokio_mpsc, oneshot, watch};
 
 const BOUNDED_OUTBOUND_QUEUE: usize = 256;
 const BOUNDED_INBOUND_QUEUE: usize = 1024;
@@ -467,6 +467,12 @@ fn run_on_scoped_rt<T: Send + 'static>(
     }
 }
 
+/// Encodes a channel-tagged unreliable QUIC datagram (`[u8 len][channel_id UTF-8][payload]`)
+/// for `CultNetQuicTransportConnection` / `CultNetQuicServerHub`.
+///
+/// Note: Low-level `cultnet-quic` and `GameCult.Networking.Quic` transports send raw unprefixed
+/// RFC 9221 datagrams; this 1-byte length prefix preserves multi-channel routing (`"media"`,
+/// `"realtime"`, `"latest"`) across `cultnet-rs` QUIC peers.
 fn encode_datagram_frame(channel_id: &str, payload: &[u8]) -> Result<Bytes> {
     if channel_id.is_empty() || channel_id.len() > u8::MAX as usize {
         bail!("QUIC datagram channel_id must be 1..=255 bytes, got {}", channel_id.len());
@@ -487,6 +493,130 @@ fn decode_datagram_frame(bytes: &[u8]) -> Option<(&str, &[u8])> {
     Some((channel_id, &bytes[1 + ch_len..]))
 }
 
+struct BoundedEventQueueInner<T> {
+    items: VecDeque<T>,
+    data_count: usize,
+    closed: bool,
+}
+
+struct BoundedEventQueue<T> {
+    capacity: usize,
+    inner: Mutex<BoundedEventQueueInner<T>>,
+    item_notify: Notify,
+    space_notify: Notify,
+}
+
+impl<T> BoundedEventQueue<T> {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            capacity,
+            inner: Mutex::new(BoundedEventQueueInner {
+                items: VecDeque::new(),
+                data_count: 0,
+                closed: false,
+            }),
+            item_notify: Notify::new(),
+            space_notify: Notify::new(),
+        })
+    }
+
+    fn data_has_space(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| !g.closed && g.data_count < self.capacity)
+            .unwrap_or(false)
+    }
+
+    fn try_push_data(&self, item: T) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if g.closed || g.data_count >= self.capacity {
+            return false;
+        }
+        g.data_count += 1;
+        g.items.push_back(item);
+        drop(g);
+        self.item_notify.notify_waiters();
+        true
+    }
+
+    fn push_lifecycle(&self, item: T) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if g.closed {
+            return;
+        }
+        g.items.push_back(item);
+        drop(g);
+        self.item_notify.notify_waiters();
+    }
+
+    fn try_pop(&self, is_data: fn(&T) -> bool) -> Option<T> {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let item = g.items.pop_front()?;
+        let data = is_data(&item);
+        if data {
+            g.data_count = g.data_count.saturating_sub(1);
+        }
+        drop(g);
+        if data {
+            self.space_notify.notify_waiters();
+        }
+        Some(item)
+    }
+
+    async fn pop_timeout(&self, timeout: Duration, is_data: fn(&T) -> bool) -> Option<T> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.item_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(item) = g.items.pop_front() {
+                    let data = is_data(&item);
+                    if data {
+                        g.data_count = g.data_count.saturating_sub(1);
+                    }
+                    drop(g);
+                    if data {
+                        self.space_notify.notify_waiters();
+                    }
+                    return Some(item);
+                }
+                if g.closed {
+                    return None;
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    fn close(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.closed = true;
+        drop(g);
+        self.item_notify.notify_waiters();
+        self.space_notify.notify_waiters();
+    }
+}
+
+pub struct CultNetQuicReliableFlush {
+    rx: oneshot::Receiver<Result<()>>,
+}
+
+impl CultNetQuicReliableFlush {
+    pub fn try_poll(&mut self) -> Option<Result<()>> {
+        match self.rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Some(Err(anyhow!("QUIC flush acknowledgement dropped")))
+            }
+        }
+    }
+}
+
 enum PeerCmd {
     SendReliable(Vec<u8>, oneshot::Sender<Result<()>>),
     SendDatagram {
@@ -498,25 +628,15 @@ enum PeerCmd {
     Close(Vec<u8>, oneshot::Sender<()>),
 }
 
-pub struct CultNetQuicReliableFlush {
-    rx: oneshot::Receiver<Result<()>>,
-}
-
-impl CultNetQuicReliableFlush {
-    pub fn try_poll(&mut self) -> Option<Result<()>> {
-        match self.rx.try_recv() {
-            Ok(result) => Some(result),
-            Err(oneshot::error::TryRecvError::Empty) => None,
-            Err(oneshot::error::TryRecvError::Closed) => {
-                Some(Err(anyhow!("QUIC flush acknowledgement dropped")))
-            }
-        }
-    }
-}
-
 enum ClientInbound {
     Frame(CultNetTransportFrame),
     Disconnected(Vec<u8>),
+}
+
+impl ClientInbound {
+    fn is_data(item: &Self) -> bool {
+        matches!(item, Self::Frame(_))
+    }
 }
 
 /// Synchronous CultNet QUIC client transport wrapping `cultnet_quic::QuicEndpoint` & `QuicConnection`
@@ -531,7 +651,7 @@ pub struct CultNetQuicTransportConnection {
     remote_peer_id: PeerId,
     pub profile: CultNetTransportProfile,
     outbound_tx: tokio_mpsc::Sender<PeerCmd>,
-    inbound_rx: Arc<TokioMutex<tokio_mpsc::Receiver<ClientInbound>>>,
+    inbound_queue: Arc<BoundedEventQueue<ClientInbound>>,
     connected: Arc<AtomicBool>,
     disconnect_reason: Option<Vec<u8>>,
     stats: Arc<Mutex<CultNetTransportStats>>,
@@ -610,7 +730,7 @@ impl CultNetQuicTransportConnection {
         );
 
         let (outbound_tx, outbound_rx) = tokio_mpsc::channel(BOUNDED_OUTBOUND_QUEUE);
-        let (inbound_tx, inbound_rx) = tokio_mpsc::channel(BOUNDED_INBOUND_QUEUE);
+        let inbound_queue = BoundedEventQueue::new(BOUNDED_INBOUND_QUEUE);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let connected = Arc::new(AtomicBool::new(true));
         let stats = Arc::new(Mutex::new(CultNetTransportStats::default()));
@@ -619,7 +739,7 @@ impl CultNetQuicTransportConnection {
             connection.clone(),
             options.socket_options.max_frame_bytes,
             outbound_rx,
-            inbound_tx,
+            Arc::clone(&inbound_queue),
             Arc::clone(&connected),
             Arc::clone(&stats),
             shutdown_rx,
@@ -635,7 +755,7 @@ impl CultNetQuicTransportConnection {
             remote_peer_id,
             profile,
             outbound_tx,
-            inbound_rx: Arc::new(TokioMutex::new(inbound_rx)),
+            inbound_queue,
             connected,
             disconnect_reason: None,
             stats,
@@ -764,21 +884,14 @@ impl CultNetQuicTransportConnection {
     }
 
     pub fn receive_once(&mut self) -> Result<Option<CultNetTransportFrame>> {
-        let Ok(mut rx) = self.inbound_rx.try_lock() else {
-            return Ok(None);
-        };
         loop {
-            match rx.try_recv() {
-                Ok(ClientInbound::Frame(frame)) => return Ok(Some(frame)),
-                Ok(ClientInbound::Disconnected(reason)) => {
+            match self.inbound_queue.try_pop(ClientInbound::is_data) {
+                Some(ClientInbound::Frame(frame)) => return Ok(Some(frame)),
+                Some(ClientInbound::Disconnected(reason)) => {
                     self.connected.store(false, Ordering::SeqCst);
                     self.disconnect_reason = Some(reason);
                 }
-                Err(tokio_mpsc::error::TryRecvError::Empty) => return Ok(None),
-                Err(tokio_mpsc::error::TryRecvError::Disconnected) => {
-                    self.connected.store(false, Ordering::SeqCst);
-                    return Ok(None);
-                }
+                None => return Ok(None),
             }
         }
     }
@@ -793,23 +906,18 @@ impl CultNetQuicTransportConnection {
         let Some(rt) = self.runtime.as_ref() else {
             return Ok(None);
         };
-        let rx = Arc::clone(&self.inbound_rx);
+        let queue = Arc::clone(&self.inbound_queue);
         let received = run_on_scoped_rt(rt, async move {
-            let mut guard = rx.lock().await;
-            tokio::time::timeout(timeout, guard.recv()).await
+            queue.pop_timeout(timeout, ClientInbound::is_data).await
         })?;
         match received {
-            Ok(Some(ClientInbound::Frame(frame))) => Ok(Some(frame)),
-            Ok(Some(ClientInbound::Disconnected(reason))) => {
+            Some(ClientInbound::Frame(frame)) => Ok(Some(frame)),
+            Some(ClientInbound::Disconnected(reason)) => {
                 self.connected.store(false, Ordering::SeqCst);
                 self.disconnect_reason = Some(reason);
                 Ok(None)
             }
-            Ok(None) => {
-                self.connected.store(false, Ordering::SeqCst);
-                Ok(None)
-            }
-            Err(_) => Ok(None),
+            None => Ok(None),
         }
     }
 
@@ -852,6 +960,7 @@ impl CultNetQuicTransportConnection {
 impl Drop for CultNetQuicTransportConnection {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
+        self.inbound_queue.close();
         self.connection.close(0, b"drop");
         self.endpoint.close(0, b"drop");
         let task = self.driver_task.take();
@@ -873,52 +982,35 @@ impl Drop for CultNetQuicTransportConnection {
 
 #[derive(Clone)]
 enum FrameSink {
-    Client(tokio_mpsc::Sender<ClientInbound>),
+    Client(Arc<BoundedEventQueue<ClientInbound>>),
     Server {
         session: CultNetQuicServerSessionContext,
-        tx: tokio_mpsc::Sender<CultNetQuicServerEvent>,
+        queue: Arc<BoundedEventQueue<CultNetQuicServerEvent>>,
     },
 }
 
 impl FrameSink {
-    async fn deliver(
-        &self,
-        frame: CultNetTransportFrame,
-        reliable: bool,
-        shutdown_rx: &mut watch::Receiver<bool>,
-    ) -> bool {
-        if !reliable {
-            match self {
-                Self::Client(tx) => {
-                    let _ = tx.try_send(ClientInbound::Frame(frame));
-                }
-                Self::Server { session, tx } => {
-                    let _ = tx.try_send(CultNetQuicServerEvent::Frame {
-                        session: session.clone(),
-                        frame,
-                    });
-                }
-            }
-            return true;
-        }
+    fn data_has_space(&self) -> bool {
         match self {
-            Self::Client(tx) => {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => false,
-                    res = tx.send(ClientInbound::Frame(frame)) => res.is_ok(),
-                }
-            }
-            Self::Server { session, tx } => {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => false,
-                    res = tx.send(CultNetQuicServerEvent::Frame {
-                        session: session.clone(),
-                        frame,
-                    }) => res.is_ok(),
-                }
-            }
+            Self::Client(q) => q.data_has_space(),
+            Self::Server { queue, .. } => queue.data_has_space(),
+        }
+    }
+
+    fn space_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        match self {
+            Self::Client(q) => q.space_notify.notified(),
+            Self::Server { queue, .. } => queue.space_notify.notified(),
+        }
+    }
+
+    fn try_push_data(&self, frame: CultNetTransportFrame) -> bool {
+        match self {
+            Self::Client(q) => q.try_push_data(ClientInbound::Frame(frame)),
+            Self::Server { session, queue } => queue.try_push_data(CultNetQuicServerEvent::Frame {
+                session: session.clone(),
+                frame,
+            }),
         }
     }
 }
@@ -975,63 +1067,18 @@ async fn run_connection_driver(
     let mut datagrams_enabled = conn.max_datagram_size().is_some();
 
     let close_reason = loop {
+        let data_space = sink.data_has_space();
+        let space_notified = sink.space_notified();
+        tokio::pin!(space_notified);
+        if !data_space {
+            space_notified.as_mut().enable();
+        }
+
         tokio::select! {
-            biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     conn.close(0, b"shutdown");
                     break b"shutdown".to_vec();
-                }
-            }
-            Some(payload) = stream_frame_rx.recv() => {
-                let frame = record_received_frame(&stats, "schema", payload);
-                let _ = sink.deliver(frame, true, &mut shutdown_rx).await;
-            }
-            accepted_bi = conn.accept_bi() => {
-                match accepted_bi {
-                    Ok((send, recv)) => {
-                        if schema_send.is_none() {
-                            schema_send = Some(send);
-                        }
-                        reader_tasks.retain(|handle| !handle.is_finished());
-                        reader_tasks.push(spawn_stream_reader(
-                            recv,
-                            max_frame_bytes,
-                            stream_frame_tx.clone(),
-                            reader_cancel_rx.clone(),
-                        ));
-                    }
-                    Err(err) => break err.to_string().into_bytes(),
-                }
-            }
-            accepted_uni = conn.accept_uni() => {
-                match accepted_uni {
-                    Ok(recv) => {
-                        reader_tasks.retain(|handle| !handle.is_finished());
-                        reader_tasks.push(spawn_stream_reader(
-                            recv,
-                            max_frame_bytes,
-                            stream_frame_tx.clone(),
-                            reader_cancel_rx.clone(),
-                        ));
-                    }
-                    Err(err) => break err.to_string().into_bytes(),
-                }
-            }
-            datagram = conn.recv_datagram(), if datagrams_enabled => {
-                match datagram {
-                    Ok(bytes) => {
-                        if let Some((channel_id, payload)) = decode_datagram_frame(&bytes) {
-                            let frame = record_received_frame(&stats, channel_id, payload.to_vec());
-                            let _ = sink.deliver(frame, false, &mut shutdown_rx).await;
-                        } else if let Ok(mut s) = stats.lock() {
-                            s.packets_dropped += 1;
-                        }
-                    }
-                    Err(CultNetQuicError::DatagramsUnavailable) => {
-                        datagrams_enabled = false;
-                    }
-                    Err(err) => break err.to_string().into_bytes(),
                 }
             }
             cmd = cmd_rx.recv() => {
@@ -1122,6 +1169,64 @@ async fn run_connection_driver(
             err = conn.closed() => {
                 break err.to_string().into_bytes();
             }
+            _ = &mut space_notified, if !data_space => {
+                continue;
+            }
+            Some(payload) = stream_frame_rx.recv(), if data_space => {
+                let frame = record_received_frame(&stats, "schema", payload);
+                let _ = sink.try_push_data(frame);
+            }
+            accepted_bi = conn.accept_bi() => {
+                match accepted_bi {
+                    Ok((send, recv)) => {
+                        if schema_send.is_none() {
+                            schema_send = Some(send);
+                        }
+                        reader_tasks.retain(|handle| !handle.is_finished());
+                        reader_tasks.push(spawn_stream_reader(
+                            recv,
+                            max_frame_bytes,
+                            stream_frame_tx.clone(),
+                            reader_cancel_rx.clone(),
+                        ));
+                    }
+                    Err(err) => break err.to_string().into_bytes(),
+                }
+            }
+            accepted_uni = conn.accept_uni() => {
+                match accepted_uni {
+                    Ok(recv) => {
+                        reader_tasks.retain(|handle| !handle.is_finished());
+                        reader_tasks.push(spawn_stream_reader(
+                            recv,
+                            max_frame_bytes,
+                            stream_frame_tx.clone(),
+                            reader_cancel_rx.clone(),
+                        ));
+                    }
+                    Err(err) => break err.to_string().into_bytes(),
+                }
+            }
+            datagram = conn.recv_datagram(), if datagrams_enabled => {
+                match datagram {
+                    Ok(bytes) => {
+                        if let Some((channel_id, payload)) = decode_datagram_frame(&bytes) {
+                            let frame = record_received_frame(&stats, channel_id, payload.to_vec());
+                            if !sink.try_push_data(frame)
+                                && let Ok(mut s) = stats.lock()
+                            {
+                                s.packets_dropped += 1;
+                            }
+                        } else if let Ok(mut s) = stats.lock() {
+                            s.packets_dropped += 1;
+                        }
+                    }
+                    Err(CultNetQuicError::DatagramsUnavailable) => {
+                        datagrams_enabled = false;
+                    }
+                    Err(err) => break err.to_string().into_bytes(),
+                }
+            }
         }
     };
 
@@ -1132,7 +1237,7 @@ async fn run_connection_driver(
     }
     while let Ok(payload) = stream_frame_rx.try_recv() {
         let frame = record_received_frame(&stats, "schema", payload);
-        let _ = sink.deliver(frame, true, &mut shutdown_rx).await;
+        let _ = sink.try_push_data(frame);
     }
     for handle in reader_tasks {
         if tokio::time::timeout(Duration::from_millis(50), handle)
@@ -1164,16 +1269,16 @@ async fn run_client_driver(
     conn: QuicConnection,
     max_frame_bytes: usize,
     outbound_rx: tokio_mpsc::Receiver<PeerCmd>,
-    inbound_tx: tokio_mpsc::Sender<ClientInbound>,
+    inbound_queue: Arc<BoundedEventQueue<ClientInbound>>,
     connected: Arc<AtomicBool>,
     stats: Arc<Mutex<CultNetTransportStats>>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    let sink = FrameSink::Client(inbound_tx.clone());
+    let sink = FrameSink::Client(Arc::clone(&inbound_queue));
     let close_reason =
         run_connection_driver(conn, max_frame_bytes, outbound_rx, stats, shutdown_rx, sink).await;
     connected.store(false, Ordering::SeqCst);
-    let _ = inbound_tx.try_send(ClientInbound::Disconnected(close_reason));
+    inbound_queue.push_lifecycle(ClientInbound::Disconnected(close_reason));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1198,6 +1303,12 @@ pub enum CultNetQuicServerEvent {
     },
 }
 
+impl CultNetQuicServerEvent {
+    fn is_data(event: &Self) -> bool {
+        matches!(event, Self::Frame { .. })
+    }
+}
+
 struct ServerPeerHandle {
     context: CultNetQuicServerSessionContext,
     cmd_tx: tokio_mpsc::Sender<PeerCmd>,
@@ -1211,7 +1322,7 @@ pub struct CultNetQuicServerHub {
     local_peer_id: PeerId,
     endpoint_uri: String,
     pub profile: CultNetTransportProfile,
-    events_rx: Arc<TokioMutex<tokio_mpsc::Receiver<CultNetQuicServerEvent>>>,
+    events_queue: Arc<BoundedEventQueue<CultNetQuicServerEvent>>,
     peers: Arc<Mutex<BTreeMap<u64, ServerPeerHandle>>>,
     stats: Arc<Mutex<CultNetTransportStats>>,
     shutdown_tx: watch::Sender<bool>,
@@ -1274,7 +1385,7 @@ impl CultNetQuicServerHub {
             },
         );
 
-        let (events_tx, events_rx) = tokio_mpsc::channel(BOUNDED_INBOUND_QUEUE);
+        let events_queue = BoundedEventQueue::new(BOUNDED_INBOUND_QUEUE);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let peers = Arc::new(Mutex::new(BTreeMap::new()));
         let stats = Arc::new(Mutex::new(CultNetTransportStats::default()));
@@ -1283,7 +1394,7 @@ impl CultNetQuicServerHub {
             endpoint.clone(),
             options.max_peers,
             options.max_frame_bytes,
-            events_tx,
+            Arc::clone(&events_queue),
             Arc::clone(&peers),
             Arc::clone(&stats),
             shutdown_rx,
@@ -1296,7 +1407,7 @@ impl CultNetQuicServerHub {
             local_peer_id,
             endpoint_uri,
             profile,
-            events_rx: Arc::new(TokioMutex::new(events_rx)),
+            events_queue,
             peers,
             stats,
             shutdown_tx,
@@ -1317,7 +1428,20 @@ impl CultNetQuicServerHub {
     }
 
     pub fn revoke_peer(&self, peer_id: PeerId) -> bool {
-        self.endpoint.revoke_peer(peer_id)
+        let revoked = self.endpoint.revoke_peer(peer_id);
+        let to_close: Vec<tokio_mpsc::Sender<PeerCmd>> = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|peer| peer.context.remote_peer_id == peer_id)
+            .map(|peer| peer.cmd_tx.clone())
+            .collect();
+        for tx in to_close {
+            let (ack_tx, _) = oneshot::channel();
+            let _ = tx.try_send(PeerCmd::Close(b"peer trust revoked".to_vec(), ack_tx));
+        }
+        revoked
     }
 
     pub fn stats(&self) -> CultNetTransportStats {
@@ -1431,14 +1555,7 @@ impl CultNetQuicServerHub {
     }
 
     pub fn receive_event_once(&mut self) -> Result<Option<CultNetQuicServerEvent>> {
-        let Ok(mut rx) = self.events_rx.try_lock() else {
-            return Ok(None);
-        };
-        match rx.try_recv() {
-            Ok(event) => Ok(Some(event)),
-            Err(tokio_mpsc::error::TryRecvError::Empty) => Ok(None),
-            Err(tokio_mpsc::error::TryRecvError::Disconnected) => Ok(None),
-        }
+        Ok(self.events_queue.try_pop(CultNetQuicServerEvent::is_data))
     }
 
     pub fn receive_event_timeout(
@@ -1451,21 +1568,17 @@ impl CultNetQuicServerHub {
         let Some(rt) = self.runtime.as_ref() else {
             return Ok(None);
         };
-        let rx = Arc::clone(&self.events_rx);
-        let received = run_on_scoped_rt(rt, async move {
-            let mut guard = rx.lock().await;
-            tokio::time::timeout(timeout, guard.recv()).await
-        })?;
-        match received {
-            Ok(Some(event)) => Ok(Some(event)),
-            Ok(None) | Err(_) => Ok(None),
-        }
+        let queue = Arc::clone(&self.events_queue);
+        run_on_scoped_rt(rt, async move {
+            queue.pop_timeout(timeout, CultNetQuicServerEvent::is_data).await
+        })
     }
 }
 
 impl Drop for CultNetQuicServerHub {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
+        self.events_queue.close();
         self.endpoint.close(0, b"drop");
         let task = self.accept_task.take();
         if let Some(rt) = self.runtime.take() {
@@ -1488,7 +1601,7 @@ async fn run_server_accept_loop(
     endpoint: QuicEndpoint,
     max_peers: usize,
     max_frame_bytes: usize,
-    events_tx: tokio_mpsc::Sender<CultNetQuicServerEvent>,
+    events_queue: Arc<BoundedEventQueue<CultNetQuicServerEvent>>,
     peers: Arc<Mutex<BTreeMap<u64, ServerPeerHandle>>>,
     stats: Arc<Mutex<CultNetTransportStats>>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -1527,12 +1640,13 @@ async fn run_server_accept_loop(
 
         let ep_hs = endpoint.clone();
         let next_gen_hs = Arc::clone(&next_generation);
-        let events_tx_hs = events_tx.clone();
+        let events_queue_hs = Arc::clone(&events_queue);
         let peers_hs = Arc::clone(&peers);
         let stats_hs = Arc::clone(&stats);
-        let mut shutdown_hs = shutdown_rx.clone();
+        let shutdown_hs = shutdown_rx.clone();
 
         let handle = tokio::spawn(async move {
+            let mut shutdown_hs = shutdown_hs;
             let hs_res = tokio::select! {
                 biased;
                 _ = shutdown_hs.changed() => {
@@ -1547,6 +1661,12 @@ async fn run_server_accept_loop(
                 return;
             };
             ep_hs.track_connection(&conn);
+            if let Some(trust) = ep_hs.client_trust()
+                && !trust.is_allowed(conn.remote_peer_id())
+            {
+                conn.close(0, b"peer trust revoked");
+                return;
+            }
 
             let generation = next_gen_hs.fetch_add(1, Ordering::Relaxed);
             let context = CultNetQuicServerSessionContext {
@@ -1569,27 +1689,15 @@ async fn run_server_accept_loop(
                     },
                 );
             }
-            let sent_connected = tokio::select! {
-                biased;
-                _ = shutdown_hs.changed() => false,
-                res = events_tx_hs.send(CultNetQuicServerEvent::Connected {
-                    session: context.clone(),
-                }) => res.is_ok(),
-            };
-            if !sent_connected {
-                peers_hs
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&generation);
-                conn.close(0, b"shutdown");
-                return;
-            }
+            events_queue_hs.push_lifecycle(CultNetQuicServerEvent::Connected {
+                session: context.clone(),
+            });
             run_server_peer_driver(
                 conn,
                 context,
                 max_frame_bytes,
                 cmd_rx,
-                events_tx_hs,
+                events_queue_hs,
                 peers_hs,
                 stats_hs,
                 shutdown_hs,
@@ -1611,14 +1719,14 @@ async fn run_server_peer_driver(
     context: CultNetQuicServerSessionContext,
     max_frame_bytes: usize,
     cmd_rx: tokio_mpsc::Receiver<PeerCmd>,
-    events_tx: tokio_mpsc::Sender<CultNetQuicServerEvent>,
+    events_queue: Arc<BoundedEventQueue<CultNetQuicServerEvent>>,
     peers: Arc<Mutex<BTreeMap<u64, ServerPeerHandle>>>,
     stats: Arc<Mutex<CultNetTransportStats>>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     let sink = FrameSink::Server {
         session: context.clone(),
-        tx: events_tx.clone(),
+        queue: Arc::clone(&events_queue),
     };
     let close_reason =
         run_connection_driver(conn, max_frame_bytes, cmd_rx, stats, shutdown_rx, sink).await;
@@ -1626,7 +1734,7 @@ async fn run_server_peer_driver(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(&context.session_generation);
-    let _ = events_tx.try_send(CultNetQuicServerEvent::Disconnected {
+    events_queue.push_lifecycle(CultNetQuicServerEvent::Disconnected {
         session: context,
         reason: close_reason,
     });

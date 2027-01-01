@@ -3076,6 +3076,69 @@ fn rudp_modular_sequence_wraparound_delivers_in_order_and_tracks_duplicates() ->
     assert!(receiver.has_received(0));
     assert!(receiver.receive(&packets[2], 31)?.delivered.is_empty());
 
+    // Exact 2^31 antipode relative to highest (seq 2) must be rejected by far_ahead, not admitted.
+    let antipode_seq = 2_u32.wrapping_add(1_u32 << 31);
+    let antipode_pkt = CultNetRudpPacket {
+        packet_type: CultNetRudpPacketType::Data,
+        connection_id: 0x4242,
+        sequence: antipode_seq,
+        ack: 0,
+        ack_mask: 0,
+        channel_id: "schema".to_string(),
+        reliable: true,
+        ordered: true,
+        sequenced: false,
+        fragment_id: 0,
+        fragment_index: 0,
+        fragment_count: 0,
+        payload: b"antipode".to_vec(),
+    };
+    let antipode_rx = receiver.receive(&antipode_pkt, 32)?;
+    assert!(antipode_rx.delivered.is_empty());
+    assert!(!receiver.has_received(antipode_seq));
+
+    // Modular apply_acknowledgements: ack = 0 with ack_mask bit 1 (0.wrapping_sub(2) == u32::MAX - 1) retires pre-wrap packet.
+    let mut ack_sender = CultNetRudpSession::new(CultNetRudpSessionOptions {
+        connection_id: 0x5353,
+        initial_sequence: Some(u32::MAX - 2),
+        ..CultNetRudpSessionOptions::default()
+    });
+    let mut ack_receiver = CultNetRudpSession::new(CultNetRudpSessionOptions {
+        connection_id: 0x5353,
+        initial_sequence: Some(50),
+        ..CultNetRudpSessionOptions::default()
+    });
+    let c2 = ack_sender.create_connect(0, Vec::new())?;
+    let a2 = ack_receiver.accept_connect(&c2, 0, Vec::new())?;
+    ack_sender.receive(&a2, 1)?;
+    let p_prewrap = ack_sender.send(
+        "schema",
+        b"prewrap".to_vec(),
+        CultNetRudpSendOptions {
+            reliable: true,
+            now_ms: 2,
+            ..CultNetRudpSendOptions::default()
+        },
+    )?;
+    assert_eq!(p_prewrap.sequence, u32::MAX - 1);
+    let ack_wrap = CultNetRudpPacket {
+        packet_type: CultNetRudpPacketType::Ack,
+        connection_id: 0x5353,
+        sequence: 0,
+        ack: 0,
+        ack_mask: 1 << 1, // bit 1 => 0.wrapping_sub(2) == u32::MAX - 1
+        channel_id: "control".to_string(),
+        reliable: false,
+        ordered: false,
+        sequenced: false,
+        fragment_id: 0,
+        fragment_index: 0,
+        fragment_count: 0,
+        payload: Vec::new(),
+    };
+    ack_sender.receive(&ack_wrap, 3)?;
+    assert_eq!(ack_sender.outstanding_reliable_packet_count(), 0);
+
     Ok(())
 }
 

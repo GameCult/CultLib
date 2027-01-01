@@ -636,3 +636,58 @@ async fn quic_accepts_unidirectional_streams_and_does_not_panic_inside_tokio_run
     uni_sender.join().unwrap()?;
     Ok(())
 }
+
+#[test]
+fn quic_saturated_events_queue_does_not_drop_disconnect_or_deadlock_send_and_rejects_long_channel() -> Result<()> {
+    let client_id = Arc::new(RpkIdentity::generate()?);
+    let mut hub_opts = CultNetQuicServerHubOptions::new("sat-disconnect-hub");
+    hub_opts.client_trust = Some(TrustPolicy::pinned(client_id.peer_id()));
+    let mut hub = CultNetQuicServerHub::new(hub_opts)?;
+
+    let mut client_opts = CultNetQuicClientOptions::default();
+    client_opts.socket_options.identity = Some(client_id);
+    let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
+        "sat-disconnect-client",
+        hub.endpoint_uri(),
+        client_opts,
+    )?;
+    let session = wait_for_hub_connected(&mut hub)?;
+
+    // Channel id > 255 bytes must fail cleanly rather than truncating.
+    let long_channel = "c".repeat(256);
+    assert!(client.send(&long_channel, b"x".to_vec()).is_err());
+
+    // Saturate hub's BOUNDED_INBOUND_QUEUE (1024) without polling events_queue.
+    for i in 0..1200_u32 {
+        client.send("schema", i.to_be_bytes().to_vec())?;
+    }
+    client.flush_reliable(Duration::from_secs(3))?;
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Even with events_queue full at 1024, hub.send() and hub.disconnect() must NOT deadlock!
+    hub.send(&session, "schema", b"reply-while-full".to_vec())?;
+    let reply = wait_for_client_frame(&mut client)?;
+    assert_eq!(reply.payload, b"reply-while-full");
+
+    assert!(hub.disconnect(&session, b"bye-sat".to_vec())?);
+
+    // Drain hub events and verify Disconnected is guaranteed to arrive despite saturation.
+    let mut frame_count = 0usize;
+    let mut saw_disconnected = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        match hub.receive_event_timeout(Duration::from_millis(25))? {
+            Some(CultNetQuicServerEvent::Frame { .. }) => frame_count += 1,
+            Some(CultNetQuicServerEvent::Disconnected { session: s, .. })
+                if s.session_generation == session.session_generation =>
+            {
+                saw_disconnected = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(frame_count >= 1024, "expected >= 1024 queued frames, got {frame_count}");
+    assert!(saw_disconnected, "Disconnected event must never be dropped when events_queue is full");
+    Ok(())
+}

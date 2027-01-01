@@ -208,13 +208,13 @@ impl CultNetSecret {
     }
 
     /// Creates a 3-part versioned HMAC-SHA256 session token (`{user_id}|{expires_unix}|{session_version}`)
-    /// with default `session_version = 1`.
+    /// with default `session_version = 0` matching C# (`Secret.CreateSessionToken`) and Python.
     pub fn create_session_token(
         user_id: &str,
         expires_at_utc: DateTime<Utc>,
         options: &CultNetServerSecurityOptions,
     ) -> Result<String> {
-        Self::create_session_token_with_version(user_id, expires_at_utc, 1, options)
+        Self::create_session_token_with_version(user_id, expires_at_utc, 0, options)
     }
 
     /// Creates a 3-part versioned HMAC-SHA256 session token (`{user_id}|{expires_unix}|{session_version}`).
@@ -420,7 +420,7 @@ mod tests {
         assert_eq!(validated_v3.expires_at_utc, expires);
         assert_eq!(validated_v3.session_version, 3);
 
-        // Default create_session_token emits 3-part token with session_version = 1.
+        // Default create_session_token emits 3-part token with session_version = 0 (C#/Python parity).
         let default_token = CultNetSecret::create_session_token(
             "11223344-5566-7788-99aa-bbccddeeff00",
             expires,
@@ -431,7 +431,7 @@ mod tests {
             CultNetSecret::try_validate_session_token_at(Some(&default_token), &server_opts, now)
                 .unwrap()
                 .expect("default v3 token must validate");
-        assert_eq!(validated_default.session_version, 1);
+        assert_eq!(validated_default.session_version, 0);
 
         // Legacy 2-part token parses with session_version = 0.
         let golden_v2 = "MTEyMjMzNDQ1NTY2Nzc4ODk5YWFiYmNjZGRlZWZmMDB8MjAwMDAwMDAwMA.SF-OOsrBP8VbfxNosV9qAAe3Hqh500Vzd77NeZjA8cU";

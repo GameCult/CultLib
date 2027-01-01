@@ -859,7 +859,7 @@ impl CultNetRudpSession {
         let far_ahead = packet.reliable
             && self.highest_received_sequence.is_some_and(|highest| {
                 let ahead = packet.sequence.wrapping_sub(highest);
-                ahead > RUDP_RECEIVE_AHEAD_WINDOW && ahead < (1_u32 << 31)
+                ahead > RUDP_RECEIVE_AHEAD_WINDOW && ahead <= (1_u32 << 31)
             });
         if far_ahead {
             // Refuse without remembering. Recording it would move the highest
@@ -1244,8 +1244,8 @@ impl CultNetRudpSession {
     fn apply_acknowledgements(&mut self, packet: &CultNetRudpPacket) {
         self.acknowledge(packet.ack);
         for bit in 0..32 {
-            if (packet.ack_mask & (1_u32 << bit)) != 0 && packet.ack > bit {
-                self.acknowledge(packet.ack - bit - 1);
+            if (packet.ack_mask & (1_u32 << bit)) != 0 {
+                self.acknowledge(packet.ack.wrapping_sub(bit + 1));
             }
         }
         self.forget_acked_below_lowest();
