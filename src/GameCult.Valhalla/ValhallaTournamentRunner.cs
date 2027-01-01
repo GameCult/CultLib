@@ -144,6 +144,10 @@ namespace GameCult.Valhalla
             {
                 stats[botIds[i]] = new BotAccumulator();
             }
+            if (!string.IsNullOrWhiteSpace(anchorBotId) && !stats.ContainsKey(anchorBotId!))
+            {
+                warnings.Add($"AnchorBotId '{anchorBotId}' was not found in the tournament roster; Elo ratings fall back to InitialMu.");
+            }
 
             for (int i = 0; i < fixtureResults.Length; i++)
             {
@@ -193,6 +197,17 @@ namespace GameCult.Valhalla
                     }
                 }
 
+                bool hasAnySideFault = false;
+                for (int s = 0; s < res.SideResults.Count; s++)
+                {
+                    if (res.SideResults[s].Faulted)
+                    {
+                        hasAnySideFault = true;
+                        break;
+                    }
+                }
+                bool isHostFault = res.EndReason == MatchEndReason.Faulted && !hasAnySideFault;
+
                 for (int s = 0; s < res.SideResults.Count; s++)
                 {
                     SideMatchResult sr = res.SideResults[s];
@@ -206,6 +221,7 @@ namespace GameCult.Valhalla
 
                     if (sr.Disqualified) acc.Disqualified++;
                     if (sr.Faulted) acc.Faulted++;
+                    if (isHostFault) acc.HostFaults++;
                     acc.DecisionStopwatchTicks += sr.DecisionStopwatchTicks;
                     acc.DecisionCalls += sr.DecisionCalls;
                     acc.PostWarmupDecisionStopwatchTicks += sr.PostWarmupDecisionStopwatchTicks;
@@ -366,7 +382,7 @@ namespace GameCult.Valhalla
                     {
                         brains[s] = brainFactory(botId);
                     }
-                    catch (OperationCanceledException)
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
                         throw;
                     }
@@ -534,7 +550,7 @@ namespace GameCult.Valhalla
 
         private static CompetitorStatus ClassifyCompetitorStatus(BotAccumulator acc, double postWarmupAvgCpuMs, VerseConfig config)
         {
-            if (acc.Faulted > 0)
+            if (acc.Faulted > 0 || acc.HostFaults > 0)
             {
                 return CompetitorStatus.Faulted;
             }
@@ -568,6 +584,7 @@ namespace GameCult.Valhalla
             public int Draws;
             public int Disqualified;
             public int Faulted;
+            public int HostFaults;
             public long DecisionStopwatchTicks;
             public long DecisionCalls;
             public long PostWarmupDecisionStopwatchTicks;

@@ -119,6 +119,7 @@ namespace GameCult.Valhalla
             // Derive authoritative counts directly from Fixtures (per-bot scenario stats avoid dilution by unrelated bots)
             var derived = new Dictionary<string, DerivedBotStats>(StringComparer.Ordinal);
             var unionFind = new BotUnionFind();
+            int hostFaultedFixtures = 0;
 
             for (int i = 0; i < runResult.Fixtures.Count; i++)
             {
@@ -126,6 +127,19 @@ namespace GameCult.Valhalla
                 string scen = fx.Fixture.ScenarioId;
                 bool isCompleted = fx.EndReason == MatchEndReason.Completed;
                 bool isRated = (fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) && !fx.HasCpuForfeit;
+                bool hasSideFault = false;
+                for (int s = 0; s < fx.SideResults.Count; s++)
+                {
+                    if (fx.SideResults[s].Faulted)
+                    {
+                        hasSideFault = true;
+                        break;
+                    }
+                }
+                if (fx.EndReason == MatchEndReason.Faulted && !hasSideFault)
+                {
+                    hostFaultedFixtures++;
+                }
 
                 var seenInFixture = new HashSet<string>(StringComparer.Ordinal);
                 string? firstBot = null;
@@ -176,6 +190,11 @@ namespace GameCult.Valhalla
                         }
                     }
                 }
+            }
+
+            if (hostFaultedFixtures > 0)
+            {
+                reasons.Add($"Run contains {hostFaultedFixtures} host/non-decision faulted fixture(s); cannot promote from a faulted run.");
             }
 
             if (candEntry != null)

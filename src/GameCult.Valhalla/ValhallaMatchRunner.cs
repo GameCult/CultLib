@@ -487,7 +487,7 @@ namespace GameCult.Valhalla
                 host.InitializeForFixture(fixture, sideBrains);
                 initialized = true;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
@@ -512,7 +512,7 @@ namespace GameCult.Valhalla
                 {
                     host.Step(fixedDt, meter);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
@@ -614,7 +614,7 @@ namespace GameCult.Valhalla
                         break;
                     }
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
@@ -637,7 +637,7 @@ namespace GameCult.Valhalla
                 {
                     finalDigest = host.ComputeStateDigest();
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
@@ -670,7 +670,7 @@ namespace GameCult.Valhalla
                     }
                     placements = rawPlacements;
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
@@ -712,7 +712,7 @@ namespace GameCult.Valhalla
                     {
                         rawMetrics = host.ReadMetrics(s) ?? EmptyMetrics;
                     }
-                    catch (OperationCanceledException)
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
                         throw;
                     }
@@ -751,23 +751,59 @@ namespace GameCult.Valhalla
                     postWarmupDecisionCalls: meter.GetPostWarmupCalls(s));
             }
 
+            long maxRecordedTick = 0L;
+            if (commandFrames != null)
+            {
+                for (int i = 0; i < commandFrames.Count; i++)
+                {
+                    if (commandFrames[i].Tick > maxRecordedTick) maxRecordedTick = commandFrames[i].Tick;
+                }
+            }
+            if (digestFrames != null)
+            {
+                for (int i = 0; i < digestFrames.Count; i++)
+                {
+                    if (digestFrames[i].Tick > maxRecordedTick) maxRecordedTick = digestFrames[i].Tick;
+                }
+            }
+            if (systemEvents != null)
+            {
+                for (int i = 0; i < systemEvents.Count; i++)
+                {
+                    if (systemEvents[i].Tick > maxRecordedTick) maxRecordedTick = systemEvents[i].Tick;
+                }
+            }
+
             double simTime = 0.0;
-            long tickCount = 0L;
+            long tickCount = maxRecordedTick;
             if (initialized)
             {
                 try
                 {
                     simTime = host.SimTime;
                     tickCount = host.TickCount;
+                    if (!double.IsFinite(simTime) || simTime < 0.0)
+                    {
+                        throw new InvalidOperationException($"Host returned invalid SimTime {simTime}.");
+                    }
+                    if (tickCount < maxRecordedTick)
+                    {
+                        throw new InvalidOperationException($"Host returned TickCount {tickCount} < max recorded frame tick {maxRecordedTick}.");
+                    }
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
-                catch
+                catch (Exception ex)
                 {
-                    simTime = 0.0;
-                    tickCount = 0L;
+                    if (endReason != MatchEndReason.Faulted)
+                    {
+                        endReason = MatchEndReason.Faulted;
+                        faultMessage = ex.Message;
+                    }
+                    tickCount = maxRecordedTick;
+                    simTime = maxRecordedTick * fixedDt;
                 }
             }
 
