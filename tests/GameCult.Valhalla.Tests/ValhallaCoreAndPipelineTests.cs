@@ -1277,6 +1277,63 @@ namespace GameCult.Valhalla.Tests
             // 4. Non-seekable stream exceeding MaxNonSeekableEnvelopeBytes is rejected cleanly without OOM
             using var oversizeStream = new StreamingOversizeEnvelopeStream(cfg);
             Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(oversizeStream));
+
+            // 5. Loop-header host.IsCompleted and host.TickCount throws/rogue-OCE isolate as host Faulted
+            foreach (HostFaultMode loopHeaderMode in new[]
+            {
+                HostFaultMode.IsCompletedThrow,
+                HostFaultMode.IsCompletedRogueOce,
+                HostFaultMode.LoopHeaderTickCountThrow,
+                HostFaultMode.LoopHeaderTickCountRogueOce
+            })
+            {
+                var brains = new[]
+                {
+                    new TestBrain("a", 0, (t, s) => new[] { (byte)t }),
+                    new TestBrain("b", 0, (t, s) => new[] { (byte)t })
+                };
+                MatchFixtureResult loopRes = ValhallaMatchRunner.Run(new HostFaultProbeHost(cfg, loopHeaderMode), fixture, brains, cancellationToken: activeCts.Token);
+                loopRes.EndReason.Should().Be(MatchEndReason.Faulted, $"loop-header mode {loopHeaderMode} must fault");
+                loopRes.SideResults.Should().OnlyContain(sr => !sr.Faulted);
+            }
+
+            // 6. Recovered Measure() fault on tick 1 followed by host.Step exception on tick 2 does NOT misattribute to side
+            var recoveredBrains = new[]
+            {
+                new TestBrain("a", 0, (t, s) => t == 1 ? throw new InvalidOperationException("recovered tick 1") : new[] { (byte)t }),
+                new TestBrain("b", 0, (t, s) => new[] { (byte)t })
+            };
+            MatchFixtureResult stickyRes = ValhallaMatchRunner.Run(
+                new HostFaultProbeHost(cfg, HostFaultMode.RecoverTick1AndHostThrowTick2Step),
+                fixture,
+                recoveredBrains);
+            stickyRes.EndReason.Should().Be(MatchEndReason.Faulted);
+            stickyRes.FaultMessage.Should().Contain("tick 2 host step boom");
+            stickyRes.SideResults.Should().OnlyContain(sr => !sr.Faulted);
+
+            BenchmarkRunResult stickyTourney = ValhallaTournamentRunner.Run(
+                "r3-sticky-reset", BenchmarkTrack.Eval, cfg, seeds, bots, meta,
+                () => new HostFaultProbeHost(cfg, HostFaultMode.RecoverTick1AndHostThrowTick2Step),
+                id => id == "a"
+                    ? new TestBrain(id, 0, (t, s) => t == 1 ? throw new InvalidOperationException("recovered tick 1") : new[] { (byte)t })
+                    : new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts, mirrors: 1);
+            stickyTourney.Leaderboard.Should().OnlyContain(e => e.Status == CompetitorStatus.Faulted);
+            PromotionGate.Evaluate(stickyTourney, "b", minCompletionRate: 0.0).Accepted.Should().BeFalse();
+
+            // 7. SimTime throw when TickCount is valid (> maxRecordedTick) preserves valid TickCount
+            MatchFixtureResult simThrowValidTickRes = ValhallaMatchRunner.Run(
+                new HostFaultProbeHost(cfg, HostFaultMode.SimTimeThrowWithValidHigherTick),
+                fixture,
+                new[]
+                {
+                    new TestBrain("a", 0, (t, s) => new[] { (byte)t }),
+                    new TestBrain("b", 0, (t, s) => new[] { (byte)t })
+                },
+                captureReplay: true);
+            simThrowValidTickRes.EndReason.Should().Be(MatchEndReason.Faulted);
+            simThrowValidTickRes.TickCount.Should().Be(5L);
+            simThrowValidTickRes.Replay!.TickCount.Should().Be(5L);
         }
 
         private enum HostFaultMode
@@ -1293,7 +1350,13 @@ namespace GameCult.Valhalla.Tests
             ComputeDigestRogueOce,
             GetPlacementsRogueOce,
             ReadMetricsRogueOce,
-            SimTimeRogueOce
+            SimTimeRogueOce,
+            IsCompletedThrow,
+            IsCompletedRogueOce,
+            LoopHeaderTickCountThrow,
+            LoopHeaderTickCountRogueOce,
+            RecoverTick1AndHostThrowTick2Step,
+            SimTimeThrowWithValidHigherTick
         }
 
         private sealed class HostFaultProbeHost : IVerseHost<TestBrain>
@@ -1310,12 +1373,20 @@ namespace GameCult.Valhalla.Tests
             }
 
             public VerseConfig Config { get; }
-            public bool IsCompleted => _tick >= 2;
+            public bool IsCompleted
+            {
+                get
+                {
+                    if (_mode == HostFaultMode.IsCompletedThrow) throw new InvalidOperationException("IsCompleted boom");
+                    if (_mode == HostFaultMode.IsCompletedRogueOce) throw new OperationCanceledException();
+                    return _tick >= 2;
+                }
+            }
             public double SimTime
             {
                 get
                 {
-                    if (_mode == HostFaultMode.SimTimeThrow) throw new InvalidOperationException("SimTime boom");
+                    if (_mode == HostFaultMode.SimTimeThrow || _mode == HostFaultMode.SimTimeThrowWithValidHigherTick) throw new InvalidOperationException("SimTime boom");
                     if (_mode == HostFaultMode.SimTimeRogueOce) throw new OperationCanceledException();
                     return _tick * Config.FixedDt;
                 }
@@ -1325,6 +1396,9 @@ namespace GameCult.Valhalla.Tests
                 get
                 {
                     if (_mode == HostFaultMode.TickCountThrow && _placementsRead) throw new InvalidOperationException("TickCount boom");
+                    if (_mode == HostFaultMode.LoopHeaderTickCountThrow) throw new InvalidOperationException("Loop TickCount boom");
+                    if (_mode == HostFaultMode.LoopHeaderTickCountRogueOce) throw new OperationCanceledException();
+                    if (_mode == HostFaultMode.SimTimeThrowWithValidHigherTick && _placementsRead) return 5L;
                     return _tick;
                 }
             }
@@ -1341,9 +1415,26 @@ namespace GameCult.Valhalla.Tests
             {
                 if (_mode == HostFaultMode.StepRogueOce) throw new OperationCanceledException();
                 _tick++;
+                if (_mode == HostFaultMode.RecoverTick1AndHostThrowTick2Step && _tick == 2)
+                {
+                    throw new InvalidOperationException("tick 2 host step boom");
+                }
                 for (int s = 0; s < _brains.Count; s++)
                 {
                     int captured = s;
+                    if (_mode == HostFaultMode.RecoverTick1AndHostThrowTick2Step && _tick == 1)
+                    {
+                        try
+                        {
+                            if (decisionMeter != null) decisionMeter.Measure(s, () => _brains[captured].Decide(_tick, captured));
+                            else _brains[s].Decide(_tick, s);
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // host swallows & recovers from side decision exception on tick 1
+                        }
+                        continue;
+                    }
                     if (decisionMeter != null) decisionMeter.Measure(s, () => _brains[captured].Decide(_tick, captured));
                     else _brains[s].Decide(_tick, s);
                 }

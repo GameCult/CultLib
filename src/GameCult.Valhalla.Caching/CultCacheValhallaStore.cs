@@ -190,13 +190,15 @@ namespace GameCult.Valhalla.Caching
             {
                 throw new ArgumentException("hypothesis scope does not match verseId/leagueId.", nameof(hypothesis));
             }
+            if (string.IsNullOrWhiteSpace(nextChampion.EvalRunId))
+            {
+                throw new ArgumentException("nextChampion.EvalRunId cannot be null or whitespace for promotion.", nameof(nextChampion));
+            }
 
             var champKey = new CultRecordKey(ValhallaKeyEncoding.ChampionKey(verseId, leagueId, architectureId, strategyId));
             var hypKey = new CultRecordKey(ValhallaKeyEncoding.HypothesisKey(verseId, leagueId, hypothesis.HypothesisId));
             var candKey = new CultRecordKey(ValhallaKeyEncoding.CandidateKey(verseId, leagueId, nextChampion.BotId));
-            CultRecordKey? runKey = !string.IsNullOrWhiteSpace(nextChampion.EvalRunId)
-                ? new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey(verseId, leagueId, nextChampion.EvalRunId))
-                : (CultRecordKey?)null;
+            var runKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey(verseId, leagueId, nextChampion.EvalRunId));
 
             lock (_commitLock)
             {
@@ -207,9 +209,7 @@ namespace GameCult.Valhalla.Caching
                     ValhallaChampionDocument? currentChamp = _cache.Get<ValhallaChampionDocument>(champKey);
                     ValhallaHypothesisDocument? currentHyp = _cache.Get<ValhallaHypothesisDocument>(hypKey);
                     ValhallaCandidateDocument? currentCand = _cache.Get<ValhallaCandidateDocument>(candKey);
-                    ValhallaRunSummaryDocument? evalRun = runKey.HasValue
-                        ? _cache.Get<ValhallaRunSummaryDocument>(runKey.Value)
-                        : null;
+                    ValhallaRunSummaryDocument? evalRun = _cache.Get<ValhallaRunSummaryDocument>(runKey);
 
                     if (string.IsNullOrWhiteSpace(expectedIncumbentBotId))
                     {
@@ -254,63 +254,84 @@ namespace GameCult.Valhalla.Caching
                         }
                     }
 
-                    if (runKey.HasValue)
+                    if (evalRun == null)
                     {
-                        if (evalRun == null)
+                        throw new InvalidOperationException(
+                            $"Referenced EvalRun '{nextChampion.EvalRunId}' does not exist in ({verseId}, {leagueId}); refusing promotion.");
+                    }
+                    if (!Enum.IsDefined(typeof(BenchmarkTrack), evalRun.Track) ||
+                        (BenchmarkTrack)evalRun.Track != BenchmarkTrack.Eval)
+                    {
+                        throw new InvalidOperationException(
+                            $"Referenced run '{nextChampion.EvalRunId}' has track {(BenchmarkTrack)evalRun.Track} (expected BenchmarkTrack.Eval); refusing promotion.");
+                    }
+                    ValhallaLeaderboardEntryDto? evalEntry = null;
+                    int evalMatchCount = 0;
+                    for (int i = 0; i < evalRun.Leaderboard.Count; i++)
+                    {
+                        if (string.Equals(evalRun.Leaderboard[i].BotId, nextChampion.BotId, StringComparison.Ordinal))
+                        {
+                            evalEntry = evalRun.Leaderboard[i];
+                            evalMatchCount++;
+                        }
+                    }
+                    if (evalMatchCount == 0 || evalEntry == null)
+                    {
+                        throw new InvalidOperationException(
+                            $"Candidate '{nextChampion.BotId}' is not present in EvalRun '{nextChampion.EvalRunId}'; refusing promotion.");
+                    }
+                    if (evalMatchCount > 1)
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' contains duplicate Leaderboard entries for '{nextChampion.BotId}'; refusing promotion.");
+                    }
+                    if (!string.Equals(evalEntry.SourceSha256, nextChampion.SourceSha256, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' SourceSha256 '{evalEntry.SourceSha256}' != nextChampion SourceSha256 '{nextChampion.SourceSha256}'.");
+                    }
+                    if (!Enum.IsDefined(typeof(CompetitorStatus), evalEntry.Status) ||
+                        (CompetitorStatus)evalEntry.Status != CompetitorStatus.Ok)
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' has status {(CompetitorStatus)evalEntry.Status} (expected Ok); refusing promotion.");
+                    }
+                    SubmissionKind evalKind = ValidatePersistedSubmissionKind(evalEntry.SourceKind, $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}'");
+                    if (evalKind == SubmissionKind.PolicyDsl)
+                    {
+                        if (string.IsNullOrWhiteSpace(evalRun.OntologyDigest))
                         {
                             throw new InvalidOperationException(
-                                $"Referenced EvalRun '{nextChampion.EvalRunId}' does not exist in ({verseId}, {leagueId}); refusing promotion.");
+                                $"EvalRun '{nextChampion.EvalRunId}' has empty OntologyDigest for PolicyDsl candidate '{nextChampion.BotId}'.");
                         }
-                        if (!Enum.IsDefined(typeof(BenchmarkTrack), evalRun.Track) ||
-                            (BenchmarkTrack)evalRun.Track != BenchmarkTrack.Eval)
+                        if (string.IsNullOrWhiteSpace(nextChampion.OntologyDigest))
                         {
                             throw new InvalidOperationException(
-                                $"Referenced run '{nextChampion.EvalRunId}' has track {(BenchmarkTrack)evalRun.Track} (expected BenchmarkTrack.Eval); refusing promotion.");
+                                $"ChampionSlot for PolicyDsl candidate '{nextChampion.BotId}' must specify a non-empty OntologyDigest.");
                         }
-                        ValhallaLeaderboardEntryDto? evalEntry = evalRun.Leaderboard.FirstOrDefault(
-                            e => string.Equals(e.BotId, nextChampion.BotId, StringComparison.Ordinal));
-                        if (evalEntry == null)
+                        if (string.IsNullOrWhiteSpace(evalEntry.OntologyDigest))
                         {
                             throw new InvalidOperationException(
-                                $"Candidate '{nextChampion.BotId}' is not present in EvalRun '{nextChampion.EvalRunId}'; refusing promotion.");
+                                $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' (PolicyDsl) has empty OntologyDigest.");
                         }
-                        SubmissionKind evalKind = ValidatePersistedSubmissionKind(evalEntry.SourceKind, $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}'");
-                        if (evalKind == SubmissionKind.PolicyDsl)
-                        {
-                            if (string.IsNullOrWhiteSpace(evalRun.OntologyDigest))
-                            {
-                                throw new InvalidOperationException(
-                                    $"EvalRun '{nextChampion.EvalRunId}' has empty OntologyDigest for PolicyDsl candidate '{nextChampion.BotId}'.");
-                            }
-                            if (string.IsNullOrWhiteSpace(nextChampion.OntologyDigest))
-                            {
-                                throw new InvalidOperationException(
-                                    $"ChampionSlot for PolicyDsl candidate '{nextChampion.BotId}' must specify a non-empty OntologyDigest.");
-                            }
-                            if (string.IsNullOrWhiteSpace(evalEntry.OntologyDigest))
-                            {
-                                throw new InvalidOperationException(
-                                    $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' (PolicyDsl) has empty OntologyDigest.");
-                            }
-                        }
-                        if (!string.Equals(evalRun.OntologyDigest, nextChampion.OntologyDigest, StringComparison.Ordinal))
-                        {
-                            throw new InvalidOperationException(
-                                $"EvalRun '{nextChampion.EvalRunId}' OntologyDigest '{evalRun.OntologyDigest}' != nextChampion OntologyDigest '{nextChampion.OntologyDigest}'.");
-                        }
-                        if (!string.IsNullOrWhiteSpace(evalEntry.OntologyDigest) &&
-                            !string.Equals(evalEntry.OntologyDigest, evalRun.OntologyDigest, StringComparison.Ordinal))
-                        {
-                            throw new InvalidOperationException(
-                                $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' OntologyDigest '{evalEntry.OntologyDigest}' != run OntologyDigest '{evalRun.OntologyDigest}'.");
-                        }
-                        if (currentCand != null &&
-                            !string.IsNullOrWhiteSpace(currentCand.OntologyDigest) &&
-                            !string.Equals(currentCand.OntologyDigest, evalRun.OntologyDigest, StringComparison.Ordinal))
-                        {
-                            throw new InvalidOperationException(
-                                $"Candidate '{nextChampion.BotId}' OntologyDigest '{currentCand.OntologyDigest}' != EvalRun '{nextChampion.EvalRunId}' OntologyDigest '{evalRun.OntologyDigest}'.");
-                        }
+                    }
+                    if (!string.Equals(evalRun.OntologyDigest, nextChampion.OntologyDigest, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' OntologyDigest '{evalRun.OntologyDigest}' != nextChampion OntologyDigest '{nextChampion.OntologyDigest}'.");
+                    }
+                    if (!string.IsNullOrWhiteSpace(evalEntry.OntologyDigest) &&
+                        !string.Equals(evalEntry.OntologyDigest, evalRun.OntologyDigest, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' OntologyDigest '{evalEntry.OntologyDigest}' != run OntologyDigest '{evalRun.OntologyDigest}'.");
+                    }
+                    if (currentCand != null &&
+                        !string.IsNullOrWhiteSpace(currentCand.OntologyDigest) &&
+                        !string.Equals(currentCand.OntologyDigest, evalRun.OntologyDigest, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(
+                            $"Candidate '{nextChampion.BotId}' OntologyDigest '{currentCand.OntologyDigest}' != EvalRun '{nextChampion.EvalRunId}' OntologyDigest '{evalRun.OntologyDigest}'.");
                     }
 
                     List<ValhallaChampionHistoryDto> mergedHistory = MergeChampionHistory(currentChamp, nextChampion);
@@ -325,10 +346,7 @@ namespace GameCult.Valhalla.Caching
                             batch.Expect(champKey, currentChamp);
                             batch.Expect(hypKey, currentHyp);
                             batch.Expect(candKey, currentCand);
-                            if (runKey.HasValue)
-                            {
-                                batch.Expect(runKey.Value, evalRun);
-                            }
+                            batch.Expect(runKey, evalRun);
                             batch.Upsert(nextDoc, new CultRecordHandle<ValhallaChampionDocument>(champKey));
                             batch.Upsert(hypDoc, new CultRecordHandle<ValhallaHypothesisDocument>(hypKey));
                         });
@@ -1128,6 +1146,10 @@ namespace GameCult.Valhalla.Caching
             DateTimeOffset? replacedUtc,
             ChampionSlot slot)
         {
+            if (string.IsNullOrWhiteSpace(slot.EvalRunId))
+            {
+                throw new ArgumentException("ChampionSlot.EvalRunId cannot be null or whitespace in promotion history.", nameof(slot));
+            }
             string elemKey = sequence.ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
             return new ValhallaChampionHistoryDto
             {

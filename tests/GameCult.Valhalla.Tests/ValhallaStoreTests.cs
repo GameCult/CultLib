@@ -624,6 +624,90 @@ namespace GameCult.Valhalla.Tests
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", absentBotChamp, "b0",
                     new HypothesisRecord("h-absent-bot", "v1", "duelist", ts, "t", "s", "c1", "b0", "eval-other-bots", true, "ok")));
 
+            // Empty/whitespace EvalRunId rejected immediately (even on unseeded lineage) and never bricks GetRoster
+            foreach (string badEvalRunId in new[] { "", "   " })
+            {
+                var emptyRunChamp = new ChampionSlot("v1", "duelist", "arch2", "strat2", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), badEvalRunId, 4.0, 1280.0, 27.0, 6.5);
+                Assert.Throws<ArgumentException>(() =>
+                    store.TryPromoteChampion("v1", "duelist", "arch2", "strat2", emptyRunChamp, expectedIncumbentBotId: null,
+                        new HypothesisRecord("h-empty-eval-id", "v1", "duelist", ts, "t", "s", "c1", null, null, true, "ok")));
+            }
+            store.GetRoster("v1", "duelist").Champions.Should().NotContain(c => c.ArchitectureId == "arch2");
+
+            // SourceSha256 mismatch, non-Ok Status, and duplicate Leaderboard BotId in EvalRun rejected
+            var roster = VerseRosterSpec.Symmetric(2);
+            var fx = new MatchFixture(0, "scen", 7, "std", roster.Sides.ToArray(), new[] { "c1", "b0" });
+            var roleA = new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 1 };
+            var emptyM = new Dictionary<string, double>(StringComparer.Ordinal);
+            var sideRes = new[]
+            {
+                new SideMatchResult(0, "contender", 1, "c1", 1, false, false, null, 10, 2, 0.2, emptyM),
+                new SideMatchResult(1, "contender", 1, "b0", 2, false, false, null, 10, 2, 0.2, emptyM)
+            };
+            store.SaveRun(new BenchmarkRunResult(
+                new BenchmarkRunMetadata("eval-faulted-cand", ts, BenchmarkTrack.Eval, "v1", "duelist", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1),
+                new[]
+                {
+                    new LeaderboardEntry("c1", "arch", "strat", SubmissionKind.BuiltIn, Sha("c1"), CompetitorStatus.Faulted, 1, 1, 0, 0, 0, 1, 2, 0.1, 0.2, 3.0, 1250.0, 26.0, 7.5, roleA, emptyM),
+                    new LeaderboardEntry("b0", "arch", "strat", SubmissionKind.BuiltIn, Sha("b0"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 2, 0.1, 0.2, 1.0, 1150.0, 24.0, 7.5, roleA, emptyM)
+                },
+                new[] { new MatchFixtureResult(fx, MatchEndReason.Faulted, 0.2, 2, 99UL, "boom", sideRes, null) },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["c1"] = Sha("c1"), ["b0"] = Sha("b0") },
+                Array.Empty<string>()));
+            var faultedCandChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "eval-faulted-cand", 4.0, 1280.0, 27.0, 6.5);
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", faultedCandChamp, "b0",
+                    new HypothesisRecord("h-faulted-cand", "v1", "duelist", ts, "t", "s", "c1", "b0", "eval-faulted-cand", true, "ok")));
+
+            store.SaveRun(CreateSampleRun("v1", "duelist", "eval-ok-c1", ts, withReplay: false, botA: "c1", botB: "b0", track: BenchmarkTrack.Eval));
+            var wrongShaChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("other-sha"), ts.AddMinutes(1), "eval-ok-c1", 4.0, 1280.0, 27.0, 6.5);
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", wrongShaChamp, "b0",
+                    new HypothesisRecord("h-wrong-sha", "v1", "duelist", ts, "t", "s", "c1", "b0", "eval-ok-c1", true, "ok")));
+
+            // Duplicate BotId entries in EvalRun.Leaderboard (with distinct ElementKeys) rejected by TryPromoteChampion
+            string dupDir = NewStoreDir("eval-dup-bot");
+            var dupRegistry = CultDocumentRegistry.ForTypes(ValhallaDocuments.AllTypes);
+            using (var rawCache = new CultCache(dupRegistry, CultCacheMessagePack.CreateCodec(dupRegistry)))
+            using (var backing = new DirectoryMessagePackBackingStore(Path.Combine(dupDir, "valhalla.cc")))
+            {
+                rawCache.AddBackingStore(backing);
+                var runKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey("v1", "duelist", "eval-dup-bot"));
+                rawCache.Commit(batch =>
+                {
+                    batch.Upsert(new ValhallaRunSummaryDocument
+                    {
+                        RunId = "eval-dup-bot",
+                        TimestampUtcTicks = ts.UtcTicks,
+                        Track = (int)BenchmarkTrack.Eval,
+                        VerseId = "v1",
+                        LeagueId = "duelist",
+                        VerseRev = 1,
+                        CodeRev = "c1",
+                        CatalogRev = "k1",
+                        OntologyDigest = Sha("ont"),
+                        HostClass = hc.ToString(),
+                        CpuBudgetMs = 10.0,
+                        CpuPolicy = (int)CpuBudgetPolicy.ForfeitSide,
+                        FixtureCount = 1,
+                        SeedCount = 1,
+                        Mirrors = 1,
+                        Leaderboard = new List<ValhallaLeaderboardEntryDto>
+                        {
+                            new ValhallaLeaderboardEntryDto { ElementId = "c1#1", ElementKey = "c1#1", BotId = "c1", ArchitectureId = "arch", StrategyId = "strat", SourceKind = (int)SubmissionKind.BuiltIn, SourceSha256 = Sha("c1"), Status = (int)CompetitorStatus.Ok },
+                            new ValhallaLeaderboardEntryDto { ElementId = "c1#2", ElementKey = "c1#2", BotId = "c1", ArchitectureId = "arch", StrategyId = "strat", SourceKind = (int)SubmissionKind.BuiltIn, SourceSha256 = Sha("c1"), Status = (int)CompetitorStatus.Ok }
+                        }
+                    }, new CultRecordHandle<ValhallaRunSummaryDocument>(runKey));
+                });
+            }
+            using (var dupStore = new CultCacheValhallaStore(dupDir, readOnly: false, clock: () => ts))
+            {
+                var dupBotChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "eval-dup-bot", 4.0, 1280.0, 27.0, 6.5);
+                Assert.Throws<InvalidOperationException>(() =>
+                    dupStore.TryPromoteChampion("v1", "duelist", "arch", "strat", dupBotChamp, expectedIncumbentBotId: null,
+                        new HypothesisRecord("h-dup-bot", "v1", "duelist", ts, "t", "s", "c1", null, "eval-dup-bot", true, "ok")));
+            }
+
             // 5. Persisted retired SourceKind = 1 in CultCache fails closed with InvalidDataException
             string legacyDir = NewStoreDir("legacy-sourcekind-1");
             var registry = CultDocumentRegistry.ForTypes(ValhallaDocuments.AllTypes);

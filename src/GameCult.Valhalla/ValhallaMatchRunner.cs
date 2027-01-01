@@ -193,6 +193,11 @@ namespace GameCult.Valhalla
             }
         }
 
+        internal void ResetStepFault()
+        {
+            _faultedSide = -1;
+        }
+
         /// <summary>
         /// Invokes <paramref name="decide"/> for <paramref name="sideId"/> under <see cref="Stopwatch"/> measurement.
         /// </summary>
@@ -497,17 +502,40 @@ namespace GameCult.Valhalla
                 faultMessage = ex.Message;
             }
 
-            while (initialized && !host.IsCompleted)
+            while (initialized)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                if (host.TickCount >= maxTicks)
+                bool isCompleted;
+                long tickBeforeStep;
+                try
+                {
+                    isCompleted = host.IsCompleted;
+                    if (isCompleted)
+                    {
+                        break;
+                    }
+
+                    tickBeforeStep = host.TickCount;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    endReason = MatchEndReason.Faulted;
+                    faultMessage = ex.Message;
+                    break;
+                }
+
+                if (tickBeforeStep >= maxTicks)
                 {
                     endReason = MatchEndReason.Timeout;
                     break;
                 }
 
-                long tickBeforeStep = host.TickCount;
+                meter.ResetStepFault();
                 try
                 {
                     host.Step(fixedDt, meter);
@@ -778,18 +806,16 @@ namespace GameCult.Valhalla
             long tickCount = maxRecordedTick;
             if (initialized)
             {
+                bool hasValidTickCount = false;
                 try
                 {
-                    simTime = host.SimTime;
-                    tickCount = host.TickCount;
-                    if (!double.IsFinite(simTime) || simTime < 0.0)
+                    long rawTickCount = host.TickCount;
+                    if (rawTickCount < maxRecordedTick)
                     {
-                        throw new InvalidOperationException($"Host returned invalid SimTime {simTime}.");
+                        throw new InvalidOperationException($"Host returned TickCount {rawTickCount} < max recorded frame tick {maxRecordedTick}.");
                     }
-                    if (tickCount < maxRecordedTick)
-                    {
-                        throw new InvalidOperationException($"Host returned TickCount {tickCount} < max recorded frame tick {maxRecordedTick}.");
-                    }
+                    tickCount = rawTickCount;
+                    hasValidTickCount = true;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -803,7 +829,30 @@ namespace GameCult.Valhalla
                         faultMessage = ex.Message;
                     }
                     tickCount = maxRecordedTick;
-                    simTime = maxRecordedTick * fixedDt;
+                }
+
+                try
+                {
+                    double rawSimTime = host.SimTime;
+                    if (!double.IsFinite(rawSimTime) || rawSimTime < 0.0)
+                    {
+                        throw new InvalidOperationException($"Host returned invalid SimTime {rawSimTime}.");
+                    }
+                    simTime = rawSimTime;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    if (endReason != MatchEndReason.Faulted)
+                    {
+                        endReason = MatchEndReason.Faulted;
+                        faultMessage = ex.Message;
+                    }
+                    double fallbackSimTime = (hasValidTickCount ? tickCount : maxRecordedTick) * fixedDt;
+                    simTime = double.IsFinite(fallbackSimTime) && fallbackSimTime >= 0.0 ? fallbackSimTime : 0.0;
                 }
             }
 
