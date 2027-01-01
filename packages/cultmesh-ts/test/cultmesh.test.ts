@@ -1456,6 +1456,21 @@ test("CultMesh TS authority lease catalog fails closed on unsigned, unverified, 
   // Revoking the lease immediately fails closed.
   assert.equal(verifiedCatalog.revoke("lease:peer-1"), true);
   assert.equal(verifiedCatalog.isAuthorized(peer, "shard-primary"), false);
+
+  // Cross-runtime canonical HMAC parity with Kotlin CultMeshHmacAuthorityLeaseVerifier.
+  const crossVerifier = new CultMeshHmacAuthorityLeaseVerifier({ "kotlin-authority": "secret-hmac-key" });
+  const crossSig = crossVerifier.sign({
+    leaseId: "lease:peer-1",
+    verseId: "public",
+    peerId: "peer-1",
+    roles: ["shard-primary"],
+    shardIds: ["players"],
+    issuerRuntimeId: "kotlin-authority",
+    validFrom: new Date("2026-06-15T00:00:00.000Z"),
+    expiresAt: new Date("2026-06-15T01:00:00.000Z"),
+    authorityEpoch: 1,
+  });
+  assert.equal(crossSig, "hmac-sha256:m37rWQTAxnomceqv07SFWb-LuPZ6zGLgVxYot_OmOeU");
 });
 
 test("CultMesh TS local Verse catalog exposes sorted views and watch ergonomics", () => {

@@ -1151,8 +1151,6 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
       const candidate: LatestGeneration = { producerEpoch: frame.producerEpoch, sequence: frame.sequence };
       const current = this.latestGenerations.get(key);
       if (current && compareGeneration(candidate, current) <= 0) {
-        this.latestGenerations.delete(key);
-        this.latestGenerations.set(key, current);
         return;
       }
       if (this.latestGenerations.has(key)) {

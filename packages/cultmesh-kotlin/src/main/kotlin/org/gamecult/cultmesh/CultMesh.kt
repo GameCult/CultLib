@@ -24,6 +24,8 @@ import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.security.MessageDigest
 import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.ArrayDeque
 import java.util.Base64
 import java.util.TreeMap
@@ -1672,13 +1674,18 @@ data class CultMeshAuthorityLease(
         .string(peerId)
         .array(roles.size)
         .apply { roles.forEach { string(it) } }
-        .string(validFrom.toString())
-        .string(expiresAt.toString())
+        .string(LEASE_ISO_MILLIS_FORMATTER.format(validFrom))
+        .string(LEASE_ISO_MILLIS_FORMATTER.format(expiresAt))
         .array(shardIds.size)
         .apply { shardIds.forEach { string(it) } }
         .string(issuerRuntimeId)
-        .longValue(authorityEpoch ?: 0L)
+        .minimalInt(authorityEpoch ?: 0L)
         .toByteArray()
+
+    companion object {
+        private val LEASE_ISO_MILLIS_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSX").withZone(ZoneOffset.UTC)
+    }
 
     fun covers(peer: CultMeshPeerCard, role: String, shardId: String? = null, at: Instant = Instant.now()): Boolean {
         requireNonBlank(role, "role")
@@ -5138,6 +5145,7 @@ private fun cultMeshAuthorityLeasesFailClosedAndVerifyEpochAndRevocation() {
     check(!verifiedCatalog.isAuthorized(peer, "shard-primary", "players", during))
 
     val signedEpoch1 = verifier.issue(unsigned)
+    check(signedEpoch1.signature == "hmac-sha256:m37rWQTAxnomceqv07SFWb-LuPZ6zGLgVxYot_OmOeU")
     verifiedCatalog.upsert(signedEpoch1)
     check(verifiedCatalog.isAuthorized(peer, "shard-primary", "players", during))
 
@@ -6906,6 +6914,20 @@ class MessagePackWriter {
     fun nil(): MessagePackWriter = apply { out.write(0xc0) }
     fun boolean(value: Boolean): MessagePackWriter = apply { out.write(if (value) 0xc3 else 0xc2) }
     fun longValue(value: Long): MessagePackWriter = apply { out.write(0xd3); out.write(ByteBuffer.allocate(8).putLong(value).array()) }
+    fun minimalInt(value: Long): MessagePackWriter = apply {
+        when {
+            value in 0L..127L -> out.write(value.toInt())
+            value in -32L..-1L -> out.write(value.toInt() and 0xff)
+            value in 128L..255L -> { out.write(0xcc); out.write(value.toInt()) }
+            value in 256L..65535L -> { out.write(0xcd); out.write(((value shr 8) and 0xff).toInt()); out.write((value and 0xff).toInt()) }
+            value in 65536L..4294967295L -> { out.write(0xce); out.write(ByteBuffer.allocate(4).putInt(value.toInt()).array()) }
+            value > 4294967295L -> { out.write(0xcf); out.write(ByteBuffer.allocate(8).putLong(value).array()) }
+            value in -128L..-33L -> { out.write(0xd0); out.write(value.toInt() and 0xff) }
+            value in -32768L..-129L -> { out.write(0xd1); out.write(((value shr 8) and 0xff).toInt()); out.write((value and 0xff).toInt()) }
+            value in -2147483648L..-32769L -> { out.write(0xd2); out.write(ByteBuffer.allocate(4).putInt(value.toInt()).array()) }
+            else -> longValue(value)
+        }
+    }
     fun doubleValue(value: Double): MessagePackWriter = apply { out.write(0xcb); out.write(ByteBuffer.allocate(8).putDouble(value).array()) }
 
     fun value(value: Any?): MessagePackWriter = apply {

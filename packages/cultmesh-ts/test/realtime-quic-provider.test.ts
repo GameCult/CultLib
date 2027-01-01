@@ -1297,3 +1297,40 @@ test("B4-H2: reliable-ordered inbox overflow closes the QUIC connection on provi
     provider.dispose();
   }
 });
+
+test("stale latest-only frames do not refresh latestGenerations LRU recency or evict active keys", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await startProvider();
+  try {
+    const sender = await dialProvider(provider);
+    try {
+      const internal = sender as unknown as {
+        publishReceived(frame: CultMeshRealtimeFrame): void;
+        latestGenerations: Map<string, { producerEpoch: bigint; sequence: bigint }>;
+        inbox: { pending: Map<string, CultMeshRealtimeFrame> };
+      };
+      for (let i = 0; i < 8192; i += 1) {
+        internal.publishReceived(testFrame({ bodyId: `body:${i}`, sequence: 2n }));
+      }
+      assert.equal(internal.latestGenerations.size, 8192);
+
+      // Replay a stale frame for the oldest key (`body:0`, sequence 1 < 2).
+      internal.publishReceived(testFrame({ bodyId: "body:0", sequence: 1n }));
+      const key0 = JSON.stringify(["aetheria.entities", "body:0"]);
+      const key1 = JSON.stringify(["aetheria.entities", "body:1"]);
+      const keyNew = JSON.stringify(["aetheria.entities", "body:8192"]);
+      assert.equal(internal.inbox.pending.get(key0)?.sequence, 2n);
+
+      // Inserting key 8192 must evict `body:0` (still oldest), NOT `body:1`.
+      internal.publishReceived(testFrame({ bodyId: "body:8192", sequence: 2n }));
+      assert.equal(internal.latestGenerations.size, 8192);
+      assert.equal(internal.latestGenerations.has(key0), false);
+      assert.equal(internal.latestGenerations.has(key1), true);
+      assert.equal(internal.latestGenerations.has(keyNew), true);
+    } finally {
+      sender.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});

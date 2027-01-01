@@ -409,9 +409,9 @@ where
         if let Some(entry) = self.sessions.get_mut(&key) {
             entry.promote_tracked_snapshot_packets(&result.ready_to_send);
             entry.reconcile_outbound_snapshot_bytes();
-            // Inbound packet bytes are only held for this packet's receive/decode cycle;
-            // multi-packet reassembly & ordered-hold memory are bounded inside `CultNetRudpSession`,
-            // and delivered frames are checked against the payload budget individually below.
+            // Per-fragment-set and ordered-hold memory are bounded inside `CultNetRudpSession`
+            // (via `set_max_payload_bytes` and internal fragment/ordered-hold caps), while
+            // delivered `"schema"` frames are charged against `inbound_in_flight_bytes` below.
             entry.inbound_in_flight_bytes =
                 entry.inbound_in_flight_bytes.saturating_sub(payload_charge);
         }
@@ -477,8 +477,9 @@ where
             if !self.payload_budget_allows(key, frame_bytes) {
                 if self.receipts(key) {
                     self.end_session(key, SessionEnd::Refused)?;
+                    break;
                 }
-                return Ok(CultMeshRudpPollOutcome::Handled);
+                continue;
             }
             if let Some(entry) = self.sessions.get_mut(&key) {
                 entry.inbound_in_flight_bytes =
@@ -757,6 +758,9 @@ where
                         self.options.max_pending_reliable_packets_per_session,
                     ),
                 });
+                session.set_max_payload_bytes(Some(
+                    self.options.max_admitted_payload_bytes_per_session,
+                ));
                 let accept = session.accept_connect(packet, now, Vec::new())?;
                 self.sessions.insert(
                     key,

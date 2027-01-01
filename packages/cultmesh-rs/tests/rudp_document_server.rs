@@ -4065,3 +4065,59 @@ fn rudp_document_server_does_not_leak_queued_snapshot_budget_while_one_packet_re
     assert_eq!(server.session_count(), 1);
     Ok(())
 }
+
+#[test]
+fn rudp_document_server_bounds_oversized_schema_fragments_to_session_payload_cap() -> Result<()> {
+    let options = CultMeshRudpDocumentServerOptions {
+        max_admitted_payload_bytes: 4_096,
+        max_admitted_payload_bytes_per_session: 2_048,
+        max_snapshot_response_bytes: 2_048,
+        ..Default::default()
+    };
+    let sink = Sink::default();
+    let mut server = server(options, Clock::new(87_000), sink.clone(), Source::default())?;
+    let mut attacker = RawPeer::connect(&mut server, 962)?;
+    let mut honest = RawPeer::connect(&mut server, 963)?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    assert_eq!(server.session_count(), 2);
+
+    // Send reliable fragmented schema frames totaling 5 x 1,000 = 5,000 bytes (> 2,048B cap).
+    // Each 1,000B packet is under `payload_budget_allows`, so `CultNetRudpSession::set_max_payload_bytes(Some(2_048))`
+    // is what catches the oversized fragment set inside `session.receive` and ends only the attacker's session.
+    for frag_idx in 0_u16..5_u16 {
+        let pkt = cultnet_rs::CultNetRudpPacket {
+            packet_type: cultnet_rs::CultNetRudpPacketType::Data,
+            connection_id: 962,
+            sequence: 101 + u32::from(frag_idx),
+            ack: 0,
+            ack_mask: 0,
+            channel_id: "schema".into(),
+            reliable: true,
+            ordered: true,
+            sequenced: false,
+            fragment_id: 1,
+            fragment_index: frag_idx,
+            fragment_count: 5,
+            payload: vec![0xbb; 1_000],
+        };
+        attacker.send_packet(&pkt)?;
+        while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    }
+    assert_eq!(server.session_count(), 1);
+
+    // Honest peer still succeeds cleanly while attacker session is rejected/ended.
+    honest.send(&CultNetMessage::DocumentPutRaw {
+        message_id: "honest-after-oversized-frag".into(),
+        document: document("honest-key", vec![7; 64]),
+    })?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    assert_eq!(sink.0.lock().unwrap().receipts.len(), 1);
+
+    attacker.send(&CultNetMessage::DocumentPutRaw {
+        message_id: "attacker-follow-up".into(),
+        document: document("attacker-key", vec![9; 64]),
+    })?;
+    while !matches!(server.poll_once()?, CultMeshRudpPollOutcome::Idle) {}
+    assert_eq!(sink.0.lock().unwrap().receipts.len(), 1);
+    Ok(())
+}

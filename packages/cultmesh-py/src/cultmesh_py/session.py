@@ -325,6 +325,28 @@ class CultMeshGameSession:
     ) -> Callable[[], None]:
         return self.node.database.watch(callback, document=simulation_fact_document)
 
+    def _require_shards_authority(
+        self,
+        *,
+        role: str,
+        peer: CultMeshPeerCard | None,
+        peer_id: str | None = None,
+        caller_shard_id: str | None,
+        payload_shard_ids: set[str],
+        at: datetime | None,
+    ) -> None:
+        shards: list[str] = []
+        if caller_shard_id:
+            shards.append(caller_shard_id)
+        for candidate_shard in sorted(payload_shard_ids):
+            if candidate_shard and candidate_shard not in shards:
+                shards.append(candidate_shard)
+        if not shards:
+            self._require_session_authority(role=role, peer=peer, peer_id=peer_id, shard_id=None, at=at)
+            return
+        for shard in shards:
+            self._require_session_authority(role=role, peer=peer, peer_id=peer_id, shard_id=shard, at=at)
+
     def apply_shard_log_response(
         self,
         response: dict[str, Any] | CultNetShardLogResponse,
@@ -334,14 +356,19 @@ class CultMeshGameSession:
         shard_id: str | None = None,
         at: datetime | None = None,
     ) -> list[CultMeshSessionChange]:
-        resolved_shard = shard_id
-        if resolved_shard is None:
-            if isinstance(response, CultNetShardLogResponse):
-                resolved_shard = response.shard_id
-            elif isinstance(response, dict):
-                raw_shard = response.get("shardId")
-                resolved_shard = str(raw_shard) if raw_shard else None
-        self._require_session_authority(role=role, peer=peer, shard_id=resolved_shard, at=at)
+        payload_shard: str | None = None
+        if isinstance(response, CultNetShardLogResponse):
+            payload_shard = response.shard_id or None
+        elif isinstance(response, dict):
+            raw_shard = response.get("shardId")
+            payload_shard = str(raw_shard) if raw_shard else None
+        self._require_shards_authority(
+            role=role,
+            peer=peer,
+            caller_shard_id=shard_id,
+            payload_shard_ids={payload_shard} if payload_shard else set(),
+            at=at,
+        )
         applied = self.node.database.apply_shard_log_response(response)
         return self._reconcile_applied(applied)
 
@@ -395,11 +422,12 @@ class CultMeshGameSession:
         at: datetime | None = None,
     ) -> list[CultNetSimulationConsensusCandidate]:
         witness_id, obs_shard = self._observation_context(observation_or_message)
-        self._require_session_authority(
+        self._require_shards_authority(
             role=role,
             peer=peer,
             peer_id=witness_id,
-            shard_id=shard_id or obs_shard,
+            caller_shard_id=shard_id,
+            payload_shard_ids={obs_shard} if obs_shard else set(),
             at=at,
         )
         return self.observation_hub.submit_candidate_objects(observation_or_message)
@@ -414,11 +442,12 @@ class CultMeshGameSession:
         at: datetime | None = None,
     ) -> list[dict[str, Any]]:
         witness_id, obs_shard = self._observation_context(observation_or_message)
-        self._require_session_authority(
+        self._require_shards_authority(
             role=role,
             peer=peer,
             peer_id=witness_id,
-            shard_id=shard_id or obs_shard,
+            caller_shard_id=shard_id,
+            payload_shard_ids={obs_shard} if obs_shard else set(),
             at=at,
         )
         return self.observation_hub.submit(observation_or_message)
@@ -434,12 +463,12 @@ class CultMeshGameSession:
         at: datetime | None = None,
     ) -> list[CultMeshSimulationFactCommit]:
         witness_id, obs_shard = self._observation_context(observation_or_message)
-        resolved_shard = shard_id or obs_shard
-        self._require_session_authority(
+        self._require_shards_authority(
             role=commit_role,
             peer=peer,
             peer_id=witness_id,
-            shard_id=resolved_shard,
+            caller_shard_id=shard_id,
+            payload_shard_ids={obs_shard} if obs_shard else set(),
             at=at,
         )
         return self.commit_quorum_candidates(
@@ -447,12 +476,12 @@ class CultMeshGameSession:
                 observation_or_message,
                 peer=peer,
                 role=observation_role,
-                shard_id=resolved_shard,
+                shard_id=shard_id,
                 at=at,
             ),
             peer=peer,
             role=commit_role,
-            shard_id=resolved_shard,
+            shard_id=shard_id,
             at=at,
         )
 
@@ -487,13 +516,13 @@ class CultMeshGameSession:
             for candidate in candidates
             if candidate.get("shardId")
         }
-        if shard_id is not None:
-            self._require_session_authority(role=role, peer=peer, shard_id=shard_id, at=at)
-        elif candidate_shards:
-            for candidate_shard in sorted(candidate_shards):
-                self._require_session_authority(role=role, peer=peer, shard_id=candidate_shard, at=at)
-        else:
-            self._require_session_authority(role=role, peer=peer, shard_id=None, at=at)
+        self._require_shards_authority(
+            role=role,
+            peer=peer,
+            caller_shard_id=shard_id,
+            payload_shard_ids=candidate_shards,
+            at=at,
+        )
         commits: list[CultMeshSimulationFactCommit] = []
         for candidate in candidates:
             if not bool(candidate.get("hasQuorum")):

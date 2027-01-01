@@ -142,6 +142,80 @@ class Wave2PythonHardeningTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             default_session.apply_shard_log_response(shard_log)
 
+    def test_caller_shard_id_cannot_mask_unauthorized_payload_shards(self) -> None:
+        node = CultMesh.create_node(runtime_id="scoped-authority-host")
+        verifier = CultMeshHmacAuthorityLeaseVerifier({"odin": b"secret-key"})
+        leases = CultMeshAuthorityLeaseCatalog(signature_verifier=verifier.verify, require_verified_signatures=True)
+        now = datetime.now(UTC)
+        scoped_peer = CultMeshPeerCard(
+            peer_id="scoped-authority-host",
+            verse_id="local",
+            endpoints=("rudp://127.0.0.1:0",),
+            roles=("shard-primary", "simulation-observer", "simulation-authority"),
+            shard_ids=("authorized-shard",),
+            authority_lease_id="lease:scoped",
+        )
+        leases.upsert(verifier.issue(CultMeshAuthorityLease(
+            lease_id="lease:scoped",
+            verse_id="local",
+            peer_id="scoped-authority-host",
+            roles=("shard-primary", "simulation-observer", "simulation-authority"),
+            shard_ids=("authorized-shard",),
+            issuer_runtime_id="odin",
+            valid_from=now - timedelta(minutes=1),
+            expires_at=now + timedelta(minutes=10),
+        )))
+        session = CultMesh.create_game_session(
+            node,
+            CultMeshGameSessionOptions(
+                authority_leases=leases,
+                local_peer=scoped_peer,
+                consensus_options=CultNetSimulationConsensusOptions(minimum_witnesses=1),
+            ),
+        )
+        unauth_obs = simulation_observation(
+            message_id="obs-unauth-shard",
+            witness_runtime_id="scoped-authority-host",
+            shard_id="unauthorized-shard",
+            shard_epoch=1,
+            frame=1,
+            subject_id="bob",
+            claim_kind="hit",
+            claim_hash=compute_simulation_claim_hash("hit", "alice", "bob", "frame:1"),
+        ).to_wire()
+        unauth_candidate = {
+            "shardId": "unauthorized-shard",
+            "shardEpoch": 1,
+            "frame": 1,
+            "subjectId": "bob",
+            "claimKind": "hit",
+            "claimHash": "hash-unauth",
+            "witnessCount": 1,
+            "supportWeight": 1.0,
+            "totalWeight": 1.0,
+            "confidence": 1.0,
+            "hasQuorum": True,
+        }
+        unauth_log = {
+            "schemaVersion": "cultnet.shard_log_response.v0",
+            "messageId": "log-unauth",
+            "shardId": "unauthorized-shard",
+            "shardEpoch": 1,
+            "entries": [],
+            "resyncRequired": False,
+        }
+
+        with self.assertRaises(PermissionError):
+            session.submit_observation_candidates(unauth_obs, shard_id="authorized-shard")
+        with self.assertRaises(PermissionError):
+            session.submit_observation(unauth_obs, shard_id="authorized-shard")
+        with self.assertRaises(PermissionError):
+            session.submit_and_commit(unauth_obs, shard_id="authorized-shard")
+        with self.assertRaises(PermissionError):
+            session.commit_quorum_candidates([unauth_candidate], shard_id="authorized-shard")
+        with self.assertRaises(PermissionError):
+            session.apply_shard_log_response(unauth_log, shard_id="authorized-shard")
+
     def test_double_predict_before_rollback_preserves_original_authoritative_previous_value(self) -> None:
         note_doc = define_database_entry_type(
             "mesh.double_predict",
