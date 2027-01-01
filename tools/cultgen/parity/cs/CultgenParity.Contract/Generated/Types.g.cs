@@ -124,14 +124,12 @@ namespace CultgenParity.Contract
     /// CultSlots record combining non-optional bytes and validate = true
     /// </summary>
     [MessagePackObject(AllowPrivate = true)]
-    public sealed partial class ValidatedPayload : IEquatable<ValidatedPayload>, IMessagePackSerializationCallbackReceiver
+    public sealed partial class ValidatedPayload : IEquatable<ValidatedPayload>
     {
-        [IgnoreMember]
-        private readonly bool _rawWasDefault;
-
         [Key(0)]
         public string Label { get; }
         [Key(1)]
+        [MessagePackFormatter(typeof(__CultgenStrictBytesFormatter))]
         public ReadOnlyMemory<byte> Raw { get; }
         [Key(2)]
         public ReadOnlyMemory<byte>? Note { get; }
@@ -140,31 +138,23 @@ namespace CultgenParity.Contract
         private ValidatedPayload(string label, ReadOnlyMemory<byte> raw, ReadOnlyMemory<byte>? note)
         {
             Label = __CultgenDomain.Present(label, "Label");
-            _rawWasDefault = raw.Equals(default(ReadOnlyMemory<byte>));
             Raw = raw.ToArray();
             Note = note is { } __b_note ? __b_note.ToArray() : (ReadOnlyMemory<byte>?)null;
+            Validate();
         }
 
-        public ValidatedPayload(string label, byte[] raw, ReadOnlyMemory<byte>? note) : this(label, raw is null ? default(ReadOnlyMemory<byte>) : new ReadOnlyMemory<byte>(raw), note)
+        public ValidatedPayload(string label, byte[] raw, ReadOnlyMemory<byte>? note)
         {
-            if (_rawWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Raw", "present");
+            Label = __CultgenDomain.Present(label, "Label");
+            Raw = new ReadOnlyMemory<byte>(new ReadOnlySpan<byte>(__CultgenDomain.Present(raw, "Raw")).ToArray());
+            Note = note is { } __b_note ? __b_note.ToArray() : (ReadOnlyMemory<byte>?)null;
             Validate();
         }
 
         public static ValidatedPayload Create(string label, ReadOnlyMemory<byte> raw, ReadOnlyMemory<byte>? note)
         {
             var instance = new ValidatedPayload(label, raw, note);
-            if (instance._rawWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Raw", "present");
-            instance.Validate();
             return instance;
-        }
-
-        void IMessagePackSerializationCallbackReceiver.OnBeforeSerialize() { }
-
-        void IMessagePackSerializationCallbackReceiver.OnAfterDeserialize()
-        {
-            if (_rawWasDefault) throw new global::CultgenParity.Contract.ParityDomainException("Raw", "present");
-            Validate();
         }
 
         partial void Validate();
@@ -289,12 +279,13 @@ namespace CultgenParity.Contract
     public sealed partial class BytesBatch : IEquatable<BytesBatch>
     {
         [Key(0)]
+        [MessagePackFormatter(typeof(__CultgenStrictBytesListFormatter))]
         public List<ReadOnlyMemory<byte>> Chunks { get; }
 
         [SerializationConstructor]
         public BytesBatch(List<ReadOnlyMemory<byte>> chunks)
         {
-            Chunks = __CultgenDomain.NonDefaultBytesItems(__CultgenDomain.Present(chunks, "Chunks"), "Chunks");
+            Chunks = __CultgenDomain.Present(chunks, "Chunks");
         }
 
         public bool Equals(BytesBatch? other)
@@ -411,6 +402,7 @@ namespace CultgenParity.Contract
         [Key(0)]
         public ImmutableArray<string>? OptTags { get; }
         [Key(1)]
+        [MessagePackFormatter(typeof(__CultgenStrictNullableBytesImmutableArrayFormatter))]
         public ImmutableArray<ReadOnlyMemory<byte>>? OptChunks { get; }
         [Key(2)]
         public ImmutableArray<int>? OptSeqs { get; }
@@ -419,7 +411,7 @@ namespace CultgenParity.Contract
         public OptImmBatch(ImmutableArray<string>? optTags, ImmutableArray<ReadOnlyMemory<byte>>? optChunks, ImmutableArray<int>? optSeqs)
         {
             OptTags = optTags is { } __l_optTags ? __CultgenDomain.NonNullItems(__CultgenDomain.PresentImmutableArray(__l_optTags, "OptTags"), "OptTags") : (ImmutableArray<string>?)null;
-            OptChunks = optChunks is { } __l_optChunks ? __CultgenDomain.NonDefaultBytesItems(__CultgenDomain.PresentImmutableArray(__l_optChunks, "OptChunks"), "OptChunks") : (ImmutableArray<ReadOnlyMemory<byte>>?)null;
+            OptChunks = optChunks is { } __l_optChunks ? __CultgenDomain.PresentImmutableArray(__l_optChunks, "OptChunks") : (ImmutableArray<ReadOnlyMemory<byte>>?)null;
             OptSeqs = optSeqs is { } __l_optSeqs ? __CultgenDomain.PresentImmutableArray(__l_optSeqs, "OptSeqs") : (ImmutableArray<int>?)null;
             if (OptSeqs is { } __arr_OptSeqs)
             {

@@ -1,6 +1,6 @@
 import { decode, encode } from "@msgpack/msgpack";
 
-import { MAX_PAYLOAD_DEPTH } from "./payload-depth";
+import { MAX_PAYLOAD_DEPTH, safeMsgpackDecodeOptions } from "./payload-depth";
 import { decodeNoting, type NotedSlots, type SlotsCodec } from "./codec";
 import type { AnyCultCacheDocumentDefinition, CultCacheDocumentFormatter } from "./types";
 import { readWire, writeWire } from "./wire";
@@ -26,7 +26,7 @@ export function decodeMarked(definition: AnyCultCacheDocumentDefinition, bytes: 
 const plainDocumentFormatter: CultCacheDocumentFormatter<unknown> = {
   // The encoder's own depth refusal (100 by default) is set above the limit, so the payload walk decides.
   encode: (value: unknown) => encode(value, { maxDepth: MAX_PAYLOAD_DEPTH * 2 }),
-  decode: (payload: Uint8Array) => decode(payload),
+  decode: (payload: Uint8Array) => decode(payload, safeMsgpackDecodeOptions(payload)),
 };
 
 // The formatter a document gets from a slot codec: the codec's value as one MessagePack payload. Private to this module

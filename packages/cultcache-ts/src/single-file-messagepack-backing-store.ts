@@ -7,6 +7,7 @@ import { decode, encode } from "@msgpack/msgpack";
 import { z } from "zod";
 
 import { documentPayloadBytes, documentPayloadFromBytes } from "./document";
+import { checkPayloadIsOneValue, safeMsgpackDecodeOptions } from "./payload-depth";
 import { commitStoreFile, withStoreWriteLock } from "./store-file";
 import { STORE_FORMAT_VERSION, SchemaConflictError, type StoreFormat, StoreUnreadableError, isStoreSnapshot, refuseUnreadStoreBytes, requireStoreSlots, requireV1RecordSlots, schemaIdForEnvelope, writtenOwns } from "./store-format";
 import type {
@@ -42,6 +43,8 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
 
   // The header this store read; a rewrite keeps it, so a store that holds element ids never sheds its marker.
   #format: StoreFormat = STORE_FORMAT_VERSION;
+  // What this store handle last read or wrote: key -> recordVersion. Used by pushAllUnchanged to guard indexed writes.
+  #lastRead = new Map<string, string>();
 
   constructor(filePath: string) {
     this.filePath = resolve(filePath);
@@ -53,6 +56,7 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
     // consumer's codec has not yet accepted.
     const disk = this.#readDisk();
     this.#format = disk.format;
+    this.#setLastRead(disk.envelopes);
     return disk.envelopes;
   }
 
@@ -63,6 +67,7 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
       const existing = disk.envelopes;
       requireOneTypePerKey(this.filePath, [entry], existing);
       const [written] = await this.#writeAll([entry], existing);
+      this.#lastRead.set(written!.key, recordVersion(written!));
       return { storedAt: written!.storedAt };
     });
   }
@@ -91,6 +96,7 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
 
       requireOneTypePerKey(this.filePath, [entry], existing);
       const [written] = await this.#writeAll([entry], existing);
+      this.#lastRead.set(written!.key, recordVersion(written!));
       return { outcome: "committed" as const, storedAt: written!.storedAt };
     });
   }
@@ -106,6 +112,9 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
         (candidate) => !(candidate.key === entry.key && (schemaIdForEnvelope(candidate) === schemaIdForEnvelope(entry) || writtenOwns(entry, schemaIdForEnvelope(candidate)))),
       );
       await this.#writeAll([], filtered);
+      if (filtered.length !== existing.length) {
+        this.#lastRead.delete(entry.key);
+      }
     });
   }
 
@@ -128,8 +137,74 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
       // A key is held once: of same-type entries sharing a key in one batch, the last is kept.
       const supplied = [...new Map(entries.map((entry) => [entry.key, entry])).values()];
       requireOneTypePerKey(this.filePath, entries, held);
-      await this.#writeAll(supplied, held);
+      const written = await this.#writeAll(supplied, held);
+      for (const entry of written) {
+        this.#lastRead.set(entry.key, recordVersion(entry));
+      }
     });
+  }
+
+  async pushAllUnchanged(
+    entries: CultCacheEnvelope[],
+    expected?: { key: string; version: string | null },
+  ): Promise<
+    | { outcome: "committed"; stamps: string[] }
+    | { outcome: "changed"; changedKeys: string[] }
+    | { outcome: "mismatch" }
+  > {
+    return this.#enqueue(async () => {
+      const disk = this.#readDisk();
+      if (expected !== undefined) {
+        const current = disk.envelopes.find((candidate) => candidate.key === expected.key);
+        if ((current === undefined ? null : recordVersion(current)) !== expected.version) {
+          return { outcome: "mismatch" as const };
+        }
+      }
+
+      const changedKeys = this.#changedKeys(disk.envelopes);
+      if (changedKeys.length > 0) {
+        return { outcome: "changed" as const, changedKeys };
+      }
+
+      this.#format = disk.format;
+      const held = disk.envelopes;
+      const supplied = [...new Map(entries.map((entry) => [entry.key, entry])).values()];
+      requireOneTypePerKey(this.filePath, entries, held);
+      const written = await this.#writeAll(supplied, held);
+      const stampsByKey = new Map<string, string>();
+      for (const entry of written) {
+        this.#lastRead.set(entry.key, recordVersion(entry));
+        stampsByKey.set(entry.key, entry.storedAt);
+      }
+      return {
+        outcome: "committed" as const,
+        stamps: entries.map((entry) => stampsByKey.get(entry.key)!),
+      };
+    });
+  }
+
+  #setLastRead(envelopes: CultCacheEnvelope[]): void {
+    this.#lastRead.clear();
+    for (const entry of envelopes) {
+      this.#lastRead.set(entry.key, recordVersion(entry));
+    }
+  }
+
+  #changedKeys(held: CultCacheEnvelope[]): string[] {
+    const now = new Map(held.map((entry) => [entry.key, recordVersion(entry)]));
+    const changed: string[] = [];
+    for (const [key, version] of now) {
+      if (this.#lastRead.get(key) !== version) {
+        changed.push(key);
+      }
+    }
+    for (const key of this.#lastRead.keys()) {
+      if (!now.has(key)) {
+        changed.push(key);
+      }
+    }
+    changed.sort(compareOrdinal);
+    return changed;
   }
 
   // The one reader of the store file, asked by open, push, delete and flush alike; see readSingleFileStore.
@@ -488,7 +563,8 @@ export type SingleFileStoreRead = {
 function decodeStoreFile(data: Uint8Array): Omit<SingleFileStoreRead, "absent"> {
   // The stamp is judged before the body is decoded, as Rust's store_header does: a newer store is refused by name.
   refuseUnreadStoreBytes(data);
-  const decoded = decode(data);
+  checkPayloadIsOneValue(data, "CultCache store");
+  const decoded = decode(data, safeMsgpackDecodeOptions(data));
   const snapshot = decodeSnapshot(decoded);
   if (snapshot) {
     const envelopes = snapshot.records.map((record): CultCacheEnvelope => {
@@ -515,7 +591,7 @@ function decodeStoreFile(data: Uint8Array): Omit<SingleFileStoreRead, "absent"> 
   }
 
   requireUniqueKeys(legacy);
-  const normalized = legacy.map((entry) => ({ ...entry, payload: normalizePayload(entry.payload) }));
+  const normalized = legacy.map((entry) => ({ ...entry, payload: normalizeLegacyPayload(entry.payload) }));
   return { format: STORE_FORMAT_VERSION, envelopes: envelopeArraySchema.parse(normalized).map((entry) => ({ ...entry, payload: documentPayloadFromBytes(entry.payload) })) as CultCacheEnvelope[] };
 }
 
@@ -642,8 +718,11 @@ function decodeRecord(value: unknown): PersistedRecord {
     throw new Error("CultCache persisted records must be MessagePack arrays.");
   }
 
+  if (value.length < 4) {
+    throw new Error("CultCache persisted records must have 4 slots (key, schemaId, storedAt, payload).");
+  }
   requireV1RecordSlots(value);
-  const [key = "", schemaId = "", storedAt = "", payload = new Uint8Array()] = value;
+  const [key, schemaId, storedAt, payload] = value;
   if (!isNonEmptyString(key) || !isNonEmptyString(schemaId) || !isNonEmptyString(storedAt)) {
     throw new Error("CultCache persisted records must declare key, schemaId, and storedAt.");
   }
@@ -652,7 +731,7 @@ function decodeRecord(value: unknown): PersistedRecord {
     key,
     schemaId,
     storedAt,
-    payload: normalizePayload(payload),
+    payload: normalizePayloadBytes(payload),
   };
 }
 
@@ -676,7 +755,7 @@ function decodeLegacyEnvelopeArray(decoded: unknown): Array<{
   }>;
 }
 
-function normalizePayload(payload: unknown): Uint8Array {
+function tryBinaryPayload(payload: unknown): Uint8Array | undefined {
   if (payload instanceof Uint8Array) {
     return payload;
   }
@@ -694,7 +773,19 @@ function normalizePayload(payload: unknown): Uint8Array {
     return Uint8Array.from(payload);
   }
 
-  return encode(payload);
+  return undefined;
+}
+
+function normalizePayloadBytes(payload: unknown): Uint8Array {
+  if (payload instanceof Uint8Array) {
+    return payload;
+  }
+
+  throw new Error("CultCache record payload must be binary MessagePack bytes.");
+}
+
+function normalizeLegacyPayload(payload: unknown): Uint8Array {
+  return tryBinaryPayload(payload) ?? encode(payload);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

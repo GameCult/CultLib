@@ -5396,7 +5396,7 @@ namespace GameCult.Caching
                 return false;
             try
             {
-                using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.None);
                 return false;
             }
             catch (FileNotFoundException)
@@ -5404,6 +5404,10 @@ namespace GameCult.Caching
                 return false;
             }
             catch (DirectoryNotFoundException)
+            {
+                return false;
+            }
+            catch (UnauthorizedAccessException)
             {
                 return false;
             }

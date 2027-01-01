@@ -845,10 +845,10 @@ fn is_non_optional_bytes(ty: &TypeRef) -> bool {
     matches!(ty, TypeRef::Bytes)
 }
 
-fn needs_immutable_type_name_override(ty: &TypeRef) -> bool {
+fn needs_catalog_type_name_override(ty: &TypeRef) -> bool {
     match ty {
-        TypeRef::ImmutableArray(_) => true,
-        TypeRef::Option(inner) | TypeRef::List(inner) => needs_immutable_type_name_override(inner),
+        TypeRef::ImmutableArray(_) | TypeRef::Bytes => true,
+        TypeRef::Option(inner) | TypeRef::List(inner) => needs_catalog_type_name_override(inner),
         _ => false,
     }
 }
@@ -873,7 +873,7 @@ fn emit_slot_attrs(
     if is_database_entry {
         if let Some(explicit) = &slot.type_name {
             parts.push(format!("type_name = {explicit:?}"));
-        } else if needs_immutable_type_name_override(&slot.ty) {
+        } else if needs_catalog_type_name_override(&slot.ty) {
             let tn = csharp_catalog_type_name(&slot.ty, ir, domains);
             parts.push(format!("type_name = {tn:?}"));
         }

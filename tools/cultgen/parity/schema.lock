@@ -159,7 +159,7 @@
           "wire_type": "list<bytes>",
           "nullable": false,
           "default": null,
-          "catalog_type_name": "System.Collections.Generic.List<System.Byte[]>",
+          "catalog_type_name": "System.Collections.Generic.List<System.ReadOnlyMemory<System.Byte>>",
           "domain": null
         }
       },
@@ -391,7 +391,7 @@
           "wire_type": "option<immutable_array<string>>",
           "nullable": true,
           "default": null,
-          "catalog_type_name": "System.Collections.Immutable.ImmutableArray<System.String>",
+          "catalog_type_name": "System.Nullable<System.Collections.Immutable.ImmutableArray<System.String>>",
           "domain": null
         },
         "1": {
@@ -399,7 +399,7 @@
           "wire_type": "option<immutable_array<bytes>>",
           "nullable": true,
           "default": null,
-          "catalog_type_name": "System.Collections.Immutable.ImmutableArray<System.Byte[]>",
+          "catalog_type_name": "System.Nullable<System.Collections.Immutable.ImmutableArray<System.ReadOnlyMemory<System.Byte>>>",
           "domain": null
         },
         "2": {
@@ -407,7 +407,7 @@
           "wire_type": "option<immutable_array<i32>>",
           "nullable": true,
           "default": null,
-          "catalog_type_name": "System.Collections.Immutable.ImmutableArray<System.Int32>",
+          "catalog_type_name": "System.Nullable<System.Collections.Immutable.ImmutableArray<System.Int32>>",
           "domain": {
             "name": "Seq",
             "base": "I32",
@@ -777,7 +777,7 @@
           "wire_type": "bytes",
           "nullable": false,
           "default": null,
-          "catalog_type_name": "System.Byte[]",
+          "catalog_type_name": "System.ReadOnlyMemory<System.Byte>",
           "domain": null
         },
         "2": {
@@ -785,7 +785,7 @@
           "wire_type": "option<bytes>",
           "nullable": true,
           "default": null,
-          "catalog_type_name": "System.Byte[]",
+          "catalog_type_name": "System.Nullable<System.ReadOnlyMemory<System.Byte>>",
           "domain": null
         }
       },

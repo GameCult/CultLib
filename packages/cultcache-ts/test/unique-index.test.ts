@@ -12,6 +12,7 @@ import { codecs } from "../src";
 import { CultCache } from "../src/cult-cache";
 import { defineDocumentType, resolveDocumentMembers } from "../src/document";
 import { SingleFileMessagePackBackingStore } from "../src/single-file-messagepack-backing-store";
+import { CultCacheWriteConflictError } from "../src/store-format";
 import type { AnyCultCacheDocumentDefinition } from "../src/types";
 
 // variants:ruling:unique-indexes. `indexes` are unique within one type, `roles` are selection aliases. The vectors in
@@ -580,4 +581,45 @@ test("a put colliding on two aliases orders them by UTF-16 code unit, not by nor
   await cache.put(document, "h1", { a: "s1", b: "t1" });
   await cache.put(document, "h2", { a: "s2", b: "t2" });
   await assert.rejects(cache.put(document, "p", { a: "s1", b: "t2" }), { message: refusal("h2", "p", "tests.pair", "ẽ") });
+});
+
+test("two independent caches writing distinct keys with the same unique-index value cannot corrupt the store", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "uidx-concurrent-"));
+  try {
+    const file = join(dir, "items.cc");
+    const doc = item("item");
+    const openCache = () =>
+      CultCache.builder()
+        .withDocumentType(doc)
+        .withGenericStore(new SingleFileMessagePackBackingStore(file))
+        .build();
+
+    const cacheA = openCache();
+    const cacheB = openCache();
+    await cacheA.pullAllBackingStores();
+    await cacheB.pullAllBackingStores();
+
+    // Concurrent puts of distinct keys sharing the same unique index value: at most one succeeds.
+    const results = await Promise.allSettled([
+      cacheA.put(doc, "alpha", { sku: "POT-1" }),
+      cacheB.put(doc, "beta", { sku: "POT-1" }),
+    ]);
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.ok(rejected[0].reason instanceof CultCacheWriteConflictError);
+
+    // An unpulled third cache targeting the existing store file is also refused without overwriting or corrupting.
+    const unpulled = openCache();
+    await assert.rejects(unpulled.put(doc, "gamma", { sku: "POT-1" }), CultCacheWriteConflictError);
+
+    // After reload, writing a distinct sku succeeds and a fresh reader loads cleanly.
+    await unpulled.put(doc, "gamma", { sku: "POT-2" });
+    const reader = openCache();
+    await reader.pullAllBackingStores();
+    assert.equal(reader.getAll(doc).length, 2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

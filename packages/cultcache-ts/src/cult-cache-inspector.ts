@@ -1,6 +1,6 @@
 import { decode } from "@msgpack/msgpack";
 
-import { checkPayloadDepth, checkPayloadIsOneValue } from "./payload-depth";
+import { checkPayloadDepth, checkPayloadIsOneValue, safeMsgpackDecodeOptions } from "./payload-depth";
 import { type StoreFormat, isStoreSnapshot, refuseUnreadStoreBytes, requireStoreSlots, requireV1RecordSlots } from "./store-format";
 
 export interface CultCacheInspection {
@@ -48,7 +48,8 @@ export function inspectCultCacheBytes(
   fileSizeBytes = bytes.length,
 ): CultCacheInspection {
   refuseUnreadStoreBytes(bytes);
-  const decoded = decode(bytes);
+  checkPayloadIsOneValue(bytes, "CultCache store");
+  const decoded = decode(bytes, safeMsgpackDecodeOptions(bytes));
 
   if (isStoreSnapshot(decoded)) {
     return inspectV1Snapshot(filePath, fileSizeBytes, decoded);
@@ -189,13 +190,16 @@ function decodeV1Record(value: unknown, catalogBySchemaId: Map<string, Inspected
     throw new Error("CultCache persisted records must be MessagePack arrays.");
   }
 
+  if (value.length < 4) {
+    throw new Error("CultCache persisted records must have 4 slots (key, schemaId, storedAt, payload).");
+  }
   requireV1RecordSlots(value);
-  const [key = "", schemaId = "", storedAt = "", payload = new Uint8Array()] = value;
+  const [key, schemaId, storedAt, payload] = value;
   if (!isNonEmptyString(key) || !isNonEmptyString(schemaId) || !isNonEmptyString(storedAt)) {
     throw new Error("CultCache persisted records must declare key, schemaId, and storedAt.");
   }
 
-  const payloadBytes = normalizePayloadBytes(payload);
+  const payloadBytes = normalizeV1PayloadBytes(payload);
   const catalogEntry = catalogBySchemaId.get(schemaId);
   if (!catalogEntry) {
     throw new Error(`CultCache persisted record "${key}" references missing schema id "${schemaId}".`);
@@ -224,7 +228,7 @@ function decodeLegacyEnvelope(value: unknown): InspectedRecord {
   }
 
   const schemaId = isNonEmptyString(value.schemaId) ? value.schemaId : schemaName;
-  const payloadBytes = normalizePayloadBytes(value.payload);
+  const payloadBytes = normalizeLegacyPayloadBytes(value.payload);
   return {
     key,
     schemaId,
@@ -239,7 +243,7 @@ function decodeLegacyEnvelope(value: unknown): InspectedRecord {
 // and bytes after the first value are refused with the shared clause (the tail is never decoded or shown).
 function decodeBoundedPayload(payload: Uint8Array): unknown {
   checkPayloadIsOneValue(payload, "document payload");
-  return decode(payload);
+  return decode(payload, safeMsgpackDecodeOptions(payload));
 }
 
 // Where the first value ends (the whole payload when it ends early or cannot be walked): a preview never shows a tail.
@@ -267,7 +271,15 @@ function previewPayload(payload: Uint8Array): Pick<InspectedRecord, "payloadPrev
   }
 }
 
-function normalizePayloadBytes(value: unknown): Uint8Array {
+function normalizeV1PayloadBytes(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) {
+    return value;
+  }
+
+  throw new Error("CultCache record payload must be binary MessagePack bytes.");
+}
+
+function normalizeLegacyPayloadBytes(value: unknown): Uint8Array {
   if (value instanceof Uint8Array) {
     return value;
   }

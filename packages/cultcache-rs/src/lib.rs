@@ -1532,8 +1532,19 @@ impl std::error::Error for StoreLinkedError {}
 #[cfg(feature = "store")]
 fn refuse_linked(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(StoreLinkedError { path: path.to_path_buf() }.into()),
-        _ => Ok(()),
+        Ok(metadata) => {
+            let is_link = metadata.file_type().is_symlink();
+            #[cfg(windows)]
+            let is_link = is_link || {
+                use std::os::windows::fs::MetadataExt;
+                (metadata.file_attributes() & 0x0400) != 0
+            };
+            if is_link {
+                return Err(StoreLinkedError { path: path.to_path_buf() }.into());
+            }
+            Ok(())
+        }
+        Err(_) => Ok(()),
     }
 }
 
@@ -2225,7 +2236,7 @@ impl SingleFileMessagePackBackingStore {
     /// Everything up to and including the rename over the store file. On failure the
     /// store file is as it was.
     fn replace_unlocked(&self, bytes: &[u8]) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
@@ -2409,7 +2420,7 @@ impl SingleFileMessagePackBackingStore {
 
     fn prepare_lock_dir(&self) -> Result<PathBuf> {
         let lock_path = self.lock_path();
-        if let Some(parent) = lock_path.parent() {
+        if let Some(parent) = lock_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
@@ -5236,16 +5247,17 @@ fn described(
         })
         .collect::<Vec<_>>()
         .join(",");
+    let canonical_json = format!(
+        "{{\"schemaName\":\"{}\",\"schemaVersion\":\"{}\",\"members\":[{member_json}]}}",
+        escape_json_string(&document_type),
+        escape_json_string(&version)
+    );
     PersistedSchemaCatalogEntry(
         schema_id.to_string(),
         document_type,
-        version.clone(),
+        version,
         schema_id.to_string(),
-        format!(
-            "{{\"schemaName\":\"{}\",\"schemaVersion\":\"{}\",\"members\":[{member_json}]}}",
-            escape_json_string(schema_id),
-            escape_json_string(&version)
-        ),
+        canonical_json,
         vec![schema_id.to_string()],
         members.to_vec(),
     )
@@ -5499,6 +5511,7 @@ fn remove_abandoned_staging_files(destination: &Path) -> Result<()> {
     let Some(parent) = destination.parent() else {
         return Ok(());
     };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
     let Some(destination_name) = destination.file_name().and_then(|value| value.to_str()) else {
         return Ok(());
     };
@@ -5985,6 +5998,7 @@ fn sync_parent_directory(path: &Path) -> Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
     injected_write_fault(WriteStep::DirectorySync)
         .and_then(|()| File::open(parent))
         .and_then(|directory| directory.sync_all())
@@ -10656,6 +10670,47 @@ mod tests {
         let held_now = store.pull_all()?;
         assert_eq!(held_now.len(), 1, "one record under the key");
         assert_eq!(held_now[0].payload, replacement.payload);
+        Ok(())
+    }
+
+    #[test]
+    fn described_writes_document_type_as_schema_name_and_bare_relative_paths_work() -> Result<()> {
+        let entry = described("schema.id.v1", "schema.doc_type".to_string(), &[], None);
+        assert_eq!(entry.1, "schema.doc_type");
+        assert!(entry.4.contains("\"schemaName\":\"schema.doc_type\""), "{}", entry.4);
+        assert!(!entry.4.contains("\"schemaName\":\"schema.id.v1\""), "{}", entry.4);
+
+        // Bare filename with empty parent ("") must not fail remove_abandoned_staging_files or create_dir_all.
+        let temp = tempfile::tempdir()?;
+        let original = std::env::current_dir()?;
+        std::env::set_current_dir(temp.path())?;
+        let outcome = (|| -> Result<()> {
+            let mut store = SingleFileMessagePackBackingStore::new("cache.cc");
+            store.push(&snapshot_envelope("k", b"v"))?;
+            assert_eq!(store.pull_all()?.len(), 1);
+            remove_abandoned_staging_files(Path::new("cache.cc"))?;
+            Ok(())
+        })();
+        let _ = std::env::set_current_dir(original);
+        outcome?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ntfs_junction_is_refused_by_refuse_linked() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("target_dir");
+        let junction = temp.path().join("junction_dir");
+        std::fs::create_dir(&target)?;
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &junction.to_string_lossy(), &target.to_string_lossy()])
+            .output()?;
+        if !status.status.success() {
+            return Ok(());
+        }
+        let err = refuse_linked(&junction).expect_err("NTFS junction must be refused");
+        assert!(err.downcast_ref::<StoreLinkedError>().is_some(), "{err:#}");
         Ok(())
     }
 }

@@ -4,7 +4,7 @@ import { codecs, type Codec } from "@gamecult/cultcache-ts";
 export function present<T>(inner: Codec<T>): Codec<NonNullable<T>> {
 return {
 get typeName() { return inner.typeName; },
-valueType: true,
+get valueType() { return inner.valueType; },
 encode(value) {
 if (value === null || value === undefined) throw new Error("expected a present value, found nil");
 return inner.encode(value as T);
@@ -27,6 +27,7 @@ return {
 get typeName() {
 return item.typeName === undefined ? undefined : `System.Collections.Immutable.ImmutableArray<${item.typeName}>`;
 },
+valueType: true,
 encode(value) {
 if (!Array.isArray(value)) throw new Error("expected an array");
 return value.map((element, index) => {
@@ -63,6 +64,13 @@ decode: (raw) => inner.decode(raw),
 };
 }
 
+export const bytesCodec: Codec<Uint8Array> = {
+typeName: "System.ReadOnlyMemory<System.Byte>",
+valueType: true,
+encode: (value) => codecs.bytes.encode(value),
+decode: (raw) => codecs.bytes.decode(raw),
+};
+
 export const uint8: Codec<number> = {
 typeName: "System.Byte",
 valueType: true,
@@ -83,8 +91,8 @@ return n;
  * Positive sequence number
  */
 export type Seq = number;
-export function assertSeq(value: number): Seq {
-  if (typeof value !== "number" || !Number.isInteger(value)) throw new Error("Seq: expected an integer");
+export function assertSeq(value: unknown): Seq {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) throw new Error("Seq: expected an int32");
   if (!(value >= 1)) throw new Error("Seq: below minimum 1");
   return value;
 }
@@ -104,8 +112,8 @@ export const seqCodec: Codec<Seq> = {
  * Percentage 0..=100
  */
 export type BoundedPct = number;
-export function assertBoundedPct(value: number): BoundedPct {
-  if (typeof value !== "number" || !Number.isInteger(value)) throw new Error("BoundedPct: expected an integer");
+export function assertBoundedPct(value: unknown): BoundedPct {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) throw new Error("BoundedPct: expected an int32");
   if (!(value >= 0 && value <= 100)) throw new Error("BoundedPct: outside range 0..=100");
   return value;
 }
@@ -125,8 +133,8 @@ export const boundedPctCodec: Codec<BoundedPct> = {
  * Upper-bounded int32
  */
 export type CapMax = number;
-export function assertCapMax(value: number): CapMax {
-  if (typeof value !== "number" || !Number.isInteger(value)) throw new Error("CapMax: expected an integer");
+export function assertCapMax(value: unknown): CapMax {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) throw new Error("CapMax: expected an int32");
   if (!(value <= 1000)) throw new Error("CapMax: exceeds maximum 1000");
   return value;
 }
@@ -146,8 +154,14 @@ export const capMaxCodec: Codec<CapMax> = {
  * Non-negative int64
  */
 export type NonNegCount = number | bigint;
-export function assertNonNegCount(value: number | bigint): NonNegCount {
-  if (typeof value !== "bigint" && (typeof value !== "number" || !Number.isInteger(value))) throw new Error("NonNegCount: expected an integer");
+export function assertNonNegCount(value: unknown): NonNegCount {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new RangeError("NonNegCount: expected a safe integer");
+  } else if (typeof value === "bigint") {
+    if (value < -9223372036854775808n || value > 9223372036854775807n) throw new RangeError("NonNegCount: int64 out of range");
+  } else {
+    throw new TypeError("NonNegCount: expected an integer");
+  }
   const v = typeof value === "bigint" ? value : BigInt(value);
   if (v < 0n) throw new Error("NonNegCount: must be non-negative");
   return value;
@@ -168,7 +182,8 @@ export const nonNegCountCodec: Codec<NonNegCount> = {
  * Finite float64
  */
 export type FiniteWeight = number;
-export function assertFiniteWeight(value: number): FiniteWeight {
+export function assertFiniteWeight(value: unknown): FiniteWeight {
+  if (typeof value !== "number") throw new Error("FiniteWeight: expected a number");
   if (!Number.isFinite(value)) throw new Error("FiniteWeight: must be finite");
   return value;
 }
@@ -188,7 +203,7 @@ export const finiteWeightCodec: Codec<FiniteWeight> = {
  * Non-empty path segment without dots
  */
 export type Segment = string;
-export function assertSegment(value: string): Segment {
+export function assertSegment(value: unknown): Segment {
   if (typeof value !== "string") throw new Error("Segment: expected a string");
   if (value.length === 0) throw new Error("Segment: must not be empty");
   if (value.includes(".")) throw new Error("Segment: contains forbidden substring");
@@ -210,7 +225,7 @@ export const segmentCodec: Codec<Segment> = {
  * Short ASCII tag
  */
 export type FontTag = string;
-export function assertFontTag(value: string): FontTag {
+export function assertFontTag(value: unknown): FontTag {
   if (typeof value !== "string") throw new Error("FontTag: expected a string");
   if (!/^[\x00-\x7f]*$/.test(value) || value.length < 1 || value.length > 16) throw new Error("FontTag: must be ASCII with length 1..=16");
   return value;
@@ -231,7 +246,7 @@ export const fontTagCodec: Codec<FontTag> = {
  * Printable ASCII tag (0x20..=0x7e)
  */
 export type PrintableTag = string;
-export function assertPrintableTag(value: string): PrintableTag {
+export function assertPrintableTag(value: unknown): PrintableTag {
   if (typeof value !== "string") throw new Error("PrintableTag: expected a string");
   if (!/^[\x20-\x7e]*$/.test(value) || value.length < 1 || value.length > 16) throw new Error("PrintableTag: must be printable ASCII (0x20..=0x7e) with length 1..=16");
   return value;
@@ -252,7 +267,7 @@ export const printableTagCodec: Codec<PrintableTag> = {
  * Single Unicode scalar
  */
 export type CharKey = string;
-export function assertCharKey(value: string): CharKey {
+export function assertCharKey(value: unknown): CharKey {
   if (typeof value !== "string") throw new Error("CharKey: expected a string");
   const cps = [...value];
   if (cps.length !== 1) throw new Error("CharKey: must be a single Unicode scalar");
@@ -276,7 +291,7 @@ export const charKeyCodec: Codec<CharKey> = {
  * 0..=255 channel byte
  */
 export type ChannelByte = number;
-export function assertChannelByte(value: number): ChannelByte {
+export function assertChannelByte(value: unknown): ChannelByte {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 255) throw new Error("ChannelByte: expected a byte in 0..=255");
   return value;
 }

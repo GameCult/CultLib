@@ -29,10 +29,19 @@ Schemas are RON files describing:
 
 ## Lockfile Evolution
 
-Lockfiles (`schema.lock.json`) track published document schemas, slot types/keys, domain constraints, and union arms across revisions:
+Lockfiles (`schema.lock`) track published document schemas, slot types/keys, domain constraints, and union arms across revisions:
 
-- **Allowed without `breaking_version: true`**: Adding new documents, records, or union arms; adding trailing optional/defaulted slots; widening domain constraints (e.g., lowering `Min`, raising `Max`, removing `NoControl`).
-- **Refused unless `breaking_version: true` (with a version bump)**: Removing or retyping slots, changing slot keys, removing union arms, tightening domain constraints (e.g., raising `Min`, lowering `Max`, adding `NoControl`, narrowing `AsciiLen` / `PrintableAsciiLen`).
+- **Allowed without `breaking_version: true`**: Adding new documents, records, or union arms; adding trailing optional (`Option<...>`) or defaulted slots (`key > previous_max`); loosening domain constraints (lowering `Min`, raising `Max`, relaxing length bounds, removing `NonEmpty` / `Finite` / `SingleScalar` / `PrintableAsciiLen` / `NoControl` / `NonNegative` / `Forbid(...)`).
+- **Refused unless `breaking_version: true` (on a document, also requires bumping both `schema` and `version`)**: Removing or renumbering slots (deleted slots become permanent `reserved_slots` tombstones); renaming slots or changing `cs_type_name`; enabling `validate: true` on an existing family; removing union arms (deleted arms become permanent `reserved_arms` tombstones) or changing arm `variant_name` / `cs_type_name` / payload shape; tightening domain constraints (adding rules other than `Present`, raising `Min`, lowering `Max`, narrowing `AsciiLen` / `PrintableAsciiLen`, adding `NonEmpty` / `Finite` / `SingleScalar` / `PrintableAsciiLen` / `NoControl` / `NonNegative` / `Forbid(...)`).
+- **Always refused (even with `breaking_version: true`)**: Changing an existing slot's `wire_type`, `nullable`, `default`, or `catalog_type_name` in place (move the changed field to a new slot key); reusing any reserved slot or arm key; removing a committed family or changing its kind (`Document` / `Record` / `Union`).
+
+## Companion Validator Hooks (`validate: true`)
+
+Records and documents with `validate: true` invoke a user-supplied validator after built-in slot and domain checks:
+
+- **Rust**: Implement `impl::validate` (or the path in `validate_fn`, e.g. `impl TypeName { fn validate(self) -> Result<Self, ParityDomainError> { ... } }`), called via `#[cultcache(validate = "...")]` on decode and in generated `new(...)` / factory constructors.
+- **C#**: Implement `partial void Validate();` in a companion partial class file, called in constructors, factory methods, and `OnAfterDeserialize()` (for `FactoryOnly` or wire-defaulted types).
+- **TypeScript**: Export `validate<TypeName>(value: <TypeName>): void` from `../validators` (e.g. `src/validators.ts` beside `src/generated/`), called by generated codecs, `assert<Union>` (with the union `kind` tag stripped for arm payloads), `schema.parse`, and `FactoryOnly` minting/decoding.
 
 ## Generated Targets
 

@@ -129,7 +129,7 @@ fn emit_domain_ts(ir: &NormalizedIr, cfg: &EmitConfig) -> String {
         "export function present<T>(inner: Codec<T>): Codec<NonNullable<T>> {\n\
            return {\n\
              get typeName() { return inner.typeName; },\n\
-             valueType: true,\n\
+             get valueType() { return inner.valueType; },\n\
              encode(value) {\n\
                if (value === null || value === undefined) throw new Error(\"expected a present value, found nil\");\n\
                return inner.encode(value as T);\n\
@@ -156,6 +156,7 @@ fn emit_domain_ts(ir: &NormalizedIr, cfg: &EmitConfig) -> String {
              get typeName() {\n\
                return item.typeName === undefined ? undefined : `System.Collections.Immutable.ImmutableArray<${item.typeName}>`;\n\
              },\n\
+             valueType: true,\n\
              encode(value) {\n\
                if (!Array.isArray(value)) throw new Error(\"expected an array\");\n\
                return value.map((element, index) => {\n\
@@ -195,6 +196,15 @@ fn emit_domain_ts(ir: &NormalizedIr, cfg: &EmitConfig) -> String {
              decode: (raw) => inner.decode(raw),\n\
            };\n\
          }\n\n",
+    );
+
+    buf.push_str(
+        "export const bytesCodec: Codec<Uint8Array> = {\n\
+           typeName: \"System.ReadOnlyMemory<System.Byte>\",\n\
+           valueType: true,\n\
+           encode: (value) => codecs.bytes.encode(value),\n\
+           decode: (raw) => codecs.bytes.decode(raw),\n\
+         };\n\n",
     );
 
     buf.push_str(
@@ -262,7 +272,7 @@ fn emit_one_domain_ts(buf: &mut String, domain: &DomainDef) {
     let _ = writeln!(buf, "export type {name} = {ts_t};");
     let _ = writeln!(
         buf,
-        "export function assert{name}(value: {ts_t}): {name} {{"
+        "export function assert{name}(value: unknown): {name} {{"
     );
 
     match domain.base {
@@ -569,7 +579,7 @@ fn ts_base_codec_expr(
         TypeRef::U64 => "codecs.int64".to_string(),
         TypeRef::F64 => "codecs.float64".to_string(),
         TypeRef::String => "codecs.string".to_string(),
-        TypeRef::Bytes => "codecs.bytes".to_string(),
+        TypeRef::Bytes => "bytesCodec".to_string(),
         TypeRef::Option(inner) => {
             format!("codecs.nullable({})", ts_base_codec_expr(inner, lazy, domains))
         }
@@ -723,7 +733,7 @@ fn emit_ts_value_check(
     ctx: &str,
     ty: &TypeRef,
     domains: &BTreeMap<&str, &DomainDef>,
-    depth: usize,
+    seq: &mut usize,
 ) {
     match ty {
         TypeRef::Bool => {
@@ -734,21 +744,29 @@ fn emit_ts_value_check(
             );
         }
         TypeRef::I32 => {
+            let id = *seq;
+            *seq += 1;
+            let val = format!("__val_{id}");
+            let _ = writeln!(buf, "{indent}const {val} = {expr};");
             let _ = writeln!(
                 buf,
-                "{indent}if (typeof {expr} !== \"number\" || !Number.isInteger({expr}) || {expr} < -2147483648 || {expr} > 2147483647) throw new Error({:?});",
+                "{indent}if (typeof {val} !== \"number\" || !Number.isInteger({val}) || {val} < -2147483648 || {val} > 2147483647) throw new Error({:?});",
                 format!("{ctx}: expected an int32")
             );
         }
         TypeRef::I64 | TypeRef::I64Bits | TypeRef::U64 => {
+            let id = *seq;
+            *seq += 1;
+            let val = format!("__val_{id}");
+            let _ = writeln!(buf, "{indent}const {val} = {expr};");
             let _ = writeln!(
                 buf,
-                "{indent}if (typeof {expr} !== \"bigint\" && (typeof {expr} !== \"number\" || !Number.isSafeInteger({expr}))) throw new Error({:?});",
+                "{indent}if (typeof {val} !== \"bigint\" && (typeof {val} !== \"number\" || !Number.isSafeInteger({val}))) throw new Error({:?});",
                 format!("{ctx}: expected an int64")
             );
             let _ = writeln!(
                 buf,
-                "{indent}if (typeof {expr} === \"bigint\" && ({expr} < -9223372036854775808n || {expr} > 9223372036854775807n)) throw new Error({:?});",
+                "{indent}if (typeof {val} === \"bigint\" && ({val} < -9223372036854775808n || {val} > 9223372036854775807n)) throw new Error({:?});",
                 format!("{ctx}: int64 out of range")
             );
         }
@@ -782,18 +800,22 @@ fn emit_ts_value_check(
                 ctx,
                 inner,
                 domains,
-                depth,
+                seq,
             );
             let _ = writeln!(buf, "{indent}}}");
         }
         TypeRef::List(inner) | TypeRef::ImmutableArray(inner) => {
+            let id = *seq;
+            *seq += 1;
+            let arr = format!("__arr_{id}");
+            let _ = writeln!(buf, "{indent}const {arr} = {expr};");
             let _ = writeln!(
                 buf,
-                "{indent}if (!Array.isArray({expr})) throw new Error({:?});",
+                "{indent}if (!Array.isArray({arr})) throw new Error({:?});",
                 format!("{ctx}: expected an array")
             );
-            let item = format!("__item_{depth}");
-            let _ = writeln!(buf, "{indent}for (const {item} of {expr}) {{");
+            let item = format!("__item_{id}");
+            let _ = writeln!(buf, "{indent}for (const {item} of {arr}) {{");
             emit_ts_value_check(
                 buf,
                 &format!("{indent}  "),
@@ -801,7 +823,7 @@ fn emit_ts_value_check(
                 ctx,
                 inner,
                 domains,
-                depth + 1,
+                seq,
             );
             let _ = writeln!(buf, "{indent}}}");
         }
@@ -1029,6 +1051,7 @@ fn emit_codecs_ts(
                 );
                 for arm in &union.arms {
                     let _ = writeln!(body, "    case {:?}: {{", arm.variant_name);
+                    let mut check_seq = 0usize;
                     for slot in &arm.flattened_slots {
                         let fname = to_camel_case(&slot.name);
                         let ctx = format!("{}.{}.{}", union.name, arm.variant_name, fname);
@@ -1044,7 +1067,7 @@ fn emit_codecs_ts(
                             &ctx,
                             &slot.ty,
                             domains,
-                            0,
+                            &mut check_seq,
                         );
                     }
                     if let Some(payload_name) = &arm.payload_record
@@ -1052,7 +1075,8 @@ fn emit_codecs_ts(
                     {
                         let _ = writeln!(
                             body,
-                            "      validate{payload_name}(value as unknown as {payload_name});"
+                            "      const {{ {tag}: _armTag, ...__armPayload }} = __u;\n\
+                             \x20     validate{payload_name}(__armPayload as unknown as {payload_name});"
                         );
                     }
                     body.push_str("      break;\n    }\n");
@@ -1122,6 +1146,7 @@ fn emit_codecs_ts(
                      \x20 const __r = value as Record<string, unknown>;",
                     rec.name, rec.name, rec.name
                 );
+                let mut check_seq = 0usize;
                 for slot in &rec.slots {
                     let fname = to_camel_case(&slot.name);
                     let ctx = format!("{}.{fname}", rec.name);
@@ -1137,7 +1162,7 @@ fn emit_codecs_ts(
                         &ctx,
                         &slot.ty,
                         domains,
-                        0,
+                        &mut check_seq,
                     );
                 }
                 if rec.validate {
@@ -1175,6 +1200,9 @@ fn emit_codecs_ts(
         if body.contains(&format!("{helper}(")) {
             domain_imports.insert(helper.to_string());
         }
+    }
+    if body.contains("bytesCodec") {
+        domain_imports.insert("bytesCodec".to_string());
     }
     for d in &ir.domains {
         let cname = format!("{}Codec", to_camel_case(&d.name));
@@ -1257,6 +1285,9 @@ fn ts_codec_imports_for_slots(
         match ty {
             TypeRef::Option(i) | TypeRef::List(i) | TypeRef::ImmutableArray(i) => {
                 walk(i, domains, domain_imports, codec_imports, type_imports);
+            }
+            TypeRef::Bytes => {
+                domain_imports.insert("bytesCodec".to_string());
             }
             TypeRef::Named(n) | TypeRef::Ref(n) => {
                 if domains.contains_key(n.as_str()) {
@@ -1697,6 +1728,7 @@ fn emit_documents_ts(
         let _ = writeln!(body, "export const {upper}_SCHEMA_VERSION = {:?};\n", doc.version);
 
         let mut parse_checks = String::new();
+        let mut check_seq = 0usize;
         for slot in &doc.slots {
             let fname = to_camel_case(&slot.name);
             let ctx = format!("{doc_name}.{fname}");
@@ -1712,7 +1744,7 @@ fn emit_documents_ts(
                 &ctx,
                 &slot.ty,
                 domains,
-                0,
+                &mut check_seq,
             );
         }
         if doc.validate {
@@ -1764,6 +1796,9 @@ fn emit_documents_ts(
             if body.contains(&format!("{helper}(")) {
                 dom_imp.insert(helper.to_string());
             }
+        }
+        if body.contains("bytesCodec") {
+            dom_imp.insert("bytesCodec".to_string());
         }
         for d in &ir.domains {
             let cname = format!("{}Codec", to_camel_case(&d.name));

@@ -210,6 +210,119 @@ namespace GameCult.Caching.Tests
         }
 
         [Test]
+        public void FileLoggerWritesToFrozenPathAfterCurrentDirectoryChangesAndAllowsSharedAccess()
+        {
+            var originalCwd = Environment.CurrentDirectory;
+            var dirA = Path.Combine(_directory, "cwd-a");
+            var dirB = Path.Combine(_directory, "cwd-b");
+            Directory.CreateDirectory(dirA);
+            Directory.CreateDirectory(dirB);
+            try
+            {
+                Environment.CurrentDirectory = dirA;
+                var logger = new FileLogger("relative.log", enableDebug: true);
+
+                Environment.CurrentDirectory = dirB;
+                logger.LogInfo("after-cwd-change");
+
+                // Concurrent reader/writer holding FileShare.ReadWrite must not crash FileLogger on Windows.
+                var expectedLog = Path.Combine(dirA, "relative.log");
+                using (new FileStream(expectedLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    logger.LogDebug("while-shared-handle-open");
+                }
+
+                Assert.That(File.Exists(Path.Combine(dirB, "relative.log")), Is.False);
+                var lines = File.ReadAllLines(expectedLog);
+                Assert.That(lines.Length, Is.EqualTo(2));
+                Assert.That(lines[0], Does.Contain("after-cwd-change"));
+                Assert.That(lines[1], Does.Contain("while-shared-handle-open"));
+            }
+            finally
+            {
+                Environment.CurrentDirectory = originalCwd;
+            }
+        }
+
+        [Test]
+        public void ReadOnlyStoresAndReadOnlyLockFilesDoNotFailPullWithUnauthorizedAccess()
+        {
+            var registry = CultDocumentRegistry.ForTypes(new[] { typeof(Doc) });
+
+            // 1. DirectoryMessagePackBackingStore(readOnly: true) with read-only .commit.lock
+            var dirManifest = Path.Combine(_directory, "ro-dir.cc");
+            var recordsDir = DirectoryMessagePackBackingStore.DefaultRecordDirectoryPath(dirManifest);
+            using (var seed = new CultCache(registry, CultCacheMessagePack.CreateCodec(registry)))
+            {
+                seed.AddBackingStore(new DirectoryMessagePackBackingStore(dirManifest, recordsDir));
+                seed.UpsertAsync(new Doc { Name = "dir-item" }, new CultRecordHandle<Doc>(new CultRecordKey("d1"))).GetAwaiter().GetResult();
+                seed.FlushAsync().GetAwaiter().GetResult();
+            }
+
+            var commitLock = Path.Combine(recordsDir, ".commit.lock");
+            File.SetAttributes(commitLock, File.GetAttributes(commitLock) | FileAttributes.ReadOnly);
+            try
+            {
+                using var roStore = new DirectoryMessagePackBackingStore(dirManifest, recordsDir, readOnly: true);
+                using var roCache = new CultCache(registry, CultCacheMessagePack.CreateCodec(registry));
+                roCache.AddBackingStore(roStore);
+                roCache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
+                Assert.That(roCache.Get<Doc>(new CultRecordKey("d1"))?.Name, Is.EqualTo("dir-item"));
+            }
+            finally
+            {
+                File.SetAttributes(commitLock, File.GetAttributes(commitLock) & ~FileAttributes.ReadOnly);
+            }
+
+            // 2. SingleFileMessagePackBackingStore pull when file is temporarily absent and .lock is read-only
+            var singlePath = Path.Combine(_directory, "ro-single.cc");
+            var singleLock = singlePath + ".lock";
+            File.WriteAllBytes(singlePath, Array.Empty<byte>());
+            File.WriteAllBytes(singleLock, Array.Empty<byte>());
+            File.Delete(singlePath);
+            File.SetAttributes(singleLock, File.GetAttributes(singleLock) | FileAttributes.ReadOnly);
+            try
+            {
+                using var singleStore = new SingleFileMessagePackBackingStore(singlePath, readOnly: true);
+                singleStore.UseRegistry(registry);
+                Assert.That(() => singleStore.PullAll(), Throws.Nothing);
+            }
+            finally
+            {
+                File.SetAttributes(singleLock, File.GetAttributes(singleLock) & ~FileAttributes.ReadOnly);
+            }
+        }
+
+        [Test]
+        public void IsLockHeldDetectsSharedHandleWriterAndAllowsUnheldReadOnlyLock()
+        {
+            var isLockHeld = typeof(SingleFileMessagePackBackingStore).BaseType!.GetMethod(
+                "IsLockHeld",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            Assert.That(isLockHeld, Is.Not.Null);
+
+            var lockPath = Path.Combine(_directory, "shared-probe.cc.lock");
+            Assert.That((bool)isLockHeld!.Invoke(null, new object[] { lockPath })!, Is.False);
+
+            using (var holder = new FileStream(lockPath, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+            {
+                Assert.That((bool)isLockHeld.Invoke(null, new object[] { lockPath })!, Is.True);
+            }
+
+            Assert.That((bool)isLockHeld.Invoke(null, new object[] { lockPath })!, Is.False);
+
+            File.SetAttributes(lockPath, File.GetAttributes(lockPath) | FileAttributes.ReadOnly);
+            try
+            {
+                Assert.That((bool)isLockHeld.Invoke(null, new object[] { lockPath })!, Is.False);
+            }
+            finally
+            {
+                File.SetAttributes(lockPath, File.GetAttributes(lockPath) & ~FileAttributes.ReadOnly);
+            }
+        }
+
+        [Test]
         public void ConsoleLoggerRespectsNoDevEnvironmentVariable()
         {
             var previous = Environment.GetEnvironmentVariable("NODEV");

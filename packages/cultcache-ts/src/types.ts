@@ -142,6 +142,18 @@ export interface CacheBackingStore {
     entry: CultCacheEnvelope,
     expectedVersion: string | null,
   ): Promise<{ outcome: "committed"; storedAt: string } | { outcome: "mismatch" }>;
+  /**
+   * Writes `entries` only if the store holds the same record versions this store handle last read or wrote,
+   * judged under the store's write lock; returns `{ outcome: "changed", changedKeys }` with nothing written when moved.
+   */
+  pushAllUnchanged?(
+    entries: CultCacheEnvelope[],
+    expected?: { key: string; version: string | null },
+  ): Promise<
+    | { outcome: "committed"; stamps: string[] }
+    | { outcome: "changed"; changedKeys: string[] }
+    | { outcome: "mismatch" }
+  >;
 }
 
 /** The outcome of `CultCache.update`: what `apply` wrote, declined to write, or lost to a rival writer. */

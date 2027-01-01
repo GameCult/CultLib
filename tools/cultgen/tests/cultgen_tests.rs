@@ -2349,7 +2349,7 @@ fn wave1d_union_arm_validation_bounds_keywords_direct_parse_and_wipe_guard() {
              assert.throws(() => assertBigCount(2n ** 100n), RangeError);\n\
              assert.throws(() => assertBigCount(-9223372036854775809n), RangeError);\n",
             big_fn
-                .replace("export function assertBigCount(value: number | bigint): BigCount", "function assertBigCount(value)")
+                .replace("export function assertBigCount(value: unknown): BigCount", "function assertBigCount(value)")
         ))
         .status()
     {
@@ -2370,6 +2370,96 @@ fn wave1d_union_arm_validation_bounds_keywords_direct_parse_and_wipe_guard() {
         });
         assert_fails_with(&bad_kw, "must be a valid identifier");
     }
+}
+
+#[test]
+fn bytes_catalog_type_name_parity_ts_present_and_cs_empty_bytes() {
+    let mut schema = base_schema();
+    schema.documents[1].slots.push(SlotDef {
+        key: 2,
+        name: "raw".to_string(),
+        ty: TypeRef::Bytes,
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 3,
+        name: "opt_raw".to_string(),
+        ty: TypeRef::Option(Box::new(TypeRef::Bytes)),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 4,
+        name: "chunks".to_string(),
+        ty: TypeRef::List(Box::new(TypeRef::Bytes)),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 5,
+        name: "imm_chunks".to_string(),
+        ty: TypeRef::ImmutableArray(Box::new(TypeRef::Bytes)),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.records[2].validate = true;
+    schema.unions[0].arms.push(ArmDef {
+        key: 99,
+        variant_name: "Checked".to_string(),
+        payload: Some(ArmPayload::Ref("CommandInvocation".to_string())),
+        cs_type_name: None,
+        doc: None,
+    });
+
+    let ir = normalize_schema(&schema).expect("normalized");
+    let lock = cultgen::lock::initial_lock(&ir);
+    let doc_family = &lock.families["gamecult.thing.surface"];
+    assert_eq!(doc_family.slots[&2].catalog_type_name, "System.ReadOnlyMemory<System.Byte>");
+    assert_eq!(doc_family.slots[&3].catalog_type_name, "System.Nullable<System.ReadOnlyMemory<System.Byte>>");
+
+    let rs_files: BTreeMap<String, String> = cultgen::emit::rs::emit_rs(&ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+    assert!(rs_files["documents.rs"].contains("type_name = \"System.ReadOnlyMemory<System.Byte>\""));
+    assert!(rs_files["documents.rs"].contains("type_name = \"System.Nullable<System.ReadOnlyMemory<System.Byte>>\""));
+
+    let ts_files: BTreeMap<String, String> = cultgen::emit::ts::emit_ts(&ir, &cultgen::emit::EmitConfig::default())
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+    assert!(ts_files["domain.ts"].contains("get valueType() { return inner.valueType; }"));
+    assert!(ts_files["domain.ts"].contains("typeName: \"System.ReadOnlyMemory<System.Byte>\""));
+    assert!(ts_files["documents.ts"].contains("present(bytesCodec)"));
+    assert!(ts_files["documents.ts"].contains("codecs.nullable(bytesCodec)"));
+    assert!(ts_files["codecs.ts"].contains("const { kind: _armTag, ...__armPayload } = __u;"));
+    assert!(ts_files["codecs.ts"].contains("validateCommandInvocation(__armPayload as unknown as CommandInvocation);"));
+
+    let cs_files: BTreeMap<String, String> = cultgen::emit::cs::emit_cs(&ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+    for (_, content) in &cs_files {
+        assert!(!content.contains("PresentBytes("));
+        assert!(!content.contains("NonDefaultBytesItems("));
+        assert!(!content.contains("WasDefault"));
+        assert!(!content.contains("Equals(default(ReadOnlyMemory<byte>))"));
+    }
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictBytesFormatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictBytesListFormatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictBytesImmutableArrayFormatter"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictBytesFormatter))]"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictBytesListFormatter))]"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictBytesImmutableArrayFormatter))]"));
 }
 
 fn tempfile_dir(prefix: &str) -> std::path::PathBuf {

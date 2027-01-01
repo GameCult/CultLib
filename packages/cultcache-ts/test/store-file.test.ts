@@ -11,8 +11,9 @@ import { promisify } from "node:util";
 import { decode, encode } from "@msgpack/msgpack";
 
 import { StoreLinkedError as PackageStoreLinkedError } from "../src/index";
+import { inspectCultCacheBytes } from "../src/cult-cache-inspector";
 import { documentPayloadBytes, documentPayloadFromBytes } from "../src/document";
-import { SingleFileMessagePackBackingStore } from "../src/single-file-messagepack-backing-store";
+import { SingleFileMessagePackBackingStore, readSingleFileStore } from "../src/single-file-messagepack-backing-store";
 import { SchemaConflictError, StoreUnreadableError } from "../src/store-format";
 import type { CultCacheEnvelope } from "../src/types";
 
@@ -885,6 +886,60 @@ test("refuseLinkedStore lets a path that is absent pass and rethrows any other l
       () => refuseLinkedStore(join(file, "child.cc")),
       (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOTDIR",
     );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("crafted 6-byte array32 OOM DoS payload is rejected immediately by readSingleFileStore and inspectCultCacheBytes", async () => {
+  const directory = await scratch();
+  try {
+    const crafted = Uint8Array.from([0xdd, 0x02, 0x00, 0x00, 0x00, 0x00]);
+    const path = join(directory, "oom.cc");
+    await writeFile(path, crafted);
+
+    assert.throws(() => readSingleFileStore(path), StoreUnreadableError);
+    assert.throws(() => inspectCultCacheBytes(path, crafted), /Max length exceeded|array length/iu);
+
+    // Wrapper/catalog nested past MAX_PAYLOAD_DEPTH (256) is also rejected without stack overflow.
+    const deep = new Uint8Array(300);
+    deep.fill(0x91, 0, 299);
+    deep[299] = 0xc0;
+    const deepPath = join(directory, "deep.cc");
+    await writeFile(deepPath, deep);
+    assert.throws(() => readSingleFileStore(deepPath), StoreUnreadableError);
+    assert.throws(() => inspectCultCacheBytes(deepPath, deep), /256/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("v1 snapshot record with missing slot 3 payload or non-binary payload throws StoreUnreadableError", async () => {
+  const directory = await scratch();
+  try {
+    const catalogEntry = ["s1", "note", "note.v1", "s1", "{}", ["s1"], []];
+
+    const missingSlot3Path = join(directory, "missing-slot3.cc");
+    await writeFile(
+      missingSlot3Path,
+      encode(["cultcache.store.v1", [catalogEntry], [["k1", "s1", "2026-10-20T00:00:00Z"]]]),
+    );
+    assert.throws(() => readSingleFileStore(missingSlot3Path), StoreUnreadableError);
+
+    const nonBinaryPath = join(directory, "non-binary-payload.cc");
+    await writeFile(
+      nonBinaryPath,
+      encode(["cultcache.store.v1", [catalogEntry], [["k1", "s1", "2026-10-20T00:00:00Z", { bad: "map" }]]]),
+    );
+    assert.throws(() => readSingleFileStore(nonBinaryPath), StoreUnreadableError);
+
+    for (const coerced of [[1, 2, 3], { type: "Buffer", data: [1, 2, 3] }]) {
+      const coercedBytes = encode(["cultcache.store.v1", [catalogEntry], [["k1", "s1", "2026-10-20T00:00:00Z", coerced]]]);
+      const coercedPath = join(directory, "coerced-v1-payload.cc");
+      await writeFile(coercedPath, coercedBytes);
+      assert.throws(() => readSingleFileStore(coercedPath), StoreUnreadableError);
+      assert.throws(() => inspectCultCacheBytes(coercedPath, coercedBytes), /binary MessagePack bytes/);
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

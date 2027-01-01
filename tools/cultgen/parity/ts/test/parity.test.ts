@@ -285,7 +285,7 @@ test("all 9 domain rules and nonNullList/immutableArray/validate guards enforce 
   nilTagWire[21] = null;
   assert.throws(
     () => decodeDocumentPayload(parityDocumentDocument, documentPayloadFromBytes(msgpackEncode(nilTagWire))),
-    /present/,
+    /present|expected a string/,
   );
 
   // M1: BytesBatch (List<Bytes>) roundtrips bin and rejects [1, 2] and nil items

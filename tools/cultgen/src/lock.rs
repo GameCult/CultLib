@@ -125,7 +125,7 @@ fn default_catalog_type_name(
         TypeRef::U64 => "System.UInt64".to_string(),
         TypeRef::F64 => "System.Double".to_string(),
         TypeRef::String => "System.String".to_string(),
-        TypeRef::Bytes => "System.Byte[]".to_string(),
+        TypeRef::Bytes => "System.ReadOnlyMemory<System.Byte>".to_string(),
         TypeRef::Option(inner) => {
             let inner_cs = default_catalog_type_name(inner, ir, domains);
             if is_value_type(inner, domains) {

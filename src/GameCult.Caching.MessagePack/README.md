@@ -31,6 +31,7 @@ store snapshot format is written by hand against
 using GameCult.Caching;
 using MessagePack;
 
+[MessagePackObject]
 [CultDocument("gamecult.item_data", "gamecult.item_data.v1")]
 public sealed class ItemData
 {

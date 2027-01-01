@@ -1,7 +1,31 @@
+import type { DecoderOptions } from "@msgpack/msgpack";
+
 // The one payload nesting rule in TypeScript, the twin of the C# reference's CultPayloadDepth.Check: every MessagePack
 // array and map counts, whether a reader reads it or skips past it, and the outermost array is depth 1. Depth
 // MAX_PAYLOAD_DEPTH is accepted and one container deeper is refused, on read and on write.
 export const MAX_PAYLOAD_DEPTH = 256;
+
+export const SAFE_MSGPACK_DECODE_OPTIONS = {
+  maxArrayLength: 1_000_000,
+  maxMapLength: 1_000_000,
+  maxStrLength: 16_777_216,
+  maxBinLength: 67_108_864,
+  maxExtLength: 16_777_216,
+} as const;
+
+/**
+ * Decoder bounds scaled to the input byte length so a tiny crafted payload (e.g. a 6-byte `0xdd` array32 header) can
+ * never pre-allocate millions of slots before hitting EOF.
+ */
+export function safeMsgpackDecodeOptions(bytes: Uint8Array): DecoderOptions {
+  return {
+    maxArrayLength: Math.min(bytes.length, SAFE_MSGPACK_DECODE_OPTIONS.maxArrayLength),
+    maxMapLength: Math.min(bytes.length, SAFE_MSGPACK_DECODE_OPTIONS.maxMapLength),
+    maxStrLength: bytes.length,
+    maxBinLength: bytes.length,
+    maxExtLength: bytes.length,
+  };
+}
 
 export class CultCachePayloadDepthError extends Error {
   constructor(readonly depth: number, readonly limit: number, subject: string) {

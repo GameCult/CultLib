@@ -832,19 +832,30 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             FileStream held;
             try
             {
-                held = new FileStream(
-                    lockPath,
-                    create ? FileMode.OpenOrCreate : FileMode.Open,
-                    FileAccess.ReadWrite,
-                    FileShare.None,
-                    bufferSize: 1,
-                    FileOptions.WriteThrough);
+                held = create
+                    ? new FileStream(
+                        lockPath,
+                        FileMode.OpenOrCreate,
+                        FileAccess.ReadWrite,
+                        FileShare.None,
+                        bufferSize: 1,
+                        FileOptions.WriteThrough)
+                    : new FileStream(
+                        lockPath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete,
+                        bufferSize: 1);
             }
             catch (FileNotFoundException) when (!create)
             {
                 return null;
             }
             catch (DirectoryNotFoundException) when (!create)
+            {
+                return null;
+            }
+            catch (UnauthorizedAccessException) when (!create)
             {
                 return null;
             }
