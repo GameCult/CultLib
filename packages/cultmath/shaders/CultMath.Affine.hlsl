@@ -27,8 +27,18 @@ float3 cultmath_af_symbol(float x0, float a) { return float3(x0, a, 0.0); }
 
 float3 cultmath_af_from_iv(float2 interval)
 {
+    if (asuint(interval.x) == 0xff800000u && asuint(interval.y) == 0x7f800000u)
+    {
+        return float3(0.0, 0.0, asfloat(0x7f800000u));
+    }
+
     float x0 = interval.x * 0.5 + interval.y * 0.5;
     float e = interval.y * 0.5 - interval.x * 0.5;
+    if (e < 0.0)
+    {
+        e = 0.0;
+    }
+
     return float3(x0, 0.0, e + (abs(x0) + e) * 9.5367431640625e-7 + 1.17549435e-38);
 }
 
@@ -36,7 +46,8 @@ float3 cultmath_af_from_iv(float2 interval)
 // compares fast, so a test that needs NaN to make `lo == lo` false is deleted under its default flags.
 float2 cultmath_af_range(float3 x)
 {
-    float r = abs(x.y) + x.z;
+    float e = x.z < 0.0 ? 0.0 : x.z;
+    float r = abs(x.y) + e;
     float w = abs(x.x) * 9.5367431640625e-7 + r * 9.5367431640625e-7;
     float lo = x.x - r - w;
     float hi = x.x + r + w;
@@ -138,8 +149,13 @@ float4 cultmath_af_frustum_ball(float2 centreSlope, float z0, float z1, float fo
     float h = (z1 - z0) * 0.5;
     float cx = centreSlope.x * zm;
     float cy = centreSlope.y * zm;
-    float spread = (abs(centreSlope.x) + abs(centreSlope.y) + 1.0) * h;
+    float spread = (abs(centreSlope.x) + abs(centreSlope.y) + 1.0) * abs(h);
     float radius = z1 * footprintPerDepth + warpVariation;
+    if (radius < 0.0)
+    {
+        radius = 0.0;
+    }
+
     radius += (abs(cx) + abs(cy) + abs(zm) + spread + radius) * 9.5367431640625e-7;
     return float4(cx, cy, zm, radius);
 }

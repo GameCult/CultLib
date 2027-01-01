@@ -149,6 +149,25 @@ public static class BatchMath
             accelerationX.Length,
             accelerationY.Length);
 
+        var maskBytes = MemoryMarshal.AsBytes(dynamicMask);
+        var pxBytes = MemoryMarshal.AsBytes(positionX);
+        var pyBytes = MemoryMarshal.AsBytes(positionY);
+        var vxBytes = MemoryMarshal.AsBytes(velocityX);
+        var vyBytes = MemoryMarshal.AsBytes(velocityY);
+        var axBytes = MemoryMarshal.AsBytes(accelerationX);
+        var ayBytes = MemoryMarshal.AsBytes(accelerationY);
+        if (pxBytes.Overlaps(maskBytes) || pxBytes.Overlaps(axBytes) || pxBytes.Overlaps(ayBytes) ||
+            pyBytes.Overlaps(maskBytes) || pyBytes.Overlaps(axBytes) || pyBytes.Overlaps(ayBytes) ||
+            vxBytes.Overlaps(maskBytes) || vxBytes.Overlaps(axBytes) || vxBytes.Overlaps(ayBytes) ||
+            vyBytes.Overlaps(maskBytes) || vyBytes.Overlaps(axBytes) || vyBytes.Overlaps(ayBytes) ||
+            pxBytes.Overlaps(pyBytes) || pxBytes.Overlaps(vxBytes) || pxBytes.Overlaps(vyBytes) ||
+            pyBytes.Overlaps(vxBytes) || pyBytes.Overlaps(vyBytes) || vxBytes.Overlaps(vyBytes))
+        {
+            throw new ArgumentException("CultMath batch integration output spans must not overlap input spans or each other.");
+        }
+
+        ValidateDynamicMask(dynamicMask);
+
         var zero = Vector<float>.Zero;
         var delta = new Vector<float>(deltaTime);
         var i = 0;
@@ -208,6 +227,19 @@ public static class BatchMath
 
         ValidateEqualLengths(dynamicMask.Length, position.Length, velocity.Length, acceleration.Length);
 
+        var maskBytes = MemoryMarshal.AsBytes(dynamicMask);
+        var posBytes = MemoryMarshal.AsBytes(position);
+        var velBytes = MemoryMarshal.AsBytes(velocity);
+        var accBytes = MemoryMarshal.AsBytes(acceleration);
+        if (posBytes.Overlaps(maskBytes) || posBytes.Overlaps(accBytes) ||
+            velBytes.Overlaps(maskBytes) || velBytes.Overlaps(accBytes) ||
+            posBytes.Overlaps(velBytes))
+        {
+            throw new ArgumentException("CultMath batch integration output spans must not overlap input spans or each other.");
+        }
+
+        ValidateDynamicMask(dynamicMask);
+
         for (var i = 0; i < position.Length; i++)
         {
             var mask = dynamicMask[i];
@@ -218,6 +250,18 @@ public static class BatchMath
 
             velocity[i] += acceleration[i] * deltaTime * mask;
             position[i] += velocity[i] * deltaTime * mask;
+        }
+    }
+
+    private static void ValidateDynamicMask(ReadOnlySpan<float> dynamicMask)
+    {
+        for (var i = 0; i < dynamicMask.Length; i++)
+        {
+            var value = dynamicMask[i];
+            if (!(value >= 0.0f && value <= 1.0f))
+            {
+                throw new ArgumentOutOfRangeException(nameof(dynamicMask), "Dynamic mask values must be finite and within [0, 1].");
+            }
         }
     }
 

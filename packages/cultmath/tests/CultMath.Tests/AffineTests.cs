@@ -755,4 +755,39 @@ public sealed class AffineTests
         var mirrorNaN = (float3)hlslSnoise.Invoke(shader, new object[] { centre, axis, float.NaN })!;
         Assert.True(float.IsNaN(mirrorNaN.z));
     }
+
+    [Fact]
+    public void FromIntervalRangeAndFrustumBallGuardInvertedAndNegativeRadiusInCSharpAndHlsl()
+    {
+        var (assembly, errors) = HlslSourceCompatibilityTests.CompileShaderMirror();
+        Assert.True(assembly is not null, string.Join(Environment.NewLine, errors));
+        var shaderType = assembly!.GetType("CultMathHlsl.HlslShader")!;
+        var shader = Activator.CreateInstance(shaderType);
+        var hlslFromIv = shaderType.GetMethod("cultmath_af_from_iv", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var hlslRange = shaderType.GetMethod("cultmath_af_range", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var hlslFrustum = shaderType.GetMethod("cultmath_af_frustum_ball", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        var infIv = new float2(float.NegativeInfinity, float.PositiveInfinity);
+        var csFromInf = af_from_iv(infIv);
+        var mirrorFromInf = (float3)hlslFromIv.Invoke(shader, new object[] { infIv })!;
+        Assert.Equal(new float3(0.0f, 0.0f, float.PositiveInfinity), csFromInf);
+        Assert.Equal(csFromInf, mirrorFromInf);
+
+        var invertedIv = new float2(3.0f, 1.0f);
+        var csInv = af_from_iv(invertedIv);
+        var mirrorInv = (float3)hlslFromIv.Invoke(shader, new object[] { invertedIv })!;
+        Assert.True(csInv.z >= 0.0f);
+        Assert.Equal(csInv, mirrorInv);
+
+        var negE = new float3(1.0f, 0.0f, -5.0f);
+        var csRange = af_range(negE);
+        var mirrorRange = (float2)hlslRange.Invoke(shader, new object[] { negE })!;
+        Assert.True(csRange.x <= csRange.y);
+        Assert.Equal(csRange, mirrorRange);
+
+        var ball = af_frustum_ball(new float2(0.1f, -0.2f), 10.0f, 2.0f, -1.0f, -5.0f);
+        var mirrorBall = (float4)hlslFrustum.Invoke(shader, new object[] { new float2(0.1f, -0.2f), 10.0f, 2.0f, -1.0f, -5.0f })!;
+        Assert.True(ball.w >= 0.0f);
+        Assert.Equal(ball, mirrorBall);
+    }
 }

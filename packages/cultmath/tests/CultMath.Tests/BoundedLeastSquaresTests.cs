@@ -1737,7 +1737,7 @@ public sealed class BoundedLeastSquaresTests
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => BoundedLeastSquares.WorkspaceLength(-1));
         Assert.Throws<OverflowException>(() => BoundedLeastSquares.WorkspaceLength(30_000));
-        Assert.Throws<OverflowException>(() =>
+        Assert.Throws<ArgumentException>(() =>
             BoundedLeastSquares.Validate(65536, 65536, ReadOnlySpan<float>.Empty, ReadOnlySpan<float>.Empty, ReadOnlySpan<float>.Empty, ReadOnlySpan<float>.Empty));
 
         var buffer = new float[64];
@@ -1747,6 +1747,11 @@ public sealed class BoundedLeastSquaresTests
         var hi = new float[] { 10f, 10f };
         var x = new float[2];
         var ws = new float[BoundedLeastSquares.WorkspaceLength(2)];
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            BoundedLeastSquares.Solve(2, 2, a, b, lo, hi, x, ws, out _, maxIterations: -1));
+        Assert.Throws<ArgumentException>(() =>
+            BoundedLeastSquares.Solve(65536, 65536, a, b, lo, hi, x, ws, out _));
 
         // x overlapping workspace
         Assert.Throws<ArgumentException>(() =>
@@ -1763,5 +1768,17 @@ public sealed class BoundedLeastSquaresTests
             BoundedLeastSquares.Solve(2, 2, buffer.AsSpan(0, 4), b, lo, hi, x, buffer.AsSpan(2, ws.Length), out _));
         Assert.Throws<ArgumentException>(() =>
             BoundedLeastSquares.Solve(2, 2, a, buffer.AsSpan(0, 2), lo, hi, x, buffer.AsSpan(1, ws.Length), out _));
+    }
+
+    [Fact]
+    public void NonFiniteIterateOrGradientNeverReportsConverged()
+    {
+        Assert.True(BoundedLeastSquares.FreeSetViolated(new[] { double.NaN }, new[] { 0 }, 1, 1.0, null));
+
+        var mark = double.PositiveInfinity;
+        Assert.False(BoundedLeastSquares.JudgePass(-1, false, 1.0, ref mark, new[] { double.NaN }, new[] { 0.0 }, new[] { 0.0 }, 1, null));
+        Assert.False(BoundedLeastSquares.JudgePass(-1, false, 1.0, ref mark, new[] { double.PositiveInfinity }, new[] { 0.0 }, new[] { 0.0 }, 1, null));
+        Assert.False(BoundedLeastSquares.JudgePass(-1, false, 1.0, ref mark, new[] { 0.0 }, new[] { double.NaN }, new[] { 0.0 }, 1, null));
+        Assert.False(BoundedLeastSquares.JudgePass(-1, true, 1.0, ref mark, new[] { 1e200 }, new[] { 1e200 }, new[] { 0.0 }, 1, null));
     }
 }

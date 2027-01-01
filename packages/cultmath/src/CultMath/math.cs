@@ -953,8 +953,18 @@ public static partial class math
             return a.w < b.w ? a : b;
         }
 
-        var h = saturate(0.5f + 0.5f * (b.w - a.w) / k);
-        var value = lerp(b.w, a.w, h) - k * h * (1.0f - h);
+        var h = a.w == b.w ? 0.5f : saturate(0.5f + 0.5f * (b.w - a.w) / k);
+        if (h <= 0.0f)
+        {
+            return b;
+        }
+
+        if (h >= 1.0f)
+        {
+            return a;
+        }
+
+        var value = a.w == b.w ? a.w - 0.25f * k : lerp(b.w, a.w, h) - k * h * (1.0f - h);
         var gradient = lerp(new float3(b.x, b.y, b.z), new float3(a.x, a.y, a.z), h);
         return new float4(gradient, value);
     }

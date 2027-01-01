@@ -556,8 +556,18 @@ float4 cultmath_smin_grad(float4 a, float4 b, float k)
         return a.w < b.w ? a : b;
     }
 
-    float h = saturate(0.5 + 0.5 * (b.w - a.w) / k);
-    float value = lerp(b.w, a.w, h) - k * h * (1.0 - h);
+    float h = a.w == b.w ? 0.5 : saturate(0.5 + 0.5 * (b.w - a.w) / k);
+    if (h <= 0.0)
+    {
+        return b;
+    }
+
+    if (h >= 1.0)
+    {
+        return a;
+    }
+
+    float value = a.w == b.w ? a.w - 0.25 * k : lerp(b.w, a.w, h) - k * h * (1.0 - h);
     float3 gradient = lerp(b.xyz, a.xyz, h);
     return float4(gradient, value);
 }
@@ -766,6 +776,7 @@ float cultmath_lattice_smooth_step(float m, float d, float f1, float smoothing)
 
 float4 cultmath_power_border(float3 p, float4 sites[CULTMATH_MAX_SITES], int count)
 {
+    count = min(max(count, 0), CULTMATH_MAX_SITES);
     CultSiteCells cells = cultmath_site_cells_empty();
     for (int i = 0; i < count; i++)
         cells = cultmath_site_cells_insert(cells, cultmath_power_score(p, sites[i]), i);
@@ -790,6 +801,7 @@ float cultmath_lattice_cell_distance(float2 q, float2 cell, float time, float dr
 float4 cultmath_weighted_lattice_cells(float2 p, float time, float4 bodies[CULTMATH_MAX_SITES], int count, float cellSize, float drift,
     float boost, float falloff, float smoothing, float2 stretchNormal, float stretch)
 {
+    count = min(max(count, 0), CULTMATH_MAX_SITES);
     float scale = max(abs(stretchNormal.x), abs(stretchNormal.y));
     float2 normal = float2(1.0, 0.0);
     if (scale > 0.0)

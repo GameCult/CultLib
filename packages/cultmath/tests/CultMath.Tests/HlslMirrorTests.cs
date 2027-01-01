@@ -62,6 +62,35 @@ public sealed class HlslMirrorTests
         Assert.DoesNotContain("cultmath_normalize", include);
     }
 
+    [Fact]
+    public void HlslPowerBorderAndWeightedLatticeClampOutOfRangeSiteCount()
+    {
+        var (assembly, errors) = HlslSourceCompatibilityTests.CompileShaderMirror();
+        Assert.True(assembly is not null, string.Join(Environment.NewLine, errors));
+        var shaderType = assembly!.GetType("CultMathHlsl.HlslShader")!;
+        var shader = Activator.CreateInstance(shaderType);
+        var powerBorder = shaderType.GetMethod("cultmath_power_border", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var latticeCells = shaderType.GetMethod("cultmath_weighted_lattice_cells", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        var sites = new float4[128];
+        for (var i = 0; i < sites.Length; i++)
+        {
+            sites[i] = new float4(i * 10.0f, 0.0f, 0.0f, 1.0f);
+        }
+
+        // count > CULTMATH_MAX_SITES (128) and count < 0 must clamp without IndexOutOfRangeException.
+        var clampedBorder = (float4)powerBorder.Invoke(shader, new object[] { float3.zero, sites, 200 })!;
+        var exactBorder = (float4)powerBorder.Invoke(shader, new object[] { float3.zero, sites, 128 })!;
+        Assert.Equal(exactBorder, clampedBorder);
+
+        var negativeBorder = (float4)powerBorder.Invoke(shader, new object[] { float3.zero, sites, -5 })!;
+        Assert.Equal(new float4(0.0f, 0.0f, 0.0f, 1.0e30f), negativeBorder);
+
+        var clampedLattice = (float4)latticeCells.Invoke(shader, new object[] { float2.zero, 0.0f, sites, 200, 100.0f, 0.5f, 1.0f, 50.0f, 0.2f, new float2(1.0f, 0.0f), 1.0f })!;
+        var exactLattice = (float4)latticeCells.Invoke(shader, new object[] { float2.zero, 0.0f, sites, 128, 100.0f, 0.5f, 1.0f, 50.0f, 0.2f, new float2(1.0f, 0.0f), 1.0f })!;
+        Assert.Equal(exactLattice, clampedLattice);
+    }
+
     [Theory]
     [InlineData("CultMath.hlsl")]
     [InlineData("CultMath.Phacelle.hlsl")]

@@ -63,8 +63,18 @@ public static partial class math
     /// </summary>
     public static float3 af_from_iv(float2 interval)
     {
+        if (float.IsNegativeInfinity(interval.x) && float.IsPositiveInfinity(interval.y))
+        {
+            return new float3(0.0f, 0.0f, float.PositiveInfinity);
+        }
+
         var x0 = interval.x * 0.5f + interval.y * 0.5f;
         var e = interval.y * 0.5f - interval.x * 0.5f;
+        if (e < 0.0f)
+        {
+            e = 0.0f;
+        }
+
         return new float3(x0, 0.0f, e + (abs(x0) + e) * 9.5367431640625e-7f + 1.17549435e-38f);
     }
 
@@ -79,7 +89,8 @@ public static partial class math
     /// </summary>
     public static float2 af_range(float3 x)
     {
-        var r = abs(x.y) + x.z;
+        var e = x.z < 0.0f ? 0.0f : x.z;
+        var r = abs(x.y) + e;
         var w = abs(x.x) * 9.5367431640625e-7f + r * 9.5367431640625e-7f;
         var lo = x.x - r - w;
         var hi = x.x + r + w;
@@ -246,8 +257,13 @@ public static partial class math
         var h = (z1 - z0) * 0.5f;
         var cx = centreSlope.x * zm;
         var cy = centreSlope.y * zm;
-        var spread = (abs(centreSlope.x) + abs(centreSlope.y) + 1.0f) * h;
+        var spread = (abs(centreSlope.x) + abs(centreSlope.y) + 1.0f) * abs(h);
         var radius = z1 * footprintPerDepth + warpVariation;
+        if (radius < 0.0f)
+        {
+            radius = 0.0f;
+        }
+
         radius += (abs(cx) + abs(cy) + abs(zm) + spread + radius) * 9.5367431640625e-7f;
         return new float4(cx, cy, zm, radius);
     }

@@ -556,8 +556,18 @@ vec4 cultmath_smin_grad(vec4 a, vec4 b, float k)
         return a.w < b.w ? a : b;
     }
 
-    float h = clamp(0.5 + 0.5 * (b.w - a.w) / k, 0.0, 1.0);
-    float value = mix(b.w, a.w, h) - k * h * (1.0 - h);
+    float h = a.w == b.w ? 0.5 : clamp(0.5 + 0.5 * (b.w - a.w) / k, 0.0, 1.0);
+    if (h <= 0.0)
+    {
+        return b;
+    }
+
+    if (h >= 1.0)
+    {
+        return a;
+    }
+
+    float value = a.w == b.w ? a.w - 0.25 * k : mix(b.w, a.w, h) - k * h * (1.0 - h);
     vec3 gradient = mix(b.xyz, a.xyz, h);
     return vec4(gradient, value);
 }
@@ -766,6 +776,7 @@ float cultmath_lattice_smooth_step(float m, float d, float f1, float smoothing)
 
 vec4 cultmath_power_border(vec3 p, vec4 sites[CULTMATH_MAX_SITES], int count)
 {
+    count = min(max(count, 0), CULTMATH_MAX_SITES);
     CultSiteCells cells = cultmath_site_cells_empty();
     for (int i = 0; i < count; i++)
         cells = cultmath_site_cells_insert(cells, cultmath_power_score(p, sites[i]), i);
@@ -790,6 +801,7 @@ float cultmath_lattice_cell_distance(vec2 q, vec2 cell, float time, float drift,
 vec4 cultmath_weighted_lattice_cells(vec2 p, float time, vec4 bodies[CULTMATH_MAX_SITES], int count, float cellSize, float drift,
     float boost, float falloff, float smoothing, vec2 stretchNormal, float stretch)
 {
+    count = min(max(count, 0), CULTMATH_MAX_SITES);
     float scale = max(abs(stretchNormal.x), abs(stretchNormal.y));
     vec2 normal = vec2(1.0, 0.0);
     if (scale > 0.0)
@@ -907,6 +919,11 @@ vec2 cultmath_iv_scale(vec2 a, float s) { return s >= 0.0 ? vec2(a.x * s, a.y * 
 
 vec2 cultmath_iv_abs(vec2 a)
 {
+    if ((floatBitsToUint(a.x) & 0x7fffffffu) > 0x7f800000u || (floatBitsToUint(a.y) & 0x7fffffffu) > 0x7f800000u)
+    {
+        return vec2(uintBitsToFloat(0x7fc00000u), uintBitsToFloat(0x7fc00000u));
+    }
+
     if (a.x >= 0.0)
         return a;
     if (a.y <= 0.0)
@@ -941,7 +958,7 @@ vec2 cultmath_iv_exp(vec2 a)
     float lo = exp(a.x);
     float hi = exp(a.y);
     return vec2(
-        lo > 0.0 ? uintBitsToFloat(floatBitsToUint(lo) - 1u) : 0.0,
+        (floatBitsToUint(lo) & 0x7fffffffu) > 0x7f800000u ? lo : (lo > 0.0 ? uintBitsToFloat(floatBitsToUint(lo) - 1u) : 0.0),
         (floatBitsToUint(hi) & 0x7fffffffu) >= 0x7f800000u ? hi : uintBitsToFloat(floatBitsToUint(hi) + 1u));
 }
 
@@ -1020,6 +1037,11 @@ vec4 cultmath_iv_frustum_ball(vec2 centreSlope, float z0, float z1, float footpr
     float cx = centreSlope.x * zm;
     float cy = centreSlope.y * zm;
     float radius = (z1 - z0) * 0.5 * axis + z1 * footprintPerDepth + warp;
+    if (radius < 0.0)
+    {
+        radius = 0.0;
+    }
+
     radius += (abs(cx) + abs(cy) + abs(zm) + radius) * 9.5367431640625e-7;
     return vec4(cx, cy, zm, radius);
 }
@@ -1055,8 +1077,18 @@ vec3 cultmath_af_symbol(float x0, float a) { return vec3(x0, a, 0.0); }
 
 vec3 cultmath_af_from_iv(vec2 interval)
 {
+    if (floatBitsToUint(interval.x) == 0xff800000u && floatBitsToUint(interval.y) == 0x7f800000u)
+    {
+        return vec3(0.0, 0.0, uintBitsToFloat(0x7f800000u));
+    }
+
     float x0 = interval.x * 0.5 + interval.y * 0.5;
     float e = interval.y * 0.5 - interval.x * 0.5;
+    if (e < 0.0)
+    {
+        e = 0.0;
+    }
+
     return vec3(x0, 0.0, e + (abs(x0) + e) * 9.5367431640625e-7 + 1.17549435e-38);
 }
 
@@ -1064,7 +1096,8 @@ vec3 cultmath_af_from_iv(vec2 interval)
 // compares fast, so a test that needs NaN to make `lo == lo` false is deleted under its default flags.
 vec2 cultmath_af_range(vec3 x)
 {
-    float r = abs(x.y) + x.z;
+    float e = x.z < 0.0 ? 0.0 : x.z;
+    float r = abs(x.y) + e;
     float w = abs(x.x) * 9.5367431640625e-7 + r * 9.5367431640625e-7;
     float lo = x.x - r - w;
     float hi = x.x + r + w;
@@ -1166,8 +1199,13 @@ vec4 cultmath_af_frustum_ball(vec2 centreSlope, float z0, float z1, float footpr
     float h = (z1 - z0) * 0.5;
     float cx = centreSlope.x * zm;
     float cy = centreSlope.y * zm;
-    float spread = (abs(centreSlope.x) + abs(centreSlope.y) + 1.0) * h;
+    float spread = (abs(centreSlope.x) + abs(centreSlope.y) + 1.0) * abs(h);
     float radius = z1 * footprintPerDepth + warpVariation;
+    if (radius < 0.0)
+    {
+        radius = 0.0;
+    }
+
     radius += (abs(cx) + abs(cy) + abs(zm) + spread + radius) * 9.5367431640625e-7;
     return vec4(cx, cy, zm, radius);
 }

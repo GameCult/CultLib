@@ -372,4 +372,39 @@ public sealed class IntervalTests
             Assert.False(float.IsNaN(mirrorExp.y));
         }
     }
+
+    [Fact]
+    public void AbsExpAndFrustumBallGuardNaNAndNegativeRadiusInCSharpAndHlsl()
+    {
+        var (assembly, errors) = HlslSourceCompatibilityTests.CompileShaderMirror();
+        Assert.True(assembly is not null, string.Join(Environment.NewLine, errors));
+        var shaderType = assembly!.GetType("CultMathHlsl.HlslShader")!;
+        var shader = Activator.CreateInstance(shaderType);
+        var hlslAbs = shaderType.GetMethod("cultmath_iv_abs", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var hlslExp = shaderType.GetMethod("cultmath_iv_exp", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var hlslFrustum = shaderType.GetMethod("cultmath_iv_frustum_ball", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        foreach (var bad in new[]
+        {
+            new float2(float.NaN, float.NaN),
+            new float2(float.NaN, 1.0f),
+            new float2(-1.0f, float.NaN),
+        })
+        {
+            var csAbs = iv_abs(bad);
+            var mirrorAbs = (float2)hlslAbs.Invoke(shader, new object[] { bad })!;
+            Assert.True(float.IsNaN(csAbs.x) && float.IsNaN(csAbs.y));
+            Assert.True(float.IsNaN(mirrorAbs.x) && float.IsNaN(mirrorAbs.y));
+        }
+
+        var expNan = iv_exp(new float2(float.NaN, 1.0f));
+        var mirrorExpNan = (float2)hlslExp.Invoke(shader, new object[] { new float2(float.NaN, 1.0f) })!;
+        Assert.True(float.IsNaN(expNan.x) && !float.IsNaN(expNan.y));
+        Assert.True(float.IsNaN(mirrorExpNan.x) && !float.IsNaN(mirrorExpNan.y));
+
+        var ball = iv_frustum_ball(new float2(0.1f, -0.2f), 10.0f, 2.0f, -1.0f, -5.0f);
+        var mirrorBall = (float4)hlslFrustum.Invoke(shader, new object[] { new float2(0.1f, -0.2f), 10.0f, 2.0f, -1.0f, -5.0f })!;
+        Assert.True(ball.w >= 0.0f);
+        Assert.Equal(ball, mirrorBall);
+    }
 }
