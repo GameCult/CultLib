@@ -15,6 +15,7 @@ import {
 } from "@gamecult/cultnet-ts/contracts";
 
 import {
+  computeReconnectDelayMs,
   CultMeshBrowserClient,
   CultMeshBrowserOperationError,
   CultMeshBrowserOdinRendezvous,
@@ -1005,4 +1006,178 @@ test("decodeCultNetPayload reads a payload through the definition it is given: p
 test("decodeCultNetPayload refuses a payload that is not messagepack, naming the encoding and not the payload", () => {
   const record = { schemaId: "t.v0", recordKey: "k", payloadEncoding: "json", payload: documentPayloadFromBytes(encodeWireValue("secret-value")) } as unknown as CultNetRawDocumentRecord;
   assert.throws(() => decodeCultNetPayload(record, counterDocument), (error: Error) => error.message === "Unsupported CultNet document payload 'json'.");
+});
+
+test("computeReconnectDelayMs grows exponentially with cap and jitter", () => {
+  assert.equal(computeReconnectDelayMs(100, 1000, 0, 0), 100);
+  assert.equal(computeReconnectDelayMs(100, 1000, 1, 0), 200);
+  assert.equal(computeReconnectDelayMs(100, 1000, 2, 0), 400);
+  assert.equal(computeReconnectDelayMs(100, 1000, 3, 0), 800);
+  assert.equal(computeReconnectDelayMs(100, 1000, 4, 0), 1000);
+  assert.equal(computeReconnectDelayMs(100, 1000, 10, 0), 1000);
+  assert.equal(computeReconnectDelayMs(100, 1000, 2, 0.25, () => 0), 400);
+  assert.equal(computeReconnectDelayMs(100, 1000, 2, 0.25, () => 1), 300);
+});
+
+test("browser client uses exponential backoff, enforces maxReconnectAttempts, and detects half-open sockets via heartbeatTimeoutMs", async () => {
+  let failOpen = false;
+  let openAttempts = 0;
+  let currentSocket: FakeSocket | undefined;
+  const baseRoute: CultMeshBrowserRoute = {
+    verseId: "sample.counter",
+    authorityRuntimeId: "sample.counter-daemon",
+    endpoint: "ws://127.0.0.1:4999/mesh",
+    protocolId: "cultmesh.documents.v1",
+    protocolIds: ["cultmesh.documents.v1"],
+    priority: 0,
+    generation: "gen-1",
+  };
+  const client = await CultMeshBrowserClient.connect({
+    ...baseRoute,
+    runtimeId: "browser-backoff-test",
+    rendezvous: { resolve: async () => baseRoute },
+    trust: localTrust,
+    reconnectDelayMs: 15,
+    maxReconnectDelayMs: 60,
+    maxReconnectAttempts: 2,
+    reconnectJitterRatio: 0,
+    heartbeatIntervalMs: 20,
+    heartbeatTimeoutMs: 35,
+    socketFactory: () => {
+      openAttempts += 1;
+      const socket = new FakeSocket(wire => {
+        if (failOpen) return;
+        const message = parseCultNetMessage(decodeWireValue(wire));
+        if (message.schemaVersion === "cultmesh.session_open.v2") {
+          queueMicrotask(() => socket.deliver({
+            schemaVersion: "cultmesh.session_accepted.v2",
+            messageId: message.messageId,
+            accepted: true,
+            verseId: message.verseId,
+            authorityRuntimeId: message.authorityRuntimeId,
+            protocolId: message.protocolId,
+            routeGeneration: message.routeGeneration,
+            clientNonce: message.clientNonce,
+            providerKeyId: "",
+            providerSignature: "",
+          }));
+        }
+      }, () => undefined);
+      if (failOpen) {
+        queueMicrotask(() => socket.close(1006, "refused"));
+      }
+      currentSocket = socket;
+      return socket;
+    },
+  });
+
+  // Half-open silence triggers heartbeat timeout and reconnects.
+  const firstOpenCount = openAttempts;
+  await new Promise(resolve => setTimeout(resolve, 110));
+  assert.ok(openAttempts > firstOpenCount, "expected heartbeatTimeoutMs to detect silence and reconnect");
+
+  // Once reconnects begin failing permanently, maxReconnectAttempts=2 stops attempts instead of looping forever.
+  failOpen = true;
+  const attemptsBeforeClose = openAttempts;
+  currentSocket?.close(1006, "drop");
+  await new Promise(resolve => setTimeout(resolve, 180));
+  assert.equal(openAttempts - attemptsBeforeClose, 2);
+  await client.dispose();
+});
+
+test("rejectCorrelated correlates strictly by messageId and never rejects unrelated pending operations", async () => {
+  let socket!: FakeSocket;
+  const baseRoute: CultMeshBrowserRoute = {
+    verseId: "sample.counter",
+    authorityRuntimeId: "sample.counter-daemon",
+    endpoint: "ws://127.0.0.1:4998/mesh",
+    protocolId: "cultmesh.documents.v1",
+    protocolIds: ["cultmesh.documents.v1"],
+    priority: 0,
+    generation: "gen-1",
+  };
+  const client = await CultMeshBrowserClient.connect({
+    ...baseRoute,
+    runtimeId: "browser-error-correlation-test",
+    rendezvous: { resolve: async () => baseRoute },
+    trust: localTrust,
+    requestTimeoutMs: 2_000,
+    socketFactory: () => {
+      socket = new FakeSocket(wire => {
+        const message = parseCultNetMessage(decodeWireValue(wire));
+        if (message.schemaVersion === "cultmesh.session_open.v2") {
+          queueMicrotask(() => socket.deliver({
+            schemaVersion: "cultmesh.session_accepted.v2",
+            messageId: message.messageId,
+            accepted: true,
+            verseId: message.verseId,
+            authorityRuntimeId: message.authorityRuntimeId,
+            protocolId: message.protocolId,
+            routeGeneration: message.routeGeneration,
+            clientNonce: message.clientNonce,
+            providerKeyId: "",
+            providerSignature: "",
+          }));
+          return;
+        }
+        if (message.schemaVersion === "cultnet.operation_request.v0") {
+          if (message.messageId === "op-unrelated") {
+            // Simulate an unrelated un-correlated subscription cultnet.error.v0 arriving while op-unrelated is the lone pending op.
+            queueMicrotask(() => socket.deliver({
+              schemaVersion: "cultnet.error.v0",
+              error: "unrelated subscription error",
+              routingHint: null,
+              code: null,
+              details: null,
+            }));
+            setTimeout(() => socket.deliver({
+              schemaVersion: "cultnet.operation_response.v0",
+              messageId: "op-unrelated",
+              serviceId: "sample.counter",
+              operation: "ping",
+              status: "accepted",
+              payloadSchema: "sample.result.v1",
+              payloadEncoding: "messagepack-base64",
+              payload: bytesToBase64(encodeWireValue({ ok: true })),
+              sourceRuntimeId: baseRoute.authorityRuntimeId,
+            }), 25);
+          } else if (message.messageId === "op-target") {
+            queueMicrotask(() => socket.deliver({
+              schemaVersion: "cultnet.error.v1",
+              messageId: "op-target",
+              error: "correlated error for op-target",
+              routingHint: null,
+              code: "message_invalid",
+              details: null,
+            }));
+          }
+        }
+      }, () => undefined);
+      return socket;
+    },
+  });
+
+  // Lone pending op MUST NOT be rejected by an un-correlated cultnet.error.v0.
+  const okResponse = await client.invoke({
+    serviceId: "sample.counter",
+    operation: "ping",
+    payloadSchema: "sample.ping.v1",
+    payload: {},
+    idempotencyKey: "op-unrelated",
+  });
+  assert.deepEqual(decodeCultNetOperationPayload<{ ok: boolean }>(okResponse), { ok: true });
+
+  // Correlated cultnet.error.v1 with exact messageId rejects only the matching operation.
+  await assert.rejects(
+    client.invoke({
+      serviceId: "sample.counter",
+      operation: "ping",
+      payloadSchema: "sample.ping.v1",
+      payload: {},
+      idempotencyKey: "op-target",
+    }),
+    /correlated error for op-target/,
+  );
+
+  await client.dispose();
 });

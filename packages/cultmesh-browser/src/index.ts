@@ -184,12 +184,38 @@ export interface CultMeshBrowserClientOptions extends CultMeshBrowserIdentity {
   rendezvous: CultMeshBrowserRendezvous;
   socketFactory?: (endpoint: string) => CultMeshBrowserSocket;
   reconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
+  maxReconnectAttempts?: number;
+  reconnectJitterRatio?: number;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  sendHeartbeat?: (socket: CultMeshBrowserSocket) => void;
   connectTimeoutMs?: number;
   requestTimeoutMs?: number;
   maxFrameBytes?: number;
   createId?: () => string;
   /** Consumer-owned authority roots. Remote sessions fail closed when omitted. */
   trust?: CultMeshBrowserAuthorityTrustPolicy;
+}
+
+/**
+ * Computes exponential backoff with optional jitter capped at `maxDelayMs`.
+ */
+export function computeReconnectDelayMs(
+  baseDelayMs: number,
+  maxDelayMs: number,
+  attempt: number,
+  jitterRatio = 0.25,
+  random: () => number = Math.random,
+): number {
+  const safeBase = Math.max(1, baseDelayMs);
+  const safeMax = Math.max(safeBase, maxDelayMs);
+  const exponent = Math.min(Math.max(0, attempt), 30);
+  const capped = Math.min(safeMax, safeBase * (2 ** exponent));
+  if (jitterRatio <= 0) return Math.round(capped);
+  const clampedJitter = Math.min(1, jitterRatio);
+  const factor = 1 - clampedJitter * Math.max(0, Math.min(1, random()));
+  return Math.max(0, Math.round(capped * factor));
 }
 
 export interface CultMeshRawDocumentLeaseOptions {
@@ -297,14 +323,18 @@ export class CultMeshRawDocumentLease implements Disposable {
 export class CultMeshBrowserClient implements AsyncDisposable {
   readonly identity: CultMeshBrowserIdentity;
   readonly runtimeId: string;
-  #options: Required<Omit<CultMeshBrowserClientOptions, "socketFactory">> & {
+  #options: Required<Omit<CultMeshBrowserClientOptions, "socketFactory" | "sendHeartbeat">> & {
     socketFactory: (endpoint: string) => CultMeshBrowserSocket;
+    sendHeartbeat?: (socket: CultMeshBrowserSocket) => void;
   };
   #socket: CultMeshBrowserSocket | undefined;
   #socketGeneration = 0;
   #state: CultMeshConnectionState = "connecting";
   #disposed = false;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  #reconnectAttempts = 0;
+  #heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  #lastInboundAtMs = 0;
   #connectPromise: Promise<void> | undefined;
   #leases = new Map<string, CultMeshRawDocumentLease>();
   #openingLeases = new Map<string, CultMeshRawDocumentLease>();
@@ -316,11 +346,35 @@ export class CultMeshBrowserClient implements AsyncDisposable {
     requireText(options.verseId, "verseId");
     requireText(options.authorityRuntimeId, "authorityRuntimeId");
     requireText(options.runtimeId, "runtimeId");
+    const reconnectDelayMs = options.reconnectDelayMs ?? 250;
+    const maxReconnectDelayMs = options.maxReconnectDelayMs ?? Math.max(30_000, reconnectDelayMs);
+    const maxReconnectAttempts = options.maxReconnectAttempts ?? Number.POSITIVE_INFINITY;
+    const reconnectJitterRatio = options.reconnectJitterRatio ?? 0.25;
+    const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 0;
+    const heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? (heartbeatIntervalMs > 0 ? heartbeatIntervalMs * 2 : 0);
+    if (reconnectDelayMs <= 0) throw new Error("CultMesh browser reconnectDelayMs must be positive.");
+    if (maxReconnectDelayMs < reconnectDelayMs) {
+      throw new Error("CultMesh browser maxReconnectDelayMs must be at least reconnectDelayMs.");
+    }
+    if (maxReconnectAttempts < 0) {
+      throw new Error("CultMesh browser maxReconnectAttempts must not be negative.");
+    }
+    if (reconnectJitterRatio < 0 || reconnectJitterRatio > 1) {
+      throw new Error("CultMesh browser reconnectJitterRatio must be in [0, 1].");
+    }
+    if (heartbeatIntervalMs < 0 || heartbeatTimeoutMs < 0) {
+      throw new Error("CultMesh browser heartbeat timings must not be negative.");
+    }
     this.identity = { verseId: options.verseId, authorityRuntimeId: options.authorityRuntimeId };
     this.runtimeId = options.runtimeId;
     this.#options = {
       ...options,
-      reconnectDelayMs: options.reconnectDelayMs ?? 250,
+      reconnectDelayMs,
+      maxReconnectDelayMs,
+      maxReconnectAttempts,
+      reconnectJitterRatio,
+      heartbeatIntervalMs,
+      heartbeatTimeoutMs,
       connectTimeoutMs: options.connectTimeoutMs ?? 10_000,
       requestTimeoutMs: options.requestTimeoutMs ?? 10_000,
       maxFrameBytes: options.maxFrameBytes ?? 4 * 1024 * 1024,
@@ -412,6 +466,7 @@ export class CultMeshBrowserClient implements AsyncDisposable {
   async refreshRoute(): Promise<void> {
     this.throwIfDisposed();
     this.#socketGeneration++;
+    this.stopHeartbeat();
     const socket = this.#socket;
     this.#socket = undefined;
     socket?.close(1012, "CultMesh route refresh");
@@ -443,6 +498,7 @@ export class CultMeshBrowserClient implements AsyncDisposable {
     this.setState("disposed");
     if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
     this.#reconnectTimer = undefined;
+    this.stopHeartbeat();
     const error = new Error("CultMesh browser client was disposed.");
     for (const pending of this.#pendingSnapshots.values()) {
       clearTimeout(pending.timer);
@@ -609,14 +665,18 @@ export class CultMeshBrowserClient implements AsyncDisposable {
       return;
     }
     this.#socket = socket;
+    this.#reconnectAttempts = 0;
+    this.#lastInboundAtMs = Date.now();
     socket.onmessage = event => { void this.receive(event, generation); };
     socket.onerror = () => undefined;
     socket.onclose = () => this.handleClosed(generation);
     this.setState("connected");
+    this.startHeartbeat(socket, generation);
     try {
       await Promise.all([...this.#leases.values()].map(lease => this.subscribe(lease)));
       for (const pending of this.#pendingOperations.values()) this.send(pending.request);
     } catch (error) {
+      this.stopHeartbeat();
       if (this.#socket === socket) this.#socket = undefined;
       socket.onclose = null;
       socket.close(1000, "CultMesh session initialization failed");
@@ -626,6 +686,7 @@ export class CultMeshBrowserClient implements AsyncDisposable {
 
   private handleClosed(generation: number): void {
     if (this.#disposed || generation !== this.#socketGeneration) return;
+    this.stopHeartbeat();
     this.#socket = undefined;
     const error = new Error("CultMesh route closed before the provider response arrived.");
     for (const pending of this.#pendingSnapshots.values()) {
@@ -633,15 +694,12 @@ export class CultMeshBrowserClient implements AsyncDisposable {
       pending.reject(error);
     }
     this.#pendingSnapshots.clear();
-    this.setState("reconnecting");
-    this.#reconnectTimer = setTimeout(() => {
-      this.#reconnectTimer = undefined;
-      void this.connectSocket().catch(() => this.handleClosed(this.#socketGeneration));
-    }, this.#options.reconnectDelayMs);
+    this.scheduleReconnect();
   }
 
   private async receive(event: MessageEvent, generation: number): Promise<void> {
     if (this.#disposed || generation !== this.#socketGeneration) return;
+    this.#lastInboundAtMs = Date.now();
     let message: CultNetMessage;
     try {
       message = await decodeSocketMessage(event, this.#options.maxFrameBytes);
@@ -691,7 +749,13 @@ export class CultMeshBrowserClient implements AsyncDisposable {
         return;
       }
       case "cultnet.error.v0":
-        this.rejectCorrelated(message.error);
+        this.rejectCorrelated(
+          message.error,
+          (message as { messageId?: string | null }).messageId ?? null,
+        );
+        return;
+      case "cultnet.error.v1":
+        this.rejectCorrelated(message.error, message.messageId);
         return;
       default:
         return;
@@ -724,12 +788,20 @@ export class CultMeshBrowserClient implements AsyncDisposable {
     if (record?.recordKey === lease.recordKey && recordMatchesSchema(record, lease.schemaId)) lease.apply(record);
   }
 
-  private rejectCorrelated(reason: string): void {
-    if (this.#pendingOperations.size === 1) {
-      const [messageId, pending] = this.#pendingOperations.entries().next().value!;
+  private rejectCorrelated(reason: string, messageId?: string | null): void {
+    if (!messageId) return;
+    const pending = this.#pendingOperations.get(messageId);
+    if (pending) {
       this.#pendingOperations.delete(messageId);
       clearTimeout(pending.timer);
       pending.reject(new Error(reason));
+      return;
+    }
+    const snapshot = this.#pendingSnapshots.get(messageId);
+    if (snapshot) {
+      this.#pendingSnapshots.delete(messageId);
+      clearTimeout(snapshot.timer);
+      snapshot.reject(new Error(reason));
     }
   }
 
@@ -749,13 +821,79 @@ export class CultMeshBrowserClient implements AsyncDisposable {
     for (const watcher of this.#stateWatchers) watcher(state);
   }
 
+  private startHeartbeat(socket: CultMeshBrowserSocket, generation: number): void {
+    this.stopHeartbeat();
+    const timeoutMs = this.#options.heartbeatTimeoutMs;
+    const intervalMs = this.#options.heartbeatIntervalMs > 0
+      ? this.#options.heartbeatIntervalMs
+      : (timeoutMs > 0 ? Math.max(1, Math.floor(timeoutMs / 2)) : 0);
+    if (intervalMs <= 0 && timeoutMs <= 0) return;
+
+    this.#heartbeatTimer = setInterval(() => {
+      if (this.#disposed || generation !== this.#socketGeneration || this.#socket !== socket) {
+        this.stopHeartbeat();
+        return;
+      }
+      if (timeoutMs > 0 && Date.now() - this.#lastInboundAtMs >= timeoutMs) {
+        this.stopHeartbeat();
+        socket.onclose = null;
+        try {
+          socket.close(4000, "CultMesh heartbeat timeout");
+        } catch {
+          // Best-effort close on half-open socket.
+        }
+        this.handleClosed(generation);
+        return;
+      }
+      if (this.#options.sendHeartbeat) {
+        try {
+          this.#options.sendHeartbeat(socket);
+        } catch {
+          this.stopHeartbeat();
+          socket.onclose = null;
+          try {
+            socket.close(4000, "CultMesh heartbeat send failed");
+          } catch {
+            // Best-effort close.
+          }
+          this.handleClosed(generation);
+        }
+      }
+    }, intervalMs);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.#heartbeatTimer) {
+      clearInterval(this.#heartbeatTimer);
+      this.#heartbeatTimer = undefined;
+    }
+  }
+
   private scheduleReconnect(): void {
     if (this.#disposed || this.#reconnectTimer) return;
+    if (this.#reconnectAttempts >= this.#options.maxReconnectAttempts) {
+      const error = new Error(
+        `CultMesh route closed after ${this.#reconnectAttempts} reconnect attempts.`,
+      );
+      for (const pending of this.#pendingOperations.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(error);
+      }
+      this.#pendingOperations.clear();
+      return;
+    }
     this.setState("reconnecting");
+    const delayMs = computeReconnectDelayMs(
+      this.#options.reconnectDelayMs,
+      this.#options.maxReconnectDelayMs,
+      this.#reconnectAttempts,
+      this.#options.reconnectJitterRatio,
+    );
+    this.#reconnectAttempts += 1;
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = undefined;
       void this.connectSocket().catch(() => this.scheduleReconnect());
-    }, this.#options.reconnectDelayMs);
+    }, delayMs);
   }
 
   private throwIfDisposed(): void {
