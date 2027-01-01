@@ -354,6 +354,12 @@ impl Default for TrustPolicy {
 }
 
 impl TrustPolicy {
+    /// Creates a fail-closed empty allowlist trust policy.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Pins a single expected [`PeerId`].
     #[must_use]
     pub const fn pinned(peer_id: PeerId) -> Self {

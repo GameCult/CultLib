@@ -1,19 +1,20 @@
 #![allow(clippy::missing_safety_doc)] // C ABI safety contracts live in include/cultnet_quic.h.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::{offset_of, size_of};
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use quinn::{RecvStream, SendStream, VarInt};
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Runtime as TokioRuntime};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
 use crate::config::QuicConfig;
 use crate::identity::{ED25519_SPKI_LEN, PeerId, RpkIdentity, TrustPolicy};
@@ -47,8 +48,36 @@ pub const CULTNET_QUIC_TRUST_ALLOW_LIST: u32 = 0;
 pub const CULTNET_QUIC_TRUST_ALLOW_ANY_RPK: u32 = 1;
 
 const MAX_DATA_QUEUE_EVENTS: usize = 4096;
+const MAX_CONN_DATA_QUEUE_EVENTS: usize = 512;
+const MAX_LIFECYCLE_NEW_WORK_THRESHOLD: usize = 3584;
 const MAX_STREAM_OUTBOUND_QUEUE: usize = 256;
+const MAX_STREAM_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_HANDSHAKES: usize = 128;
+const MAX_ENDPOINT_CONNECTIONS: usize = 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ALLOW_LIST_COUNT: usize = 1_048_576;
 const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    static LAST_FFI_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+fn set_last_error(msg: impl Into<String>) {
+    let s = msg.into();
+    LAST_FFI_ERROR.with(|cell| {
+        *cell.borrow_mut() = s;
+    });
+}
+
+fn clear_last_error() {
+    LAST_FFI_ERROR.with(|cell| {
+        cell.borrow_mut().clear();
+    });
+}
+
+fn get_last_error() -> String {
+    LAST_FFI_ERROR.with(|cell| cell.borrow().clone())
+}
 
 /// 80-byte C ABI event matching `include/cultnet_quic.h`.
 #[repr(C)]
@@ -76,16 +105,25 @@ const _: () = assert!(offset_of!(CultNetQuicEvent, payload_length) == 40);
 const _: () = assert!(offset_of!(CultNetQuicEvent, reserved) == 44);
 const _: () = assert!(offset_of!(CultNetQuicEvent, peer_id) == 48);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventQueueKind {
+    Data,
+    LifecycleNewWork,
+    LifecycleTerminal,
+}
+
 struct QueuedEvent {
     header: CultNetQuicEvent,
     payload: Vec<u8>,
-    is_data_event: bool,
+    kind: EventQueueKind,
 }
 
 #[derive(Default)]
 struct EventQueueState {
     events: VecDeque<QueuedEvent>,
     data_event_count: usize,
+    new_work_lifecycle_count: usize,
+    per_conn_data_events: HashMap<u64, usize>,
     closing: bool,
 }
 
@@ -125,9 +163,23 @@ struct ConnectionEntry {
     state: Mutex<ConnectionLifecycleState>,
 }
 
+struct OutboundBytesReservation {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for OutboundBytesReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
 struct StreamOutboundWrite {
     data: Bytes,
     fin: bool,
+    _reservation: OutboundBytesReservation,
 }
 
 struct StreamEntry {
@@ -136,6 +188,7 @@ struct StreamEntry {
     stream_id: u64,
     conn_entry: Arc<ConnectionEntry>,
     tx: Mutex<Option<mpsc::Sender<StreamOutboundWrite>>>,
+    outbound_bytes: Arc<AtomicUsize>,
     closed_emitted: AtomicBool,
     local_close_tx: watch::Sender<bool>,
     abort_code: AtomicU64,
@@ -152,7 +205,6 @@ struct RuntimeInner {
     endpoints: Mutex<HashMap<u64, Arc<EndpointEntry>>>,
     connections: Mutex<HashMap<u64, Arc<ConnectionEntry>>>,
     streams: Mutex<HashMap<u64, Arc<StreamEntry>>>,
-    last_error: Mutex<String>,
 }
 
 struct RuntimeHandle {
@@ -195,13 +247,29 @@ impl RuntimeInner {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn set_error(&self, msg: impl Into<String>) {
-        if let Ok(mut err) = self.last_error.lock() {
-            *err = msg.into();
-        }
+    fn is_lifecycle_queue_saturated(&self) -> bool {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.closing || q.new_work_lifecycle_count >= MAX_LIFECYCLE_NEW_WORK_THRESHOLD
     }
 
-    fn push_lifecycle_event(&self, header: CultNetQuicEvent, payload: Vec<u8>) {
+    fn try_push_lifecycle_event(&self, header: CultNetQuicEvent, payload: Vec<u8>) -> bool {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closing || q.new_work_lifecycle_count >= MAX_LIFECYCLE_NEW_WORK_THRESHOLD {
+            return false;
+        }
+        q.new_work_lifecycle_count += 1;
+        q.events.push_back(QueuedEvent {
+            header,
+            payload,
+            kind: EventQueueKind::LifecycleNewWork,
+        });
+        self.queue_cv.notify_all();
+        true
+    }
+
+    /// Terminal lifecycle events (`CONNECTION_SHUTDOWN`, `STREAM_CLOSED`, `ENDPOINT_CLOSED`)
+    /// are never dropped so every open host handle receives its terminal cleanup event.
+    fn push_terminal_lifecycle_event(&self, header: CultNetQuicEvent, payload: Vec<u8>) {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if q.closing {
             return;
@@ -209,7 +277,7 @@ impl RuntimeInner {
         q.events.push_back(QueuedEvent {
             header,
             payload,
-            is_data_event: false,
+            kind: EventQueueKind::LifecycleTerminal,
         });
         self.queue_cv.notify_all();
     }
@@ -252,12 +320,22 @@ impl RuntimeInner {
                 if q.closing {
                     return false;
                 }
-                if q.data_event_count < MAX_DATA_QUEUE_EVENTS {
+                let conn_queued = q
+                    .per_conn_data_events
+                    .get(&conn_entry.connection_id)
+                    .copied()
+                    .unwrap_or(0);
+                if q.data_event_count < MAX_DATA_QUEUE_EVENTS
+                    && conn_queued < MAX_CONN_DATA_QUEUE_EVENTS
+                {
                     q.data_event_count += 1;
+                    *q.per_conn_data_events
+                        .entry(conn_entry.connection_id)
+                        .or_insert(0) += 1;
                     q.events.push_back(QueuedEvent {
                         header,
                         payload,
-                        is_data_event: true,
+                        kind: EventQueueKind::Data,
                     });
                     self.queue_cv.notify_all();
                     return true;
@@ -332,7 +410,7 @@ fn emit_stream_closed_once(inner: &RuntimeInner, entry: &StreamEntry, code: u64)
         *tx_guard = None;
     }
     if !conn_state.shutdown_emitted {
-        inner.push_lifecycle_event(
+        inner.push_terminal_lifecycle_event(
             CultNetQuicEvent {
                 event_type: CULTNET_QUIC_EVENT_STREAM_CLOSED,
                 flags: CULTNET_QUIC_FLAG_NONE,
@@ -374,7 +452,7 @@ fn emit_connection_shutdown_internal(
                 if let Ok(mut tx_guard) = se.tx.lock() {
                     *tx_guard = None;
                 }
-                inner.push_lifecycle_event(
+                inner.push_terminal_lifecycle_event(
                     CultNetQuicEvent {
                         event_type: CULTNET_QUIC_EVENT_STREAM_CLOSED,
                         flags: CULTNET_QUIC_FLAG_NONE,
@@ -406,7 +484,7 @@ fn emit_connection_shutdown_internal(
             .and_then(|p| *p)
             .map(|p| *p.as_bytes())
             .unwrap_or([0u8; 32]);
-        inner.push_lifecycle_event(
+        inner.push_terminal_lifecycle_event(
             CultNetQuicEvent {
                 event_type: CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN,
                 flags: CULTNET_QUIC_FLAG_NONE,
@@ -462,7 +540,7 @@ fn close_endpoint_entry(inner: &RuntimeInner, entry: &EndpointEntry) {
         }
     }
     entry.endpoint.close(0, b"endpoint closed");
-    inner.push_lifecycle_event(
+    inner.push_terminal_lifecycle_event(
         CultNetQuicEvent {
             event_type: CULTNET_QUIC_EVENT_ENDPOINT_CLOSED,
             flags: CULTNET_QUIC_FLAG_NONE,
@@ -492,8 +570,8 @@ where
 fn register_inbound_stream(
     inner: &Arc<RuntimeInner>,
     conn_entry: &Arc<ConnectionEntry>,
-    send: Option<SendStream>,
-    recv: RecvStream,
+    mut send: Option<SendStream>,
+    mut recv: RecvStream,
     unidirectional: bool,
 ) {
     let (stream_entry, rx, cancel_rx) = {
@@ -502,6 +580,34 @@ fn register_inbound_stream(
             return;
         }
         let stream_id = inner.next_id();
+        let flags = if unidirectional {
+            CULTNET_QUIC_FLAG_UNIDIRECTIONAL
+        } else {
+            CULTNET_QUIC_FLAG_NONE
+        };
+        // Emit STREAM_OPENED under conn_state lock before inserting or spawning pumps.
+        if !inner.try_push_lifecycle_event(
+            CultNetQuicEvent {
+                event_type: CULTNET_QUIC_EVENT_STREAM_OPENED,
+                flags,
+                endpoint_id: conn_entry.endpoint_id,
+                connection_id: conn_entry.connection_id,
+                stream_id,
+                code: 0,
+                payload_length: 0,
+                reserved: 0,
+                peer_id: [0u8; 32],
+            },
+            Vec::new(),
+        ) {
+            drop(conn_state);
+            let _ = recv.stop(VarInt::from_u32(0));
+            if let Some(ref mut s) = send {
+                let _ = s.reset(VarInt::from_u32(0));
+            }
+            return;
+        }
+
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (local_close_tx, _) = watch::channel(false);
         let (tx, rx) = if send.is_some() {
@@ -516,6 +622,7 @@ fn register_inbound_stream(
             stream_id,
             conn_entry: Arc::clone(conn_entry),
             tx: Mutex::new(tx),
+            outbound_bytes: Arc::new(AtomicUsize::new(0)),
             closed_emitted: AtomicBool::new(false),
             local_close_tx,
             abort_code: AtomicU64::new(0),
@@ -528,26 +635,6 @@ fn register_inbound_stream(
             streams.insert(stream_id, Arc::clone(&stream_entry));
         }
 
-        let flags = if unidirectional {
-            CULTNET_QUIC_FLAG_UNIDIRECTIONAL
-        } else {
-            CULTNET_QUIC_FLAG_NONE
-        };
-        // Emit STREAM_OPENED under conn_state lock before spawning read/write pumps.
-        inner.push_lifecycle_event(
-            CultNetQuicEvent {
-                event_type: CULTNET_QUIC_EVENT_STREAM_OPENED,
-                flags,
-                endpoint_id: conn_entry.endpoint_id,
-                connection_id: conn_entry.connection_id,
-                stream_id,
-                code: 0,
-                payload_length: 0,
-                reserved: 0,
-                peer_id: [0u8; 32],
-            },
-            Vec::new(),
-        );
         (stream_entry, rx, cancel_rx)
     };
 
@@ -605,7 +692,7 @@ async fn drive_stream_send(
             }
             cmd = rx.recv() => {
                 match cmd {
-                    Some(StreamOutboundWrite { data, fin }) => {
+                    Some(StreamOutboundWrite { data, fin, _reservation }) => {
                         if *cancel_rx.borrow() {
                             let code = entry.abort_code.load(Ordering::Acquire);
                             let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
@@ -986,7 +1073,9 @@ async fn drive_connection(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cultnet_quic_runtime_open(out_runtime: *mut *mut c_void) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
         if out_runtime.is_null() {
+            set_last_error("out_runtime pointer must not be null");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         unsafe { *out_runtime = std::ptr::null_mut() };
@@ -998,7 +1087,10 @@ pub unsafe extern "C" fn cultnet_quic_runtime_open(out_runtime: *mut *mut c_void
             .build()
         {
             Ok(rt) => rt,
-            Err(_) => return CULTNET_QUIC_ERR_INTERNAL_BASE,
+            Err(e) => {
+                set_last_error(format!("failed to create Tokio runtime: {e}"));
+                return CULTNET_QUIC_ERR_INTERNAL_BASE;
+            }
         };
 
         let (shutdown_cancel, _) = watch::channel(false);
@@ -1012,7 +1104,6 @@ pub unsafe extern "C" fn cultnet_quic_runtime_open(out_runtime: *mut *mut c_void
             endpoints: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
-            last_error: Mutex::new(String::new()),
         });
 
         let handle = Box::new(RuntimeHandle {
@@ -1080,7 +1171,9 @@ pub unsafe extern "C" fn cultnet_quic_runtime_close(runtime: *mut c_void) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cultnet_quic_generate_seed(out_seed_32: *mut u8) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
         if out_seed_32.is_null() {
+            set_last_error("out_seed_32 pointer must not be null");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         match RpkIdentity::generate() {
@@ -1089,7 +1182,10 @@ pub unsafe extern "C" fn cultnet_quic_generate_seed(out_seed_32: *mut u8) -> i32
                 dst.copy_from_slice(id.seed_bytes());
                 CULTNET_QUIC_OK
             }
-            Err(_) => CULTNET_QUIC_ERR_INTERNAL_BASE,
+            Err(e) => {
+                set_last_error(e.to_string());
+                CULTNET_QUIC_ERR_INTERNAL_BASE
+            }
         }
     }))
     .unwrap_or(CULTNET_QUIC_ERR_INTERNAL_BASE)
@@ -1102,7 +1198,9 @@ pub unsafe extern "C" fn cultnet_quic_peer_id_from_seed(
     out_spki_der_44: *mut u8,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
         if seed_32.is_null() || out_peer_id_32.is_null() {
+            set_last_error("seed_32 and out_peer_id_32 pointers must not be null");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         let mut seed = [0u8; 32];
@@ -1110,7 +1208,10 @@ pub unsafe extern "C" fn cultnet_quic_peer_id_from_seed(
         seed.copy_from_slice(src);
         let identity = match RpkIdentity::from_seed(seed) {
             Ok(id) => id,
-            Err(_) => return CULTNET_QUIC_ERR_BAD_ARGUMENT,
+            Err(e) => {
+                set_last_error(e.to_string());
+                return CULTNET_QUIC_ERR_BAD_ARGUMENT;
+            }
         };
         let out_pid = unsafe { slice::from_raw_parts_mut(out_peer_id_32, 32) };
         out_pid.copy_from_slice(identity.peer_id().as_bytes());
@@ -1137,13 +1238,17 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
     alpn_utf8: *const c_char,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
         let Some(guard) = (unsafe { enter_runtime(runtime) }) else {
+            set_last_error("invalid or closed runtime handle");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         if out_endpoint_id.is_null() || seed_32.is_null() || allow_list_count < 0 {
+            set_last_error("invalid endpoint_open arguments");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         if allow_list_count > 0 && allow_list_peer_ids.is_null() {
+            set_last_error("allow_list_peer_ids pointer must not be null when allow_list_count > 0");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         unsafe { *out_endpoint_id = 0 };
@@ -1158,7 +1263,7 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
                 Ok(s) if !s.trim().is_empty() => s.trim(),
                 Ok(_) => "0.0.0.0:0",
                 Err(code) => {
-                    guard.inner.set_error("invalid UTF-8 bind address");
+                    set_last_error("invalid UTF-8 bind address");
                     return code;
                 }
             }
@@ -1166,7 +1271,7 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
         let bind_addr: SocketAddr = match bind_str.parse() {
             Ok(addr) => addr,
             Err(e) => {
-                guard.inner.set_error(format!("invalid bind address '{bind_str}': {e}"));
+                set_last_error(format!("invalid bind address '{bind_str}': {e}"));
                 return CULTNET_QUIC_ERR_BAD_ARGUMENT;
             }
         };
@@ -1176,13 +1281,13 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
             let alpn = match cstr_to_str(alpn_utf8) {
                 Ok(s) => s.trim(),
                 Err(code) => {
-                    guard.inner.set_error("invalid UTF-8 ALPN");
+                    set_last_error("invalid UTF-8 ALPN");
                     return code;
                 }
             };
             if !alpn.is_empty() {
                 if alpn.len() > 255 {
-                    guard.inner.set_error("ALPN exceeds maximum length of 255 UTF-8 bytes");
+                    set_last_error("ALPN exceeds maximum length of 255 UTF-8 bytes");
                     return CULTNET_QUIC_ERR_BAD_ARGUMENT;
                 }
                 config.alpn = alpn.as_bytes().to_vec();
@@ -1194,18 +1299,34 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
         let identity = match RpkIdentity::from_seed(seed) {
             Ok(id) => Arc::new(id),
             Err(e) => {
-                guard.inner.set_error(e.to_string());
+                set_last_error(e.to_string());
                 return CULTNET_QUIC_ERR_BAD_ARGUMENT;
             }
         };
 
         let trust = match trust_mode {
             CULTNET_QUIC_TRUST_ALLOW_LIST => {
-                let mut peers = Vec::with_capacity(allow_list_count as usize);
-                if allow_list_count > 0 {
-                    let raw = unsafe {
-                        slice::from_raw_parts(allow_list_peer_ids, (allow_list_count as usize) * 32)
-                    };
+                let count = allow_list_count as usize;
+                let Some(byte_len) = count
+                    .checked_mul(32)
+                    .filter(|&len| len <= isize::MAX as usize)
+                else {
+                    set_last_error("allow_list_count overflows byte length");
+                    return CULTNET_QUIC_ERR_BAD_ARGUMENT;
+                };
+                if count > MAX_ALLOW_LIST_COUNT {
+                    set_last_error(format!(
+                        "allow_list_count {count} exceeds maximum {MAX_ALLOW_LIST_COUNT}"
+                    ));
+                    return CULTNET_QUIC_ERR_BAD_ARGUMENT;
+                }
+                let mut peers = Vec::new();
+                if count > 0 {
+                    if peers.try_reserve_exact(count).is_err() {
+                        set_last_error("allow_list_count allocation failed");
+                        return CULTNET_QUIC_ERR_BAD_ARGUMENT;
+                    }
+                    let raw = unsafe { slice::from_raw_parts(allow_list_peer_ids, byte_len) };
                     for &pid in raw.as_chunks::<32>().0 {
                         peers.push(PeerId::from_bytes(pid));
                     }
@@ -1214,7 +1335,7 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
             }
             CULTNET_QUIC_TRUST_ALLOW_ANY_RPK => TrustPolicy::allow_any_rpk_insecure_opt_in(),
             _ => {
-                guard.inner.set_error(format!("unknown trust_mode {trust_mode}"));
+                set_last_error(format!("unknown trust_mode {trust_mode}"));
                 return CULTNET_QUIC_ERR_BAD_ARGUMENT;
             }
         };
@@ -1237,7 +1358,7 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
         let endpoint = match bind_res {
             Ok(ep) => ep,
             Err(e) => {
-                guard.inner.set_error(e.to_string());
+                set_last_error(e.to_string());
                 return CULTNET_QUIC_ERR_INTERNAL_BASE - 1;
             }
         };
@@ -1245,7 +1366,7 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
             Ok(addr) => addr.port(),
             Err(e) => {
                 endpoint.close(0, b"local_addr failed");
-                guard.inner.set_error(e.to_string());
+                set_last_error(e.to_string());
                 return CULTNET_QUIC_ERR_INTERNAL_BASE - 2;
             }
         };
@@ -1266,6 +1387,7 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
         if enable_server {
             let inner_clone = Arc::clone(&guard.inner);
             let ep_clone = Arc::clone(&ep_entry);
+            let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
             spawn_on_runtime(&guard.inner, async move {
                 loop {
                     tokio::select! {
@@ -1273,26 +1395,66 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
                             let Some(incoming) = incoming_opt else {
                                 break;
                             };
-                            if ep_clone.state.lock().map(|s| s.closed).unwrap_or(true) {
+                            let (ep_closed, at_conn_cap) = ep_clone
+                                .state
+                                .lock()
+                                .map(|s| (s.closed, s.connections.len() >= MAX_ENDPOINT_CONNECTIONS))
+                                .unwrap_or((true, true));
+                            if ep_closed {
                                 incoming.refuse();
                                 break;
                             }
+                            if at_conn_cap || inner_clone.is_lifecycle_queue_saturated() {
+                                incoming.refuse();
+                                continue;
+                            }
+                            let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                                incoming.refuse();
+                                continue;
+                            };
                             let inner_hs = Arc::clone(&inner_clone);
                             let ep_hs = Arc::clone(&ep_clone);
                             spawn_on_runtime(&inner_clone, async move {
-                                let Ok(quic_conn) = QuicEndpoint::finish_incoming(incoming).await else {
-                                    // Rejected inbound handshake (e.g. allowlist / bad RPK).
+                                let hs_res = tokio::time::timeout(
+                                    HANDSHAKE_TIMEOUT,
+                                    QuicEndpoint::finish_incoming(incoming),
+                                )
+                                .await;
+                                drop(permit);
+                                let Ok(Ok(quic_conn)) = hs_res else {
+                                    // Timed out or rejected inbound handshake (e.g. allowlist / bad RPK).
                                     return;
                                 };
-                                let (conn_id, conn_entry) = {
+                                let (_conn_id, conn_entry) = {
                                     let mut ep_state = ep_hs.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    if ep_state.closed {
-                                        quic_conn.close(0, b"endpoint closed");
+                                    if ep_state.closed || ep_state.connections.len() >= MAX_ENDPOINT_CONNECTIONS {
+                                        quic_conn.close(1, b"server busy");
+                                        return;
+                                    }
+                                    let remote_pid = quic_conn.remote_peer_id();
+                                    if !ep_hs.client_trust.is_allowed(remote_pid) {
+                                        quic_conn.close(0, b"peer trust revoked");
                                         return;
                                     }
                                     let conn_id = inner_hs.next_id();
-                                    let remote_pid = quic_conn.remote_peer_id();
                                     let remote_spki = quic_conn.remote_spki_der().to_vec();
+                                    if !inner_hs.try_push_lifecycle_event(
+                                        CultNetQuicEvent {
+                                            event_type: CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED,
+                                            flags: CULTNET_QUIC_FLAG_NONE,
+                                            endpoint_id: ep_hs.endpoint_id,
+                                            connection_id: conn_id,
+                                            stream_id: 0,
+                                            code: 0,
+                                            payload_length: remote_spki.len() as i32,
+                                            reserved: 0,
+                                            peer_id: *remote_pid.as_bytes(),
+                                        },
+                                        remote_spki,
+                                    ) {
+                                        quic_conn.close(1, b"lifecycle queue saturated");
+                                        return;
+                                    }
                                     let (conn_cancel_tx, _) = watch::channel(false);
                                     let conn_entry = Arc::new(ConnectionEntry {
                                         endpoint_id: ep_hs.endpoint_id,
@@ -1307,23 +1469,8 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_open(
                                     if let Ok(mut conns) = inner_hs.connections.lock() {
                                         conns.insert(conn_id, Arc::clone(&conn_entry));
                                     }
-                                    inner_hs.push_lifecycle_event(
-                                        CultNetQuicEvent {
-                                            event_type: CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED,
-                                            flags: CULTNET_QUIC_FLAG_NONE,
-                                            endpoint_id: ep_hs.endpoint_id,
-                                            connection_id: conn_id,
-                                            stream_id: 0,
-                                            code: 0,
-                                            payload_length: remote_spki.len() as i32,
-                                            reserved: 0,
-                                            peer_id: *remote_pid.as_bytes(),
-                                        },
-                                        remote_spki,
-                                    );
                                     (conn_id, conn_entry)
                                 };
-                                let _ = conn_id;
                                 drive_connection(inner_hs, conn_entry, quic_conn).await;
                             });
                         }
@@ -1354,10 +1501,13 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_set_peer_allowed(
     allowed: i32,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
         let Some(guard) = (unsafe { enter_runtime(runtime) }) else {
+            set_last_error("invalid or closed runtime handle");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         if endpoint_id == 0 || peer_id_32.is_null() {
+            set_last_error("invalid endpoint_id or null peer_id_32");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         let ep = guard
@@ -1367,14 +1517,41 @@ pub unsafe extern "C" fn cultnet_quic_endpoint_set_peer_allowed(
             .ok()
             .and_then(|map| map.get(&endpoint_id).cloned());
         let Some(ep) = ep else {
+            set_last_error("unknown endpoint_id");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         let mut pid = [0u8; 32];
         pid.copy_from_slice(unsafe { slice::from_raw_parts(peer_id_32, 32) });
-        if ep.client_trust.set_peer_allowed(PeerId::from_bytes(pid), allowed != 0) {
+        let target_peer = PeerId::from_bytes(pid);
+        let is_allowed = allowed != 0;
+        if ep.client_trust.set_peer_allowed(target_peer, is_allowed) {
+            if !is_allowed {
+                let conn_ids: Vec<u64> = ep
+                    .state
+                    .lock()
+                    .map(|s| s.connections.iter().copied().collect())
+                    .unwrap_or_default();
+                let to_close: Vec<Arc<ConnectionEntry>> = {
+                    let conns_guard = guard.inner.connections.lock().ok();
+                    conn_ids
+                        .into_iter()
+                        .filter_map(|cid| conns_guard.as_ref().and_then(|m| m.get(&cid).cloned()))
+                        .filter(|ce| {
+                            ce.peer_id
+                                .lock()
+                                .ok()
+                                .and_then(|p| *p)
+                                .is_some_and(|p| p == target_peer)
+                        })
+                        .collect()
+                };
+                for ce in to_close {
+                    emit_connection_shutdown_once(&guard.inner, &ce, 0, "peer trust revoked");
+                }
+            }
             CULTNET_QUIC_OK
         } else {
-            guard.inner.set_error("endpoint trust policy is not an allowlist");
+            set_last_error("endpoint trust policy is not an allowlist");
             CULTNET_QUIC_ERR_BAD_ARGUMENT
         }
     }))
@@ -1412,22 +1589,28 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
     out_connection_id: *mut u64,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
         let Some(guard) = (unsafe { enter_runtime(runtime) }) else {
+            set_last_error("invalid or closed runtime handle");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         if endpoint_id == 0 || out_connection_id.is_null() {
+            set_last_error("invalid endpoint_id or null out_connection_id");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         unsafe { *out_connection_id = 0 };
 
         let remote_str = match cstr_to_str(remote_addr_utf8) {
             Ok(s) => s.trim(),
-            Err(code) => return code,
+            Err(code) => {
+                set_last_error("invalid or null remote address");
+                return code;
+            }
         };
         let remote_addr: SocketAddr = match remote_str.parse() {
             Ok(addr) => addr,
             Err(e) => {
-                guard.inner.set_error(format!("invalid remote address '{remote_str}': {e}"));
+                set_last_error(format!("invalid remote address '{remote_str}': {e}"));
                 return CULTNET_QUIC_ERR_BAD_ARGUMENT;
             }
         };
@@ -1437,7 +1620,10 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
             match cstr_to_str(server_name_utf8) {
                 Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
                 Ok(_) => "cultnet.local".to_string(),
-                Err(code) => return code,
+                Err(code) => {
+                    set_last_error("invalid UTF-8 server_name");
+                    return code;
+                }
             }
         };
         let expected_peer = if expected_peer_id_32.is_null() {
@@ -1448,6 +1634,10 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
             Some(PeerId::from_bytes(pid))
         };
 
+        if guard.inner.is_lifecycle_queue_saturated() {
+            set_last_error("lifecycle event queue saturated");
+            return CULTNET_QUIC_ERR_BACKPRESSURE;
+        }
         let ep = guard
             .inner
             .endpoints
@@ -1455,12 +1645,18 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
             .ok()
             .and_then(|map| map.get(&endpoint_id).cloned());
         let Some(ep) = ep else {
+            set_last_error("unknown endpoint_id");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         let (conn_id, conn_entry, mut cancel_rx) = {
             let mut ep_state = ep.state.lock().unwrap_or_else(|e| e.into_inner());
             if ep_state.closed {
+                set_last_error("endpoint is closed");
                 return CULTNET_QUIC_ERR_BAD_CALL;
+            }
+            if ep_state.connections.len() >= MAX_ENDPOINT_CONNECTIONS {
+                set_last_error("endpoint connection limit reached");
+                return CULTNET_QUIC_ERR_BACKPRESSURE;
             }
             let conn_id = guard.inner.next_id();
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1497,7 +1693,6 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
                 }
                 Some(Err(err)) => {
                     let reason = err.to_string();
-                    inner_clone.set_error(&reason);
                     emit_connection_shutdown_once(&inner_clone, &entry_clone, 1, &reason);
                 }
                 Some(Ok(quic_conn)) => {
@@ -1522,7 +1717,7 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
                         if let Ok(mut p) = entry_clone.peer_id.lock() {
                             *p = Some(remote_pid);
                         }
-                        inner_clone.push_lifecycle_event(
+                        if !inner_clone.try_push_lifecycle_event(
                             CultNetQuicEvent {
                                 event_type: CULTNET_QUIC_EVENT_CONNECTION_CONNECTED,
                                 flags: CULTNET_QUIC_FLAG_NONE,
@@ -1535,7 +1730,17 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
                                 peer_id: *remote_pid.as_bytes(),
                             },
                             remote_spki,
-                        );
+                        ) {
+                            drop(conn_state);
+                            quic_conn.close(1, b"lifecycle queue saturated");
+                            emit_connection_shutdown_once(
+                                &inner_clone,
+                                &entry_clone,
+                                1,
+                                "lifecycle queue saturated",
+                            );
+                            return;
+                        }
                     }
                     drive_connection(inner_clone, entry_clone, quic_conn).await;
                 }
@@ -1586,10 +1791,13 @@ pub unsafe extern "C" fn cultnet_quic_connection_max_datagram_size(
     out_max_size: *mut i32,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
         let Some(guard) = (unsafe { enter_runtime(runtime) }) else {
+            set_last_error("invalid or closed runtime handle");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         if connection_id == 0 || out_max_size.is_null() {
+            set_last_error("invalid connection_id or null out_max_size");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         unsafe { *out_max_size = 0 };
@@ -1600,10 +1808,12 @@ pub unsafe extern "C" fn cultnet_quic_connection_max_datagram_size(
             .ok()
             .and_then(|map| map.get(&connection_id).cloned());
         let Some(entry) = entry else {
+            set_last_error("unknown connection_id");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         let conn_opt = entry.conn.lock().ok().and_then(|g| g.clone());
         let Some(conn) = conn_opt else {
+            set_last_error("connection handshake has not completed");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         match conn.max_datagram_size() {
@@ -1612,7 +1822,7 @@ pub unsafe extern "C" fn cultnet_quic_connection_max_datagram_size(
                 CULTNET_QUIC_OK
             }
             None => {
-                guard.inner.set_error("RFC 9221 datagrams unavailable on this connection");
+                set_last_error("RFC 9221 datagrams unavailable on this connection");
                 CULTNET_QUIC_ERR_INTERNAL_BASE - 3
             }
         }
@@ -1628,10 +1838,13 @@ pub unsafe extern "C" fn cultnet_quic_connection_send_datagram(
     length: i32,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
         let Some(guard) = (unsafe { enter_runtime(runtime) }) else {
+            set_last_error("invalid or closed runtime handle");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         if connection_id == 0 || length < 0 || (length > 0 && payload.is_null()) {
+            set_last_error("invalid send_datagram arguments");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         let entry = guard
@@ -1641,10 +1854,12 @@ pub unsafe extern "C" fn cultnet_quic_connection_send_datagram(
             .ok()
             .and_then(|map| map.get(&connection_id).cloned());
         let Some(entry) = entry else {
+            set_last_error("unknown connection_id");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         let conn_opt = entry.conn.lock().ok().and_then(|g| g.clone());
         let Some(conn) = conn_opt else {
+            set_last_error("connection handshake has not completed");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         let bytes = if length == 0 {
@@ -1655,11 +1870,11 @@ pub unsafe extern "C" fn cultnet_quic_connection_send_datagram(
         match conn.send_datagram(bytes) {
             Ok(()) => CULTNET_QUIC_OK,
             Err(e @ crate::error::CultNetQuicError::DatagramTooLarge { .. }) => {
-                guard.inner.set_error(e.to_string());
+                set_last_error(e.to_string());
                 CULTNET_QUIC_ERR_BAD_ARGUMENT
             }
             Err(e) => {
-                guard.inner.set_error(e.to_string());
+                set_last_error(e.to_string());
                 CULTNET_QUIC_ERR_INTERNAL_BASE - 4
             }
         }
@@ -1675,14 +1890,21 @@ pub unsafe extern "C" fn cultnet_quic_stream_open(
     out_stream_id: *mut u64,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
         let Some(guard) = (unsafe { enter_runtime(runtime) }) else {
+            set_last_error("invalid or closed runtime handle");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         if connection_id == 0 || out_stream_id.is_null() {
+            set_last_error("invalid connection_id or null out_stream_id");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         unsafe { *out_stream_id = 0 };
 
+        if guard.inner.is_lifecycle_queue_saturated() {
+            set_last_error("lifecycle event queue saturated");
+            return CULTNET_QUIC_ERR_BACKPRESSURE;
+        }
         let entry = guard
             .inner
             .connections
@@ -1690,16 +1912,19 @@ pub unsafe extern "C" fn cultnet_quic_stream_open(
             .ok()
             .and_then(|map| map.get(&connection_id).cloned());
         let Some(conn_entry) = entry else {
+            set_last_error("unknown connection_id");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         let conn_opt = conn_entry.conn.lock().ok().and_then(|g| g.clone());
         let Some(quic_conn) = conn_opt else {
+            set_last_error("connection handshake has not completed");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
 
         let (stream_id, stream_entry, rx, cancel_rx) = {
             let mut conn_state = conn_entry.state.lock().unwrap_or_else(|e| e.into_inner());
             if conn_state.shutdown_emitted {
+                set_last_error("connection is closed");
                 return CULTNET_QUIC_ERR_BAD_CALL;
             }
             let stream_id = guard.inner.next_id();
@@ -1712,6 +1937,7 @@ pub unsafe extern "C" fn cultnet_quic_stream_open(
                 stream_id,
                 conn_entry: Arc::clone(&conn_entry),
                 tx: Mutex::new(Some(tx)),
+                outbound_bytes: Arc::new(AtomicUsize::new(0)),
                 closed_emitted: AtomicBool::new(false),
                 local_close_tx,
                 abort_code: AtomicU64::new(0),
@@ -1742,8 +1968,7 @@ pub unsafe extern "C" fn cultnet_quic_stream_open(
                         )
                         .await;
                     }
-                    Err(e) => {
-                        inner_clone.set_error(e.to_string());
+                    Err(_) => {
                         emit_stream_closed_once(&inner_clone, &stream_entry, 1);
                     }
                 }
@@ -1760,8 +1985,7 @@ pub unsafe extern "C" fn cultnet_quic_stream_open(
                         )
                         .await;
                     }
-                    Err(e) => {
-                        inner_clone.set_error(e.to_string());
+                    Err(_) => {
                         emit_stream_closed_once(&inner_clone, &stream_entry, 1);
                     }
                 }
@@ -1783,10 +2007,13 @@ pub unsafe extern "C" fn cultnet_quic_stream_send(
     fin: i32,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
         let Some(guard) = (unsafe { enter_runtime(runtime) }) else {
+            set_last_error("invalid or closed runtime handle");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         if stream_id == 0 || length < 0 || (length > 0 && payload.is_null()) {
+            set_last_error("invalid stream_send arguments");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         let stream_entry = guard
@@ -1796,27 +2023,59 @@ pub unsafe extern "C" fn cultnet_quic_stream_send(
             .ok()
             .and_then(|map| map.get(&stream_id).cloned());
         let Some(stream_entry) = stream_entry else {
+            set_last_error("unknown or closed stream_id");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
-        let tx_opt = stream_entry.tx.lock().ok().and_then(|g| g.clone());
-        let Some(tx) = tx_opt else {
-            guard
-                .inner
-                .set_error("cannot send on closed or inbound unidirectional stream");
+        let data_len = length as usize;
+        if data_len > MAX_STREAM_OUTBOUND_BYTES {
+            set_last_error(format!(
+                "stream send payload ({data_len} bytes) exceeds MAX_STREAM_OUTBOUND_BYTES ({MAX_STREAM_OUTBOUND_BYTES} bytes)"
+            ));
+            return CULTNET_QUIC_ERR_BAD_ARGUMENT;
+        }
+        let mut tx_guard = stream_entry.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref tx) = *tx_guard else {
+            set_last_error("cannot send on closed, FIN-finished, or inbound unidirectional stream");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
-        let data = if length == 0 {
+        if data_len > 0
+            && stream_entry
+                .outbound_bytes
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    cur.checked_add(data_len)
+                        .filter(|&next| next <= MAX_STREAM_OUTBOUND_BYTES)
+                })
+                .is_err()
+        {
+            return CULTNET_QUIC_ERR_BACKPRESSURE;
+        }
+        let reservation = OutboundBytesReservation {
+            counter: Arc::clone(&stream_entry.outbound_bytes),
+            bytes: data_len,
+        };
+        let data = if data_len == 0 {
             Bytes::new()
         } else {
-            Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, length as usize) })
+            Bytes::copy_from_slice(unsafe { slice::from_raw_parts(payload, data_len) })
         };
+        let send_fin = fin != 0;
         match tx.try_send(StreamOutboundWrite {
             data,
-            fin: fin != 0,
+            fin: send_fin,
+            _reservation: reservation,
         }) {
-            Ok(()) => CULTNET_QUIC_OK,
+            Ok(()) => {
+                if send_fin {
+                    *tx_guard = None;
+                }
+                CULTNET_QUIC_OK
+            }
             Err(mpsc::error::TrySendError::Full(_)) => CULTNET_QUIC_ERR_BACKPRESSURE,
-            Err(mpsc::error::TrySendError::Closed(_)) => CULTNET_QUIC_ERR_BAD_CALL,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                *tx_guard = None;
+                set_last_error("stream send channel closed");
+                CULTNET_QUIC_ERR_BAD_CALL
+            }
         }
     }))
     .unwrap_or(CULTNET_QUIC_ERR_INTERNAL_BASE)
@@ -1871,11 +2130,14 @@ pub unsafe extern "C" fn cultnet_quic_next_event(
     out_required: *mut i32,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
         let Some(guard) = (unsafe { enter_runtime(runtime) }) else {
+            set_last_error("invalid or closed runtime handle");
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         if out_event.is_null() || payload_capacity < 0 || (payload_capacity > 0 && payload.is_null())
         {
+            set_last_error("invalid next_event arguments");
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
         if !out_required.is_null() {
@@ -1906,9 +2168,22 @@ pub unsafe extern "C" fn cultnet_quic_next_event(
                     let dst = unsafe { slice::from_raw_parts_mut(payload, needed) };
                     dst.copy_from_slice(&popped.payload);
                 }
-                if popped.is_data_event {
-                    q.data_event_count = q.data_event_count.saturating_sub(1);
-                    guard.inner.space_notify.notify_waiters();
+                match popped.kind {
+                    EventQueueKind::Data => {
+                        q.data_event_count = q.data_event_count.saturating_sub(1);
+                        let cid = popped.header.connection_id;
+                        if let Some(cnt) = q.per_conn_data_events.get_mut(&cid) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                q.per_conn_data_events.remove(&cid);
+                            }
+                        }
+                        guard.inner.space_notify.notify_waiters();
+                    }
+                    EventQueueKind::LifecycleNewWork => {
+                        q.new_work_lifecycle_count = q.new_work_lifecycle_count.saturating_sub(1);
+                    }
+                    EventQueueKind::LifecycleTerminal => {}
                 }
                 return CULTNET_QUIC_EVENT_DELIVERED;
             }
@@ -1952,18 +2227,13 @@ pub unsafe extern "C" fn cultnet_quic_last_error(
     capacity: i32,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        let Some(guard) = (unsafe { enter_runtime(runtime) }) else {
+        let Some(_guard) = (unsafe { enter_runtime(runtime) }) else {
             return CULTNET_QUIC_ERR_BAD_CALL;
         };
         if destination.is_null() || capacity <= 0 {
             return CULTNET_QUIC_ERR_BAD_CALL;
         }
-        let msg = guard
-            .inner
-            .last_error
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default();
+        let msg = get_last_error();
         let bytes = msg.as_bytes();
         let copy_len = bytes.len().min((capacity as usize).saturating_sub(1));
         let dst = unsafe { slice::from_raw_parts_mut(destination as *mut u8, capacity as usize) };

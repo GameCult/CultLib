@@ -10,6 +10,7 @@ use crate::CultNetTransportDescriptor;
 use crate::CultNetTransportOrdering;
 use crate::CultNetTransportProfile;
 use crate::CultNetTransportProtocol;
+use crate::DEFAULT_MAX_FRAME_BYTES;
 use crate::FRAME_HEADER_BYTES;
 use crate::encode_frame;
 
@@ -215,10 +216,12 @@ pub fn create_tcp_framed_transport_profile(
                 channel_id: "schema".to_string(),
                 delivery: CultNetTransportDelivery::Reliable,
                 ordering: CultNetTransportOrdering::Ordered,
-                max_payload_bytes: options.max_payload_bytes,
+                max_payload_bytes: options
+                    .max_payload_bytes
+                    .or(Some(DEFAULT_MAX_FRAME_BYTES as u32)),
                 max_fragment_bytes: options.max_fragment_bytes,
                 max_pending_reliable_packets: None,
-                            reliable_expire_after_ms: None,
+                reliable_expire_after_ms: None,
             }],
         }],
     }
@@ -278,9 +281,9 @@ where
         self.stream.read_exact(&mut header)?;
         let payload_len = u32::from_be_bytes(header) as usize;
         // Refuse before allocating. The length is the peer's claim, so honouring
-        // it without checking the advertised maximum lets one header reserve as
-        // much memory as the peer cares to name.
-        if let Some(max_payload_bytes) = self
+        // it without checking the advertised maximum (or default 16 MiB cap) lets
+        // one header reserve as much memory as the peer cares to name.
+        let max_payload_bytes = self
             .profile
             .transports
             .iter()
@@ -292,14 +295,31 @@ where
                     .find(|channel| channel.channel_id == "schema")
             })
             .and_then(|channel| channel.max_payload_bytes)
-            && payload_len > max_payload_bytes as usize
-        {
+            .map(|limit| limit as usize)
+            .unwrap_or(DEFAULT_MAX_FRAME_BYTES);
+        if payload_len > max_payload_bytes {
             return Err(anyhow!(
                 "tcp_framed payload length {payload_len} exceeds advertised maximum {max_payload_bytes}"
             ));
         }
-        let mut payload = vec![0_u8; payload_len];
-        self.stream.read_exact(&mut payload)?;
+        let mut payload = Vec::new();
+        if payload_len > 0 {
+            const READ_CHUNK_CAP: usize = 64 * 1024;
+            let mut remaining = payload_len;
+            let mut chunk = vec![0_u8; payload_len.min(READ_CHUNK_CAP)];
+            while remaining > 0 {
+                let step = remaining.min(chunk.len());
+                let n = self.stream.read(&mut chunk[..step])?;
+                if n == 0 {
+                    return Err(anyhow!(
+                        "unexpected EOF while reading tcp_framed payload ({} of {payload_len} bytes received)",
+                        payload.len()
+                    ));
+                }
+                payload.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+        }
         self.stats.bytes_received += (FRAME_HEADER_BYTES + payload_len) as u64;
         self.stats.frames_received += 1;
         Ok(CultNetTransportFrame {

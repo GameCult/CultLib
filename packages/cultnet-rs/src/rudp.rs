@@ -140,6 +140,29 @@ fn draw_sequence() -> u32 {
     rand::random_range(1..(1_u32 << 31))
 }
 
+/// Modular RFC 1982 serial comparison: `a < b` when `0 < b.wrapping_sub(a) < 2^31`.
+fn seq_lt(a: u32, b: u32) -> bool {
+    a != b && b.wrapping_sub(a) < (1_u32 << 31)
+}
+
+fn seq_le(a: u32, b: u32) -> bool {
+    a == b || seq_lt(a, b)
+}
+
+fn seq_gt(a: u32, b: u32) -> bool {
+    seq_lt(b, a)
+}
+
+fn seq_cmp(a: u32, b: u32) -> std::cmp::Ordering {
+    if a == b {
+        std::cmp::Ordering::Equal
+    } else if seq_lt(a, b) {
+        std::cmp::Ordering::Less
+    } else {
+        std::cmp::Ordering::Greater
+    }
+}
+
 /// Whether `sequence` is at or before `mark` in serial order, within the
 /// receive window. The compare is modular, so it holds across the wrap of the
 /// 32-bit space; a sequence further back than the window is the duplicate
@@ -155,8 +178,7 @@ fn packet_acknowledges(packet: &CultNetRudpPacket, sequence: u32) -> bool {
     }
     (0..32).any(|bit| {
         packet.ack_mask & (1_u32 << bit) != 0
-            && packet.ack > bit
-            && packet.ack - bit - 1 == sequence
+            && packet.ack.wrapping_sub(bit + 1) == sequence
     })
 }
 
@@ -836,8 +858,8 @@ impl CultNetRudpSession {
 
         let far_ahead = packet.reliable
             && self.highest_received_sequence.is_some_and(|highest| {
-                packet.sequence > highest
-                    && packet.sequence - highest > RUDP_RECEIVE_AHEAD_WINDOW
+                let ahead = packet.sequence.wrapping_sub(highest);
+                ahead > RUDP_RECEIVE_AHEAD_WINDOW && ahead <= (1_u32 << 31)
             });
         if far_ahead {
             // Refuse without remembering. Recording it would move the highest
@@ -885,8 +907,8 @@ impl CultNetRudpSession {
                     .latest_sequenced_by_channel
                     .get(&frame.channel_id)
                     .copied();
-                let newest_sequence = next_sequence.saturating_sub(1);
-                if !latest.is_some_and(|latest| newest_sequence <= latest) {
+                let newest_sequence = next_sequence.wrapping_sub(1);
+                if !latest.is_some_and(|latest| seq_le(newest_sequence, latest)) {
                     self.latest_sequenced_by_channel
                         .insert(frame.channel_id.clone(), newest_sequence);
                     delivered.push(frame);
@@ -954,7 +976,7 @@ impl CultNetRudpSession {
         let (ack, _) = self.ack_state();
         if !self.was_received(sequence) {
             self.create_ack()
-        } else if ack >= sequence && ack - sequence <= 32 {
+        } else if ack.wrapping_sub(sequence) <= 32 {
             self.create_ack()
         } else {
             self.create_ack_for(sequence)
@@ -1222,8 +1244,8 @@ impl CultNetRudpSession {
     fn apply_acknowledgements(&mut self, packet: &CultNetRudpPacket) {
         self.acknowledge(packet.ack);
         for bit in 0..32 {
-            if (packet.ack_mask & (1_u32 << bit)) != 0 && packet.ack > bit {
-                self.acknowledge(packet.ack - bit - 1);
+            if (packet.ack_mask & (1_u32 << bit)) != 0 {
+                self.acknowledge(packet.ack.wrapping_sub(bit + 1));
             }
         }
         self.forget_acked_below_lowest();
@@ -1255,7 +1277,9 @@ impl CultNetRudpSession {
     fn remember_received(&mut self, sequence: u32) {
         self.received_sequences.insert(sequence);
         if let Some(mut through) = self.received_through {
-            while let Some(next) = through.checked_add(1) {
+            let max_steps = self.received_sequences.len();
+            for _ in 0..max_steps {
+                let next = through.wrapping_add(1);
                 if !self.received_sequences.contains(&next) {
                     break;
                 }
@@ -1265,16 +1289,14 @@ impl CultNetRudpSession {
         }
         if self
             .highest_received_sequence
-            .is_none_or(|highest| sequence > highest)
+            .is_none_or(|highest| seq_gt(sequence, highest))
         {
             self.highest_received_sequence = Some(sequence);
         }
         if self.received_sequences.len() > RUDP_RECEIVED_SEQUENCE_WINDOW {
-            let keep_from = self
-                .highest_received_sequence
-                .unwrap_or(sequence)
-                .saturating_sub(RUDP_RECEIVED_SEQUENCE_WINDOW as u32 - 1);
-            self.received_sequences = self.received_sequences.split_off(&keep_from);
+            let highest = self.highest_received_sequence.unwrap_or(sequence);
+            self.received_sequences
+                .retain(|&s| highest.wrapping_sub(s) < RUDP_RECEIVED_SEQUENCE_WINDOW as u32);
         }
     }
 
@@ -1293,7 +1315,8 @@ impl CultNetRudpSession {
     fn was_received(&self, sequence: u32) -> bool {
         self.received_sequences.contains(&sequence)
             || self.highest_received_sequence.is_some_and(|highest| {
-                sequence < highest && highest - sequence >= RUDP_RECEIVED_SEQUENCE_WINDOW as u32
+                let behind = highest.wrapping_sub(sequence);
+                behind >= RUDP_RECEIVED_SEQUENCE_WINDOW as u32 && behind < (1_u32 << 31)
             })
             || self
                 .received_through
@@ -1304,7 +1327,8 @@ impl CultNetRudpSession {
         let ack = self.highest_received_sequence.unwrap_or(0);
         let mut ack_mask = 0_u32;
         for bit in 0..32 {
-            if ack > bit && self.received_sequences.contains(&(ack - bit - 1)) {
+            let seq = ack.wrapping_sub(bit + 1);
+            if self.received_sequences.contains(&seq) {
                 ack_mask |= 1_u32 << bit;
             }
         }
@@ -1324,7 +1348,7 @@ impl CultNetRudpSession {
                     sequence: packet.sequence,
                 },
                 packet.ordered,
-                packet.sequence + 1,
+                packet.sequence.wrapping_add(1),
             )));
         }
         if packet.fragment_id == 0 {
@@ -1419,10 +1443,14 @@ impl CultNetRudpSession {
             CultNetRudpDeliveredFrame {
                 channel_id,
                 payload,
-                sequence: *sequences.iter().min().unwrap(),
+                sequence: *sequences.iter().min_by(|&&a, &&b| seq_cmp(a, b)).unwrap(),
             },
             ordered,
-            sequences.iter().max().unwrap() + 1,
+            sequences
+                .iter()
+                .max_by(|&&a, &&b| seq_cmp(a, b))
+                .unwrap()
+                .wrapping_add(1),
         )))
     }
 
@@ -1446,11 +1474,20 @@ impl CultNetRudpSession {
         let Some(through) = self.received_through else {
             return Ok(Vec::new());
         };
-        let still_held = match through.checked_add(1) {
-            Some(next) => self.ordered_held.split_off(&next.saturating_add(1)),
-            None => BTreeMap::new(),
-        };
-        let deliverable = std::mem::replace(&mut self.ordered_held, still_held);
+        let cutoff = through.wrapping_add(1);
+        let mut deliverable_keys: Vec<u32> = self
+            .ordered_held
+            .keys()
+            .copied()
+            .filter(|&seq| seq_le(seq, cutoff))
+            .collect();
+        deliverable_keys.sort_by(|&a, &b| seq_cmp(a, b));
+        let mut deliverable = Vec::with_capacity(deliverable_keys.len());
+        for key in deliverable_keys {
+            if let Some(frame) = self.ordered_held.remove(&key) {
+                deliverable.push(frame);
+            }
+        }
         if self.ordered_held.len() > RUDP_MAX_ORDERED_BUFFERED_FRAMES
             || self
                 .ordered_held
@@ -1469,7 +1506,7 @@ impl CultNetRudpSession {
         if held_channels.len() > RUDP_MAX_TRACKED_CHANNELS {
             return Err(anyhow!("RUDP session has too many ordered channels"));
         }
-        Ok(deliverable.into_values().collect())
+        Ok(deliverable)
     }
 
     fn allocate_fragment_id(&mut self) -> u16 {
