@@ -186,7 +186,14 @@ pub fn domain_map(ir: &NormalizedIr) -> BTreeMap<&str, &DomainDef> {
 
 pub fn is_value_type_ref(ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>) -> bool {
     match ty {
-        TypeRef::Bool | TypeRef::I32 | TypeRef::I64 | TypeRef::I64Bits | TypeRef::F64 => true,
+        TypeRef::Bool
+        | TypeRef::I32
+        | TypeRef::I64
+        | TypeRef::I64Bits
+        | TypeRef::U64
+        | TypeRef::F64
+        | TypeRef::Bytes
+        | TypeRef::ImmutableArray(_) => true,
         TypeRef::Named(name) => domains.get(name.as_str()).is_some_and(|d| {
             matches!(
                 d.base,

@@ -96,26 +96,7 @@ fn cs_domain_prim(base: DomainBase) -> &'static str {
 }
 
 fn cs_is_value_type(ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>) -> bool {
-    match ty {
-        TypeRef::Bool
-        | TypeRef::I32
-        | TypeRef::I64
-        | TypeRef::I64Bits
-        | TypeRef::F64
-        | TypeRef::Bytes
-        | TypeRef::ImmutableArray(_) => true,
-        TypeRef::Named(n) => domains.get(n.as_str()).is_some_and(|d| {
-            matches!(
-                d.base,
-                DomainBase::I32
-                    | DomainBase::I64
-                    | DomainBase::F64
-                    | DomainBase::U8
-                    | DomainBase::Channel
-            )
-        }),
-        _ => false,
-    }
+    crate::emit::is_value_type_ref(ty, domains)
 }
 
 fn cs_type(ty: &TypeRef, domains: &BTreeMap<&str, &DomainDef>) -> String {
