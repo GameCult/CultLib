@@ -777,9 +777,8 @@ function tryBinaryPayload(payload: unknown): Uint8Array | undefined {
 }
 
 function normalizePayloadBytes(payload: unknown): Uint8Array {
-  const bytes = tryBinaryPayload(payload);
-  if (bytes !== undefined) {
-    return bytes;
+  if (payload instanceof Uint8Array) {
+    return payload;
   }
 
   throw new Error("CultCache record payload must be binary MessagePack bytes.");

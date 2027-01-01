@@ -2393,6 +2393,24 @@ fn bytes_catalog_type_name_parity_ts_present_and_cs_empty_bytes() {
         type_name: None,
         doc: None,
     });
+    schema.documents[1].slots.push(SlotDef {
+        key: 4,
+        name: "chunks".to_string(),
+        ty: TypeRef::List(Box::new(TypeRef::Bytes)),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    schema.documents[1].slots.push(SlotDef {
+        key: 5,
+        name: "imm_chunks".to_string(),
+        ty: TypeRef::ImmutableArray(Box::new(TypeRef::Bytes)),
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
     schema.records[2].validate = true;
     schema.unions[0].arms.push(ArmDef {
         key: 99,
@@ -2436,6 +2454,12 @@ fn bytes_catalog_type_name_parity_ts_present_and_cs_empty_bytes() {
         assert!(!content.contains("WasDefault"));
         assert!(!content.contains("Equals(default(ReadOnlyMemory<byte>))"));
     }
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictBytesFormatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictBytesListFormatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrictBytesImmutableArrayFormatter"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictBytesFormatter))]"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictBytesListFormatter))]"));
+    assert!(cs_files["Documents.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrictBytesImmutableArrayFormatter))]"));
 }
 
 fn tempfile_dir(prefix: &str) -> std::path::PathBuf {

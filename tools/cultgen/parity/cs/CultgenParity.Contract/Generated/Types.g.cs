@@ -129,6 +129,7 @@ namespace CultgenParity.Contract
         [Key(0)]
         public string Label { get; }
         [Key(1)]
+        [MessagePackFormatter(typeof(__CultgenStrictBytesFormatter))]
         public ReadOnlyMemory<byte> Raw { get; }
         [Key(2)]
         public ReadOnlyMemory<byte>? Note { get; }
@@ -278,6 +279,7 @@ namespace CultgenParity.Contract
     public sealed partial class BytesBatch : IEquatable<BytesBatch>
     {
         [Key(0)]
+        [MessagePackFormatter(typeof(__CultgenStrictBytesListFormatter))]
         public List<ReadOnlyMemory<byte>> Chunks { get; }
 
         [SerializationConstructor]
@@ -400,6 +402,7 @@ namespace CultgenParity.Contract
         [Key(0)]
         public ImmutableArray<string>? OptTags { get; }
         [Key(1)]
+        [MessagePackFormatter(typeof(__CultgenStrictNullableBytesImmutableArrayFormatter))]
         public ImmutableArray<ReadOnlyMemory<byte>>? OptChunks { get; }
         [Key(2)]
         public ImmutableArray<int>? OptSeqs { get; }

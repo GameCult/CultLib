@@ -199,7 +199,7 @@ function decodeV1Record(value: unknown, catalogBySchemaId: Map<string, Inspected
     throw new Error("CultCache persisted records must declare key, schemaId, and storedAt.");
   }
 
-  const payloadBytes = normalizePayloadBytes(payload);
+  const payloadBytes = normalizeV1PayloadBytes(payload);
   const catalogEntry = catalogBySchemaId.get(schemaId);
   if (!catalogEntry) {
     throw new Error(`CultCache persisted record "${key}" references missing schema id "${schemaId}".`);
@@ -228,7 +228,7 @@ function decodeLegacyEnvelope(value: unknown): InspectedRecord {
   }
 
   const schemaId = isNonEmptyString(value.schemaId) ? value.schemaId : schemaName;
-  const payloadBytes = normalizePayloadBytes(value.payload);
+  const payloadBytes = normalizeLegacyPayloadBytes(value.payload);
   return {
     key,
     schemaId,
@@ -271,7 +271,15 @@ function previewPayload(payload: Uint8Array): Pick<InspectedRecord, "payloadPrev
   }
 }
 
-function normalizePayloadBytes(value: unknown): Uint8Array {
+function normalizeV1PayloadBytes(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) {
+    return value;
+  }
+
+  throw new Error("CultCache record payload must be binary MessagePack bytes.");
+}
+
+function normalizeLegacyPayloadBytes(value: unknown): Uint8Array {
   if (value instanceof Uint8Array) {
     return value;
   }

@@ -5396,7 +5396,7 @@ namespace GameCult.Caching
                 return false;
             try
             {
-                using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.None);
                 return false;
             }
             catch (FileNotFoundException)

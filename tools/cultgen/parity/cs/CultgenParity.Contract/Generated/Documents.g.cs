@@ -38,6 +38,7 @@ namespace CultgenParity.Contract
         [Key(8)]
         public byte Channel { get; }
         [Key(9)]
+        [MessagePackFormatter(typeof(__CultgenStrictBytesFormatter))]
         public ReadOnlyMemory<byte> Raw { get; }
         [Key(10)]
         public ReadOnlyMemory<byte>? OptRaw { get; }
@@ -302,6 +303,7 @@ namespace CultgenParity.Contract
         [Key(0)]
         public string Title { get; }
         [Key(1)]
+        [MessagePackFormatter(typeof(__CultgenStrictBytesFormatter))]
         public ReadOnlyMemory<byte> Payload { get; }
         [Key(2)]
         public ReadOnlyMemory<byte>? Extra { get; }

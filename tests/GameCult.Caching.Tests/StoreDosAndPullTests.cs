@@ -294,6 +294,35 @@ namespace GameCult.Caching.Tests
         }
 
         [Test]
+        public void IsLockHeldDetectsSharedHandleWriterAndAllowsUnheldReadOnlyLock()
+        {
+            var isLockHeld = typeof(SingleFileMessagePackBackingStore).BaseType!.GetMethod(
+                "IsLockHeld",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            Assert.That(isLockHeld, Is.Not.Null);
+
+            var lockPath = Path.Combine(_directory, "shared-probe.cc.lock");
+            Assert.That((bool)isLockHeld!.Invoke(null, new object[] { lockPath })!, Is.False);
+
+            using (var holder = new FileStream(lockPath, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+            {
+                Assert.That((bool)isLockHeld.Invoke(null, new object[] { lockPath })!, Is.True);
+            }
+
+            Assert.That((bool)isLockHeld.Invoke(null, new object[] { lockPath })!, Is.False);
+
+            File.SetAttributes(lockPath, File.GetAttributes(lockPath) | FileAttributes.ReadOnly);
+            try
+            {
+                Assert.That((bool)isLockHeld.Invoke(null, new object[] { lockPath })!, Is.False);
+            }
+            finally
+            {
+                File.SetAttributes(lockPath, File.GetAttributes(lockPath) & ~FileAttributes.ReadOnly);
+            }
+        }
+
+        [Test]
         public void ConsoleLoggerRespectsNoDevEnvironmentVariable()
         {
             var previous = Environment.GetEnvironmentVariable("NODEV");

@@ -932,6 +932,14 @@ test("v1 snapshot record with missing slot 3 payload or non-binary payload throw
       encode(["cultcache.store.v1", [catalogEntry], [["k1", "s1", "2026-10-20T00:00:00Z", { bad: "map" }]]]),
     );
     assert.throws(() => readSingleFileStore(nonBinaryPath), StoreUnreadableError);
+
+    for (const coerced of [[1, 2, 3], { type: "Buffer", data: [1, 2, 3] }]) {
+      const coercedBytes = encode(["cultcache.store.v1", [catalogEntry], [["k1", "s1", "2026-10-20T00:00:00Z", coerced]]]);
+      const coercedPath = join(directory, "coerced-v1-payload.cc");
+      await writeFile(coercedPath, coercedBytes);
+      assert.throws(() => readSingleFileStore(coercedPath), StoreUnreadableError);
+      assert.throws(() => inspectCultCacheBytes(coercedPath, coercedBytes), /binary MessagePack bytes/);
+    }
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
