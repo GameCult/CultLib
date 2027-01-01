@@ -28,6 +28,11 @@ import java.util.ArrayDeque
 import java.util.Base64
 import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 interface CultDocumentCodec<T> {
     val documentType: String
@@ -569,7 +574,13 @@ object CultMesh {
 
     fun createPeerCatalog(): CultMeshPeerCatalog = CultMeshPeerCatalog()
 
-    fun createAuthorityLeaseCatalog(): CultMeshAuthorityLeaseCatalog = CultMeshAuthorityLeaseCatalog()
+    fun createAuthorityLeaseCatalog(
+        signatureVerifier: CultMeshAuthorityLeaseVerifier? = null,
+        allowUnsignedLocalLeases: Boolean = false,
+    ): CultMeshAuthorityLeaseCatalog = CultMeshAuthorityLeaseCatalog(
+        signatureVerifier = signatureVerifier,
+        allowUnsignedLocalLeases = allowUnsignedLocalLeases,
+    )
 
     fun createStreamCatalog(): CultMeshStreamCatalog = CultMeshStreamCatalog()
 
@@ -1637,6 +1648,8 @@ data class CultMeshAuthorityLease(
     val shardIds: List<String> = emptyList(),
     val issuerRuntimeId: String,
     val signature: String? = null,
+    val authorityEpoch: Long? = null,
+    val revoked: Boolean = false,
 ) {
     init {
         requireNonBlank(leaseId, "leaseId")
@@ -1644,9 +1657,28 @@ data class CultMeshAuthorityLease(
         requireNonBlank(peerId, "peerId")
         requireNonBlank(issuerRuntimeId, "issuerRuntimeId")
         if (!expiresAt.isAfter(validFrom)) throw IOException("CultMesh authority lease expiry must be after validFrom")
+        if (authorityEpoch != null && authorityEpoch < 0L) {
+            throw IOException("CultMesh authority lease authorityEpoch must not be negative")
+        }
     }
 
     fun isValidAt(at: Instant): Boolean = !at.isBefore(validFrom) && at.isBefore(expiresAt)
+
+    fun signaturePayload(): ByteArray = MessagePackWriter()
+        .array(10)
+        .string("cultmesh.authority_lease.v1")
+        .string(leaseId)
+        .string(verseId)
+        .string(peerId)
+        .array(roles.size)
+        .apply { roles.forEach { string(it) } }
+        .string(validFrom.toString())
+        .string(expiresAt.toString())
+        .array(shardIds.size)
+        .apply { shardIds.forEach { string(it) } }
+        .string(issuerRuntimeId)
+        .longValue(authorityEpoch ?: 0L)
+        .toByteArray()
 
     fun covers(peer: CultMeshPeerCard, role: String, shardId: String? = null, at: Instant = Instant.now()): Boolean {
         requireNonBlank(role, "role")
@@ -1660,8 +1692,47 @@ data class CultMeshAuthorityLease(
     }
 }
 
-class CultMeshAuthorityLeaseCatalog {
+fun interface CultMeshAuthorityLeaseVerifier {
+    fun verify(lease: CultMeshAuthorityLease): Boolean
+}
+
+class CultMeshHmacAuthorityLeaseVerifier(
+    keysByIssuer: Map<String, ByteArray>,
+) : CultMeshAuthorityLeaseVerifier {
+    private val keys = keysByIssuer.entries.associate { (issuer, key) ->
+        requireNonBlank(issuer, "issuer")
+        issuer to key.copyOf()
+    }
+
+    fun sign(lease: CultMeshAuthorityLease): String {
+        val key = keys[lease.issuerRuntimeId]
+            ?: throw IOException("No HMAC lease key registered for issuer '${lease.issuerRuntimeId}'")
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key, "HmacSHA256"))
+        val digest = mac.doFinal(lease.signaturePayload())
+        val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+        return "hmac-sha256:$encoded"
+    }
+
+    fun issue(lease: CultMeshAuthorityLease): CultMeshAuthorityLease = lease.copy(signature = sign(lease))
+
+    override fun verify(lease: CultMeshAuthorityLease): Boolean {
+        val sig = lease.signature?.takeIf { it.isNotBlank() } ?: return false
+        val expected = runCatching { sign(lease) }.getOrNull() ?: return false
+        return MessageDigest.isEqual(
+            sig.toByteArray(StandardCharsets.UTF_8),
+            expected.toByteArray(StandardCharsets.UTF_8),
+        )
+    }
+}
+
+class CultMeshAuthorityLeaseCatalog(
+    private val signatureVerifier: CultMeshAuthorityLeaseVerifier? = null,
+    private val allowUnsignedLocalLeases: Boolean = false,
+) {
     private val knownLeases = linkedMapOf<String, CultMeshAuthorityLease>()
+    private val revokedLeaseIds = mutableSetOf<String>()
+    private val maxEpochByScope = mutableMapOf<String, Long>()
     private val subscribers = mutableListOf<(CultMeshAuthorityLease) -> Unit>()
 
     val leases: List<CultMeshAuthorityLease>
@@ -1672,7 +1743,25 @@ class CultMeshAuthorityLeaseCatalog {
         return { subscribers.remove(callback) }
     }
 
+    fun revoke(leaseId: String): Boolean {
+        requireNonBlank(leaseId, "leaseId")
+        val existed = knownLeases.containsKey(leaseId)
+        revokedLeaseIds.add(leaseId)
+        return existed
+    }
+
     fun upsert(lease: CultMeshAuthorityLease) {
+        if (lease.authorityEpoch != null) {
+            val scopeKey = "${lease.verseId}\u001f${lease.peerId}"
+            val previousEpoch = maxEpochByScope[scopeKey]
+            if (previousEpoch != null && lease.authorityEpoch < previousEpoch) {
+                throw IOException("CultMesh authority lease authorityEpoch must not regress")
+            }
+            maxEpochByScope[scopeKey] = lease.authorityEpoch
+        }
+        if (lease.revoked) {
+            revokedLeaseIds.add(lease.leaseId)
+        }
         knownLeases[lease.leaseId] = lease
         subscribers.toList().forEach { it(lease) }
     }
@@ -1686,11 +1775,32 @@ class CultMeshAuthorityLeaseCatalog {
         requireNonBlank(role, "role")
         val leaseId = peer.authorityLeaseId ?: return false
         val lease = knownLeases[leaseId] ?: return false
+        if (lease.revoked || lease.leaseId in revokedLeaseIds) return false
+        val scopeKey = "${lease.verseId}\u001f${lease.peerId}"
+        if (lease.authorityEpoch != null) {
+            if (lease.authorityEpoch < 0L) return false
+            val maxEpoch = maxEpochByScope[scopeKey]
+            if (maxEpoch != null && lease.authorityEpoch < maxEpoch) return false
+        } else if (!allowUnsignedLocalLeases) {
+            return false
+        }
+        if (signatureVerifier != null) {
+            if (lease.signature.isNullOrBlank()) return false
+            if (!signatureVerifier.verify(lease)) return false
+        } else if (!allowUnsignedLocalLeases) {
+            return false
+        }
         return lease.covers(peer, role, shardId, at)
     }
 }
 
-fun createAuthorityLeaseCatalog(): CultMeshAuthorityLeaseCatalog = CultMeshAuthorityLeaseCatalog()
+fun createAuthorityLeaseCatalog(
+    signatureVerifier: CultMeshAuthorityLeaseVerifier? = null,
+    allowUnsignedLocalLeases: Boolean = false,
+): CultMeshAuthorityLeaseCatalog = CultMeshAuthorityLeaseCatalog(
+    signatureVerifier = signatureVerifier,
+    allowUnsignedLocalLeases = allowUnsignedLocalLeases,
+)
 
 object CultMeshStreamKinds {
     const val Audio = "audio"
@@ -3406,6 +3516,8 @@ fun main(args: Array<String>) {
         cultNetSchemaCatalogsRoundTripDescriptors()
         cultMeshCatalogsRoundTripDiscoveryMessages()
         cultMeshAuthorityLeasesGatePeerTrust()
+        cultMeshAuthorityLeasesFailClosedAndVerifyEpochAndRevocation()
+        cultNetWebSocketClientValidatesSchemeAcceptQueryAndBounds()
         cultMeshStreamCatalogNegotiatesBodyTransports()
         cultNetShardCatalogsAndLogsRoundTrip()
         rudpPacketCodecUsesDeterministicReliableOrderedFixture()
@@ -4637,12 +4749,23 @@ private fun cultNetWebSocketTransportCarriesSchemaFramesWithStats() {
                     socket.soTimeout = 1_000
                     val input = socket.getInputStream()
                     val output = socket.getOutputStream()
-                    readWebSocketHandshake(input)
+                    val handshake = readWebSocketHandshake(input)
+                    val wsKey = handshake.lineSequence()
+                        .firstOrNull { it.startsWith("Sec-WebSocket-Key:", ignoreCase = true) }
+                        ?.substringAfter(":")
+                        ?.trim()
+                        ?: error("missing Sec-WebSocket-Key")
+                    val wsAccept = Base64.getEncoder().encodeToString(
+                        MessageDigest.getInstance("SHA-1").digest(
+                            (wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(StandardCharsets.US_ASCII),
+                        ),
+                    )
                     output.write(
                         (
                             "HTTP/1.1 101 Switching Protocols\r\n" +
                                 "Upgrade: websocket\r\n" +
-                                "Connection: Upgrade\r\n\r\n"
+                                "Connection: Upgrade\r\n" +
+                                "Sec-WebSocket-Accept: $wsAccept\r\n\r\n"
                             ).toByteArray(StandardCharsets.US_ASCII),
                     )
                     output.flush()
@@ -4906,7 +5029,7 @@ private fun cultMeshAuthorityLeasesGatePeerTrust() {
         shardIds = listOf("players"),
         authorityLeaseId = "lease:peer-authority",
     )
-    val leases = createAuthorityLeaseCatalog()
+    val leases = createAuthorityLeaseCatalog(allowUnsignedLocalLeases = true)
     val validFrom = Instant.parse("2026-06-15T00:00:00Z")
     val expiresAt = Instant.parse("2026-06-15T01:00:00Z")
     val duringLease = Instant.parse("2026-06-15T00:30:00Z")
@@ -4943,6 +5066,139 @@ private fun cultMeshAuthorityLeasesGatePeerTrust() {
     check(!leases.isAuthorized(peer, "schema", "players", duringLease))
     check(!leases.isAuthorized(peer, "shard-primary", "inventory", duringLease))
     check(!leases.isAuthorized(peer, "shard-primary", "players", expiresAt))
+}
+
+private fun cultMeshAuthorityLeasesFailClosedAndVerifyEpochAndRevocation() {
+    val verifier = CultMeshHmacAuthorityLeaseVerifier(
+        mapOf("kotlin-authority" to "secret-hmac-key".toByteArray(StandardCharsets.UTF_8)),
+    )
+    val validFrom = Instant.parse("2026-06-15T00:00:00Z")
+    val expiresAt = Instant.parse("2026-06-15T01:00:00Z")
+    val during = Instant.parse("2026-06-15T00:30:00Z")
+    val peer = CultMeshPeerCard(
+        peerId = "peer-1",
+        verseId = "public",
+        endpoints = listOf("rudp://127.0.0.1:4100"),
+        roles = listOf("shard-primary"),
+        shardIds = listOf("players"),
+        authorityLeaseId = "lease:peer-1",
+    )
+    val unsigned = CultMeshAuthorityLease(
+        leaseId = "lease:peer-1",
+        verseId = "public",
+        peerId = "peer-1",
+        roles = listOf("shard-primary"),
+        shardIds = listOf("players"),
+        issuerRuntimeId = "kotlin-authority",
+        validFrom = validFrom,
+        expiresAt = expiresAt,
+        authorityEpoch = 1L,
+    )
+
+    // Default catalog fails closed without allowUnsignedLocalLeases or signatureVerifier.
+    val defaultCatalog = CultMesh.createAuthorityLeaseCatalog()
+    defaultCatalog.upsert(unsigned)
+    check(!defaultCatalog.isAuthorized(peer, "shard-primary", "players", during))
+
+    val verifiedCatalog = CultMesh.createAuthorityLeaseCatalog(signatureVerifier = verifier)
+    verifiedCatalog.upsert(unsigned)
+    check(!verifiedCatalog.isAuthorized(peer, "shard-primary", "players", during))
+    verifiedCatalog.upsert(unsigned.copy(signature = "hmac-sha256:forged"))
+    check(!verifiedCatalog.isAuthorized(peer, "shard-primary", "players", during))
+
+    val signedEpoch1 = verifier.issue(unsigned)
+    verifiedCatalog.upsert(signedEpoch1)
+    check(verifiedCatalog.isAuthorized(peer, "shard-primary", "players", during))
+
+    // Monotonic authorityEpoch enforcement.
+    val signedEpoch2 = verifier.issue(unsigned.copy(authorityEpoch = 2L))
+    verifiedCatalog.upsert(signedEpoch2)
+    check(verifiedCatalog.isAuthorized(peer, "shard-primary", "players", during))
+    val regressed = runCatching { verifiedCatalog.upsert(signedEpoch1) }.exceptionOrNull()
+    check(regressed is IOException)
+
+    // Revocation fails closed immediately.
+    check(verifiedCatalog.revoke("lease:peer-1"))
+    check(!verifiedCatalog.isAuthorized(peer, "shard-primary", "players", during))
+}
+
+private fun cultNetWebSocketClientValidatesSchemeAcceptQueryAndBounds() {
+    // 1. Rejects unknown URI schemes before opening any socket.
+    val badScheme = runCatching {
+        CultNetWebSocketClient.connect(URI("http://127.0.0.1:80/ws"))
+    }.exceptionOrNull()
+    check(badScheme is IOException)
+
+    // 2. Rejects mismatched Sec-WebSocket-Accept.
+    ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+        val badAcceptWorker = Thread {
+            server.accept().use { client ->
+                readWebSocketHandshake(client.getInputStream())
+                val badResp =
+                    "HTTP/1.1 101 Switching Protocols\r\n" +
+                        "Upgrade: websocket\r\n" +
+                        "Connection: Upgrade\r\n" +
+                        "Sec-WebSocket-Accept: invalid-accept-token\r\n\r\n"
+                client.getOutputStream().write(badResp.toByteArray(StandardCharsets.US_ASCII))
+                client.getOutputStream().flush()
+            }
+        }
+        badAcceptWorker.isDaemon = true
+        badAcceptWorker.start()
+        val badAcceptErr = runCatching {
+            CultNetWebSocketClient.connect(URI("ws://127.0.0.1:${server.localPort}/mesh?token=abc"))
+        }.exceptionOrNull()
+        badAcceptWorker.join(1_000)
+        check(badAcceptErr is IOException)
+    }
+
+    // 3. Sends full path + query, validates Sec-WebSocket-Accept, and enforces maxPayloadBytes before ByteArray allocation.
+    ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+        var capturedRequestLine = ""
+        val serverWorker = Thread {
+            server.accept().use { client ->
+                val input = client.getInputStream()
+                val output = client.getOutputStream()
+                val req = readWebSocketHandshake(input)
+                capturedRequestLine = req.lineSequence().firstOrNull() ?: ""
+                val key = req.lineSequence()
+                    .firstOrNull { it.startsWith("Sec-WebSocket-Key:", ignoreCase = true) }
+                    ?.substringAfter(":")
+                    ?.trim()
+                    ?: error("missing Sec-WebSocket-Key")
+                val accept = Base64.getEncoder().encodeToString(
+                    MessageDigest.getInstance("SHA-1").digest(
+                        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(StandardCharsets.US_ASCII),
+                    ),
+                )
+                val resp =
+                    "HTTP/1.1 101 Switching Protocols\r\n" +
+                        "Upgrade: websocket\r\n" +
+                        "Connection: Upgrade\r\n" +
+                        "Sec-WebSocket-Accept: $accept\r\n\r\n"
+                output.write(resp.toByteArray(StandardCharsets.US_ASCII))
+                output.flush()
+                // Send an unmasked server frame declaring 100 MiB payload without sending body bytes.
+                val header = ByteArrayOutputStream()
+                header.write(0x82)
+                header.write(127)
+                header.write(ByteBuffer.allocate(8).putLong(100L * 1024L * 1024L).array())
+                output.write(header.toByteArray())
+                output.flush()
+            }
+        }
+        serverWorker.isDaemon = true
+        serverWorker.start()
+        CultNetWebSocketClient.connect(
+            URI("ws://127.0.0.1:${server.localPort}/mesh/v1?verse=public&auth=1"),
+            maxPayloadBytes = 64 * 1024,
+        ).use { client ->
+            val oversizedErr = runCatching { client.readFrame() }.exceptionOrNull()
+            check(oversizedErr is IOException)
+        }
+        serverWorker.join(1_000)
+        check(capturedRequestLine == "GET /mesh/v1?verse=public&auth=1 HTTP/1.1")
+    }
 }
 
 private fun cultMeshStreamCatalogNegotiatesBodyTransports() {
@@ -5502,7 +5758,7 @@ private fun rudpSocketTransportErgonomicFactoriesCarrySchemaFrames() {
             authorityLeaseId = "lease:kotlin-rudp-sugar-peer",
         )
         val peers = CultMesh.createPeerCatalog()
-        val leases = CultMesh.createAuthorityLeaseCatalog()
+        val leases = CultMesh.createAuthorityLeaseCatalog(allowUnsignedLocalLeases = true)
         peers.upsert(peer)
         val unauthorized = runCatching {
             CultMesh.createRudpClientForAuthorizedPeer(
@@ -5750,31 +6006,110 @@ class CultNetWebSocketClient private constructor(
     private val input: InputStream,
     private val output: OutputStream,
     private val random: SecureRandom,
+    private val maxPayloadBytes: Int,
 ) : AutoCloseable {
     companion object {
-        fun connect(uri: URI, random: SecureRandom = SecureRandom()): CultNetWebSocketClient {
-            val port = if (uri.port > 0) uri.port else 80
-            val socket = Socket(uri.host, port)
-            socket.tcpNoDelay = true
-            val input = socket.getInputStream()
-            val output = socket.getOutputStream()
-            val nonce = ByteArray(16)
-            random.nextBytes(nonce)
-            val key = Base64.getEncoder().encodeToString(nonce)
-            val request =
-                "GET ${uri.rawPath} HTTP/1.1\r\n" +
-                    "Host: ${uri.host}:$port\r\n" +
-                    "Upgrade: websocket\r\n" +
-                    "Connection: Upgrade\r\n" +
-                    "Sec-WebSocket-Key: $key\r\n" +
-                    "Sec-WebSocket-Version: 13\r\n\r\n"
-            output.write(request.toByteArray(StandardCharsets.US_ASCII))
-            output.flush()
-            val response = readHttpHeaders(input)
-            if (!response.startsWith("HTTP/1.1 101")) {
-                throw IOException(response.lineSequence().firstOrNull() ?: "websocket handshake failed")
+        const val DEFAULT_MAX_PAYLOAD_BYTES: Int = 16 * 1024 * 1024
+        private const val MAX_HTTP_HEADER_BYTES: Int = 64 * 1024
+        private const val WS_GUID: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+        fun connect(
+            uri: URI,
+            random: SecureRandom = SecureRandom(),
+            maxPayloadBytes: Int = DEFAULT_MAX_PAYLOAD_BYTES,
+        ): CultNetWebSocketClient {
+            if (maxPayloadBytes <= 0) {
+                throw IOException("maxPayloadBytes must be greater than zero")
             }
-            return CultNetWebSocketClient(socket, input, output, random)
+            val scheme = uri.scheme?.lowercase() ?: throw IOException("WebSocket URI must include a scheme")
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: throw IOException("WebSocket URI must include a host")
+            val port = when (scheme) {
+                "wss" -> if (uri.port > 0) uri.port else 443
+                "ws" -> if (uri.port > 0) uri.port else 80
+                else -> throw IOException("Unsupported WebSocket URI scheme '$scheme'; expected ws or wss")
+            }
+            val socket: Socket = if (scheme == "wss") {
+                val sslSocket = (SSLSocketFactory.getDefault() as SSLSocketFactory).createSocket(host, port) as SSLSocket
+                val params = sslSocket.sslParameters
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                if (!isIpLiteral(host)) {
+                    runCatching { SNIHostName(host) }.getOrNull()?.let { sni ->
+                        params.serverNames = listOf(sni)
+                    }
+                }
+                sslSocket.sslParameters = params
+                sslSocket.tcpNoDelay = true
+                sslSocket.startHandshake()
+                sslSocket
+            } else {
+                Socket(host, port).apply { tcpNoDelay = true }
+            }
+            try {
+                val input = socket.getInputStream()
+                val output = socket.getOutputStream()
+                val nonce = ByteArray(16)
+                random.nextBytes(nonce)
+                val key = Base64.getEncoder().encodeToString(nonce)
+                val path = uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/"
+                val requestTarget = if (uri.rawQuery != null) "$path?${uri.rawQuery}" else path
+                val hostHeader = if (uri.port > 0) "$host:${uri.port}" else host
+                val request =
+                    "GET $requestTarget HTTP/1.1\r\n" +
+                        "Host: $hostHeader\r\n" +
+                        "Upgrade: websocket\r\n" +
+                        "Connection: Upgrade\r\n" +
+                        "Sec-WebSocket-Key: $key\r\n" +
+                        "Sec-WebSocket-Version: 13\r\n\r\n"
+                output.write(request.toByteArray(StandardCharsets.US_ASCII))
+                output.flush()
+                val response = readHttpHeaders(input)
+                validateHandshakeResponse(response, key)
+                return CultNetWebSocketClient(socket, input, output, random, maxPayloadBytes)
+            } catch (error: Throwable) {
+                runCatching { socket.close() }
+                if (error is IOException) throw error
+                throw IOException("WebSocket handshake failed: ${error.message}", error)
+            }
+        }
+
+        private fun isIpLiteral(host: String): Boolean {
+            val bare = host.removePrefix("[").removeSuffix("]")
+            if (':' in bare) return true
+            val parts = bare.split('.')
+            return parts.size == 4 && parts.all { part -> part.toIntOrNull()?.let { it in 0..255 } == true }
+        }
+
+        private fun validateHandshakeResponse(response: String, clientKey: String) {
+            val lines = response.split("\r\n")
+            val statusLine = lines.firstOrNull().orEmpty()
+            if (!statusLine.startsWith("HTTP/1.1 101")) {
+                throw IOException(statusLine.ifBlank { "websocket handshake failed" })
+            }
+            val headers = linkedMapOf<String, String>()
+            for (line in lines.drop(1)) {
+                if (line.isEmpty()) break
+                val colon = line.indexOf(':')
+                if (colon <= 0) continue
+                val name = line.substring(0, colon).trim().lowercase()
+                val value = line.substring(colon + 1).trim()
+                headers[name] = value
+            }
+            if (!headers["upgrade"].equals("websocket", ignoreCase = true)) {
+                throw IOException("WebSocket handshake missing Upgrade: websocket header")
+            }
+            val connectionTokens = headers["connection"]?.split(',')?.map { it.trim().lowercase() }.orEmpty()
+            if ("upgrade" !in connectionTokens) {
+                throw IOException("WebSocket handshake missing Connection: Upgrade header")
+            }
+            val expectedAccept = Base64.getEncoder().encodeToString(
+                MessageDigest.getInstance("SHA-1").digest(
+                    (clientKey + WS_GUID).toByteArray(StandardCharsets.US_ASCII),
+                ),
+            )
+            val actualAccept = headers["sec-websocket-accept"]
+            if (actualAccept != expectedAccept) {
+                throw IOException("WebSocket handshake Sec-WebSocket-Accept mismatch")
+            }
         }
 
         private fun readHttpHeaders(input: InputStream): String {
@@ -5784,7 +6119,10 @@ class CultNetWebSocketClient private constructor(
             var c = -1
             while (true) {
                 val d = input.read()
-                if (d < 0) break
+                if (d < 0) throw EOFException("websocket handshake closed")
+                if (bytes.size() >= MAX_HTTP_HEADER_BYTES) {
+                    throw IOException("WebSocket handshake response headers exceed $MAX_HTTP_HEADER_BYTES bytes")
+                }
                 bytes.write(d)
                 if (a == '\r'.code && b == '\n'.code && c == '\r'.code && d == '\n'.code) break
                 a = b
@@ -5807,6 +6145,9 @@ class CultNetWebSocketClient private constructor(
         } else if (length == 127L) {
             length = 0
             repeat(8) { length = (length shl 8) or (input.read() and 0xff).toLong() }
+        }
+        if (length < 0L || length > maxPayloadBytes.toLong()) {
+            throw IOException("WebSocket frame payload length $length exceeds maxPayloadBytes $maxPayloadBytes")
         }
         val mask = ByteArray(4)
         if (masked) input.readExact(mask)
@@ -5945,9 +6286,15 @@ class CultNetWebSocketTransportConnection(
             transportId: String = "websocket",
             maxPayloadBytes: Int? = null,
         ): CultNetWebSocketTransportConnection {
-            val port = if (uri.port > 0) uri.port else 80
+            val scheme = uri.scheme?.lowercase() ?: throw IOException("WebSocket URI must include a scheme")
+            val port = when (scheme) {
+                "wss" -> if (uri.port > 0) uri.port else 443
+                "ws" -> if (uri.port > 0) uri.port else 80
+                else -> throw IOException("Unsupported WebSocket URI scheme '$scheme'; expected ws or wss")
+            }
+            val effectiveMaxPayload = maxPayloadBytes ?: CultNetWebSocketClient.DEFAULT_MAX_PAYLOAD_BYTES
             return CultNetWebSocketTransportConnection(
-                CultNetWebSocketClient.connect(uri, random),
+                CultNetWebSocketClient.connect(uri, random, effectiveMaxPayload),
                 createWebSocketTransportProfile(
                     runtimeId = runtimeId,
                     transportId = transportId,
