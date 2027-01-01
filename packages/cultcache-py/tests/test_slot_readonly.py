@@ -507,6 +507,22 @@ class StoreRowTests(unittest.TestCase):
             cache.get(slot_unit_document, "unit-arm"), {"name": "unit-arm", "outcome": UnionArm("Denied")}
         )
 
+    def test_delete_after_schema_rename_removes_record_from_store(self) -> None:
+        old_doc = define_database_entry_type("tests.rename_old", [database_entry_field("a", 0, codec=t.string)])
+        new_doc = define_database_entry_type(
+            "tests.rename_new",
+            [database_entry_field("a", 0, codec=t.string)],
+            compatible_schema_ids=(old_doc.catalog_entry().schema_id,),
+        )
+        path = self.tmp / "renamed-delete.cc"
+        _open(path, old_doc).put(old_doc, "k", {"a": "hello"})
+
+        reopened = _open(path, new_doc)
+        self.assertEqual(reopened.get(new_doc, "k"), {"a": "hello"})
+        reopened.delete(new_doc, "k")
+        self.assertIsNone(reopened.get(new_doc, "k"))
+        self.assertEqual(SingleFileMessagePackBackingStore(path).pull_all(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

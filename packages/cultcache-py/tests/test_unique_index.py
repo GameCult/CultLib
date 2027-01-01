@@ -714,6 +714,30 @@ class ConcurrentUniqueIndexStoreTests(unittest.TestCase):
         fresh.pull_all_backing_stores()
         self.assertEqual(len(fresh.get_all(document)), 2)
 
+    def test_update_wraps_reload_failure_in_write_conflict_error(self) -> None:
+        document = item_doc()
+        store = SingleFileMessagePackBackingStore(self.path)
+        cache_a = cache_of(document, store=store)
+        cache_b = cache_of(document, store=SingleFileMessagePackBackingStore(self.path))
+        cache_a.put(document, "a", Item(sku="POT-1"))
+        cache_b.pull_all_backing_stores()
+        cache_b.put(document, "b", Item(sku="POT-2"))
+
+        original_pull = store.pull_all
+        calls = 0
+
+        def fail_pull() -> list[Any]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError("reload boom")
+            return original_pull()
+
+        store.pull_all = fail_pull  # type: ignore[method-assign]
+        with self.assertRaises(WriteConflictError) as ctx:
+            cache_a.update(document, "a", lambda cur: Item(sku="POT-3"))
+        self.assertTrue(ctx.exception.reload_failed)
+
 
 if __name__ == "__main__":
     unittest.main()

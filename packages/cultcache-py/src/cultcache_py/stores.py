@@ -172,6 +172,10 @@ class SingleFileMessagePackBackingStore:
         self._format = STORE_FORMAT_VERSION
         # What this store handle last read or wrote: key -> record_version. Used by push_all_unchanged to guard indexed writes.
         self._last_read: dict[str, str] = {}
+        self._described: dict[str, CultCacheSchemaCatalogEntry] = {}
+
+    def describe(self, type: str, catalog_entry: CultCacheSchemaCatalogEntry) -> None:
+        self._described[type] = catalog_entry
 
     def pull_all(self) -> list[CultCacheEnvelope]:
         envelopes = self._pull()
@@ -244,13 +248,29 @@ class SingleFileMessagePackBackingStore:
                 return "changed", changed
             return "committed", self._replace_all(list(envelopes), arrived)
 
-    def delete(self, type: str, key: str) -> None:
+    def delete(self, type: str | CultCacheEnvelope, key: str | None = None) -> None:
+        if isinstance(type, CultCacheEnvelope):
+            probe = type
+            target_key = type.key if key is None else key
+        else:
+            if key is None:
+                raise TypeError("SingleFileMessagePackBackingStore.delete(type, key) requires key when type is str")
+            target_key = key
+            entry = self._described.get(type)
+            probe = CultCacheEnvelope(
+                key=target_key,
+                type=type,
+                payload=b"",
+                stored_at="",
+                schema_id=entry.schema_id if entry is not None else None,
+                catalog_entry=entry,
+            )
         with self._write_transaction():
             arrived = self._pull() or []
-            remaining = [item for item in arrived if not (item.type == type and item.key == key)]
+            remaining = [item for item in arrived if not (item.key == target_key and written_owns(item, probe))]
             self._replace_all([], remaining)
             if len(remaining) != len(arrived):
-                self._last_read.pop(key, None)
+                self._last_read.pop(target_key, None)
 
     def read(self, key: str) -> tuple[CultCacheEnvelope, str] | None:
         """The record at the key, of any type, and its content version, from one read; None when the key holds nothing."""
@@ -283,6 +303,9 @@ class SingleFileMessagePackBackingStore:
         return msgpack.packb(_encode_snapshot(envelopes, [], self._format)[0], use_bin_type=True)  # type: ignore[no-any-return]
 
     def _replace_all(self, supplied: list[CultCacheEnvelope], arrived: list[CultCacheEnvelope]) -> dict[str, str]:
+        for envelope in supplied:
+            if envelope.catalog_entry is not None:
+                self._described[envelope.type] = envelope.catalog_entry
         snapshot, stamps = _encode_snapshot(supplied, arrived, self._format)
         commit_store_file(self.path, msgpack.packb(snapshot, use_bin_type=True))
         for envelope in supplied:
@@ -508,6 +531,15 @@ def _replace_error(message: str, code: int) -> OSError:
     return error
 
 
+def _windows_extended_path(path: str) -> str:
+    full = os.path.abspath(path)
+    if full.startswith("\\\\?\\") or full.startswith("\\\\.\\"):
+        return full
+    if full.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + full[2:]
+    return "\\\\?\\" + full
+
+
 class WindowsReplaceKernel(ReplaceKernel):
     """kernel32 bound by ctypes, as _try_lock_windows binds it. Windows only."""
 
@@ -529,12 +561,14 @@ class WindowsReplaceKernel(ReplaceKernel):
     def rename_posix(self, staged: str, destination: str) -> int:
         ctypes, k = self._ctypes, self._k
         delete_synchronize, share_all, open_existing, normal = 0x00110000, 0x7, 3, 0x80
-        handle = k.CreateFileW(staged, delete_synchronize, share_all, None, open_existing, normal, None)
+        ext_staged = _windows_extended_path(staged)
+        ext_destination = _windows_extended_path(destination)
+        handle = k.CreateFileW(ext_staged, delete_synchronize, share_all, None, open_existing, normal, None)
         if handle is None or ctypes.c_void_p(handle).value in (None, ctypes.c_void_p(-1).value):
             return ctypes.get_last_error()
         try:
             # FILE_RENAME_INFO: Flags (DWORD), RootDirectory (pointer-aligned HANDLE), FileNameLength (DWORD), FileName (WCHAR[]).
-            name = os.path.abspath(destination).encode("utf-16-le")
+            name = ext_destination.encode("utf-16-le")
             pointer = ctypes.sizeof(ctypes.c_void_p)
             length_at = pointer + pointer
             info = ctypes.create_string_buffer(length_at + 4 + len(name) + 2)
@@ -549,7 +583,7 @@ class WindowsReplaceKernel(ReplaceKernel):
             k.CloseHandle(handle)
 
     def move_file_ex(self, staged: str, destination: str, flags: int) -> int:
-        return 0 if self._k.MoveFileExW(staged, destination, flags) else self._ctypes.get_last_error()
+        return 0 if self._k.MoveFileExW(_windows_extended_path(staged), _windows_extended_path(destination), flags) else self._ctypes.get_last_error()
 
 
 class StoreLinkedError(OSError):
@@ -580,6 +614,7 @@ def store_write_lock(path: Path, timeout: float = LOCK_TIMEOUT_SECONDS) -> Itera
     created if absent and never written or deleted."""
     _refuse_linked(path)
     lock_path = path.with_name(path.name + ".lock")
+    _refuse_linked(lock_path)
     deadline = time.monotonic() + timeout
     while True:
         release = _try_lock(lock_path)
@@ -597,11 +632,18 @@ def store_write_lock(path: Path, timeout: float = LOCK_TIMEOUT_SECONDS) -> Itera
 
 
 def _try_lock(lock_path: Path) -> Callable[[], None] | None:
+    _refuse_linked(lock_path)
     if sys.platform == "win32":
         return _try_lock_windows(lock_path)
     import fcntl
 
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o666)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StoreLinkedError(lock_path) from exc
+        raise
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
@@ -678,16 +720,28 @@ def _try_lock_windows(lock_path: Path) -> Callable[[], None] | None:
 def _read_store(path: Path, read: Callable[[Path], _Contents]) -> _Contents | None:
     """Reads a store file, or returns None when nothing is at its path.
 
-    Only nothing is absent. A dangling symbolic link is something: reading it as
-    empty would let the writer replace the link and move the store off its volume.
-    Any other failure to reach the file stays an OSError.
+    Only nothing is absent. A dangling symbolic link or Windows junction is something:
+    reading it as empty would let the writer replace the link and move the store off its
+    volume. Any other failure to reach the file stays an OSError. On Windows, if the read
+    hits FileNotFoundError while `<path>.lock` exists (writer mid-POSIX-rename), retries
+    briefly up to ~500 ms before returning None.
     """
-    try:
-        return read(path)
-    except FileNotFoundError:
-        if path.is_symlink():
-            raise
-        return None
+    deadline: float | None = None
+    while True:
+        try:
+            return read(path)
+        except FileNotFoundError:
+            _refuse_linked(path)
+            if os.name == "nt":
+                lock_path = path.with_name(path.name + ".lock")
+                _refuse_linked(lock_path)
+                if lock_path.exists():
+                    if deadline is None:
+                        deadline = time.monotonic() + 0.5
+                    if time.monotonic() < deadline:
+                        time.sleep(0.01)
+                        continue
+            return None
 
 
 def _describe_identity(value: Any) -> str:

@@ -183,6 +183,61 @@ class StagedWriteTests(unittest.TestCase):
         self.assertEqual(before, self.path.read_bytes())
         self.assertEqual([], [p.name for p in self.dir.iterdir() if ".tmp" in p.name])
 
+    def test_linked_lock_is_refused_and_dangling_junction_read_raises(self) -> None:
+        store_path = self.dir / "linked.cc"
+        lock_path = self.dir / "linked.cc.lock"
+        if sys.platform == "win32":
+            target_dir = self.dir / "lock-target"
+            target_dir.mkdir()
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(lock_path), str(target_dir)], check=True, capture_output=True)
+        else:
+            target_file = self.dir / "real.lock"
+            target_file.write_bytes(b"")
+            os.symlink(target_file, lock_path)
+
+        with self.assertRaises(StoreLinkedError):
+            with store_write_lock(store_path):
+                pass
+
+        if sys.platform == "win32":
+            # Dangling Windows junction on store path must raise StoreLinkedError in _read_store instead of returning None
+            junc_store = self.dir / "junc.cc"
+            junc_target = self.dir / "junc-target"
+            junc_target.mkdir()
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_store), str(junc_target)], check=True, capture_output=True)
+            junc_target.rmdir()
+            with self.assertRaises(StoreLinkedError):
+                stores._read_store(junc_store, lambda p: (_ for _ in ()).throw(FileNotFoundError(p)))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_windows_rename_posix_long_path_and_transient_read_retry(self) -> None:
+        deep = self.dir
+        for i in range(8):
+            deep = deep / f"segment_{i}_0123456789abcdef0123456789"
+        ext_deep = stores._windows_extended_path(str(deep))
+        os.makedirs(ext_deep, exist_ok=True)
+        staged = deep / "staged.tmp"
+        dest = deep / "store.cc"
+        self.assertGreaterEqual(len(str(dest)), 260)
+        Path(stores._windows_extended_path(str(staged))).write_bytes(b"new-long")
+        Path(stores._windows_extended_path(str(dest))).write_bytes(b"old-long")
+        code = stores.WindowsReplaceKernel().rename_posix(str(staged), str(dest))
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(stores._windows_extended_path(str(dest))).read_bytes(), b"new-long")
+
+        # Transient FileNotFoundError while .lock exists retries and succeeds once restored
+        transient = self.dir / "transient.cc"
+        (self.dir / "transient.cc.lock").write_bytes(b"")
+        def restore() -> None:
+            time.sleep(0.08)
+            transient.write_bytes(b"restored")
+        t = threading.Thread(target=restore)
+        t.start()
+        try:
+            self.assertEqual(stores._read_store(transient, Path.read_bytes), b"restored")
+        finally:
+            t.join()
+
 
 if __name__ == "__main__":
     unittest.main()
