@@ -1181,3 +1181,84 @@ test("rejectCorrelated correlates strictly by messageId and never rejects unrela
 
   await client.dispose();
 });
+
+test("repeated subscribe failures after reconnect keep incrementing reconnectAttempts and stop at maxReconnectAttempts", async () => {
+  let failSubscribe = false;
+  let openAttempts = 0;
+  let currentSocket: FakeSocket | undefined;
+  const baseRoute: CultMeshBrowserRoute = {
+    verseId: "sample.counter",
+    authorityRuntimeId: "sample.counter-daemon",
+    endpoint: "ws://127.0.0.1:4997/mesh",
+    protocolId: "cultmesh.documents.v1",
+    protocolIds: ["cultmesh.documents.v1"],
+    priority: 0,
+    generation: "gen-1",
+  };
+  const client = await CultMeshBrowserClient.connect({
+    ...baseRoute,
+    runtimeId: "browser-subscribe-backoff-test",
+    rendezvous: { resolve: async () => baseRoute },
+    trust: localTrust,
+    reconnectDelayMs: 15,
+    maxReconnectDelayMs: 40,
+    maxReconnectAttempts: 2,
+    reconnectJitterRatio: 0,
+    socketFactory: () => {
+      openAttempts += 1;
+      const socket = new FakeSocket(wire => {
+        const message = parseCultNetMessage(decodeWireValue(wire));
+        if (message.schemaVersion === "cultmesh.session_open.v2") {
+          queueMicrotask(() => socket.deliver({
+            schemaVersion: "cultmesh.session_accepted.v2",
+            messageId: message.messageId,
+            accepted: true,
+            verseId: message.verseId,
+            authorityRuntimeId: message.authorityRuntimeId,
+            protocolId: message.protocolId,
+            routeGeneration: message.routeGeneration,
+            clientNonce: message.clientNonce,
+            providerKeyId: "",
+            providerSignature: "",
+          }));
+          return;
+        }
+        if (message.schemaVersion === "cultnet.database_subscribe.v0") {
+          if (failSubscribe) {
+            queueMicrotask(() => socket.deliver({
+              schemaVersion: "cultnet.error.v1",
+              messageId: message.messageId,
+              error: "subscription rejected on reconnect",
+              routingHint: null,
+              code: "limit_reached",
+              details: null,
+            }));
+          } else {
+            queueMicrotask(() => socket.deliver({
+              schemaVersion: "cultnet.snapshot_response_raw.v0",
+              messageId: message.messageId,
+              documents: [],
+            }));
+          }
+        }
+      }, () => undefined);
+      currentSocket = socket;
+      return socket;
+    },
+  });
+
+  const lease = await client.leaseRawDocument({
+    schemaId: "sample.counter.v1",
+    recordKey: "counter:main",
+    subscriptionId: "sub-1",
+  });
+  failSubscribe = true;
+  const attemptsBeforeClose = openAttempts;
+  currentSocket?.close(1006, "drop");
+  await new Promise(resolve => setTimeout(resolve, 180));
+  // Only 2 reconnect attempts should fire even though the WebSocket handshake itself succeeded each time.
+  assert.equal(openAttempts - attemptsBeforeClose, 2);
+
+  lease.dispose();
+  await client.dispose();
+});

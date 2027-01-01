@@ -482,7 +482,7 @@ export class CultMeshBrowserClient implements AsyncDisposable {
       clearTimeout(pending.timer);
       pending.reject(new Error("CultMesh document lease was disposed before its snapshot arrived."));
     }
-    if (this.#state === "connected") {
+    if (this.#state === "connected" && this.#socket?.readyState === 1) {
       const message: CultNetDatabaseUnsubscribeMessage = {
         schemaVersion: "cultnet.database_unsubscribe.v0",
         messageId: this.#options.createId(),
@@ -665,7 +665,6 @@ export class CultMeshBrowserClient implements AsyncDisposable {
       return;
     }
     this.#socket = socket;
-    this.#reconnectAttempts = 0;
     this.#lastInboundAtMs = Date.now();
     socket.onmessage = event => { void this.receive(event, generation); };
     socket.onerror = () => undefined;
@@ -674,10 +673,12 @@ export class CultMeshBrowserClient implements AsyncDisposable {
     this.startHeartbeat(socket, generation);
     try {
       await Promise.all([...this.#leases.values()].map(lease => this.subscribe(lease)));
+      this.#reconnectAttempts = 0;
       for (const pending of this.#pendingOperations.values()) this.send(pending.request);
     } catch (error) {
       this.stopHeartbeat();
       if (this.#socket === socket) this.#socket = undefined;
+      if (!this.#disposed && !this.#socket) this.setState("reconnecting");
       socket.onclose = null;
       socket.close(1000, "CultMesh session initialization failed");
       throw error;
@@ -699,7 +700,6 @@ export class CultMeshBrowserClient implements AsyncDisposable {
 
   private async receive(event: MessageEvent, generation: number): Promise<void> {
     if (this.#disposed || generation !== this.#socketGeneration) return;
-    this.#lastInboundAtMs = Date.now();
     let message: CultNetMessage;
     try {
       message = await decodeSocketMessage(event, this.#options.maxFrameBytes);
@@ -711,6 +711,7 @@ export class CultMeshBrowserClient implements AsyncDisposable {
       );
       return;
     }
+    this.#lastInboundAtMs = Date.now();
     switch (message.schemaVersion) {
       case "cultnet.snapshot_response_raw.v0":
         this.applySnapshot(message);
