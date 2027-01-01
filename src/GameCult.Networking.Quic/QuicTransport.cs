@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -83,8 +84,16 @@ public static class CultNetQuicFrameCodec
                 _writeOffset = buffered;
                 return;
             }
-            int needed = checked(buffered + additionalBytes);
-            int nextSize = _buffer.Length == 0 ? Math.Max(4096, needed) : Math.Max(_buffer.Length * 2, needed);
+            const int MaxByteBufferLength = 0x7FFFFFC7;
+            long needed = (long)buffered + additionalBytes;
+            if (needed > MaxByteBufferLength)
+            {
+                throw new InvalidOperationException("Frame accumulator buffer capacity exceeded.");
+            }
+            long doubled = (long)_buffer.Length * 2L;
+            int nextSize = _buffer.Length == 0
+                ? (int)Math.Max(4096L, needed)
+                : (int)Math.Min((long)MaxByteBufferLength, Math.Max(doubled, needed));
             var next = new byte[nextSize];
             if (buffered > 0)
             {
@@ -104,7 +113,7 @@ public static class CultNetQuicFrameCodec
                 _writeOffset = 0;
                 return;
             }
-            if (_readOffset >= 64 * 1024 && _readOffset * 2 >= _writeOffset)
+            if (_readOffset >= 64 * 1024 && (long)_readOffset * 2L >= _writeOffset)
             {
                 Buffer.BlockCopy(_buffer, _readOffset, _buffer, 0, buffered);
                 _readOffset = 0;
@@ -182,43 +191,59 @@ internal sealed class AsyncQueue<T>
     private readonly object _gate = new object();
     private readonly Queue<T> _items = new Queue<T>();
     private readonly Queue<TaskCompletionSource<bool>> _waiters = new Queue<TaskCompletionSource<bool>>();
-    private readonly ManualResetEventSlim _spaceAvailable = new ManualResetEventSlim(true);
     private readonly int _capacity;
+    private readonly long _maxBytes;
+    private readonly Func<T, int>? _byteSizer;
     private readonly bool _dropOldest;
+    private long _totalBytes;
     private bool _closed;
     private Exception? _error;
 
-    public AsyncQueue(int capacity, bool dropOldest = false)
+    public AsyncQueue(int capacity, bool dropOldest = false, long maxBytes = 0, Func<T, int>? byteSizer = null)
     {
         if (capacity <= 0) throw new ArgumentOutOfRangeException(nameof(capacity));
+        if (maxBytes < 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
         _capacity = capacity;
         _dropOldest = dropOldest;
+        _maxBytes = maxBytes;
+        _byteSizer = byteSizer;
     }
 
-    public bool TryEnqueue(T item, out ManualResetEventSlim? spaceWaitHandle)
+    public bool IsFull
     {
-        spaceWaitHandle = null;
+        get
+        {
+            lock (_gate)
+            {
+                return !_closed && !_dropOldest && _items.Count >= _capacity;
+            }
+        }
+    }
+
+    public bool TryEnqueue(T item)
+    {
         lock (_gate)
         {
             if (_closed) return true;
+            int itemBytes = _byteSizer != null ? Math.Max(0, _byteSizer(item)) : 0;
             if (_dropOldest)
             {
-                while (_items.Count >= _capacity)
+                while (_items.Count >= _capacity || (_maxBytes > 0 && itemBytes > 0 && _items.Count > 0 && _totalBytes + itemBytes > _maxBytes))
                 {
-                    _items.Dequeue();
+                    var dropped = _items.Dequeue();
+                    if (_byteSizer != null)
+                    {
+                        _totalBytes = Math.Max(0, _totalBytes - Math.Max(0, _byteSizer(dropped)));
+                    }
                 }
             }
-            else if (_items.Count >= _capacity)
+            else if (_items.Count >= _capacity || (_maxBytes > 0 && itemBytes > 0 && _totalBytes + itemBytes > _maxBytes))
             {
-                _spaceAvailable.Reset();
-                spaceWaitHandle = _spaceAvailable;
                 return false;
             }
+
             _items.Enqueue(item);
-            if (!_dropOldest && _items.Count >= _capacity)
-            {
-                _spaceAvailable.Reset();
-            }
+            _totalBytes += itemBytes;
             while (_waiters.Count > 0)
             {
                 var waiter = _waiters.Dequeue();
@@ -231,7 +256,7 @@ internal sealed class AsyncQueue<T>
         }
     }
 
-    public void EnqueueDropOldest(T item) => TryEnqueue(item, out _);
+    public void EnqueueDropOldest(T item) => TryEnqueue(item);
 
     public bool TryDequeue(out T item)
     {
@@ -240,9 +265,9 @@ internal sealed class AsyncQueue<T>
             if (_items.Count > 0)
             {
                 item = _items.Dequeue();
-                if (_items.Count < _capacity)
+                if (_byteSizer != null)
                 {
-                    _spaceAvailable.Set();
+                    _totalBytes = Math.Max(0, _totalBytes - Math.Max(0, _byteSizer(item)));
                 }
                 return true;
             }
@@ -259,7 +284,34 @@ internal sealed class AsyncQueue<T>
             if (_closed) return;
             _closed = true;
             _error = error;
-            _spaceAvailable.Set();
+            if (_waiters.Count > 0)
+            {
+                toWake = new List<TaskCompletionSource<bool>>(_waiters);
+                _waiters.Clear();
+            }
+        }
+        if (toWake != null)
+        {
+            foreach (var w in toWake) w.TrySetResult(false);
+        }
+    }
+
+    public void FailAndClear(Exception error)
+    {
+        List<TaskCompletionSource<bool>>? toWake = null;
+        lock (_gate)
+        {
+            _items.Clear();
+            _totalBytes = 0;
+            if (!_closed)
+            {
+                _closed = true;
+                _error = error;
+            }
+            else if (_error == null)
+            {
+                _error = error;
+            }
             if (_waiters.Count > 0)
             {
                 toWake = new List<TaskCompletionSource<bool>>(_waiters);
@@ -283,9 +335,9 @@ internal sealed class AsyncQueue<T>
                 if (_items.Count > 0)
                 {
                     var item = _items.Dequeue();
-                    if (_items.Count < _capacity)
+                    if (_byteSizer != null)
                     {
-                        _spaceAvailable.Set();
+                        _totalBytes = Math.Max(0, _totalBytes - Math.Max(0, _byteSizer(item)));
                     }
                     return (true, item);
                 }
@@ -302,8 +354,7 @@ internal sealed class AsyncQueue<T>
             }
 
             using var reg = cancellationToken.Register(
-                static s => ((TaskCompletionSource<bool>)s!).TrySetCanceled(),
-                waiter);
+                () => waiter.TrySetCanceled(cancellationToken));
             await waiter.Task.ConfigureAwait(false);
         }
     }
@@ -555,15 +606,16 @@ public sealed class QuicEndpoint : IDisposable
         }
     }
 
-    internal bool TryOnConnectionAccepted(QuicConnection connection, out ManualResetEventSlim? spaceWaitHandle)
+    internal bool IsAcceptQueueFull => _acceptQueue.IsFull;
+
+    internal bool TryOnConnectionAccepted(QuicConnection connection)
     {
-        spaceWaitHandle = null;
         if (Volatile.Read(ref _closed) != 0)
         {
             connection.Dispose();
             return true;
         }
-        return _acceptQueue.TryEnqueue(connection, out spaceWaitHandle);
+        return _acceptQueue.TryEnqueue(connection);
     }
 
     internal void OnClosed()
@@ -604,6 +656,7 @@ public sealed class QuicConnection : IDisposable
         new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly AsyncQueue<byte[]> _datagramQueue = new AsyncQueue<byte[]>(capacity: 1024, dropOldest: true);
     private readonly AsyncQueue<QuicStream> _inboundStreamQueue = new AsyncQueue<QuicStream>(capacity: 512);
+    private readonly ConcurrentDictionary<ulong, QuicStream> _childStreams = new ConcurrentDictionary<ulong, QuicStream>();
     private int _closed;
     private int _connected;
 
@@ -705,7 +758,8 @@ public sealed class QuicConnection : IDisposable
             {
                 throw new IOException($"cultnet_quic_stream_open failed ({rc}): {_runtime.ReadLastError()}");
             }
-            stream = new QuicStream(_runtime, streamId, isUnidirectional: !bidirectional, isInbound: false);
+            stream = new QuicStream(_runtime, this, streamId, isUnidirectional: !bidirectional, isInbound: false);
+            _childStreams[streamId] = stream;
             _runtime.RegisterStream(streamId, stream);
         }
         return Task.FromResult(stream);
@@ -782,6 +836,7 @@ public sealed class QuicConnection : IDisposable
         _connectedTcs.TrySetException(new IOException($"QUIC connection shutdown ({code}): {reason}"));
         _datagramQueue.Complete();
         _inboundStreamQueue.Complete();
+        CompleteChildStreams(code, reason);
         _disconnectedTcs.TrySetResult(true);
         var handler = Disconnected;
         if (handler != null)
@@ -804,9 +859,38 @@ public sealed class QuicConnection : IDisposable
         }
     }
 
+    internal bool IsInboundStreamQueueFull => _inboundStreamQueue.IsFull;
+
     internal void OnDatagramReceived(byte[] payload) => _datagramQueue.EnqueueDropOldest(payload);
-    internal bool TryOnStreamOpened(QuicStream stream, out ManualResetEventSlim? spaceWaitHandle)
-        => _inboundStreamQueue.TryEnqueue(stream, out spaceWaitHandle);
+
+    internal bool TryOnStreamOpened(QuicStream stream)
+    {
+        if (Volatile.Read(ref _closed) != 0)
+        {
+            return false;
+        }
+        _childStreams[stream.StreamId] = stream;
+        if (!_inboundStreamQueue.TryEnqueue(stream))
+        {
+            _childStreams.TryRemove(stream.StreamId, out _);
+            return false;
+        }
+        return true;
+    }
+
+    internal void UnregisterChildStream(ulong streamId) => _childStreams.TryRemove(streamId, out _);
+
+    private void CompleteChildStreams(ulong code, string reason)
+    {
+        foreach (var kv in _childStreams)
+        {
+            if (_childStreams.TryRemove(kv.Key, out var stream))
+            {
+                _runtime.UnregisterStream(kv.Key);
+                stream.OnParentConnectionClosed(code, reason);
+            }
+        }
+    }
 
     /// <summary>Closes the QUIC connection with an optional application error code and reason.</summary>
     public unsafe void Close(ulong errorCode = 0, string? reason = null)
@@ -817,6 +901,7 @@ public sealed class QuicConnection : IDisposable
         _connectedTcs.TrySetException(new IOException($"QUIC connection closed locally ({errorCode}): {CloseReason}"));
         _datagramQueue.Complete();
         _inboundStreamQueue.Complete();
+        CompleteChildStreams(errorCode, CloseReason);
         _disconnectedTcs.TrySetResult(true);
 
         _runtime.UnregisterConnection(_connectionId);
@@ -862,19 +947,31 @@ public sealed class QuicStream : IDisposable
         }
     }
 
+    /// <summary>Maximum number of queued inbound chunks per stream before resetting the stalled stream.</summary>
+    internal const int MaxStreamRecvChunks = 4096;
+
+    /// <summary>Maximum total queued inbound bytes per stream (8 MiB) before resetting the stalled stream.</summary>
+    internal const long MaxStreamRecvBytes = 8 * 1024 * 1024;
+
     private readonly QuicRuntime _runtime;
+    private readonly QuicConnection _connection;
     private readonly ulong _streamId;
     private readonly bool _hasRecvHalf;
-    private readonly AsyncQueue<Chunk> _recvQueue = new AsyncQueue<Chunk>(capacity: 512);
+    private readonly AsyncQueue<Chunk> _recvQueue = new AsyncQueue<Chunk>(
+        capacity: MaxStreamRecvChunks,
+        dropOldest: false,
+        maxBytes: MaxStreamRecvBytes,
+        byteSizer: static chunk => chunk.Data.Length);
     private readonly CultNetQuicFrameCodec.IncrementalFramer _framer = new CultNetQuicFrameCodec.IncrementalFramer();
     private readonly Queue<byte[]> _decodedFrames = new Queue<byte[]>();
     private int _closed;
     private bool _recvEof;
     private volatile bool _sawFin;
 
-    internal QuicStream(QuicRuntime runtime, ulong streamId, bool isUnidirectional, bool isInbound)
+    internal QuicStream(QuicRuntime runtime, QuicConnection connection, ulong streamId, bool isUnidirectional, bool isInbound)
     {
         _runtime = runtime;
+        _connection = connection;
         _streamId = streamId;
         IsUnidirectional = isUnidirectional;
         _hasRecvHalf = !isUnidirectional || isInbound;
@@ -1033,9 +1130,9 @@ public sealed class QuicStream : IDisposable
         }
     }
 
-    internal bool TryOnData(byte[] payload, bool fin, out ManualResetEventSlim? spaceWaitHandle)
+    internal bool TryOnData(byte[] payload, bool fin)
     {
-        if (!_recvQueue.TryEnqueue(new Chunk(payload, fin), out spaceWaitHandle))
+        if (!_recvQueue.TryEnqueue(new Chunk(payload, fin)))
         {
             return false;
         }
@@ -1046,10 +1143,26 @@ public sealed class QuicStream : IDisposable
         return true;
     }
 
+    internal void FailOverflow(IOException overflowError)
+    {
+        Interlocked.Exchange(ref _closed, 1);
+        _connection.UnregisterChildStream(_streamId);
+        _recvQueue.FailAndClear(overflowError);
+    }
+
+    internal void OnParentConnectionClosed(ulong code, string reason)
+    {
+        if (Interlocked.Exchange(ref _closed, 1) == 0)
+        {
+            _recvQueue.Complete(new IOException($"Parent QUIC connection closed ({code}): {reason}"));
+        }
+    }
+
     internal void OnClosed(ulong code)
     {
         if (Interlocked.Exchange(ref _closed, 1) == 0)
         {
+            _connection.UnregisterChildStream(_streamId);
             if (code != 0)
             {
                 _recvQueue.Complete(new IOException($"QUIC stream {_streamId} closed with error code {code}."));
@@ -1070,6 +1183,7 @@ public sealed class QuicStream : IDisposable
     {
         if (Interlocked.Exchange(ref _closed, 1) != 0) return;
         _recvQueue.Complete();
+        _connection.UnregisterChildStream(_streamId);
         _runtime.UnregisterStream(_streamId);
         try
         {

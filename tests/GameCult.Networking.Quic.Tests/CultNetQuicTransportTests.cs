@@ -733,6 +733,92 @@ public class CultNetQuicTransportTests
         ms.ToArray().Should().Equal(bigPayload);
     }
 
+    [Test]
+    public async Task StalledStreamOverflow_IsolatesFaultyStream_AndNeverStallsHealthyPeersOrPump()
+    {
+        using var runtime = new QuicRuntime();
+        var pumpErrors = new List<Exception>();
+        runtime.PumpError += ex =>
+        {
+            lock (pumpErrors) pumpErrors.Add(ex);
+        };
+
+        using var serverId = QuicRpkIdentity.Generate();
+        using var clientAId = QuicRpkIdentity.Generate();
+        using var clientBId = QuicRpkIdentity.Generate();
+        using var clientCId = QuicRpkIdentity.Generate();
+
+        using var server = QuicEndpoint.BindServer(
+            runtime,
+            LoopbackAny,
+            serverId,
+            QuicTrustPolicy.AllowList(new[] { clientAId.PeerId, clientBId.PeerId, clientCId.PeerId }));
+        using var clientA = QuicEndpoint.BindClient(runtime, LoopbackAny, clientAId, QuicTrustPolicy.Pinned(serverId.PeerId));
+        using var clientB = QuicEndpoint.BindClient(runtime, LoopbackAny, clientBId, QuicTrustPolicy.Pinned(serverId.PeerId));
+        using var clientC = QuicEndpoint.BindClient(runtime, LoopbackAny, clientCId, QuicTrustPolicy.Pinned(serverId.PeerId));
+
+        var serverEp = new IPEndPoint(IPAddress.Loopback, server.BoundPort);
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        var accATask = server.AcceptAsync(cts.Token).AsTask();
+        using var connA = await clientA.ConnectAsync(serverEp, serverId.PeerId, "localhost", cts.Token);
+        using var srvConnA = (await accATask)!;
+
+        var accBTask = server.AcceptAsync(cts.Token).AsTask();
+        using var connB = await clientB.ConnectAsync(serverEp, serverId.PeerId, "localhost", cts.Token);
+        using var srvConnB = (await accBTask)!;
+
+        // 1. Connection A opens a stream and sends 9 MiB (exceeding 8 MiB MaxStreamRecvBytes) WITHOUT server reading it.
+        using var stalledCliStream = await connA.OpenUnidirectionalStreamAsync(cts.Token);
+        var nineMiB = new byte[9 * 1024 * 1024];
+        await stalledCliStream.SendAsync(nineMiB, fin: false, cts.Token);
+
+        var srvStalledStream = (await srvConnA.AcceptStreamAsync(cts.Token))!;
+        using (srvStalledStream)
+        {
+            // Wait until PumpError records the overflow reset for the stalled stream.
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (DateTime.UtcNow < deadline)
+            {
+                lock (pumpErrors)
+                {
+                    if (pumpErrors.Any(e => e.Message.Contains("receive queue overflow", StringComparison.OrdinalIgnoreCase)))
+                        break;
+                }
+                await Task.Delay(10, cts.Token);
+            }
+            lock (pumpErrors)
+            {
+                pumpErrors.Should().Contain(e => e.Message.Contains("receive queue overflow", StringComparison.OrdinalIgnoreCase));
+            }
+
+            // 2. Healthy Connection B datagrams and new Connection C ConnectAsync MUST succeed immediately with zero pump stall!
+            connB.SendDatagram(Encoding.UTF8.GetBytes("healthy-b"));
+            var rxB = await srvConnB.ReceiveDatagramAsync(cts.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+            Encoding.UTF8.GetString(rxB).Should().Be("healthy-b");
+
+            var accCTask = server.AcceptAsync(cts.Token).AsTask();
+            using var connC = await clientC.ConnectAsync(serverEp, serverId.PeerId, "localhost", cts.Token)
+                .WaitAsync(TimeSpan.FromSeconds(2));
+            using var srvConnC = (await accCTask.WaitAsync(TimeSpan.FromSeconds(2)))!;
+            srvConnC.RemotePeerId.Should().Be(clientCId.PeerId);
+
+            // Reading the overflowed stream returns IOException cleanly instead of hanging.
+            Func<Task> readOverflow = async () => await srvStalledStream.ReadAsync(cts.Token);
+            await readOverflow.Should().ThrowAsync<IOException>();
+        }
+
+        // 3. Verify QuicConnection.Close() immediately completes blocked child stream reads.
+        using var idleCliStream = await connB.OpenBidirectionalStreamAsync(cts.Token);
+        idleCliStream.Send(new byte[] { 1 }, fin: false);
+        using var idleSrvStream = (await srvConnB.AcceptStreamAsync(cts.Token))!;
+        _ = await idleSrvStream.ReadAsync(cts.Token);
+        var blockedRead = idleSrvStream.ReadAsync(cts.Token).AsTask();
+        srvConnB.Close(0, "parent-close-test");
+        Func<Task> waitBlocked = () => blockedRead.WaitAsync(TimeSpan.FromSeconds(2));
+        await waitBlocked.Should().ThrowAsync<IOException>();
+    }
+
     private static void RunSingleDisposeCycle()
     {
         using var rt = new QuicRuntime();

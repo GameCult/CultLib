@@ -1,18 +1,12 @@
 using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 
 namespace GameCult.Networking.Quic;
-
-internal enum DispatchOutcome
-{
-    Delivered,
-    StopPump,
-    Backpressure,
-}
 
 /// <summary>
 /// Owns the native `cultnet_quic` runtime handle and the single background poll-queue pump thread.
@@ -93,6 +87,7 @@ public sealed class QuicRuntime : IDisposable
     {
         state.PumpThread = Thread.CurrentThread;
         var buffer = new byte[4096];
+        Exception? fatalError = null;
         try
         {
             while (!state.Stop)
@@ -117,41 +112,76 @@ public sealed class QuicRuntime : IDisposable
                 }
                 if (rc != NativeMethods.EventDelivered)
                 {
-                    ReportPumpError(
-                        weakRuntime,
-                        new InvalidOperationException($"cultnet_quic_next_event failed with code {rc}."));
+                    fatalError = new InvalidOperationException($"cultnet_quic_next_event failed with code {rc}.");
+                    ReportPumpError(weakRuntime, fatalError);
                     break;
                 }
 
                 byte[] payload = evt.PayloadLength > 0
                     ? buffer.AsSpan(0, evt.PayloadLength).ToArray()
                     : Array.Empty<byte>();
-                while (!state.Stop)
+                try
                 {
-                    try
+                    if (!DispatchToWeakRuntime(weakRuntime, state, in evt, payload))
                     {
-                        var outcome = DispatchToWeakRuntime(weakRuntime, state, in evt, payload, out var spaceWaitHandle);
-                        if (outcome == DispatchOutcome.StopPump)
-                        {
-                            return;
-                        }
-                        if (outcome == DispatchOutcome.Delivered)
-                        {
-                            break;
-                        }
-                        spaceWaitHandle?.Wait(PumpPollTimeoutMs);
-                    }
-                    catch (Exception ex)
-                    {
-                        ReportPumpError(weakRuntime, ex);
                         break;
                     }
                 }
+                catch (Exception ex)
+                {
+                    ReportPumpError(weakRuntime, ex);
+                }
             }
+        }
+        catch (Exception ex)
+        {
+            fatalError = ex;
+            ReportPumpError(weakRuntime, ex);
         }
         finally
         {
+            if (!state.Stop)
+            {
+                CompleteActiveOnPumpExit(weakRuntime, fatalError);
+            }
             state.Exited.Set();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CompleteActiveOnPumpExit(WeakReference<QuicRuntime> weakRuntime, Exception? fatalError)
+    {
+        if (!weakRuntime.TryGetTarget(out var runtime) || runtime._disposed)
+        {
+            return;
+        }
+        var reason = fatalError != null
+            ? $"QUIC runtime pump exited with error: {fatalError.Message}"
+            : "QUIC runtime pump exited";
+        runtime.FailAllActive(reason);
+    }
+
+    private void FailAllActive(string reason)
+    {
+        lock (RegistrationGate)
+        {
+            foreach (var kv in _endpoints)
+            {
+                kv.Value.OnClosed();
+            }
+            _endpoints.Clear();
+
+            foreach (var kv in _connections)
+            {
+                kv.Value.OnShutdown(1, reason);
+            }
+            _connections.Clear();
+
+            foreach (var kv in _streams)
+            {
+                kv.Value.OnClosed(1);
+            }
+            _streams.Clear();
         }
     }
 
@@ -163,7 +193,12 @@ public sealed class QuicRuntime : IDisposable
         {
             return;
         }
-        var handler = runtime.PumpError;
+        runtime.RaisePumpError(ex);
+    }
+
+    internal void RaisePumpError(Exception ex)
+    {
+        var handler = PumpError;
         if (handler == null)
         {
             return;
@@ -182,27 +217,26 @@ public sealed class QuicRuntime : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static DispatchOutcome DispatchToWeakRuntime(
+    private static bool DispatchToWeakRuntime(
         WeakReference<QuicRuntime> weakRuntime,
         PumpSharedState state,
         in CultNetQuicEvent evt,
-        byte[] payload,
-        out ManualResetEventSlim? spaceWaitHandle)
+        byte[] payload)
     {
-        spaceWaitHandle = null;
         if (state.Stop || !weakRuntime.TryGetTarget(out var runtime) || runtime._disposed)
         {
-            return DispatchOutcome.StopPump;
+            return false;
         }
-        return runtime.DispatchEvent(in evt, payload, out spaceWaitHandle);
+        runtime.DispatchEvent(in evt, payload);
+        return true;
     }
 
-    private unsafe DispatchOutcome DispatchEvent(
-        in CultNetQuicEvent evt,
-        byte[] payload,
-        out ManualResetEventSlim? spaceWaitHandle)
+    private unsafe void DispatchEvent(in CultNetQuicEvent evt, byte[] payload)
     {
-        spaceWaitHandle = null;
+        ulong closeConnId = 0;
+        ulong closeStreamId = 0;
+        Exception? pumpError = null;
+
         lock (RegistrationGate)
         {
             switch (evt.EventType)
@@ -211,6 +245,13 @@ public sealed class QuicRuntime : IDisposable
                 {
                     if (_endpoints.TryGetValue(evt.EndpointId, out var ep))
                     {
+                        if (ep.IsAcceptQueueFull)
+                        {
+                            closeConnId = evt.ConnectionId;
+                            pumpError = new InvalidOperationException(
+                                $"Endpoint {evt.EndpointId} accept queue saturated; rejecting connection {evt.ConnectionId}.");
+                            break;
+                        }
                         var peerBytes = new byte[QuicPeerId.Size];
                         fixed (byte* pSrc = evt.PeerId)
                         {
@@ -218,9 +259,12 @@ public sealed class QuicRuntime : IDisposable
                         }
                         var remotePeer = QuicPeerId.FromBytes(peerBytes);
                         var conn = new QuicConnection(this, evt.ConnectionId, remotePeer, isConnected: true);
-                        if (!ep.TryOnConnectionAccepted(conn, out spaceWaitHandle))
+                        if (!ep.TryOnConnectionAccepted(conn))
                         {
-                            return DispatchOutcome.Backpressure;
+                            closeConnId = evt.ConnectionId;
+                            pumpError = new InvalidOperationException(
+                                $"Endpoint {evt.EndpointId} accept queue saturated; rejecting connection {evt.ConnectionId}.");
+                            break;
                         }
                         _connections[evt.ConnectionId] = conn;
                     }
@@ -260,11 +304,21 @@ public sealed class QuicRuntime : IDisposable
                 {
                     if (_connections.TryGetValue(evt.ConnectionId, out var conn))
                     {
-                        var isUni = (evt.Flags & NativeMethods.FlagUnidirectional) != 0;
-                        var stream = new QuicStream(this, evt.StreamId, isUni, isInbound: true);
-                        if (!conn.TryOnStreamOpened(stream, out spaceWaitHandle))
+                        if (conn.IsInboundStreamQueueFull)
                         {
-                            return DispatchOutcome.Backpressure;
+                            closeStreamId = evt.StreamId;
+                            pumpError = new IOException(
+                                $"Connection {evt.ConnectionId} inbound stream queue saturated; rejecting stream {evt.StreamId}.");
+                            break;
+                        }
+                        var isUni = (evt.Flags & NativeMethods.FlagUnidirectional) != 0;
+                        var stream = new QuicStream(this, conn, evt.StreamId, isUni, isInbound: true);
+                        if (!conn.TryOnStreamOpened(stream))
+                        {
+                            closeStreamId = evt.StreamId;
+                            pumpError = new IOException(
+                                $"Connection {evt.ConnectionId} inbound stream queue saturated; rejecting stream {evt.StreamId}.");
+                            break;
                         }
                         _streams[evt.StreamId] = stream;
                     }
@@ -275,9 +329,14 @@ public sealed class QuicRuntime : IDisposable
                     if (_streams.TryGetValue(evt.StreamId, out var stream))
                     {
                         var fin = (evt.Flags & NativeMethods.FlagFin) != 0;
-                        if (!stream.TryOnData(payload, fin, out spaceWaitHandle))
+                        if (!stream.TryOnData(payload, fin))
                         {
-                            return DispatchOutcome.Backpressure;
+                            _streams.TryRemove(evt.StreamId, out _);
+                            var overflow = new IOException(
+                                $"Stream {evt.StreamId} receive queue overflow; resetting stalled stream.");
+                            stream.FailOverflow(overflow);
+                            closeStreamId = evt.StreamId;
+                            pumpError = overflow;
                         }
                     }
                     break;
@@ -300,7 +359,32 @@ public sealed class QuicRuntime : IDisposable
                 }
             }
         }
-        return DispatchOutcome.Delivered;
+
+        if (closeConnId != 0 && !_disposed && !_handle.IsInvalid)
+        {
+            try
+            {
+                NativeMethods.ConnectionClose(_handle, closeConnId, 1, null);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+        if (closeStreamId != 0 && !_disposed && !_handle.IsInvalid)
+        {
+            try
+            {
+                NativeMethods.StreamClose(_handle, closeStreamId, 1);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+        if (pumpError != null)
+        {
+            Trace.TraceError($"GameCult.Quic.Pump error: {pumpError}");
+            RaisePumpError(pumpError);
+        }
     }
 
     /// <summary>Stops the pump thread, cancels pending operations, and closes the native runtime.</summary>
