@@ -40,6 +40,9 @@ namespace GameCult.Hamr
         private double _simDurationS;
         private int _ticks;
         private bool _hasFirstTick;
+        private bool _hasValidPos;
+        private bool _hasValidHealth;
+        private bool _hasValidHeat;
 
         private Vector3 _startPos;
         private Vector3 _prevPos;
@@ -50,7 +53,7 @@ namespace GameCult.Hamr
         private float _healthMin;
         private float _healthMax;
         private float _healthEnd;
-        private float _prevHealth;
+        private float _lastReportedHealth;
 
         private float _heatStart;
         private float _heatMin;
@@ -85,6 +88,9 @@ namespace GameCult.Hamr
             _simDurationS = 0.0;
             _ticks = 0;
             _hasFirstTick = false;
+            _hasValidPos = false;
+            _hasValidHealth = false;
+            _hasValidHeat = false;
 
             _startPos = Vector3.Zero;
             _prevPos = Vector3.Zero;
@@ -95,7 +101,7 @@ namespace GameCult.Hamr
             _healthMin = 0f;
             _healthMax = 0f;
             _healthEnd = 0f;
-            _prevHealth = 0f;
+            _lastReportedHealth = 0f;
 
             _heatStart = 0f;
             _heatMin = 0f;
@@ -129,46 +135,72 @@ namespace GameCult.Hamr
             _ticks++;
 
             ref readonly EinheriSelfState self = ref obs.Self;
-            Vector3 pos = SanitizeVec(self.Position);
-            float health = SanitizeFinite(self.HealthRatio);
-            float heat = SanitizeFinite(self.HeatOrResourceLoad);
+            bool posFinite = IsFinite(self.Position);
+            Vector3 pos = posFinite ? self.Position : _prevPos;
+            bool healthFinite = float.IsFinite(self.HealthRatio);
+            bool heatFinite = float.IsFinite(self.HeatOrResourceLoad);
             double simTimeS = double.IsFinite(obs.Tick.ElapsedTimeSec) ? obs.Tick.ElapsedTimeSec : _simDurationS;
 
-            if (!_hasFirstTick)
-            {
-                _hasFirstTick = true;
-                _startPos = pos;
-                _prevPos = pos;
-                _endPos = pos;
+            _hasFirstTick = true;
 
-                _healthStart = health;
-                _healthMin = health;
-                _healthMax = health;
-                _healthEnd = health;
-                _prevHealth = health;
-
-                _heatStart = heat;
-                _heatMin = heat;
-                _heatMax = heat;
-                _heatEnd = heat;
-            }
-            else
+            if (posFinite)
             {
-                float stepDist = Vector3.Distance(_prevPos, pos);
-                if (float.IsFinite(stepDist) && stepDist > 0f)
+                if (!_hasValidPos)
                 {
-                    _pathDistanceM += stepDist;
+                    _hasValidPos = true;
+                    _startPos = self.Position;
+                    _prevPos = self.Position;
+                    _endPos = self.Position;
                 }
-                _prevPos = pos;
-                _endPos = pos;
+                else
+                {
+                    float stepDist = Vector3.Distance(_prevPos, self.Position);
+                    if (float.IsFinite(stepDist) && stepDist > 0f)
+                    {
+                        _pathDistanceM += stepDist;
+                    }
+                    _prevPos = self.Position;
+                    _endPos = self.Position;
+                }
+            }
 
-                if (health < _healthMin) _healthMin = health;
-                if (health > _healthMax) _healthMax = health;
-                _healthEnd = health;
+            if (healthFinite)
+            {
+                float health = self.HealthRatio;
+                if (!_hasValidHealth)
+                {
+                    _hasValidHealth = true;
+                    _healthStart = health;
+                    _healthMin = health;
+                    _healthMax = health;
+                    _healthEnd = health;
+                    _lastReportedHealth = health;
+                }
+                else
+                {
+                    if (health < _healthMin) _healthMin = health;
+                    if (health > _healthMax) _healthMax = health;
+                    _healthEnd = health;
+                }
+            }
 
-                if (heat < _heatMin) _heatMin = heat;
-                if (heat > _heatMax) _heatMax = heat;
-                _heatEnd = heat;
+            if (heatFinite)
+            {
+                float heat = self.HeatOrResourceLoad;
+                if (!_hasValidHeat)
+                {
+                    _hasValidHeat = true;
+                    _heatStart = heat;
+                    _heatMin = heat;
+                    _heatMax = heat;
+                    _heatEnd = heat;
+                }
+                else
+                {
+                    if (heat < _heatMin) _heatMin = heat;
+                    if (heat > _heatMax) _heatMax = heat;
+                    _heatEnd = heat;
+                }
             }
 
             // Scan sensed contacts for hostile count and nearest hostile distance.
@@ -187,12 +219,15 @@ namespace GameCult.Hamr
                     (c.Flags & EinheriContactFlags.BearingOnly) == 0)
                 {
                     hostileCount++;
-                    float d = Vector3.Distance(pos, SanitizeVec(c.Position));
-                    if (float.IsFinite(d) && d < nearestHostileDist)
+                    if (posFinite && IsFinite(c.Position))
                     {
-                        nearestHostileDist = d;
-                        nearestHostileHandle = c.HandleId;
-                        nearestHostilePos = c.Position;
+                        float d = Vector3.Distance(pos, c.Position);
+                        if (float.IsFinite(d) && d < nearestHostileDist)
+                        {
+                            nearestHostileDist = d;
+                            nearestHostileHandle = c.HandleId;
+                            nearestHostilePos = c.Position;
+                        }
                     }
                 }
             }
@@ -221,30 +256,39 @@ namespace GameCult.Hamr
                 _blockedTimeS += dtF;
             }
 
-            // Baseline auto-detected events.
-            float healthDelta = health - _prevHealth;
-            if (_ticks > 1 && healthDelta <= -HealthEventDeltaThreshold)
+            // Baseline auto-detected events (cumulative DoT / heal tracking across ticks).
+            if (healthFinite && _ticks > 1)
             {
-                float? bearing = nearestHostileHandle != 0UL
-                    ? ComputeBearingDeg(self.Forward, nearestHostilePos - pos, _leftHanded)
-                    : (float?)null;
-                float? dist = nearestHostileHandle != 0UL ? MathF.Round(nearestHostileDist, 3) : (float?)null;
-                AddEvent(simTimeS, "damage_taken", nearestHostileHandle, bearing, dist, MathF.Round(healthDelta, 4), null);
+                float health = self.HealthRatio;
+                float cumDelta = health - _lastReportedHealth;
+                if (cumDelta <= -(HealthEventDeltaThreshold - 1e-6f))
+                {
+                    float? bearing = nearestHostileHandle != 0UL && posFinite
+                        ? ComputeBearingDeg(self.Forward, nearestHostilePos - pos, _leftHanded)
+                        : (float?)null;
+                    float? dist = nearestHostileHandle != 0UL ? MathF.Round(nearestHostileDist, 3) : (float?)null;
+                    AddEvent(simTimeS, "damage_taken", nearestHostileHandle, bearing, dist, MathF.Round(cumDelta, 4), null);
+                    _lastReportedHealth = health;
+                }
+                else if (cumDelta >= HealthEventDeltaThreshold - 1e-6f)
+                {
+                    AddEvent(simTimeS, "healed", 0UL, null, null, MathF.Round(cumDelta, 4), null);
+                    _lastReportedHealth = health;
+                }
             }
-            else if (_ticks > 1 && healthDelta >= HealthEventDeltaThreshold)
-            {
-                AddEvent(simTimeS, "healed", 0UL, null, null, MathF.Round(healthDelta, 4), null);
-            }
-            _prevHealth = health;
 
-            if (heat >= OverheatEnterThreshold && !_wasOverheated)
+            if (heatFinite)
             {
-                _wasOverheated = true;
-                AddEvent(simTimeS, "overheat_warning", 0UL, null, null, MathF.Round(heat, 4), null);
-            }
-            else if (heat < OverheatExitThreshold)
-            {
-                _wasOverheated = false;
+                float heat = self.HeatOrResourceLoad;
+                if (heat >= OverheatEnterThreshold && !_wasOverheated)
+                {
+                    _wasOverheated = true;
+                    AddEvent(simTimeS, "overheat_warning", 0UL, null, null, MathF.Round(heat, 4), null);
+                }
+                else if (heat < OverheatExitThreshold)
+                {
+                    _wasOverheated = false;
+                }
             }
 
             bool zoneHigh = obs.Zone.HasActiveZone &&
@@ -253,7 +297,9 @@ namespace GameCult.Hamr
             if (zoneHigh && !_wasZoneWarning)
             {
                 _wasZoneWarning = true;
-                float? zoneBearing = ComputeBearingDeg(self.Forward, obs.Zone.SafeCenter - pos, _leftHanded);
+                float? zoneBearing = posFinite && IsFinite(obs.Zone.SafeCenter)
+                    ? ComputeBearingDeg(self.Forward, obs.Zone.SafeCenter - pos, _leftHanded)
+                    : (float?)null;
                 float? edgeDist = float.IsFinite(obs.Zone.SignedDistanceToEdge)
                     ? MathF.Round(obs.Zone.SignedDistanceToEdge, 3)
                     : (float?)null;
@@ -461,11 +507,7 @@ namespace GameCult.Hamr
             });
         }
 
-        private static float SanitizeFinite(float v) => float.IsFinite(v) ? v : 0f;
-
-        private static Vector3 SanitizeVec(Vector3 v) => new Vector3(
-            SanitizeFinite(v.X),
-            SanitizeFinite(v.Y),
-            SanitizeFinite(v.Z));
+        private static bool IsFinite(Vector3 v)
+            => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
     }
 }

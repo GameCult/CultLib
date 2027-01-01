@@ -128,9 +128,11 @@ namespace GameCult.Einherjar.BuiltinBrains
             }
 
             // 3. Retreat & repair when hull is low or overheated.
-            float lowHull = UtilityCurves.Inverse(obs.Self.HealthRatio, slope: 1.5f);
-            float highHeat = UtilityCurves.Quadratic(obs.Self.HeatOrResourceLoad, 2f);
-            if (lowHull > 0.35f || highHeat > 0.72f || (sensed.HasRepair && obs.Self.HealthRatio < 0.75f))
+            bool hasFiniteHealth = float.IsFinite(obs.Self.HealthRatio);
+            bool hasFiniteHeat = float.IsFinite(obs.Self.HeatOrResourceLoad);
+            float lowHull = hasFiniteHealth ? UtilityCurves.Inverse(obs.Self.HealthRatio, slope: 1.5f) : 0f;
+            float highHeat = hasFiniteHeat ? UtilityCurves.Quadratic(obs.Self.HeatOrResourceLoad, 2f) : 0f;
+            if (lowHull > 0.35f || highHeat > 0.72f || (hasFiniteHealth && sensed.HasRepair && obs.Self.HealthRatio < 0.75f))
             {
                 float repairBonus = sensed.HasRepair ? UtilityCurves.Inverse(sensed.RepairDist / 120f) * 0.25f : 0f;
                 ulong repairHandle = sensed.HasRepair ? sensed.Repair.HandleId : 0;
@@ -148,13 +150,15 @@ namespace GameCult.Einherjar.BuiltinBrains
             if (sensed.HasEnemy)
             {
                 float maxRange = MathF.Max(10f, obs.Self.MaxWeaponRange);
-                float rangeFit = UtilityCurves.Smoothstep(1f - UtilityCurves.Normalize(sensed.EnemyDist, 0f, maxRange * 1.5f));
-                float healthAdv = UtilityCurves.Linear(obs.Self.HealthRatio * 0.6f + (1f - sensed.Enemy.HealthRatio) * 0.4f);
-                float threat = UtilityCurves.Clamp01(0.4f + sensed.Enemy.ThreatScore * 0.4f);
+                float rangeFit = 0.55f + 0.45f * UtilityCurves.Smoothstep(
+                    1f - UtilityCurves.Normalize(sensed.EnemyDist, 0f, maxRange * 1.6f));
+                float healthAdv = UtilityCurves.Clamp01(
+                    0.55f + UtilityCurves.Clamp01(obs.Self.HealthRatio) * 0.25f + (1f - UtilityCurves.Clamp01(sensed.Enemy.HealthRatio)) * 0.20f);
+                float threat = UtilityCurves.Clamp01(0.65f + MathF.Max(0f, sensed.Enemy.ThreatScore) * 0.35f);
                 float raw = rangeFit * healthAdv * threat;
                 bool needFlank = !sensed.Enemy.HasLineOfSight || sensed.EnemyDist < obs.Self.PreferredRange * 0.65f;
                 ActionKind combatKind = needFlank ? ActionKind.OrbitFlank : ActionKind.EngageEnemy;
-                float combatScore = UtilityCurves.Compensate(raw, 3) * 0.92f + CommitmentBonus(combatKind, sensed.Enemy.HandleId);
+                float combatScore = UtilityCurves.Compensate(raw, 3) * 0.95f + CommitmentBonus(combatKind, sensed.Enemy.HandleId);
 
                 if (combatScore > bestScore)
                 {
@@ -183,7 +187,9 @@ namespace GameCult.Einherjar.BuiltinBrains
             if (sensed.HasLoot)
             {
                 float distFactor = UtilityCurves.Inverse(sensed.LootDist / 120f);
-                float valFactor = UtilityCurves.Clamp01(0.35f + sensed.Loot.ValueScore * 0.5f);
+                float valFactor = sensed.Loot.ValueScore <= 0f
+                    ? 0.05f
+                    : UtilityCurves.Clamp01(0.30f + sensed.Loot.ValueScore * 0.55f);
                 float lootScore = UtilityCurves.Compensate(distFactor * valFactor, 2) * 0.68f
                     + CommitmentBonus(ActionKind.LootNearest, sensed.Loot.HandleId);
                 if (lootScore > bestScore)
@@ -209,7 +215,7 @@ namespace GameCult.Einherjar.BuiltinBrains
             }
 
             // 8. Investigate bearing-only / LKP track when no higher action won.
-            if (sensed.HasBearingTrack && bestScore < 0.35f)
+            if (sensed.HasBearingTrack && !sensed.HasEnemy && bestScore < 0.35f)
             {
                 bestAction = ActionKind.InvestigateBearing;
                 bestHandle = sensed.BearingTrack.HandleId;

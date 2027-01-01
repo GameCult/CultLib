@@ -615,11 +615,15 @@ namespace GameCult.Hamr
                 }
             }
 
-            Vector3 primaryPos = Position != null
-                ? HamrJson.ToVector3(Position, AltitudeHintM ?? 0f)
-                : (AltitudeHintM.HasValue ? new Vector3(0f, AltitudeHintM.Value, 0f) : Vector3.Zero);
-            Vector3 secondaryPos = SecondaryPosition != null
-                ? HamrJson.ToVector3(SecondaryPosition, AltitudeHintM ?? 0f)
+            float altitudeHint = AltitudeHintM.HasValue && float.IsFinite(AltitudeHintM.Value)
+                ? AltitudeHintM.Value
+                : 0f;
+
+            Vector3 primaryPos = Position != null && Position.Length > 0
+                ? HamrJson.ToVector3(Position, altitudeHint)
+                : Vector3.Zero;
+            Vector3 secondaryPos = SecondaryPosition != null && SecondaryPosition.Length > 0
+                ? HamrJson.ToVector3(SecondaryPosition, altitudeHint)
                 : Vector3.Zero;
 
             float desiredRange = 0f;
@@ -637,6 +641,18 @@ namespace GameCult.Hamr
                 ? Math.Clamp(SpeedBias.Value, 0f, 1f)
                 : (Kind == TacticalIntentKind.Hold ? 0f : 1f);
 
+            float toleranceM = ToleranceM.HasValue && float.IsFinite(ToleranceM.Value)
+                ? MathF.Max(0f, ToleranceM.Value)
+                : 0f;
+            float orbitArcRad = OrbitArcRad.HasValue && float.IsFinite(OrbitArcRad.Value)
+                ? OrbitArcRad.Value
+                : 0f;
+            float sideSign = SideSign.HasValue && float.IsFinite(SideSign.Value)
+                ? SideSign.Value
+                : 0f;
+            bool preferCover = PreferCover ?? false;
+            bool allowSelfHeal = AllowSelfHeal ?? false;
+
             EinheriFirePolicy firePolicy = FirePolicy ?? DefaultFirePolicy(Kind);
             EinheriLootFilter lootFilter = LootFilter ?? DefaultLootFilter(Kind);
 
@@ -651,7 +667,13 @@ namespace GameCult.Hamr
                 lootFilter: lootFilter,
                 rawInput: default,
                 affordance: affordance,
-                reasonCode: ReasonCode);
+                reasonCode: ReasonCode,
+                toleranceM: toleranceM,
+                orbitArcRad: orbitArcRad,
+                sideSign: sideSign,
+                altitudeHintM: altitudeHint,
+                preferCover: preferCover,
+                allowSelfHeal: allowSelfHeal);
         }
 
         private static EinheriFirePolicy DefaultFirePolicy(TacticalIntentKind kind)
@@ -867,6 +889,34 @@ namespace GameCult.Hamr
         /// <summary>Simulation timestamp in seconds when the collision occurred.</summary>
         [JsonPropertyName("sim_time_s")]
         public double SimTimeS { get; set; }
+
+        /// <summary>Returns a copy with all non-finite floats sanitized to finite values.</summary>
+        internal HamrCollisionEvent SanitizedCopy()
+        {
+            float[] safePoint;
+            if (Point == null || Point.Length == 0)
+            {
+                safePoint = Array.Empty<float>();
+            }
+            else
+            {
+                safePoint = new float[Point.Length];
+                for (int i = 0; i < Point.Length; i++)
+                {
+                    safePoint[i] = HamrJson.SanitizeFinite(Point[i]);
+                }
+            }
+
+            return new HamrCollisionEvent
+            {
+                OtherHandle = OtherHandle,
+                Kind = Kind ?? string.Empty,
+                ApproachSpeed = HamrJson.SanitizeFinite(ApproachSpeed),
+                Impulse = HamrJson.SanitizeFinite(Impulse),
+                Point = safePoint,
+                SimTimeS = HamrJson.SanitizeFinite(SimTimeS)
+            };
+        }
     }
 
     /// <summary>
@@ -889,7 +939,7 @@ namespace GameCult.Hamr
         /// <summary>Creates a DTO from <see cref="EinheriAffordanceEstimate"/>.</summary>
         public static HamrAffordanceEstimateDto From(in EinheriAffordanceEstimate estimate) => new HamrAffordanceEstimateDto
         {
-            Confidence = estimate.Confidence,
+            Confidence = HamrJson.SanitizeFinite(estimate.Confidence),
             Reason = estimate.Reason,
             IsExecutable = estimate.IsExecutable
         };
@@ -947,10 +997,10 @@ namespace GameCult.Hamr
             Status = feedback.Status,
             TargetHandle = feedback.TargetHandle,
             ReasonCode = feedback.ReasonCode,
-            AgeSec = feedback.AgeSec,
+            AgeSec = HamrJson.SanitizeFinite(feedback.AgeSec),
             FailureReason = feedback.FailureReason,
             BlockerDirection = HamrJson.FromVector3(feedback.BlockerDirection),
-            BlockerDistanceM = feedback.BlockerDistanceM,
+            BlockerDistanceM = HamrJson.SanitizeFinite(feedback.BlockerDistanceM),
             BlockerHandle = feedback.BlockerHandle,
             IsTerminal = feedback.IsTerminal
         };
@@ -1015,12 +1065,12 @@ namespace GameCult.Hamr
             Position = HamrJson.FromVector3(self.Position),
             Velocity = HamrJson.FromVector3(self.Velocity),
             Forward = HamrJson.FromVector3(self.Forward),
-            HealthRatio = self.HealthRatio,
-            ShieldOrArmorRatio = self.ShieldOrArmorRatio,
-            HeatOrResourceLoad = self.HeatOrResourceLoad,
-            MaxSpeed = self.MaxSpeed,
-            MaxWeaponRange = self.MaxWeaponRange,
-            PreferredRange = self.PreferredRange,
+            HealthRatio = HamrJson.SanitizeFinite(self.HealthRatio),
+            ShieldOrArmorRatio = HamrJson.SanitizeFinite(self.ShieldOrArmorRatio),
+            HeatOrResourceLoad = HamrJson.SanitizeFinite(self.HeatOrResourceLoad),
+            MaxSpeed = HamrJson.SanitizeFinite(self.MaxSpeed),
+            MaxWeaponRange = HamrJson.SanitizeFinite(self.MaxWeaponRange),
+            PreferredRange = HamrJson.SanitizeFinite(self.PreferredRange),
             Is3D = self.Is3D,
             CanFire = self.CanFire
         };
@@ -1135,9 +1185,9 @@ namespace GameCult.Hamr
                 Position = HamrJson.FromVector3(contact.Position),
                 Velocity = HamrJson.FromVector3(contact.Velocity),
                 AimPosition = HamrJson.FromVector3(contact.AimPosition),
-                HealthRatio = contact.HealthRatio,
-                ThreatScore = contact.ThreatScore,
-                ValueScore = contact.ValueScore,
+                HealthRatio = HamrJson.SanitizeFinite(contact.HealthRatio),
+                ThreatScore = HamrJson.SanitizeFinite(contact.ThreatScore),
+                ValueScore = HamrJson.SanitizeFinite(contact.ValueScore),
                 IsLiveSensed = contact.IsLiveSensed,
                 PositionUncertaintyM = uncertainty,
                 ArchetypeName = archetypeName,
@@ -1179,9 +1229,9 @@ namespace GameCult.Hamr
         {
             HasActiveZone = zone.HasActiveZone,
             SafeCenter = HamrJson.FromVector3(zone.SafeCenter),
-            SafeRadius = zone.SafeRadius,
-            SignedDistanceToEdge = zone.SignedDistanceToEdge,
-            Urgency = zone.Urgency
+            SafeRadius = HamrJson.SanitizeFinite(zone.SafeRadius),
+            SignedDistanceToEdge = HamrJson.SanitizeFinite(zone.SignedDistanceToEdge),
+            Urgency = HamrJson.SanitizeFinite(zone.Urgency)
         };
     }
 
@@ -1282,7 +1332,7 @@ namespace GameCult.Hamr
             {
                 ActorId = summary.Tick.ActorId,
                 TeamId = summary.Tick.TeamId,
-                Dt = summary.Tick.Dt,
+                Dt = HamrJson.SanitizeFinite(summary.Tick.Dt),
                 Self = HamrSelfStateDto.From(in self),
                 TotalContactCount = summary.Contacts.Count,
                 Contacts = contacts,
@@ -2691,6 +2741,17 @@ namespace GameCult.Hamr
     }
 
     /// <summary>
+    /// Opt-in capability interface implemented by an <see cref="IHamrSeat"/> in a multi-seat session
+    /// to authorize global director, rewind, camera rig, reshoot, and global reset operations.
+    /// Non-privileged multi-seat participants default to false unless explicitly opted in.
+    /// </summary>
+    public interface IHamrPrivilegedSeat
+    {
+        /// <summary>True if this seat is authorized to invoke global director/rewind/camera/reset operations.</summary>
+        bool AllowDirectorOps { get; }
+    }
+
+    /// <summary>
     /// Multi-seat host boundary integrating <see cref="HamrSession"/> with a shared deterministic simulation
     /// driven by 1..N synchronized seats. In multi-seat hosts, each <see cref="IHamrSeat.Actor"/>.<see cref="IEinheri.Execute"/>
     /// stages/applies that seat's input without advancing the shared world clock, and
@@ -2729,9 +2790,12 @@ namespace GameCult.Hamr
         public static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
         /// <summary>Default <see cref="JsonSerializerOptions"/> for Hamr command and state files.</summary>
-        public static JsonSerializerOptions SerializerOptions { get; } = CreateOptions();
+        public static JsonSerializerOptions SerializerOptions { get; } = CreateOptions(safeFloatFallback: false);
 
-        private static JsonSerializerOptions CreateOptions()
+        /// <summary>Fallback <see cref="JsonSerializerOptions"/> coercing any non-finite float/double to 0.</summary>
+        internal static JsonSerializerOptions SafeSerializerOptions { get; } = CreateOptions(safeFloatFallback: true);
+
+        private static JsonSerializerOptions CreateOptions(bool safeFloatFallback)
         {
             var opts = new JsonSerializerOptions
             {
@@ -2752,11 +2816,21 @@ namespace GameCult.Hamr
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriContactKind>());
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriLootFilter>());
             opts.Converters.Add(new SnakeCaseEnumConverter<EinheriCapabilities>());
+            if (safeFloatFallback)
+            {
+                opts.Converters.Add(new SafeFiniteSingleConverter());
+                opts.Converters.Add(new SafeFiniteDoubleConverter());
+            }
             return opts;
         }
 
-        /// <summary>Converts a <see cref="Vector3"/> to a 3-element float array.</summary>
-        public static float[] FromVector3(Vector3 v) => new[] { v.X, v.Y, v.Z };
+        /// <summary>Converts a <see cref="Vector3"/> to a sanitized 3-element float array.</summary>
+        public static float[] FromVector3(Vector3 v) => new[]
+        {
+            SanitizeFinite(v.X),
+            SanitizeFinite(v.Y),
+            SanitizeFinite(v.Z)
+        };
 
         /// <summary>Converts a 2- or 3-element float array to <see cref="Vector3"/>.</summary>
         public static Vector3 ToVector3(float[] values, float defaultY = 0f)
@@ -2767,21 +2841,94 @@ namespace GameCult.Hamr
             }
             if (values.Length == 1)
             {
-                return new Vector3(Sanitize(values[0]), Sanitize(defaultY), 0f);
+                return new Vector3(SanitizeFinite(values[0]), SanitizeFinite(defaultY), 0f);
             }
             if (values.Length == 2)
             {
-                return new Vector3(Sanitize(values[0]), Sanitize(defaultY), Sanitize(values[1]));
+                return new Vector3(SanitizeFinite(values[0]), SanitizeFinite(defaultY), SanitizeFinite(values[1]));
             }
-            return new Vector3(Sanitize(values[0]), Sanitize(values[1]), Sanitize(values[2]));
+            return new Vector3(SanitizeFinite(values[0]), SanitizeFinite(values[1]), SanitizeFinite(values[2]));
         }
 
-        private static float Sanitize(float v) => float.IsFinite(v) ? v : 0f;
+        internal static float SanitizeFinite(float v) => float.IsFinite(v) ? v : 0f;
+
+        internal static double SanitizeFinite(double v) => double.IsFinite(v) ? v : 0.0;
+
+        private sealed class SafeFiniteSingleConverter : JsonConverter<float>
+        {
+            public override float Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+                => reader.GetSingle();
+
+            public override void Write(Utf8JsonWriter writer, float value, JsonSerializerOptions options)
+                => writer.WriteNumberValue(float.IsFinite(value) ? value : 0f);
+        }
+
+        private sealed class SafeFiniteDoubleConverter : JsonConverter<double>
+        {
+            public override double Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+                => reader.GetDouble();
+
+            public override void Write(Utf8JsonWriter writer, double value, JsonSerializerOptions options)
+                => writer.WriteNumberValue(double.IsFinite(value) ? value : 0.0);
+        }
 
         /// <summary>Converts PascalCase enum names to snake_case and parses both snake_case and PascalCase.</summary>
         internal sealed class SnakeCaseEnumConverter<TEnum> : JsonConverter<TEnum> where TEnum : struct, Enum
         {
             private static readonly bool IsFlags = typeof(TEnum).IsDefined(typeof(FlagsAttribute), inherit: false);
+            private static readonly Type UnderlyingType = Enum.GetUnderlyingType(typeof(TEnum));
+            private static readonly ulong AllDefinedFlagsMask = ComputeAllDefinedFlagsMask();
+
+            private static ulong ComputeAllDefinedFlagsMask()
+            {
+                ulong mask = 0;
+                foreach (TEnum v in Enum.GetValues(typeof(TEnum)))
+                {
+                    mask |= Convert.ToUInt64(v, CultureInfo.InvariantCulture);
+                }
+                return mask;
+            }
+
+            private static bool IsValidDefinedValue(TEnum candidate)
+            {
+                if (IsFlags)
+                {
+                    ulong bits = Convert.ToUInt64(candidate, CultureInfo.InvariantCulture);
+                    return (bits & ~AllDefinedFlagsMask) == 0UL;
+                }
+                return Enum.IsDefined(typeof(TEnum), candidate);
+            }
+
+            private static bool TryConvertUnsigned(ulong numeric, out TEnum value)
+            {
+                if (UnderlyingType == typeof(byte) && numeric > byte.MaxValue) { value = default; return false; }
+                if (UnderlyingType == typeof(sbyte) && numeric > (ulong)sbyte.MaxValue) { value = default; return false; }
+                if (UnderlyingType == typeof(short) && numeric > (ulong)short.MaxValue) { value = default; return false; }
+                if (UnderlyingType == typeof(ushort) && numeric > ushort.MaxValue) { value = default; return false; }
+                if (UnderlyingType == typeof(int) && numeric > int.MaxValue) { value = default; return false; }
+                if (UnderlyingType == typeof(uint) && numeric > uint.MaxValue) { value = default; return false; }
+                if (UnderlyingType == typeof(long) && numeric > long.MaxValue) { value = default; return false; }
+
+                value = (TEnum)Enum.ToObject(typeof(TEnum), numeric);
+                return IsValidDefinedValue(value);
+            }
+
+            private static bool TryConvertSigned(long numeric, out TEnum value)
+            {
+                if (numeric < 0 &&
+                    (UnderlyingType == typeof(byte) || UnderlyingType == typeof(ushort) ||
+                     UnderlyingType == typeof(uint) || UnderlyingType == typeof(ulong)))
+                {
+                    value = default;
+                    return false;
+                }
+                if (UnderlyingType == typeof(sbyte) && (numeric < sbyte.MinValue || numeric > sbyte.MaxValue)) { value = default; return false; }
+                if (UnderlyingType == typeof(short) && (numeric < short.MinValue || numeric > short.MaxValue)) { value = default; return false; }
+                if (UnderlyingType == typeof(int) && (numeric < int.MinValue || numeric > int.MaxValue)) { value = default; return false; }
+
+                value = (TEnum)Enum.ToObject(typeof(TEnum), numeric);
+                return IsValidDefinedValue(value);
+            }
 
             public override TEnum Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
             {
@@ -2789,11 +2936,19 @@ namespace GameCult.Hamr
                 {
                     if (reader.TryGetUInt64(out ulong numeric))
                     {
-                        return (TEnum)Enum.ToObject(typeof(TEnum), numeric);
+                        if (TryConvertUnsigned(numeric, out TEnum uVal))
+                        {
+                            return uVal;
+                        }
+                        throw new JsonException($"Invalid numeric value '{numeric}' for enum {typeof(TEnum).Name}.");
                     }
                     if (reader.TryGetInt64(out long signedNumeric))
                     {
-                        return (TEnum)Enum.ToObject(typeof(TEnum), signedNumeric);
+                        if (TryConvertSigned(signedNumeric, out TEnum sVal))
+                        {
+                            return sVal;
+                        }
+                        throw new JsonException($"Invalid numeric value '{signedNumeric}' for enum {typeof(TEnum).Name}.");
                     }
                 }
                 else if (reader.TokenType == JsonTokenType.String)
@@ -2828,7 +2983,14 @@ namespace GameCult.Hamr
 
             private static bool TryParseFlexible(string raw, out TEnum value)
             {
-                if (Enum.TryParse(raw, ignoreCase: true, out value))
+                string trimmed = raw.Trim();
+                if (trimmed.Length == 0 || char.IsDigit(trimmed[0]) || trimmed[0] == '-' || trimmed[0] == '+')
+                {
+                    value = default;
+                    return false;
+                }
+
+                if (Enum.TryParse(trimmed, ignoreCase: true, out value) && IsValidDefinedValue(value))
                 {
                     return true;
                 }

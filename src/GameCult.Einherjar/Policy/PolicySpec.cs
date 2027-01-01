@@ -935,6 +935,45 @@ namespace GameCult.Einherjar.Policy
             if (hasAction)
             {
                 PolicyActionSpec act = branch.Action!;
+                if (!Enum.IsDefined(typeof(TacticalIntentKind), act.Kind))
+                {
+                    error = new PolicyCompileError(
+                        $"Action has invalid TacticalIntentKind '{act.Kind}'.",
+                        $"branch[{name}].action.kind");
+                    return false;
+                }
+                if (!Enum.IsDefined(typeof(PolicyTargetSlot), act.Target.Slot))
+                {
+                    error = new PolicyCompileError(
+                        $"Action has invalid PolicyTargetSlot '{act.Target.Slot}'.",
+                        $"branch[{name}].action.target");
+                    return false;
+                }
+                if (act.FirePolicy.HasValue && !Enum.IsDefined(typeof(EinheriFirePolicy), act.FirePolicy.Value))
+                {
+                    error = new PolicyCompileError(
+                        $"Action has invalid EinheriFirePolicy '{act.FirePolicy.Value}'.",
+                        $"branch[{name}].action.fire_policy");
+                    return false;
+                }
+                if (act.LootFilter.HasValue)
+                {
+                    const EinheriLootFilter validLootFlags =
+                        EinheriLootFilter.Weapon |
+                        EinheriLootFilter.ChassisOrHull |
+                        EinheriLootFilter.Module |
+                        EinheriLootFilter.Repair |
+                        EinheriLootFilter.AmmoOrEnergy |
+                        EinheriLootFilter.Salvage;
+                    EinheriLootFilter lf = act.LootFilter.Value;
+                    if (lf != EinheriLootFilter.Any && (lf & ~validLootFlags) != 0)
+                    {
+                        error = new PolicyCompileError(
+                            $"Action has invalid EinheriLootFilter '{lf}'.",
+                            $"branch[{name}].action.loot_filter");
+                        return false;
+                    }
+                }
                 if ((act.Kind == TacticalIntentKind.EngageTarget ||
                      act.Kind == TacticalIntentKind.OrbitOrFlank ||
                      act.Kind == TacticalIntentKind.AttackStructure) &&

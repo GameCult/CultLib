@@ -56,33 +56,74 @@ namespace GameCult.Hamr
         {
             try
             {
-                using var proc = new Process
+                var psi = new ProcessStartInfo
                 {
-                    StartInfo = new ProcessStartInfo
-                    {
-                        FileName = "ffmpeg",
-                        Arguments = "-version",
-                        UseShellExecute = false,
-                        RedirectStandardOutput = false,
-                        RedirectStandardError = false,
-                        CreateNoWindow = true
-                    }
+                    FileName = "ffmpeg",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
                 };
+                psi.ArgumentList.Add("-version");
+                using var proc = new Process { StartInfo = psi };
+                proc.OutputDataReceived += (_, _) => { };
+                proc.ErrorDataReceived += (_, _) => { };
                 if (!proc.Start())
                 {
                     return false;
                 }
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
                 if (!proc.WaitForExit(timeoutMs))
                 {
                     TryKill(proc);
                     return false;
                 }
+                proc.WaitForExit();
                 return proc.ExitCode == 0;
             }
             catch
             {
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Builds the <see cref="ProcessStartInfo"/> used to invoke <c>ffmpeg</c> via <c>ArgumentList</c>.
+        /// </summary>
+        public static ProcessStartInfo BuildMuxStartInfo(string framesDir, double fps, string outClipPath)
+        {
+            double clampedFps = double.IsFinite(fps) ? Math.Clamp(fps, 1.0, 120.0) : 10.0;
+            string fpsStr = clampedFps.ToString("0.###", CultureInfo.InvariantCulture);
+            string inputPattern = Path.Combine(framesDir, "f_%04d.png");
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = "ffmpeg",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("-y");
+            psi.ArgumentList.Add("-loglevel");
+            psi.ArgumentList.Add("warning");
+            psi.ArgumentList.Add("-framerate");
+            psi.ArgumentList.Add(fpsStr);
+            psi.ArgumentList.Add("-i");
+            psi.ArgumentList.Add(inputPattern);
+            psi.ArgumentList.Add("-vf");
+            psi.ArgumentList.Add("pad=ceil(iw/2)*2:ceil(ih/2)*2");
+            psi.ArgumentList.Add("-c:v");
+            psi.ArgumentList.Add("libx264");
+            psi.ArgumentList.Add("-pix_fmt");
+            psi.ArgumentList.Add("yuv420p");
+            psi.ArgumentList.Add("-crf");
+            psi.ArgumentList.Add("26");
+            psi.ArgumentList.Add("-movflags");
+            psi.ArgumentList.Add("+faststart");
+            psi.ArgumentList.Add(outClipPath);
+            return psi;
         }
 
         /// <summary>
@@ -108,33 +149,30 @@ namespace GameCult.Hamr
                 return false;
             }
 
-            double clampedFps = double.IsFinite(fps) ? Math.Clamp(fps, 1.0, 120.0) : 10.0;
-            string fpsStr = clampedFps.ToString("0.###", CultureInfo.InvariantCulture);
-            string inputPattern = Path.Combine(framesDir, "f_%04d.png");
             string? outDir = Path.GetDirectoryName(outClipPath);
             if (!string.IsNullOrEmpty(outDir))
             {
                 Directory.CreateDirectory(outDir);
             }
 
+            string tmpClipPath = string.IsNullOrEmpty(outDir)
+                ? Path.GetFileNameWithoutExtension(outClipPath) + ".tmp.mp4"
+                : Path.Combine(outDir, Path.GetFileNameWithoutExtension(outClipPath) + ".tmp.mp4");
+
             var stderrBuffer = new StringBuilder(512);
             try
             {
+                if (File.Exists(tmpClipPath))
+                {
+                    File.Delete(tmpClipPath);
+                }
+
                 using var proc = new Process
                 {
-                    StartInfo = new ProcessStartInfo
-                    {
-                        FileName = "ffmpeg",
-                        Arguments = $"-y -loglevel warning -framerate {fpsStr} -i \"{inputPattern}\" -c:v libx264 -pix_fmt yuv420p -crf 26 -movflags +faststart \"{outClipPath}\"",
-                        UseShellExecute = false,
-                        // Never redirect both stdout and stderr synchronously; leave stdout unredirected
-                        // and drain stderr asynchronously to prevent pipe-buffer deadlocks.
-                        RedirectStandardOutput = false,
-                        RedirectStandardError = true,
-                        CreateNoWindow = true
-                    }
+                    StartInfo = BuildMuxStartInfo(framesDir, fps, tmpClipPath)
                 };
 
+                proc.OutputDataReceived += (_, _) => { };
                 proc.ErrorDataReceived += (_, args) =>
                 {
                     if (args.Data != null && stderrBuffer.Length < 4096)
@@ -149,19 +187,22 @@ namespace GameCult.Hamr
                     return false;
                 }
 
+                proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
                 if (!proc.WaitForExit(_timeoutMs))
                 {
                     TryKill(proc);
+                    TryDeleteFile(tmpClipPath);
                     error = $"ffmpeg timed out after {_timeoutMs}ms for '{outClipPath}'.";
                     return false;
                 }
 
-                // Parameterless WaitForExit ensures asynchronous ErrorDataReceived callbacks flush.
+                // Parameterless WaitForExit ensures asynchronous stdout/stderr callbacks flush.
                 proc.WaitForExit();
 
-                if (proc.ExitCode != 0 || !File.Exists(outClipPath))
+                if (proc.ExitCode != 0 || !File.Exists(tmpClipPath))
                 {
+                    TryDeleteFile(tmpClipPath);
                     string stderr = stderrBuffer.ToString().Trim();
                     error = string.IsNullOrEmpty(stderr)
                         ? $"ffmpeg exited with code {proc.ExitCode}."
@@ -169,10 +210,20 @@ namespace GameCult.Hamr
                     return false;
                 }
 
+                if (File.Exists(outClipPath))
+                {
+                    File.Replace(tmpClipPath, outClipPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                }
+                else
+                {
+                    File.Move(tmpClipPath, outClipPath);
+                }
+
                 return true;
             }
             catch (Exception ex)
             {
+                TryDeleteFile(tmpClipPath);
                 error = ex.Message;
                 return false;
             }
@@ -185,6 +236,21 @@ namespace GameCult.Hamr
                 if (!proc.HasExited)
                 {
                     proc.Kill();
+                    proc.WaitForExit(1000);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
                 }
             }
             catch

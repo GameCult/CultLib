@@ -306,6 +306,11 @@ namespace GameCult.Einherjar
 
             if (desc == null || desc.Key != key.ToKey())
             {
+                if (string.Equals(key.WireName, EinherjarBrains.Policy.WireName, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        $"Brain '{EinherjarBrains.Policy.WireName}' requires a CompiledPolicy; construct EinherjarPolicyBrain(compiledPolicy) directly or use HamrMode.Policy.");
+                }
                 throw new KeyNotFoundException($"No Einherjar brain is registered for key '{key.WireName}'.");
             }
 
@@ -330,6 +335,11 @@ namespace GameCult.Einherjar
 
             if (desc == null || desc.Key != key)
             {
+                if (string.Equals(key.WireName, EinherjarBrains.Policy.WireName, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        $"Brain '{EinherjarBrains.Policy.WireName}' requires a CompiledPolicy; construct EinherjarPolicyBrain(compiledPolicy) directly or use HamrMode.Policy.");
+                }
                 throw new KeyNotFoundException($"No Einherjar brain is registered for key '{key.WireName}'.");
             }
 

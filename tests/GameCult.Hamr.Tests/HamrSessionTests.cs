@@ -435,6 +435,244 @@ namespace GameCult.Hamr.Tests
             loaded.ActiveIntentKind.Should().Be(TacticalIntentKind.MoveTo);
         }
 
+        [Test]
+        public void NanAndInfinityFields_SanitizeCleanly_AndWriteJsonAtomicNeverThrowsJsonException()
+        {
+            var feedback = new EinheriExecutionFeedback(
+                TacticalIntentKind.MoveTo,
+                EinheriIntentStatus.Blocked,
+                targetHandle: 1UL,
+                ageSec: float.NaN,
+                blockerDirection: new Vector3(float.NaN, float.PositiveInfinity, float.NegativeInfinity),
+                blockerDistanceM: float.PositiveInfinity);
+            HamrExecutionFeedbackDto fbDto = HamrExecutionFeedbackDto.From(in feedback);
+            fbDto.AgeSec.Should().Be(0f);
+            fbDto.BlockerDistanceM.Should().Be(0f);
+            fbDto.BlockerDirection.Should().Equal(0f, 0f, 0f);
+
+            var self = new EinheriSelfState(
+                new Vector3(float.NaN, 1f, float.NegativeInfinity),
+                new Vector3(float.PositiveInfinity, 0f, float.NaN),
+                new Vector3(0f, 0f, float.NaN),
+                healthRatio: float.NaN,
+                shieldOrArmorRatio: float.PositiveInfinity,
+                heatOrResourceLoad: float.NegativeInfinity,
+                maxSpeed: float.NaN,
+                maxWeaponRange: float.PositiveInfinity,
+                preferredRange: float.NaN);
+            HamrSelfStateDto selfDto = HamrSelfStateDto.From(in self);
+            selfDto.HealthRatio.Should().Be(0f);
+            selfDto.ShieldOrArmorRatio.Should().Be(0f);
+            selfDto.HeatOrResourceLoad.Should().Be(0f);
+            selfDto.Position.Should().Equal(0f, 1f, 0f);
+
+            var contact = new EinheriContact(
+                10UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.CanEngage,
+                new Vector3(float.NaN, 0f, 0f),
+                new Vector3(float.PositiveInfinity, 0f, 0f),
+                new Vector3(0f, float.NaN, 0f),
+                healthRatio: float.NaN,
+                threatScore: float.PositiveInfinity,
+                valueScore: float.NegativeInfinity,
+                positionUncertaintyM: float.NaN);
+            HamrContactDto cDto = HamrContactDto.From(in contact, ontology: null);
+            cDto.HealthRatio.Should().Be(0f);
+            cDto.ThreatScore.Should().Be(0f);
+            cDto.ValueScore.Should().Be(0f);
+            cDto.PositionUncertaintyM.Should().Be(999999f);
+
+            var zone = new EinheriZonePressure(
+                true,
+                new Vector3(float.NaN, 0f, 0f),
+                safeRadius: float.PositiveInfinity,
+                signedDistanceToEdge: float.NaN,
+                urgency: float.NaN);
+            HamrZonePressureDto zDto = HamrZonePressureDto.From(in zone);
+            zDto.SafeRadius.Should().Be(0f);
+            zDto.SignedDistanceToEdge.Should().Be(0f);
+            zDto.Urgency.Should().Be(0f);
+
+            var stepState = new HamrStepState
+            {
+                Step = 1,
+                SimTimeS = double.NaN,
+                AvgFps = double.PositiveInfinity,
+                ExecutionFeedback = fbDto,
+                ObservationSummary = new HamrObservationSummaryDto
+                {
+                    Dt = float.NaN,
+                    Self = selfDto,
+                    Contacts = new List<HamrContactDto> { cDto },
+                    Zone = zDto
+                },
+                CollisionEvents = new List<HamrCollisionEvent>
+                {
+                    new HamrCollisionEvent
+                    {
+                        Kind = "wall",
+                        ApproachSpeed = float.NaN,
+                        Impulse = float.PositiveInfinity,
+                        Point = new[] { float.NaN, 1f, float.NegativeInfinity },
+                        SimTimeS = double.NaN
+                    }
+                }
+            };
+
+            string path = Path.Combine(_tempDir, "nan_state.json");
+            Action write = () => HamrSession.WriteJsonAtomic(path, stepState);
+            write.Should().NotThrow();
+            string raw = File.ReadAllText(path);
+            raw.Should().NotContain("NaN").And.NotContain("Infinity");
+        }
+
+        [Test]
+        public void IntentDto_RoundTripsAllSixTacticalFields_AndOmittedPositionDoesNotFabricateAltitude()
+        {
+            const string json = """
+                {
+                  "kind": "orbit_or_flank",
+                  "target_handle": 77,
+                  "tolerance_m": 2.5,
+                  "orbit_arc_rad": 1.25,
+                  "side_sign": -1.0,
+                  "altitude_hint_m": 45.0,
+                  "prefer_cover": true,
+                  "allow_self_heal": true
+                }
+                """;
+            HamrIntentDto dto = JsonSerializer.Deserialize<HamrIntentDto>(json, HamrJson.SerializerOptions)!;
+            TacticalIntent intent = dto.ToTacticalIntent(ontology: null, preferredRange: 50f, out string? unresolved);
+            unresolved.Should().BeNull();
+            intent.TargetPosition.Should().Be(Vector3.Zero, "omitted Position must NOT fabricate (0, altitude, 0)");
+            intent.ToleranceM.Should().BeApproximately(2.5f, 1e-5f);
+            intent.OrbitArcRad.Should().BeApproximately(1.25f, 1e-5f);
+            intent.SideSign.Should().BeApproximately(-1.0f, 1e-5f);
+            intent.AltitudeHintM.Should().BeApproximately(45.0f, 1e-5f);
+            intent.PreferCover.Should().BeTrue();
+            intent.AllowSelfHeal.Should().BeTrue();
+
+            // 2D Position [x, z] still applies AltitudeHintM as Y
+            dto.Position = new[] { 10f, -20f };
+            TacticalIntent intent2D = dto.ToTacticalIntent(ontology: null, preferredRange: 50f, out _);
+            intent2D.TargetPosition.Should().Be(new Vector3(10f, 45f, -20f));
+        }
+
+        [Test]
+        public void SnakeCaseEnumConverter_RejectsInvalidIntegerAndNumericString()
+        {
+            Action badInt = () => JsonSerializer.Deserialize<HamrIntentDto>("{\"kind\": 999}", HamrJson.SerializerOptions);
+            badInt.Should().Throw<JsonException>();
+
+            Action badNeg = () => JsonSerializer.Deserialize<HamrIntentDto>("{\"kind\": -1}", HamrJson.SerializerOptions);
+            badNeg.Should().Throw<JsonException>();
+
+            Action badNumericStr = () => JsonSerializer.Deserialize<HamrIntentDto>("{\"kind\": \"999\"}", HamrJson.SerializerOptions);
+            badNumericStr.Should().Throw<JsonException>();
+
+            Action badDefinedNumericStr = () => JsonSerializer.Deserialize<HamrIntentDto>("{\"kind\": \"1\"}", HamrJson.SerializerOptions);
+            badDefinedNumericStr.Should().Throw<JsonException>();
+
+            Action badPaddedNumericStr = () => JsonSerializer.Deserialize<HamrIntentDto>("{\"kind\": \" 1 \"}", HamrJson.SerializerOptions);
+            badPaddedNumericStr.Should().Throw<JsonException>();
+
+            Action badFlags = () => JsonSerializer.Deserialize<EinheriCapabilities>("65536", HamrJson.SerializerOptions);
+            badFlags.Should().Throw<JsonException>();
+
+            HamrSession.TryValidateScenarioPath(@"C:..\secret.json", null, out _, out string? driveRelErr).Should().BeFalse();
+            driveRelErr.Should().NotBeNullOrEmpty();
+            HamrSession.TryValidateScenarioPath(@"C:foo\bar.json", null, out _, out _).Should().BeFalse();
+        }
+
+        [Test]
+        public void WindowAccumulator_SkipsNonFinitePositions_AndAccumulatesSubThresholdDot()
+        {
+            var acc = new HamrWindowAccumulator();
+            var selfAtOrigin = new EinheriSelfState(new Vector3(100f, 0f, 0f), Vector3.Zero, Vector3.UnitZ, healthRatio: 1.0f);
+            var nanHostile = new EinheriContact(
+                10UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.CanEngage,
+                new Vector3(float.NaN, float.NaN, float.NaN));
+
+            // Tick 1: self at (100,0,0), hostile at NaN -> min_hostile_dist_m must stay null (not 100m to origin!)
+            acc.RecordTick(new EinheriObservation(new EinheriTickContext(1u, 0.1f, 0.1f, 1u, 1u, 1), selfAtOrigin, new[] { nanHostile }), 0.1);
+
+            // Tick 2: self position goes NaN, health drops by 0.005 (below 0.01 threshold)
+            var nanSelfPos = new EinheriSelfState(new Vector3(float.NaN, 0f, 0f), Vector3.Zero, Vector3.UnitZ, healthRatio: 0.995f);
+            acc.RecordTick(new EinheriObservation(new EinheriTickContext(2u, 0.1f, 0.2f, 1u, 1u, 1), nanSelfPos, ReadOnlySpan<EinheriContact>.Empty), 0.1);
+
+            // Tick 3: self still at (100,0,0), health drops by another 0.005 -> cumulative -0.010 fires damage_taken!
+            var selfTick3 = new EinheriSelfState(new Vector3(100f, 0f, 0f), Vector3.Zero, Vector3.UnitZ, healthRatio: 0.990f);
+            acc.RecordTick(new EinheriObservation(new EinheriTickContext(3u, 0.1f, 0.3f, 1u, 1u, 1), selfTick3, ReadOnlySpan<EinheriContact>.Empty), 0.1);
+
+            HamrWindowDigestDto digest = acc.BuildDigest();
+            digest.MinHostileDistM.Should().BeNull("non-finite contact positions must be skipped rather than turned into (0,0,0)");
+            digest.PathDistanceM.Should().Be(0f, "non-finite self positions must not fabricate path distance");
+            digest.NotableEvents.Should().ContainSingle(e => e.Kind == "damage_taken");
+            digest.NotableEvents[0].Delta.Should().BeApproximately(-0.01f, 1e-4f);
+        }
+
+        [Test]
+        public void FfmpegFrameRecorder_UsesArgumentList_EvenPadFilter_AndStdioRedirection()
+        {
+            string framesDir = Path.Combine(_tempDir, "odd frames \"dir\"");
+            string outClip = Path.Combine(_tempDir, "out clip.mp4");
+            var psi = FfmpegFrameRecorder.BuildMuxStartInfo(framesDir, 15.0, outClip);
+
+            psi.Arguments.Should().BeNullOrEmpty();
+            psi.ArgumentList.Should().ContainInOrder("-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2");
+            psi.ArgumentList.Should().Contain(Path.Combine(framesDir, "f_%04d.png"));
+            psi.ArgumentList.Should().Contain(outClip);
+            psi.RedirectStandardOutput.Should().BeTrue();
+            psi.RedirectStandardError.Should().BeTrue();
+        }
+
+        [Test]
+        public void UnknownBrainId_AndUnresolvedIntentAffordance_FailExplicitlyWithoutSilentlyHolding()
+        {
+            var ontology = new SmartObjectOntologyBuilder().Build();
+            var actor = new FakeEinheriActor(ontology, default, default, default);
+            var host = new FakeHamrHost(actor, ontology);
+            var options = new HamrSessionOptions(_tempDir)
+            {
+                InitialSettleFrames = 0,
+                WindowEndSettleFrames = 0,
+                EnableVideoEncoding = false,
+                DefaultCaptureMode = HamrCaptureMode.None
+            };
+            var session = new HamrSession(host, options, EinherjarRegistry.Default, new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+
+            WriteStepCommand(1, new HamrStepCommand
+            {
+                DurationS = 1.0,
+                Mode = HamrMode.Brain,
+                BrainId = "nonexistent_brain"
+            });
+            HamrStepState s1 = RunStepAndReadState(session, host, 1, simDt: 1.0 / 60.0);
+            s1.WindowEndReason.Should().Be(HamrWindowEndReason.PolicyCompileError);
+            s1.PolicyTelemetry!.CompileError.Should().Contain("nonexistent_brain");
+            actor.ExecutedIntents.Should().BeEmpty("unknown brain_id must reject before stepping physics");
+
+            WriteStepCommand(2, new HamrStepCommand
+            {
+                DurationS = 1.0,
+                Mode = HamrMode.Intent,
+                Intent = new HamrIntentDto
+                {
+                    Kind = TacticalIntentKind.InteractObjective,
+                    TargetHandle = 2001UL,
+                    AffordanceName = "missing_verb"
+                }
+            });
+            HamrStepState s2 = RunStepAndReadState(session, host, 2, simDt: 1.0 / 60.0);
+            s2.WindowEndReason.Should().Be(HamrWindowEndReason.PolicyCompileError);
+            s2.PolicyTelemetry!.CompileError.Should().Contain("missing_verb");
+            actor.ExecutedIntents.Should().BeEmpty("unresolved affordance_name must reject before stepping physics");
+        }
+
         private sealed class SpyEinherjarBrain : IEinherjarBrain
         {
             public BrainKey Key { get; }

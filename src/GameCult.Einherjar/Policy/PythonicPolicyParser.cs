@@ -13,6 +13,9 @@ namespace GameCult.Einherjar.Policy
     /// </summary>
     public static class PythonicPolicyParser
     {
+        /// <summary>Maximum allowed Pythonic policy source size in characters (256 KiB).</summary>
+        public const int MaxSourceLength = 256 * 1024;
+
         private readonly struct SourcePos
         {
             public readonly int Line;
@@ -204,7 +207,18 @@ namespace GameCult.Einherjar.Policy
                 return false;
             }
 
-            if (!BuildLogicalLines(source!, out List<LogicalLine> lines, out error))
+            if (source!.Length > MaxSourceLength)
+            {
+                error = new PolicyCompileError(
+                    $"Policy source length {source.Length} exceeds maximum of {MaxSourceLength} characters.",
+                    "policy",
+                    MaxSourceLength,
+                    1,
+                    1);
+                return false;
+            }
+
+            if (!BuildLogicalLines(source, out List<LogicalLine> lines, out error))
             {
                 return false;
             }
@@ -853,6 +867,16 @@ namespace GameCult.Einherjar.Policy
             out PolicyCompileError error)
         {
             logicalLines = new List<LogicalLine>();
+            if (source.Length > MaxSourceLength)
+            {
+                error = new PolicyCompileError(
+                    $"Policy source length {source.Length} exceeds maximum of {MaxSourceLength} characters.",
+                    "policy",
+                    MaxSourceLength,
+                    1,
+                    1);
+                return false;
+            }
 
             // Split physical lines preserving 1-based line numbers
             var physLines = new List<(int LineNum, string Raw)>();

@@ -1503,6 +1503,351 @@ namespace GameCult.Einherjar.Tests
             allocated.Should().Be(0L);
         }
 
+        [Test]
+        public void ProjectilesInheritVelocity_FalseByDefault_DoesNotDeflectStationaryTargetAim()
+        {
+            var selfPos = Vector3.Zero;
+            var selfVel = new Vector3(60f, 0f, 0f);
+            var targetPos = new Vector3(0f, 0f, 80f);
+            var contacts = new[]
+            {
+                new EinheriContact(
+                    101UL,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                    targetPos,
+                    velocity: Vector3.Zero,
+                    aimPosition: targetPos,
+                    healthRatio: 1f,
+                    threatScore: 1f)
+            };
+
+            // Default ProjectilesInheritVelocity == false: stationary target aim must stay at targetPos.
+            var nonInertialSelf = new EinheriSelfState(
+                selfPos,
+                selfVel,
+                Vector3.UnitZ,
+                maxWeaponRange: 200f,
+                preferredRange: 80f,
+                projectileSpeed: 200f);
+            nonInertialSelf.ProjectilesInheritVelocity.Should().BeFalse();
+
+            var brain = new UtilityEinherjarBrain();
+            brain.Reset(1, 1, 1);
+            var obsNonInertial = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), nonInertialSelf, contacts);
+            TacticalIntent intentNonInertial = brain.Decide(in obsNonInertial);
+            Vector3 aimNonInertial = intentNonInertial.Kind == TacticalIntentKind.OrbitOrFlank
+                ? intentNonInertial.SecondaryPosition
+                : intentNonInertial.TargetPosition;
+            aimNonInertial.X.Should().BeApproximately(0f, 1e-3f);
+            aimNonInertial.Z.Should().BeApproximately(80f, 1e-3f);
+
+            // ProjectilesInheritVelocity == true: aim leads against shooter velocity (-selfVel * t).
+            var inertialSelf = new EinheriSelfState(
+                selfPos,
+                selfVel,
+                Vector3.UnitZ,
+                maxWeaponRange: 200f,
+                preferredRange: 80f,
+                projectileSpeed: 200f,
+                projectilesInheritVelocity: true);
+            brain.Reset(1, 1, 1);
+            var obsInertial = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), inertialSelf, contacts);
+            TacticalIntent intentInertial = brain.Decide(in obsInertial);
+            Vector3 aimInertial = intentInertial.Kind == TacticalIntentKind.OrbitOrFlank
+                ? intentInertial.SecondaryPosition
+                : intentInertial.TargetPosition;
+            aimInertial.X.Should().BeLessThan(-10f);
+        }
+
+        [TestCase(60f)]
+        [TestCase(120f)]
+        public void UtilityBrain_HealthyActor_EngagesZeroThreatLiveEnemy_OverZeroValueLootAndBearingTrack(float enemyDist)
+        {
+            var self = new EinheriSelfState(
+                Vector3.Zero,
+                Vector3.Zero,
+                Vector3.UnitX,
+                healthRatio: 1f,
+                maxWeaponRange: 120f,
+                preferredRange: 75f);
+            var contacts = new[]
+            {
+                new EinheriContact(
+                    1001UL,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                    new Vector3(enemyDist, 0f, 0f),
+                    healthRatio: 1f,
+                    threatScore: 0f,
+                    isLiveSensed: true),
+                new EinheriContact(
+                    2001UL,
+                    EinheriContactKind.LootDrop,
+                    EinheriContactFlags.Visible,
+                    new Vector3(0f, 0f, 20f),
+                    valueScore: 0f),
+                new EinheriContact(
+                    3001UL,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.BearingOnly,
+                    new Vector3(-50f, 0f, 0f),
+                    positionUncertaintyM: float.PositiveInfinity,
+                    isLiveSensed: false)
+            };
+
+            var brain = new UtilityEinherjarBrain();
+            brain.Reset(42, 1, 1);
+            var obs = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 42), self, contacts);
+            TacticalIntent intent = brain.Decide(in obs);
+
+            intent.Kind.Should().BeOneOf(TacticalIntentKind.EngageTarget, TacticalIntentKind.OrbitOrFlank);
+            intent.TargetHandle.Should().Be(1001UL);
+        }
+
+        [Test]
+        public void GoapBrain_HealthyHullOverheated_VentsHeatInsteadOfDeadlocking()
+        {
+            var self = new EinheriSelfState(
+                Vector3.Zero,
+                Vector3.Zero,
+                Vector3.UnitX,
+                healthRatio: 0.85f,
+                heatOrResourceLoad: 0.92f,
+                maxWeaponRange: 120f,
+                preferredRange: 60f);
+            var contacts = new[]
+            {
+                new EinheriContact(
+                    1001UL,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                    new Vector3(60f, 0f, 0f),
+                    healthRatio: 1f,
+                    threatScore: 0.5f,
+                    isLiveSensed: true)
+            };
+
+            var brain = new GoapEinherjarBrain();
+            brain.Reset(1, 1, 1);
+            var obs = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), self, contacts);
+            TacticalIntent intent = brain.Decide(in obs);
+
+            intent.Kind.Should().BeOneOf(TacticalIntentKind.RetreatAndRepair, TacticalIntentKind.MoveTo);
+            intent.FirePolicy.Should().Be(EinheriFirePolicy.HoldFire);
+
+            // Also when NO enemies exist, healthy-hull overheated bot vents heat instead of patrolling/idling.
+            brain.Reset(2, 1, 1);
+            var noEnemySelf = new EinheriSelfState(
+                Vector3.Zero,
+                Vector3.Zero,
+                Vector3.UnitX,
+                healthRatio: 0.9f,
+                heatOrResourceLoad: 0.95f);
+            var obsNoEnemy = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 2), noEnemySelf, ReadOnlySpan<EinheriContact>.Empty);
+            TacticalIntent noEnemyIntent = brain.Decide(in obsNoEnemy);
+            noEnemyIntent.ReasonCode.Should().Be(11u);
+            noEnemyIntent.FirePolicy.Should().Be(EinheriFirePolicy.HoldFire);
+        }
+
+        [Test]
+        public void UtilityBrain_NanHealth_DoesNotTriggerEmergencyRetreat()
+        {
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, healthRatio: float.NaN, heatOrResourceLoad: 0f);
+            var brain = new UtilityEinherjarBrain();
+            brain.Reset(1, 1, 1);
+            var obs = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), self, ReadOnlySpan<EinheriContact>.Empty);
+            TacticalIntent intent = brain.Decide(in obs);
+            intent.Kind.Should().NotBe(TacticalIntentKind.RetreatAndRepair);
+        }
+
+        [Test]
+        public void AlternatingBlockedAndInProgressFeedback_DoesNotOscillateSideSignWithinCooldown()
+        {
+            var bt = new BehaviorTreeEinherjarBrain();
+            bt.Reset(7, 1, 1);
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, maxWeaponRange: 120f, preferredRange: 50f);
+            var enemy = new[]
+            {
+                new EinheriContact(99UL, EinheriContactKind.HostileCombatant, EinheriContactFlags.Visible | EinheriContactFlags.CanEngage, new Vector3(50f, 0f, 0f), isLiveSensed: true)
+            };
+
+            float? prevZ = null;
+            int signFlips = 0;
+            for (int t = 0; t < 20; t++)
+            {
+                var fb = (t % 2 == 0)
+                    ? EinheriExecutionFeedback.Blocked(TacticalIntentKind.OrbitOrFlank, targetHandle: 99UL, ageSec: 0f)
+                    : new EinheriExecutionFeedback(TacticalIntentKind.OrbitOrFlank, EinheriIntentStatus.InProgress, targetHandle: 99UL);
+                var obs = new EinheriObservation(new EinheriTickContext((uint)t, 1f / 60f, t / 60f, 1, 1, 7), self, enemy, lastFeedback: fb);
+                TacticalIntent intent = bt.Decide(in obs);
+                if (prevZ.HasValue && MathF.Sign(intent.TargetPosition.Z) != MathF.Sign(prevZ.Value) && MathF.Abs(intent.TargetPosition.Z) > 0.1f)
+                {
+                    signFlips++;
+                }
+                if (MathF.Abs(intent.TargetPosition.Z) > 0.1f)
+                {
+                    prevZ = intent.TargetPosition.Z;
+                }
+            }
+            signFlips.Should().BeLessThanOrEqualTo(1, "alternating Blocked/InProgress ticks must not flip SideSign more than once per 1.0s cooldown");
+        }
+
+        [Test]
+        public void GoapPlanner_RejectsInvalidCosts_UsesAdmissibleHeuristic_AndTerminatesSafely()
+        {
+            Span<byte> plan = stackalloc byte[8];
+            var negOps = new[] { new GoapOperator(1, 0u, 0u, 1u, 0u, -0.5f) };
+            Action actNeg = () =>
+            {
+                Span<byte> p = stackalloc byte[8];
+                GoapPlanner.Plan(0u, 1u, negOps, 4, p);
+            };
+            actNeg.Should().Throw<ArgumentOutOfRangeException>();
+
+            var nanOps = new[] { new GoapOperator(1, 0u, 0u, 1u, 0u, float.NaN) };
+            Action actNan = () =>
+            {
+                Span<byte> p = stackalloc byte[8];
+                GoapPlanner.Plan(0u, 1u, nanOps, 4, p);
+            };
+            actNan.Should().Throw<ArgumentOutOfRangeException>();
+
+            // Admissible multi-step optimal plan selection (cheaper 2-step path cost 2.0 beats 1-step cost 5.0).
+            var ops = new[]
+            {
+                new GoapOperator(1, 0u, 0u, 1u, 0u, 5.0f),
+                new GoapOperator(2, 0u, 0u, 2u, 0u, 1.0f),
+                new GoapOperator(3, 2u, 0u, 1u, 0u, 1.0f)
+            };
+            int len = GoapPlanner.Plan(0u, 1u, ops, 4, plan);
+            len.Should().Be(2);
+            plan[0].Should().Be(2);
+            plan[1].Should().Be(3);
+
+            // Zero-cost cycle graph must terminate cleanly without infinite reopening.
+            var cycleOps = new[]
+            {
+                new GoapOperator(1, 0u, 0u, 2u, 4u, 0f),
+                new GoapOperator(2, 2u, 0u, 4u, 2u, 0f)
+            };
+            GoapPlanner.Plan(0u, 8u, cycleOps, 8, plan).Should().BeGreaterThanOrEqualTo(0);
+        }
+
+        [Test]
+        public void AffordanceEstimate_NonFinitePositions_AreNotExecutable()
+        {
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX);
+            var nanEnemy = new EinheriContact(
+                1001UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                new Vector3(float.NaN, 0f, 0f));
+            var nanObj = new EinheriContact(
+                2001UL,
+                EinheriContactKind.Objective,
+                EinheriContactFlags.Visible,
+                new Vector3(float.PositiveInfinity, 0f, 0f));
+            var obs = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), self, new[] { nanEnemy, nanObj });
+
+            EinheriAffordanceEstimate engageEst = EinheriAffordance.Estimate(
+                EinheriCapabilities.StandardGround,
+                TacticalIntent.EngageTarget(1001UL, Vector3.Zero, Vector3.Zero),
+                in obs);
+            engageEst.IsExecutable.Should().BeFalse();
+            engageEst.Confidence.Should().Be(0f);
+
+            EinheriAffordanceEstimate moveEst = EinheriAffordance.Estimate(
+                EinheriCapabilities.StandardGround,
+                TacticalIntent.MoveTo(new Vector3(float.NaN, 0f, 0f)),
+                in obs);
+            moveEst.IsExecutable.Should().BeFalse();
+            moveEst.Confidence.Should().Be(0f);
+
+            EinheriAffordanceEstimate objEst = EinheriAffordance.Estimate(
+                EinheriCapabilities.StandardGround,
+                TacticalIntent.InteractObjective(2001UL, Vector3.Zero),
+                in obs);
+            objEst.IsExecutable.Should().BeFalse();
+            objEst.Confidence.Should().Be(0f);
+        }
+
+        [Test]
+        public void HighFrictionFixes_Registry_BlockedMemory_StickySideSign_Logistic_AndZoneClamps()
+        {
+            // 1. Registry.Create(EinherjarBrains.Policy) fails clearly explaining CompiledPolicy requirement.
+            Action createPolicy = () => EinherjarRegistry.Default.Create(EinherjarBrains.Policy);
+            createPolicy.Should().Throw<InvalidOperationException>().WithMessage("*CompiledPolicy*");
+
+            // 2. UtilityCurves.Logistic negative steepness is monotonically decreasing.
+            UtilityCurves.Logistic(0f, -10f, 0.5f).Should().BeApproximately(1f, 1e-4f);
+            UtilityCurves.Logistic(1f, -10f, 0.5f).Should().BeApproximately(0f, 1e-4f);
+            UtilityCurves.Logistic(0.2f, -10f, 0.5f).Should().BeGreaterThan(UtilityCurves.Logistic(0.8f, -10f, 0.5f));
+
+            // 3. ClampGoalToZone with SafeRadius < 1f clamps inside SafeRadius (to SafeCenter when margin >= SafeRadius).
+            var tinyZone = new EinheriZonePressure(true, new Vector3(10f, 0f, 10f), safeRadius: 0.5f, signedDistanceToEdge: -5f, urgency: 1f);
+            Vector3 clamped = EinherjarSpatialTactics.ClampGoalToZone(Vector3.Zero, new Vector3(50f, 0f, 50f), in tinyZone, is3D: false, margin: 5f);
+            Vector3.Distance(clamped, tinyZone.SafeCenter).Should().BeLessThanOrEqualTo(0.5f + 1e-4f);
+
+            // Negative zone.Urgency must not turn out-of-zone penalty into a reward.
+            var negUrgencyZone = new EinheriZonePressure(true, Vector3.Zero, safeRadius: 20f, signedDistanceToEdge: -10f, urgency: -5f);
+            var query = new EinheriTacticalQuery(new Vector3(0f, 0f, 0f), new Vector3(30f, 0f, 0f), desiredRange: 10f);
+            Span<EinheriTacticalCandidate> cands = stackalloc EinheriTacticalCandidate[4];
+            int count = EinherjarSpatialTactics.EvaluateTacticalCandidates(in query, in negUrgencyZone, KinematicMotionModel.FromSelf(new EinheriSelfState(Vector3.Zero)), cands);
+            count.Should().BeGreaterThan(0);
+            Vector3.Distance(cands[0].Position, Vector3.Zero).Should().BeLessThanOrEqualTo(20f);
+
+            // 4. Sticky blocked feedback must NOT flip SideSign every tick.
+            var bt = new BehaviorTreeEinherjarBrain();
+            bt.Reset(7, 1, 1);
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, maxWeaponRange: 120f, preferredRange: 50f);
+            var enemy = new[]
+            {
+                new EinheriContact(99UL, EinheriContactKind.HostileCombatant, EinheriContactFlags.Visible | EinheriContactFlags.CanEngage, new Vector3(50f, 0f, 0f), isLiveSensed: true)
+            };
+            var stickyBlocked = EinheriExecutionFeedback.Blocked(TacticalIntentKind.OrbitOrFlank, targetHandle: 99UL, ageSec: 0.1f);
+            float? prevZ = null;
+            int signFlips = 0;
+            for (int t = 0; t < 10; t++)
+            {
+                var fb = new EinheriExecutionFeedback(
+                    stickyBlocked.LastIntentKind,
+                    stickyBlocked.Status,
+                    targetHandle: 99UL,
+                    ageSec: 0.1f + t * 0.016f);
+                var obs = new EinheriObservation(new EinheriTickContext((uint)t, 1f / 60f, t / 60f, 1, 1, 7), self, enemy, lastFeedback: fb);
+                TacticalIntent intent = bt.Decide(in obs);
+                if (prevZ.HasValue && MathF.Sign(intent.TargetPosition.Z) != MathF.Sign(prevZ.Value) && MathF.Abs(intent.TargetPosition.Z) > 0.1f)
+                {
+                    signFlips++;
+                }
+                if (MathF.Abs(intent.TargetPosition.Z) > 0.1f)
+                {
+                    prevZ = intent.TargetPosition.Z;
+                }
+            }
+            signFlips.Should().Be(0, "sticky blocked feedback across consecutive ticks must not oscillate orbit side every tick");
+
+            // 5. BlockedHandleMemory evicts soonest-expiring slot (not always slot 3).
+            var btMem = new BehaviorTreeEinherjarBrain();
+            btMem.Reset(1, 1, 1);
+            var fiveEnemies = new[]
+            {
+                new EinheriContact(1UL, EinheriContactKind.HostileCombatant, EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage, new Vector3(40f, 0f, 0f)),
+                new EinheriContact(2UL, EinheriContactKind.HostileCombatant, EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage, new Vector3(50f, 0f, 0f)),
+                new EinheriContact(3UL, EinheriContactKind.HostileCombatant, EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage, new Vector3(60f, 0f, 0f)),
+                new EinheriContact(4UL, EinheriContactKind.HostileCombatant, EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage, new Vector3(70f, 0f, 0f)),
+                new EinheriContact(5UL, EinheriContactKind.HostileCombatant, EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage, new Vector3(80f, 0f, 0f))
+            };
+            // Suppress 1 (8s), 2 (2s), 3 (8s), 4 (8s) across 0.5s ticks, then suppress 5 (8s): slot 2 (shortest remaining!) must be evicted, NOT slot 4!
+            btMem.Decide(new EinheriObservation(new EinheriTickContext(1, 0.5f, 0.5f, 1, 1, 1), self, fiveEnemies, lastFeedback: EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.EngageTarget, 1UL)));
+            btMem.Decide(new EinheriObservation(new EinheriTickContext(2, 0.5f, 1.0f, 1, 1, 1), self, fiveEnemies, lastFeedback: EinheriExecutionFeedback.Blocked(TacticalIntentKind.EngageTarget, 2UL)));
+            btMem.Decide(new EinheriObservation(new EinheriTickContext(3, 0.5f, 1.5f, 1, 1, 1), self, fiveEnemies, lastFeedback: EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.EngageTarget, 3UL)));
+            btMem.Decide(new EinheriObservation(new EinheriTickContext(4, 0.5f, 2.0f, 1, 1, 1), self, fiveEnemies, lastFeedback: EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.EngageTarget, 4UL)));
+            TacticalIntent after5 = btMem.Decide(new EinheriObservation(new EinheriTickContext(5, 0.1f, 2.1f, 1, 1, 1), self, fiveEnemies, lastFeedback: EinheriExecutionFeedback.InvalidHandle(TacticalIntentKind.EngageTarget, 5UL)));
+            after5.TargetHandle.Should().Be(2UL, "soonest-expiring handle 2 should be evicted before long-suppressed handle 4");
+        }
+
         private sealed class TestBlackboard : IBtBlackboard
         {
             public float Dt { get; set; }

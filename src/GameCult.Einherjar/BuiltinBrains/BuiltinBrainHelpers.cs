@@ -8,13 +8,19 @@ namespace GameCult.Einherjar.BuiltinBrains
     /// </summary>
     internal struct BlockedHandleMemory
     {
+        private const float SideFlipCooldownSec = 1.0f;
+
         private ulong _h0, _h1, _h2, _h3;
         private float _t0, _t1, _t2, _t3;
+        private uint _seq, _s0, _s1, _s2, _s3;
+        private float _sideFlipCooldown;
 
         public void Reset()
         {
             _h0 = _h1 = _h2 = _h3 = 0;
             _t0 = _t1 = _t2 = _t3 = 0f;
+            _seq = _s0 = _s1 = _s2 = _s3 = 0;
+            _sideFlipCooldown = 0f;
         }
 
         public void TickTimers(float dt)
@@ -25,6 +31,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                 if (_t1 > 0f) _t1 = MathF.Max(0f, _t1 - dt);
                 if (_t2 > 0f) _t2 = MathF.Max(0f, _t2 - dt);
                 if (_t3 > 0f) _t3 = MathF.Max(0f, _t3 - dt);
+                if (_sideFlipCooldown > 0f) _sideFlipCooldown = MathF.Max(0f, _sideFlipCooldown - dt);
             }
         }
 
@@ -45,7 +52,13 @@ namespace GameCult.Einherjar.BuiltinBrains
                 {
                     Suppress(feedback.BlockerHandle, 2.0f);
                 }
-                return true;
+
+                if (_sideFlipCooldown <= 0f)
+                {
+                    _sideFlipCooldown = SideFlipCooldownSec;
+                    return true;
+                }
+                return false;
             }
 
             return false;
@@ -79,10 +92,32 @@ namespace GameCult.Einherjar.BuiltinBrains
 
         private void Suppress(ulong handle, float duration)
         {
-            if (_h0 == handle || _t0 <= 0f) { _h0 = handle; _t0 = duration; return; }
-            if (_h1 == handle || _t1 <= 0f) { _h1 = handle; _t1 = duration; return; }
-            if (_h2 == handle || _t2 <= 0f) { _h2 = handle; _t2 = duration; return; }
-            _h3 = handle; _t3 = duration;
+            uint stamp = ++_seq;
+            if (_h0 == handle) { _t0 = duration; _s0 = stamp; return; }
+            if (_h1 == handle) { _t1 = duration; _s1 = stamp; return; }
+            if (_h2 == handle) { _t2 = duration; _s2 = stamp; return; }
+            if (_h3 == handle) { _t3 = duration; _s3 = stamp; return; }
+
+            if (_t0 <= 0f) { _h0 = handle; _t0 = duration; _s0 = stamp; return; }
+            if (_t1 <= 0f) { _h1 = handle; _t1 = duration; _s1 = stamp; return; }
+            if (_t2 <= 0f) { _h2 = handle; _t2 = duration; _s2 = stamp; return; }
+            if (_t3 <= 0f) { _h3 = handle; _t3 = duration; _s3 = stamp; return; }
+
+            // Evict the soonest-expiring slot (tie-breaking by oldest stamp).
+            int evictIdx = 0;
+            float minT = _t0;
+            uint minS = _s0;
+            if (_t1 < minT || (_t1 == minT && _s1 < minS)) { evictIdx = 1; minT = _t1; minS = _s1; }
+            if (_t2 < minT || (_t2 == minT && _s2 < minS)) { evictIdx = 2; minT = _t2; minS = _s2; }
+            if (_t3 < minT || (_t3 == minT && _s3 < minS)) { evictIdx = 3; }
+
+            switch (evictIdx)
+            {
+                case 0: _h0 = handle; _t0 = duration; _s0 = stamp; break;
+                case 1: _h1 = handle; _t1 = duration; _s1 = stamp; break;
+                case 2: _h2 = handle; _t2 = duration; _s2 = stamp; break;
+                default: _h3 = handle; _t3 = duration; _s3 = stamp; break;
+            }
         }
     }
 
@@ -379,9 +414,10 @@ namespace GameCult.Einherjar.BuiltinBrains
             float maxRange = MathF.Max(desiredRange, obs.Self.MaxWeaponRange);
 
             Vector3 aimPoint = target.AimPosition;
+            Vector3 shooterVel = obs.Self.ProjectilesInheritVelocity ? obs.Self.Velocity : Vector3.Zero;
             if (EinherjarSpatialTactics.TryComputeIntercept(
                     obs.Self.Position,
-                    obs.Self.Velocity,
+                    shooterVel,
                     target.AimPosition,
                     target.Velocity,
                     obs.Self.ProjectileSpeed,

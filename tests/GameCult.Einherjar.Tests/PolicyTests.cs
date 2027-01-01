@@ -146,7 +146,7 @@ namespace GameCult.Einherjar.Tests
             foreach (string src in safeExprs)
             {
                 PolicyExpressionCompiler.TryCompileStandalone(src, out CompiledExpression expr, out _).Should().BeTrue();
-                float.IsFinite(PolicyExpressionVm.Evaluate(in expr, in nanCtx)).Should().BeTrue();
+                float.IsFinite(PolicyExpressionVm.EvaluateFinite(in expr, in nanCtx)).Should().BeTrue();
             }
 
             PolicyExpressionCompiler.TryCompileStandalone("nearest_hostile.uncertainty", out CompiledExpression uncExpr, out _).Should().BeTrue();
@@ -660,6 +660,135 @@ namespace GameCult.Einherjar.Tests
             sense.BestHostile.Exists.Should().BeTrue();
             sense.BestHostile.HandleId.Should().Be(2001UL);
             sense.BestHostile.Dist.Should().BeApproximately(80f, 1e-3f);
+        }
+
+        [Test]
+        public void NanHealthSensor_DoesNotTriggerEmergencyRetreat_AndParserAndEnumBoundsAreEnforced()
+        {
+            // 1. self.health = NaN must NOT trigger health < 0.3 retreat across direct, var, clamp, smoothstep, dist_to, or hysteresis!
+            var retreatSpec = new EinherjarPolicySpec
+            {
+                Vars = new[]
+                {
+                    new PolicyVarSpec { Name = "hp", Expr = "self.health" }
+                },
+                Branches = new[]
+                {
+                    new PolicyBranchSpec
+                    {
+                        Name = "emergency_retreat",
+                        When = "self.health < 0.3 || self.health <= 0.3 || hp < 0.3 || clamp(self.health, 0, 1) < 0.3 || smoothstep(self.health, 0, 1) < 0.3 || dist_to(0, 0) < 5.0 || self.health + 0.1 < 0.3 || min(self.health, 1.0) < 0.3 || self.health == 0.0",
+                        Action = PolicyActionSpec.RetreatAndRepair(Vector3.Zero, reasonCode: 911u)
+                    },
+                    new PolicyBranchSpec
+                    {
+                        Name = "hysteresis_retreat",
+                        Hysteresis = new PolicyHysteresisSpec
+                        {
+                            Expr = "self.health",
+                            Enter = 0.3f,
+                            Exit = 0.5f
+                        },
+                        Action = PolicyActionSpec.RetreatAndRepair(Vector3.Zero, reasonCode: 912u)
+                    },
+                    new PolicyBranchSpec
+                    {
+                        Name = "hold_steady",
+                        Action = PolicyActionSpec.Hold(reasonCode: 200u)
+                    }
+                }
+            };
+            EinherjarPolicyCompiler.TryCompile(retreatSpec, out CompiledPolicy compiled, out PolicyCompileError err).Should().BeTrue(err.ToString());
+            var brain = new EinherjarPolicyBrain(compiled);
+            brain.Reset(1, 1, 1);
+
+            var nanHealthSelf = new EinheriSelfState(new Vector3(float.NaN, 0f, 0f), Vector3.Zero, Vector3.UnitX, healthRatio: float.NaN);
+            var obsNan = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), nanHealthSelf, ReadOnlySpan<EinheriContact>.Empty);
+            TacticalIntent intentNan = brain.Decide(in obsNan);
+            intentNan.Kind.Should().Be(TacticalIntentKind.Hold);
+            intentNan.ReasonCode.Should().Be(200u);
+
+            // Confirm healthy vs genuinely low finite health still works.
+            var lowHealthSelf = new EinheriSelfState(new Vector3(100f, 0f, 0f), Vector3.Zero, Vector3.UnitX, healthRatio: 0.2f);
+            var obsLow = new EinheriObservation(new EinheriTickContext(2, 1f / 60f, 0.016f, 1, 1, 1), lowHealthSelf, ReadOnlySpan<EinheriContact>.Empty);
+            brain.Decide(in obsLow).ReasonCode.Should().Be(911u);
+
+            // 1b. Also verify undefined EinheriLootFilter bit pattern is rejected by PolicySpec.
+            var badLootSpec = new EinherjarPolicySpec
+            {
+                Branches = new[]
+                {
+                    new PolicyBranchSpec
+                    {
+                        Name = "bad_loot",
+                        Action = new PolicyActionSpec
+                        {
+                            Kind = TacticalIntentKind.LootNearest,
+                            LootFilter = (EinheriLootFilter)0x12340000u
+                        }
+                    }
+                }
+            };
+            EinherjarPolicyCompiler.TryCompile(badLootSpec, out _, out PolicyCompileError lootErr).Should().BeFalse();
+            lootErr.Message.Should().Contain("EinheriLootFilter");
+
+            // 2. PythonicPolicyParser rejects oversized source (> MaxSourceLength).
+            string oversized = "rule r:\n    hold()\n" + new string('#', PythonicPolicyParser.MaxSourceLength + 32);
+            PythonicPolicyParser.TryParse(oversized, out _, out PolicyCompileError sizeErr).Should().BeFalse();
+            sizeErr.Message.Should().Contain("exceeds maximum");
+
+            // 3. PolicySpec rejects invalid cast enum values.
+            var badEnumSpec = new EinherjarPolicySpec
+            {
+                Branches = new[]
+                {
+                    new PolicyBranchSpec
+                    {
+                        Name = "bad_enum",
+                        Action = new PolicyActionSpec
+                        {
+                            Kind = (TacticalIntentKind)250
+                        }
+                    }
+                }
+            };
+            EinherjarPolicyCompiler.TryCompile(badEnumSpec, out _, out PolicyCompileError enumErr).Should().BeFalse();
+            enumErr.Message.Should().Contain("TacticalIntentKind");
+
+            // 4. EinherjarPolicyBrain respects ProjectilesInheritVelocity == false vs true.
+            var shootSpec = new EinherjarPolicySpec
+            {
+                Branches = new[]
+                {
+                    new PolicyBranchSpec
+                    {
+                        Name = "engage",
+                        When = "best_hostile.exists",
+                        Action = PolicyActionSpec.EngageTarget(PolicyTargetBinding.BestHostile)
+                    }
+                }
+            };
+            EinherjarPolicyCompiler.TryCompile(shootSpec, out CompiledPolicy shootCompiled, out _).Should().BeTrue();
+            var shootBrain = new EinherjarPolicyBrain(shootCompiled);
+            shootBrain.Reset(1, 1, 1);
+
+            var contacts = new[]
+            {
+                new EinheriContact(
+                    10UL,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                    new Vector3(0f, 0f, 80f),
+                    velocity: Vector3.Zero,
+                    aimPosition: new Vector3(0f, 0f, 80f))
+            };
+            var nonInertial = new EinheriSelfState(Vector3.Zero, new Vector3(60f, 0f, 0f), Vector3.UnitZ, projectileSpeed: 200f, projectilesInheritVelocity: false);
+            TacticalIntent nonInertialIntent = shootBrain.Decide(new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), nonInertial, contacts));
+            nonInertialIntent.TargetPosition.X.Should().BeApproximately(0f, 1e-3f);
+
+            var inertial = new EinheriSelfState(Vector3.Zero, new Vector3(60f, 0f, 0f), Vector3.UnitZ, projectileSpeed: 200f, projectilesInheritVelocity: true);
+            TacticalIntent inertialIntent = shootBrain.Decide(new EinheriObservation(new EinheriTickContext(2, 1f / 60f, 0.016f, 1, 1, 1), inertial, contacts));
+            inertialIntent.TargetPosition.X.Should().BeLessThan(-10f);
         }
     }
 }

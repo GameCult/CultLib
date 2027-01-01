@@ -66,12 +66,16 @@ namespace GameCult.Einherjar
             float raw = Sigmoid(t, k, m);
             float lo = Sigmoid(0f, k, m);
             float hi = Sigmoid(1f, k, m);
-            float denom = hi - lo;
-            if (MathF.Abs(denom) <= 1e-6f)
+            float span = hi - lo;
+            if (MathF.Abs(span) <= 1e-6f)
             {
-                return t;
+                return k < 0f ? 1f - t : t;
             }
-            return Clamp01((raw - lo) / denom);
+            if (k < 0f)
+            {
+                return Clamp01((raw - hi) / (lo - hi));
+            }
+            return Clamp01((raw - lo) / span);
         }
 
         /// <summary>

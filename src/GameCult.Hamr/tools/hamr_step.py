@@ -33,12 +33,16 @@ def _validate_seat_id(seat_id: str) -> str:
 
 
 def _next_step_index(target_dir: Path) -> int:
-    highest = -1
-    for p in target_dir.glob("state_*.json"):
-        m = re.fullmatch(r"state_(\d{4})\.json", p.name)
-        if m:
-            highest = max(highest, int(m.group(1)))
-    return max(1, highest + 1)
+    highest = 0
+    for pattern, regex in (
+        ("state_*.json", r"state_(\d+)\.json"),
+        ("cmd_*.json", r"cmd_(\d+)\.json"),
+    ):
+        for p in target_dir.glob(pattern):
+            m = re.fullmatch(regex, p.name)
+            if m:
+                highest = max(highest, int(m.group(1)))
+    return highest + 1
 
 
 def _wait_json(path: Path, timeout_s: float) -> dict:
