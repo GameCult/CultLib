@@ -2836,6 +2836,7 @@ fn rudp_reset_forgets_held_frames_and_reseeds_the_watermark_from_the_next_handsh
 #[test]
 fn rudp_large_ordered_frame_without_a_gap_is_never_held_or_refused() -> Result<()> {
     let (mut sender, mut receiver) = rudp_ordered_pair()?;
+    receiver.set_max_pending_fragment_bytes(8 * 1024 * 1024)?;
     let packets = sender.send_many(
         "schema",
         vec![7u8; 5 * 1024 * 1024],

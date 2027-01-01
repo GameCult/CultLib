@@ -563,3 +563,190 @@ fn a_reader_does_not_stop_at_a_packet_that_carries_no_event() -> Result<()> {
     let _ = session;
     Ok(())
 }
+
+#[test]
+fn rudp_session_enforces_fragment_set_and_byte_bounds_and_modular_wraparound() -> Result<()> {
+    // 1. Default bounds: max_fragments_per_set=4096, max_pending_fragment_bytes=4 MiB.
+    let mut session = CultNetRudpSession::new(CultNetRudpSessionOptions {
+        connection_id: 901,
+        initial_sequence: Some(1),
+        ..CultNetRudpSessionOptions::default()
+    });
+    assert_eq!(session.max_fragments_per_set(), 4_096);
+    assert_eq!(session.max_pending_fragment_bytes(), 4 * 1024 * 1024);
+
+    let client_connect = CultNetRudpSession::new(CultNetRudpSessionOptions {
+        connection_id: 901,
+        initial_sequence: Some(1),
+        ..CultNetRudpSessionOptions::default()
+    })
+    .create_connect(0, Vec::new())?;
+    session.accept_connect(&client_connect, 0, Vec::new())?;
+
+    // Reject fragment_count > max_fragments_per_set (4097 > 4096).
+    let over_count = CultNetRudpPacket {
+        packet_type: CultNetRudpPacketType::Data,
+        connection_id: 901,
+        sequence: 2,
+        ack: 0,
+        ack_mask: 0,
+        channel_id: "realtime".to_string(),
+        reliable: false,
+        ordered: false,
+        sequenced: false,
+        fragment_id: 1,
+        fragment_index: 0,
+        fragment_count: 4_097,
+        payload: vec![1],
+    };
+    assert!(session.receive(&over_count, 1).is_err());
+
+    // Custom tight max_pending_fragment_bytes with O(1) incremental tracking and LRU eviction.
+    session.set_max_fragments_per_set(256)?;
+    session.set_max_pending_fragment_bytes(12)?;
+    session.receive(
+        &CultNetRudpPacket {
+            packet_type: CultNetRudpPacketType::Data,
+            connection_id: 901,
+            sequence: 3,
+            ack: 0,
+            ack_mask: 0,
+            channel_id: "realtime".to_string(),
+            reliable: false,
+            ordered: false,
+            sequenced: false,
+            fragment_id: 1,
+            fragment_index: 0,
+            fragment_count: 2,
+            payload: vec![0xAA; 6],
+        },
+        2,
+    )?;
+    session.receive(
+        &CultNetRudpPacket {
+            packet_type: CultNetRudpPacketType::Data,
+            connection_id: 901,
+            sequence: 4,
+            ack: 0,
+            ack_mask: 0,
+            channel_id: "realtime".to_string(),
+            reliable: false,
+            ordered: false,
+            sequenced: false,
+            fragment_id: 2,
+            fragment_index: 0,
+            fragment_count: 2,
+            payload: vec![0xBB; 6],
+        },
+        3,
+    )?;
+    assert_eq!(session.total_pending_fragment_bytes(), 12);
+    // Touch set 1 so set 2 is evicted when set 3 arrives.
+    session.receive(
+        &CultNetRudpPacket {
+            packet_type: CultNetRudpPacketType::Data,
+            connection_id: 901,
+            sequence: 5,
+            ack: 0,
+            ack_mask: 0,
+            channel_id: "realtime".to_string(),
+            reliable: false,
+            ordered: false,
+            sequenced: false,
+            fragment_id: 1,
+            fragment_index: 0,
+            fragment_count: 2,
+            payload: vec![0xAA; 6],
+        },
+        4,
+    )?;
+    session.receive(
+        &CultNetRudpPacket {
+            packet_type: CultNetRudpPacketType::Data,
+            connection_id: 901,
+            sequence: 6,
+            ack: 0,
+            ack_mask: 0,
+            channel_id: "realtime".to_string(),
+            reliable: false,
+            ordered: false,
+            sequenced: false,
+            fragment_id: 3,
+            fragment_index: 0,
+            fragment_count: 2,
+            payload: vec![0xCC; 4],
+        },
+        5,
+    )?;
+    assert_eq!(session.total_pending_fragment_bytes(), 10);
+    assert_eq!(session.fragment_sets_evicted(), 1);
+    assert_eq!(session.pending_fragment_set_count(), 2);
+
+    // Completing set 1 subtracts its bytes from total_pending_fragment_bytes.
+    let completed = session.receive(
+        &CultNetRudpPacket {
+            packet_type: CultNetRudpPacketType::Data,
+            connection_id: 901,
+            sequence: 7,
+            ack: 0,
+            ack_mask: 0,
+            channel_id: "realtime".to_string(),
+            reliable: false,
+            ordered: false,
+            sequenced: false,
+            fragment_id: 1,
+            fragment_index: 1,
+            fragment_count: 2,
+            payload: vec![0xDD; 2],
+        },
+        6,
+    )?;
+    assert_eq!(completed.delivered.len(), 1);
+    assert_eq!(session.total_pending_fragment_bytes(), 4);
+
+    // 2. Modular wraparound on abandon_unanswered_connect across u32::MAX -> 0.
+    let mut wrap_client = CultNetRudpSession::new(CultNetRudpSessionOptions {
+        connection_id: 902,
+        initial_sequence: Some(u32::MAX - 10),
+        ..CultNetRudpSessionOptions::default()
+    });
+    let abandoned = wrap_client.create_connect(0, Vec::new())?;
+    assert_eq!(abandoned.sequence, u32::MAX - 10);
+    let fresh = wrap_client.due_resends(3_000);
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].sequence, (u32::MAX - 10).wrapping_add(4_095));
+    Ok(())
+}
+
+#[test]
+fn rudp_server_hub_automatically_sweeps_idle_peers_and_frees_max_peers() -> Result<()> {
+    let mut options = CultNetRudpServerHubOptions::new("idle-sweep-hub", socket()?, CONNECTION_ID);
+    options.max_peers = 1;
+    options.peer_timeout = Some(Duration::from_millis(40));
+    let mut hub = CultNetRudpServerHub::new(options)?;
+
+    let mut c1 = client(hub.local_addr()?)?;
+    let s1 = connect(&mut hub, &mut c1, b"peer-1")?;
+    assert_eq!(hub.sessions().len(), 1);
+
+    // Wait past peer_timeout and trigger automatic sweep via poll_resends + receive_event_once.
+    std::thread::sleep(Duration::from_millis(70));
+    hub.poll_resends()?;
+    let disconnected = hub.receive_event_once()?;
+    assert!(
+        matches!(
+            disconnected,
+            Some(CultNetRudpServerEvent::Disconnected { ref session, .. })
+            if session.session_generation == s1.session_generation
+        ),
+        "expected automatic Disconnected event, got {disconnected:?}"
+    );
+    assert!(hub.sessions().is_empty());
+
+    // Now a second peer can connect because max_peers=1 was freed!
+    let mut c2 = client(hub.local_addr()?)?;
+    let s2 = connect(&mut hub, &mut c2, b"peer-2")?;
+    assert_ne!(s2.session_generation, s1.session_generation);
+    assert_eq!(hub.sessions().len(), 1);
+    Ok(())
+}
