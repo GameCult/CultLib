@@ -11,6 +11,7 @@ import msgpack
 from cultnet_py.client import CultNetRawClient, CultNetSchemaTransport
 from cultnet_py.framing import decode_frame, encode_frame, read_frame
 from cultnet_py.rudp_server import CultNetRudpSocketServerOptions, CultNetRudpSocketTransportServer
+from cultnet_py.security import CultNetSecret, CultNetServerSecurityOptions
 from cultnet_py.transport import (
     CultNetRudpPacket,
     CultNetRudpPacketType,
@@ -277,6 +278,42 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(wrap_sender.next_sequence, 0xFFFFFFFF)
         reissued = wrap_sender.send("schema", b"\x07", CultNetRudpSendOptions(reliable=True, ordered=True))
         self.assertEqual(reissued.sequence, 0xFFFFFFFF)
+
+    def test_derive_field_nonce_golden_vectors_and_token_validation_hardening(self) -> None:
+        master = bytes.fromhex("000102030405060708090a0b")
+        self.assertEqual(CultNetSecret.derive_field_nonce(master, "login.auth").hex(), "0d086261903400f4af7b0cb7")
+        self.assertEqual(CultNetSecret.derive_field_nonce(master, "login.password").hex(), "a2a0fd5967143c308988dc07")
+        self.assertEqual(CultNetSecret.derive_field_nonce(master, "register.email").hex(), "8c103e760e077ae818ad1120")
+        with self.assertRaises(ValueError):
+            CultNetSecret.derive_field_nonce(master[:11], "login.auth")
+        with self.assertRaises(ValueError):
+            CultNetSecret.derive_field_nonce(master, "")
+
+        import hashlib
+        import hmac as py_hmac
+
+        sec = CultNetServerSecurityOptions.development()
+        future = int(time.time()) + 600
+
+        def sign_raw(raw: str) -> str:
+            payload = raw.encode("utf-8")
+            sig = py_hmac.new(sec.session_signing_key(), payload, hashlib.sha256).digest()
+            return f"{CultNetSecret.to_base64url(payload)}.{CultNetSecret.to_base64url(sig)}"
+
+        uid = "112233445566778899aabbccddeeff00"
+        for bad_payload in (
+            f"{uid}|1_000_000_000|1",
+            f"{uid}|+{future}|1",
+            f"{uid}|{future}|+1",
+            f"{uid}|{future}| 1 ",
+            f"{uid}|99999999999999999999|1",
+        ):
+            self.assertIsNone(CultNetSecret.try_validate_session_token(sign_raw(bad_payload), sec), bad_payload)
+
+        with self.assertRaises(ValueError):
+            CultNetSecret.from_base64url("ab+c")
+        with self.assertRaises(ValueError):
+            CultNetSecret.from_base64url("ab==")
 
 
 if __name__ == "__main__":

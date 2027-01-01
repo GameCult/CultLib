@@ -10,6 +10,8 @@ import {
   CultNetPeer,
   CultNetRudpSession,
   CultNetRudpSocketTransportServer,
+  CultNetSecret,
+  CultNetServerSecurityOptions,
   LengthPrefixedMessageFramer,
   decodeRudpPacket,
   encodeFrame,
@@ -361,4 +363,45 @@ test("CultNetRudpSocketTransportServer does not ACK unreliable data packets", as
     clientSocket.close();
     await server.close();
   }
+});
+
+test("CultNetSecret.deriveFieldNonce matches cross-runtime golden vectors and rejects invalid inputs", () => {
+  const master = Uint8Array.from(Buffer.from("000102030405060708090a0b", "hex"));
+  assert.equal(
+    Buffer.from(CultNetSecret.deriveFieldNonce(master, "login.auth")).toString("hex"),
+    "0d086261903400f4af7b0cb7",
+  );
+  assert.equal(
+    Buffer.from(CultNetSecret.deriveFieldNonce(master, "login.password")).toString("hex"),
+    "a2a0fd5967143c308988dc07",
+  );
+  assert.equal(
+    Buffer.from(CultNetSecret.deriveFieldNonce(master, "register.email")).toString("hex"),
+    "8c103e760e077ae818ad1120",
+  );
+  assert.throws(() => CultNetSecret.deriveFieldNonce(master.subarray(0, 11), "login.auth"));
+  assert.throws(() => CultNetSecret.deriveFieldNonce(master, ""));
+});
+
+test("CultNetSecret.tryValidateSessionToken rejects non-digit expiry, NaN Date overflow, empty userId, and non-base64url", () => {
+  const { createHmac } = require("node:crypto") as typeof import("node:crypto");
+  const sec = CultNetServerSecurityOptions.development();
+  const signRaw = (payload: string): string => {
+    const payloadBuf = Buffer.from(payload, "utf8");
+    const sig = createHmac("sha256", sec.getSessionSigningKey()).update(payloadBuf).digest();
+    const b64u = (b: Buffer) => b.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/u, "");
+    return `${b64u(payloadBuf)}.${b64u(sig)}`;
+  };
+  const future = Math.floor(Date.now() / 1000) + 600;
+  for (const badPayload of [
+    `112233445566778899aabbccddeeff00|${future}abc|1`,
+    `112233445566778899aabbccddeeff00|999999999999999|1`, // > max JS Date (8.64e12 s) -> NaN Date!
+    `112233445566778899aabbccddeeff00|${future}|+1`,
+    `112233445566778899aabbccddeeff00|${future}|1abc`,
+    `|${future}|1`,
+  ]) {
+    assert.equal(CultNetSecret.tryValidateSessionToken(signRaw(badPayload), sec), null, badPayload);
+  }
+  assert.throws(() => CultNetSecret.fromBase64Url("ab+c"));
+  assert.throws(() => CultNetSecret.fromBase64Url("ab=="));
 });

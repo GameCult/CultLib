@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 const NONCE_LENGTH: usize = 12;
 const TAG_LENGTH: usize = 16;
+const FIELD_NONCE_SALT: &[u8] = b"cultnet.field-nonce.v1";
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +128,20 @@ impl CultNetSecret {
         let mut nonce = [0_u8; NONCE_LENGTH];
         rand::rng().fill_bytes(&mut nonce);
         nonce
+    }
+
+    /// Derives a domain-separated 96-bit AES-GCM field nonce from a 12-byte master nonce
+    /// using HMAC-SHA256 (`cultnet.field-nonce.v1`), matching C#/TypeScript/Python.
+    pub fn derive_field_nonce(master_nonce: &[u8], domain: &str) -> Result<[u8; NONCE_LENGTH]> {
+        let master_nonce = validate_nonce(master_nonce)?;
+        if domain.is_empty() {
+            return Err(anyhow!("Domain must be provided."));
+        }
+        let prk = hmac_sha256(FIELD_NONCE_SALT, master_nonce)?;
+        let okm = hmac_sha256(&prk, domain.as_bytes())?;
+        let mut derived = [0_u8; NONCE_LENGTH];
+        derived.copy_from_slice(&okm[..NONCE_LENGTH]);
+        Ok(derived)
     }
 
     pub fn encrypt_string(
@@ -478,5 +493,30 @@ mod tests {
                 "malformed payload {bad_payload:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn derive_field_nonce_matches_cross_runtime_golden_vectors() {
+        let master = hex_to_bytes("000102030405060708090a0b");
+        assert_eq!(
+            CultNetSecret::derive_field_nonce(&master, "login.auth")
+                .unwrap()
+                .as_slice(),
+            hex_to_bytes("0d086261903400f4af7b0cb7").as_slice()
+        );
+        assert_eq!(
+            CultNetSecret::derive_field_nonce(&master, "login.password")
+                .unwrap()
+                .as_slice(),
+            hex_to_bytes("a2a0fd5967143c308988dc07").as_slice()
+        );
+        assert_eq!(
+            CultNetSecret::derive_field_nonce(&master, "register.email")
+                .unwrap()
+                .as_slice(),
+            hex_to_bytes("8c103e760e077ae818ad1120").as_slice()
+        );
+        assert!(CultNetSecret::derive_field_nonce(&master[..11], "login.auth").is_err());
+        assert!(CultNetSecret::derive_field_nonce(&master, "").is_err());
     }
 }
