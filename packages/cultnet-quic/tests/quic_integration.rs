@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use cultnet_quic::ffi::{
     CULTNET_QUIC_BUFFER_TOO_SMALL, CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
-    CULTNET_QUIC_ENDPOINT_ENABLE_SERVER, CULTNET_QUIC_ERR_BAD_CALL, CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED,
+    CULTNET_QUIC_ENDPOINT_ENABLE_SERVER, CULTNET_QUIC_ERR_BACKPRESSURE,
+    CULTNET_QUIC_ERR_BAD_ARGUMENT, CULTNET_QUIC_ERR_BAD_CALL,
+    CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED,
     CULTNET_QUIC_EVENT_CONNECTION_CONNECTED, CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN,
     CULTNET_QUIC_EVENT_DATAGRAM_RECEIVED, CULTNET_QUIC_EVENT_DELIVERED,
     CULTNET_QUIC_EVENT_STREAM_CLOSED, CULTNET_QUIC_EVENT_STREAM_DATA,
@@ -232,8 +234,8 @@ async fn rfc9221_datagrams_and_multistream_no_hol_blocking() {
     let mut combined = Vec::new();
     combined.extend_from_slice(&f1);
     combined.extend_from_slice(&f2);
-    assert!(framer.push(&combined[..3]).is_empty());
-    let decoded = framer.push(&combined[3..]);
+    assert!(framer.push(&combined[..3]).unwrap().is_empty());
+    let decoded = framer.push(&combined[3..]).unwrap();
     assert_eq!(decoded, vec![b"alpha".to_vec(), b"beta".to_vec()]);
 
     drop(c_send_1);
@@ -327,14 +329,17 @@ fn ffi_quiesce_and_bad_handle_safety() {
     );
 
     let rt_addr = rt as usize;
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let poller = std::thread::spawn(move || {
         let ptr = rt_addr as *mut std::ffi::c_void;
         let mut e = CultNetQuicEvent::default();
         let mut r = 0i32;
         let mut b = [0u8; 64];
+        let _ = ready_tx.send(());
         cultnet_quic_next_event(ptr, 10_000, &mut e, b.as_mut_ptr(), 64, &mut r)
     });
 
+    ready_rx.recv().unwrap();
     std::thread::sleep(Duration::from_millis(40));
     let close_start = Instant::now();
     cultnet_quic_runtime_close(rt);
@@ -1159,13 +1164,16 @@ fn ffi_saturated_queue_local_close_zero_data_after_shutdown_or_stream_closed() {
         let remote_addr = CString::new(format!("127.0.0.1:{srv_port}")).unwrap();
         let sni = CString::new("localhost").unwrap();
 
-        // c1 saturates the 4096-event data queue; c2 tests stream_close(77) and connection_close under saturation.
-        let mut cli_c1 = 0u64;
+        // 8 filler connections saturate the 4096-event global data queue (512 per-connection quota);
+        // c2 tests stream_close(77) and connection_close under global saturation.
+        let mut fillers = [0u64; 8];
+        for filler in &mut fillers {
+            assert_eq!(
+                cultnet_quic_connection_open(rt, cli_ep, remote_addr.as_ptr(), sni.as_ptr(), srv_pid.as_ptr(), filler),
+                CULTNET_QUIC_OK
+            );
+        }
         let mut cli_c2 = 0u64;
-        assert_eq!(
-            cultnet_quic_connection_open(rt, cli_ep, remote_addr.as_ptr(), sni.as_ptr(), srv_pid.as_ptr(), &mut cli_c1),
-            CULTNET_QUIC_OK
-        );
         assert_eq!(
             cultnet_quic_connection_open(rt, cli_ep, remote_addr.as_ptr(), sni.as_ptr(), srv_pid.as_ptr(), &mut cli_c2),
             CULTNET_QUIC_OK
@@ -1179,7 +1187,7 @@ fn ffi_saturated_queue_local_close_zero_data_after_shutdown_or_stream_closed() {
             } else if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_CONNECTED {
                 connected.insert(e.connection_id);
             }
-            accepted.len() == 2 && connected.contains(&cli_c1) && connected.contains(&cli_c2)
+            accepted.len() == 9 && fillers.iter().all(|c| connected.contains(c)) && connected.contains(&cli_c2)
         });
 
         // Identify srv_c2 by opening a stream on cli_c2 and seeing STREAM_OPENED on the server.
@@ -1221,16 +1229,18 @@ fn ffi_saturated_queue_local_close_zero_data_after_shutdown_or_stream_closed() {
         });
         assert_ne!(srv_s2_b, 0);
 
-        // Stop polling and saturate the 4096-event data queue via c1 datagrams.
+        // Stop polling and saturate the 4096-event data queue across the 8 filler connections (512 each).
         let dg_fill = [0x5Au8; 8];
-        for i in 0..5500 {
-            let _ = cultnet_quic_connection_send_datagram(
-                rt,
-                cli_c1,
-                dg_fill.as_ptr(),
-                dg_fill.len() as i32,
-            );
-            if i % 100 == 99 {
+        for i in 0..700 {
+            for &filler in &fillers {
+                let _ = cultnet_quic_connection_send_datagram(
+                    rt,
+                    filler,
+                    dg_fill.as_ptr(),
+                    dg_fill.len() as i32,
+                );
+            }
+            if i % 50 == 49 {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -1435,9 +1445,9 @@ fn ffi_saturated_queue_remote_peer_close_emits_shutdown_promptly_without_stall()
         });
         let srv_conn = srv_conn.unwrap();
 
-        // Saturate srv_rt's 4096-event data queue and park dg_task inside push_data_event.
+        // Saturate srv_conn's 512-event per-connection data queue quota and park dg_task inside push_data_event.
         let payload = Bytes::from_static(&[0x33u8; 8]);
-        for i in 0..5500 {
+        for i in 0..1000 {
             let _ = cli_conn.send_datagram(payload.clone());
             if i % 100 == 99 {
                 std::thread::sleep(Duration::from_millis(2));
@@ -1445,7 +1455,7 @@ fn ffi_saturated_queue_remote_peer_close_emits_shutdown_promptly_without_stall()
         }
         std::thread::sleep(Duration::from_millis(120));
 
-        // Remote peer closes with code 77 while srv_rt's queue is saturated at 4096.
+        // Remote peer closes with code 77 while srv_conn's per-connection queue is saturated at 512.
         cli_conn.close(77, b"remote-close-77");
         std::thread::sleep(Duration::from_millis(60));
 
@@ -1491,8 +1501,8 @@ fn ffi_saturated_queue_remote_peer_close_emits_shutdown_promptly_without_stall()
             idx += 1;
         }
 
-        assert_eq!(dg_count, 4096, "queue must have been saturated at exactly 4096 without dg_task pushing extras during drain");
-        assert_eq!(shutdown_idx, Some(4096), "CONNECTION_SHUTDOWN(77) must already be queued right after the 4096 datagrams");
+        assert_eq!(dg_count, 512, "per-connection quota must saturate at 512 without dg_task pushing extras during drain");
+        assert_eq!(shutdown_idx, Some(512), "CONNECTION_SHUTDOWN(77) must already be queued right after the 512 datagrams");
         assert_eq!(shutdown_code, Some(77));
 
         cultnet_quic_runtime_close(srv_rt);
@@ -1767,6 +1777,239 @@ fn ffi_stream_close_nonzero_always_delivers_reset_never_fin() {
                 "iteration {iter}: expected RESET code 42, got {closed_code:?}"
             );
         }
+
+        cultnet_quic_runtime_close(rt);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_framed_truncated_16mib_header_and_framer_bound_reject_without_oom() {
+    // 1. Incremental framer rejects an oversized header immediately without buffering trailing bytes.
+    let mut framer = LengthPrefixedMessageFramer::with_max_frame_bytes(1024);
+    let mut oversized_hdr = (2048_u32).to_be_bytes().to_vec();
+    oversized_hdr.extend_from_slice(&[0xAA; 256]);
+    let err = framer.push(&oversized_hdr).unwrap_err();
+    assert!(matches!(err, CultNetQuicError::FrameTooLarge { size: 2048, max: 1024 }));
+    assert_eq!(framer.buffered_bytes(), 0);
+
+    // 2. read_framed on a stream sending only a 16 MiB header + immediate FIN fails with UnexpectedEof.
+    let server_id = Arc::new(RpkIdentity::generate().unwrap());
+    let client_id = Arc::new(RpkIdentity::generate().unwrap());
+    let server = QuicEndpoint::bind_server(
+        loopback_ephemeral(),
+        Arc::clone(&server_id),
+        TrustPolicy::pinned(client_id.peer_id()),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let client = QuicEndpoint::bind_client(
+        loopback_ephemeral(),
+        Arc::clone(&client_id),
+        TrustPolicy::pinned(server_id.peer_id()),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let (acc_opt, cli_res) = tokio::join!(
+        server.accept(),
+        client.connect(server.local_addr().unwrap(), "localhost", None)
+    );
+    let srv_conn = acc_opt.unwrap().unwrap();
+    let cli_conn = cli_res.unwrap();
+
+    let mut c_uni = cli_conn.open_uni().await.unwrap();
+    let fake_16mib_header = (DEFAULT_MAX_FRAME_BYTES as u32).to_be_bytes();
+    c_uni.write_all(&fake_16mib_header).await.unwrap();
+    c_uni.finish().unwrap();
+
+    let mut s_uni = srv_conn.accept_uni().await.unwrap();
+    let read_res = read_framed(&mut s_uni, DEFAULT_MAX_FRAME_BYTES).await;
+    assert!(
+        matches!(read_res, Err(CultNetQuicError::UnexpectedEof)),
+        "expected UnexpectedEof on truncated 16 MiB frame, got {read_res:?}"
+    );
+
+    cli_conn.close(0, b"done");
+    client.wait_idle().await;
+    server.wait_idle().await;
+}
+
+#[test]
+fn ffi_hardening_post_fin_allowlist_overflow_lifecycle_cap_and_revoke_disconnect() {
+    unsafe {
+        let mut rt: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(cultnet_quic_runtime_open(&mut rt), CULTNET_QUIC_OK);
+
+        let mut srv_seed = [0u8; 32];
+        let mut cli_seed = [0u8; 32];
+        assert_eq!(cultnet_quic_generate_seed(srv_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        assert_eq!(cultnet_quic_generate_seed(cli_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        let mut srv_pid = [0u8; 32];
+        let mut cli_pid = [0u8; 32];
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(srv_seed.as_ptr(), srv_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(cli_seed.as_ptr(), cli_pid.as_mut_ptr(), std::ptr::null_mut()),
+            CULTNET_QUIC_OK
+        );
+
+        let bind_addr = CString::new("127.0.0.1:0").unwrap();
+
+        // 1. allow_list_count overflow / unreasonable count must return BAD_ARGUMENT without dereferencing or OOM.
+        let mut bad_ep = 0u64;
+        let rc_overflow = cultnet_quic_endpoint_open(
+            rt,
+            bind_addr.as_ptr(),
+            srv_seed.as_ptr(),
+            CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+            CULTNET_QUIC_TRUST_ALLOW_LIST,
+            cli_pid.as_ptr(),
+            i32::MAX,
+            &mut bad_ep,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert_eq!(rc_overflow, CULTNET_QUIC_ERR_BAD_ARGUMENT);
+        assert_eq!(bad_ep, 0);
+
+        // Verify thread-local last_error recorded it on this thread and is independent from another thread.
+        let mut err_buf = [0i8; 256];
+        let err_len = cultnet_quic_last_error(rt, err_buf.as_mut_ptr(), 256);
+        assert!(err_len > 0);
+        let rt_addr = rt as usize;
+        let other_len = std::thread::spawn(move || {
+            let mut b = [0i8; 256];
+            cultnet_quic_last_error(rt_addr as *mut std::ffi::c_void, b.as_mut_ptr(), 256)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(other_len, 0, "thread-local last_error must be isolated per thread");
+
+        // 2. Open valid server + client endpoints.
+        let mut srv_ep = 0u64;
+        let mut srv_port = 0u16;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                srv_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                cli_pid.as_ptr(),
+                1,
+                &mut srv_ep,
+                &mut srv_port,
+                std::ptr::null(),
+            ),
+            CULTNET_QUIC_OK
+        );
+        let mut cli_ep = 0u64;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                cli_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                srv_pid.as_ptr(),
+                1,
+                &mut cli_ep,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let remote_addr = CString::new(format!("127.0.0.1:{srv_port}")).unwrap();
+        let sni = CString::new("localhost").unwrap();
+        let mut cli_conn = 0u64;
+        assert_eq!(
+            cultnet_quic_connection_open(
+                rt,
+                cli_ep,
+                remote_addr.as_ptr(),
+                sni.as_ptr(),
+                srv_pid.as_ptr(),
+                &mut cli_conn,
+            ),
+            CULTNET_QUIC_OK
+        );
+        let mut srv_conn = 0u64;
+        let mut cli_ready = false;
+        poll_until(rt, Duration::from_secs(3), |e, _| {
+            if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_ACCEPTED {
+                srv_conn = e.connection_id;
+            } else if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_CONNECTED && e.connection_id == cli_conn {
+                cli_ready = true;
+            }
+            srv_conn != 0 && cli_ready
+        });
+
+        // 3. Post-FIN stream_send must fail with BAD_CALL instead of returning OK and silently dropping.
+        let mut sid = 0u64;
+        assert_eq!(cultnet_quic_stream_open(rt, cli_conn, 0, &mut sid), CULTNET_QUIC_OK);
+        let part1 = b"fin-now";
+        assert_eq!(
+            cultnet_quic_stream_send(rt, sid, part1.as_ptr(), part1.len() as i32, 1),
+            CULTNET_QUIC_OK
+        );
+        let part2 = b"after-fin";
+        assert_eq!(
+            cultnet_quic_stream_send(rt, sid, part2.as_ptr(), part2.len() as i32, 0),
+            CULTNET_QUIC_ERR_BAD_CALL
+        );
+
+        // 4. Revoking an already-connected peer immediately disconnects its active connection.
+        assert_eq!(
+            cultnet_quic_endpoint_set_peer_allowed(rt, srv_ep, cli_pid.as_ptr(), 0),
+            CULTNET_QUIC_OK
+        );
+        let mut saw_srv_shutdown = false;
+        let mut saw_cli_shutdown = false;
+        poll_until(rt, Duration::from_secs(3), |e, _| {
+            if e.event_type == CULTNET_QUIC_EVENT_CONNECTION_SHUTDOWN {
+                if e.connection_id == srv_conn {
+                    saw_srv_shutdown = true;
+                } else if e.connection_id == cli_conn {
+                    saw_cli_shutdown = true;
+                }
+            }
+            saw_srv_shutdown && saw_cli_shutdown
+        });
+
+        // 5. Saturate lifecycle event queue via rapid stream open/close without polling, verifying bounded cap.
+        assert_eq!(
+            cultnet_quic_endpoint_set_peer_allowed(rt, srv_ep, cli_pid.as_ptr(), 1),
+            CULTNET_QUIC_OK
+        );
+        let mut cli_conn2 = 0u64;
+        assert_eq!(
+            cultnet_quic_connection_open(
+                rt,
+                cli_ep,
+                remote_addr.as_ptr(),
+                sni.as_ptr(),
+                srv_pid.as_ptr(),
+                &mut cli_conn2,
+            ),
+            CULTNET_QUIC_OK
+        );
+        poll_until(rt, Duration::from_secs(3), |e, _| {
+            e.event_type == CULTNET_QUIC_EVENT_CONNECTION_CONNECTED && e.connection_id == cli_conn2
+        });
+        let mut hit_backpressure = false;
+        for _ in 0..5000 {
+            let mut s = 0u64;
+            let rc = cultnet_quic_stream_open(rt, cli_conn2, 0, &mut s);
+            if rc == CULTNET_QUIC_ERR_BACKPRESSURE {
+                hit_backpressure = true;
+                break;
+            }
+            assert_eq!(rc, CULTNET_QUIC_OK);
+            cultnet_quic_stream_close(rt, s, 1);
+        }
+        assert!(hit_backpressure, "lifecycle queue cap must trigger CULTNET_QUIC_ERR_BACKPRESSURE");
 
         cultnet_quic_runtime_close(rt);
     }

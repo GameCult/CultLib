@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
@@ -21,47 +21,131 @@ pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, CultNetQuicError> {
         size: payload.len(),
         max: u32::MAX as usize,
     })?;
-    let mut frame = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len());
+    let total_len = FRAME_HEADER_BYTES
+        .checked_add(payload.len())
+        .ok_or(CultNetQuicError::FrameTooLarge {
+            size: payload.len(),
+            max: usize::MAX - FRAME_HEADER_BYTES,
+        })?;
+    let mut frame = Vec::with_capacity(total_len);
     frame.extend_from_slice(&len.to_be_bytes());
     frame.extend_from_slice(payload);
     Ok(frame)
 }
 
 /// Incremental 4-byte big-endian length-prefixed message framer matching `cultnet-rs`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LengthPrefixedMessageFramer {
     buffer: Vec<u8>,
+    read_offset: usize,
+    max_frame_bytes: usize,
+}
+
+impl Default for LengthPrefixedMessageFramer {
+    fn default() -> Self {
+        Self::with_max_frame_bytes(DEFAULT_MAX_FRAME_BYTES)
+    }
 }
 
 impl LengthPrefixedMessageFramer {
-    /// Creates an empty framer buffer.
+    /// Creates an empty framer buffer with the default 16 MiB maximum frame size.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Appends a stream chunk and extracts all complete decoded frames.
-    pub fn push(&mut self, chunk: impl AsRef<[u8]>) -> Vec<Vec<u8>> {
-        self.buffer.extend_from_slice(chunk.as_ref());
-        let mut frames = Vec::new();
-        loop {
-            if self.buffer.len() < FRAME_HEADER_BYTES {
-                break;
-            }
-            let payload_len = u32::from_be_bytes([
-                self.buffer[0],
-                self.buffer[1],
-                self.buffer[2],
-                self.buffer[3],
-            ]) as usize;
-            let total_len = FRAME_HEADER_BYTES.saturating_add(payload_len);
-            if self.buffer.len() < total_len {
-                break;
-            }
-            frames.push(self.buffer[FRAME_HEADER_BYTES..total_len].to_vec());
-            self.buffer.drain(0..total_len);
+    /// Creates an empty framer buffer enforcing `max_frame_bytes`.
+    #[must_use]
+    pub fn with_max_frame_bytes(max_frame_bytes: usize) -> Self {
+        Self {
+            buffer: Vec::new(),
+            read_offset: 0,
+            max_frame_bytes: max_frame_bytes.max(1),
         }
-        frames
+    }
+
+    /// Returns the configured maximum frame payload size in bytes.
+    #[must_use]
+    pub const fn max_frame_bytes(&self) -> usize {
+        self.max_frame_bytes
+    }
+
+    /// Returns the number of currently buffered incomplete bytes.
+    #[must_use]
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffer.len().saturating_sub(self.read_offset)
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.read_offset == self.buffer.len() {
+            self.buffer.clear();
+            self.read_offset = 0;
+        } else if self.read_offset >= 64 * 1024 && self.read_offset * 2 >= self.buffer.len() {
+            self.buffer.drain(0..self.read_offset);
+            self.read_offset = 0;
+        }
+    }
+
+    fn reset_buffer(&mut self) {
+        self.buffer.clear();
+        self.read_offset = 0;
+    }
+
+    /// Appends a stream chunk and extracts all complete decoded frames, failing closed on oversized lengths.
+    pub fn push(&mut self, chunk: impl AsRef<[u8]>) -> Result<Vec<Vec<u8>>, CultNetQuicError> {
+        let mut remaining = chunk.as_ref();
+        let mut frames = Vec::new();
+
+        while !remaining.is_empty() || self.buffered_bytes() >= FRAME_HEADER_BYTES {
+            let buffered = self.buffered_bytes();
+            if buffered < FRAME_HEADER_BYTES {
+                let take = remaining.len().min(FRAME_HEADER_BYTES - buffered);
+                self.buffer.extend_from_slice(&remaining[..take]);
+                remaining = &remaining[take..];
+                if self.buffered_bytes() < FRAME_HEADER_BYTES {
+                    break;
+                }
+            }
+
+            let hdr = &self.buffer[self.read_offset..self.read_offset + FRAME_HEADER_BYTES];
+            let payload_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            if payload_len > self.max_frame_bytes {
+                let max = self.max_frame_bytes;
+                self.reset_buffer();
+                return Err(CultNetQuicError::FrameTooLarge {
+                    size: payload_len,
+                    max,
+                });
+            }
+            let Some(total_len) = FRAME_HEADER_BYTES.checked_add(payload_len) else {
+                let max = self.max_frame_bytes;
+                self.reset_buffer();
+                return Err(CultNetQuicError::FrameTooLarge {
+                    size: payload_len,
+                    max,
+                });
+            };
+
+            let current_buffered = self.buffered_bytes();
+            if current_buffered < total_len {
+                let needed = total_len - current_buffered;
+                if remaining.len() < needed {
+                    self.buffer.extend_from_slice(remaining);
+                    break;
+                }
+                self.buffer.extend_from_slice(&remaining[..needed]);
+                remaining = &remaining[needed..];
+            }
+
+            let payload_start = self.read_offset + FRAME_HEADER_BYTES;
+            let payload_end = self.read_offset + total_len;
+            frames.push(self.buffer[payload_start..payload_end].to_vec());
+            self.read_offset = payload_end;
+            self.compact_if_needed();
+        }
+
+        self.compact_if_needed();
+        Ok(frames)
     }
 }
 
@@ -98,9 +182,24 @@ pub async fn read_framed(
             max: max_frame_bytes,
         });
     }
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        recv.read_exact(&mut payload).await?;
+    if len == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    const PROGRESSIVE_READ_CHUNK_BYTES: usize = 64 * 1024;
+    let mut payload = Vec::new();
+    let mut remaining = len;
+    while remaining > 0 {
+        let step = remaining.min(PROGRESSIVE_READ_CHUNK_BYTES);
+        let cur = payload.len();
+        payload.resize(cur + step, 0);
+        match recv.read(&mut payload[cur..cur + step]).await {
+            Ok(Some(n)) => {
+                payload.truncate(cur + n);
+                remaining -= n;
+            }
+            Ok(None) => return Err(CultNetQuicError::UnexpectedEof),
+            Err(e) => return Err(CultNetQuicError::Io(std::io::Error::other(e))),
+        }
     }
     Ok(Some(payload))
 }
@@ -113,6 +212,7 @@ pub struct QuicEndpoint {
     config: QuicConfig,
     client_trust: Option<TrustPolicy>,
     server_trust: Option<TrustPolicy>,
+    active_connections: Arc<Mutex<Vec<(PeerId, Connection)>>>,
 }
 
 impl QuicEndpoint {
@@ -131,6 +231,7 @@ impl QuicEndpoint {
             config,
             client_trust: Some(client_trust),
             server_trust: None,
+            active_connections: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -150,6 +251,7 @@ impl QuicEndpoint {
             config,
             client_trust: None,
             server_trust: Some(server_trust),
+            active_connections: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -171,6 +273,7 @@ impl QuicEndpoint {
             config,
             client_trust: Some(client_trust),
             server_trust: Some(server_trust),
+            active_connections: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -197,10 +300,41 @@ impl QuicEndpoint {
         self.server_trust.as_ref()
     }
 
+    /// Records an active connection on this endpoint for revocation tracking.
+    pub fn track_connection(&self, conn: &QuicConnection) {
+        if let Ok(mut guard) = self.active_connections.lock() {
+            guard.retain(|(_, c)| c.close_reason().is_none());
+            guard.push((conn.remote_peer_id(), conn.inner().clone()));
+        }
+    }
+
+    /// Revokes `peer_id` from the endpoint's inbound trust allowlist and closes any active connections from that peer.
+    pub fn revoke_peer(&self, peer_id: PeerId) -> bool {
+        let revoked = self
+            .client_trust
+            .as_ref()
+            .is_some_and(|policy| policy.revoke_peer(peer_id));
+        if let Ok(mut guard) = self.active_connections.lock() {
+            guard.retain(|(pid, conn)| {
+                if *pid == peer_id {
+                    conn.close(VarInt::from_u32(0), b"peer trust revoked");
+                    false
+                } else {
+                    conn.close_reason().is_none()
+                }
+            });
+        }
+        revoked
+    }
+
     /// Accepts the next inbound connection and completes its mutual RPK handshake.
     pub async fn accept(&self) -> Option<Result<QuicConnection, CultNetQuicError>> {
         let incoming = self.endpoint.accept().await?;
-        Some(Self::finish_incoming(incoming).await)
+        let res = Self::finish_incoming(incoming).await;
+        if let Ok(ref conn) = res {
+            self.track_connection(conn);
+        }
+        Some(res)
     }
 
     /// Awaits the next raw `quinn::Incoming` connection without awaiting its TLS handshake.
@@ -235,7 +369,9 @@ impl QuicEndpoint {
             self.endpoint.connect(remote_addr, server_name)?
         };
         let conn = connecting.await?;
-        QuicConnection::from_quinn(conn)
+        let quic_conn = QuicConnection::from_quinn(conn)?;
+        self.track_connection(&quic_conn);
+        Ok(quic_conn)
     }
 
     /// Closes all active connections on this endpoint immediately.
