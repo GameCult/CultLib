@@ -356,7 +356,7 @@ test(
               provider as unknown as {
                 received: { pending: Map<string, CultMeshRealtimeFrame> };
               }
-            ).received.pending.get("aetheria.entities\u001fbody:aetheria:entities")?.sequence === BigInt(total),
+            ).received.pending.get(JSON.stringify(["aetheria.entities", "body:aetheria:entities"]))?.sequence === BigInt(total),
           60_000,
         );
 
@@ -1222,6 +1222,74 @@ test("B4: retained latest-only map uses bounded LRU eviction, removeRetained cle
       }
       assert.equal(drained.length, 3);
       assert.ok(drained[0]! >= 4n, `expected oldest unreliable frames dropped, got ${drained.join(",")}`);
+    } finally {
+      sender.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});
+
+test("B4-H1: 2,000 unreliable frames cannot evict a queued reliable-ordered frame", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
+    maxReceiveQueueFrames: 8,
+  });
+  try {
+    const sender = await dialProvider(provider);
+    try {
+      await waitUntil(() => provider.connectionCount === 1);
+      await sender.sendFrame(testFrame({ delivery: "reliable-ordered", sequence: 999n }));
+      await waitUntil(() => provider.receiveQueueSize === 1);
+
+      for (let seq = 1n; seq <= 2_000n; seq += 1n) {
+        await sender.sendFrame(testFrame({ delivery: "unreliable", sequence: seq }));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.ok(
+        provider.receiveQueueSize <= 9,
+        `expected 1 reliable + at most 8 unreliable frames, got ${provider.receiveQueueSize}`,
+      );
+
+      const first = await provider.receive();
+      assert.equal(first.delivery, "reliable-ordered");
+      assert.equal(first.sequence, 999n);
+    } finally {
+      sender.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});
+
+test("B4-H2: reliable-ordered inbox overflow closes the QUIC connection on provider-accepted peers", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await CultMeshQuicRealtimeProvider.listen({
+    host: "127.0.0.1",
+    port: 0,
+    clientTrust: "allow-list",
+    allowedClientPeerIds: [testClientIdentity.peerIdHex],
+    maxReceiveQueueFrames: 2,
+  });
+  try {
+    const sender = await dialProvider(provider);
+    try {
+      await waitUntil(() => provider.connectionCount === 1);
+      // Provider does not call receive(), so pumpReceivedFrom stalls after 2 frames and
+      // transport.inbox (cap 1024) overflows -> transport.fault() closes QUIC connection immediately.
+      for (let seq = 1n; seq <= 1_100n; seq += 1n) {
+        try {
+          await sender.sendFrame(testFrame({ delivery: "reliable-ordered", sequence: seq }));
+        } catch {
+          break;
+        }
+      }
+      await waitUntil(() => provider.connectionCount === 0, 3_000);
+      await assert.rejects(sender.receiveFrame(), /closed|disposed/i);
     } finally {
       sender.dispose();
     }

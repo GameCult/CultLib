@@ -4470,6 +4470,10 @@ export class CultMeshHmacAuthorityLeaseVerifier {
   }
 }
 
+function leaseScopeKey(verseId: string, peerId: string): string {
+  return JSON.stringify([verseId, peerId]);
+}
+
 export class CultMeshAuthorityLeaseCatalog {
   readonly #leases = new Map<string, CultMeshAuthorityLease>();
   readonly #revokedLeaseIds = new Set<string>();
@@ -4510,11 +4514,27 @@ export class CultMeshAuthorityLeaseCatalog {
     if (lease.expiresAt <= lease.validFrom) {
       throw new Error("CultMesh authority lease expiry must be after validFrom.");
     }
-    if (lease.authorityEpoch !== undefined) {
-      if (!Number.isInteger(lease.authorityEpoch) || lease.authorityEpoch < 0) {
-        throw new RangeError("CultMesh authority lease authorityEpoch must be a non-negative integer.");
+    if (lease.authorityEpoch !== undefined && (!Number.isInteger(lease.authorityEpoch) || lease.authorityEpoch < 0)) {
+      throw new RangeError("CultMesh authority lease authorityEpoch must be a non-negative integer.");
+    }
+
+    // Verify proof/signature BEFORE mutating #maxEpochByScope, #revokedLeaseIds, or #leases.
+    if (this.#signatureVerifier) {
+      if (!lease.signature || lease.signature.trim().length === 0 || !this.#signatureVerifier(lease)) {
+        throw new Error("CultMesh authority lease failed signature verification.");
       }
-      const scopeKey = `${lease.verseId}\u001f${lease.peerId}`;
+    } else if (!this.#allowUnsignedLocalLeases) {
+      throw new Error(
+        "CultMesh authority lease catalog requires a signatureVerifier unless allowUnsignedLocalLeases is enabled.",
+      );
+    }
+
+    if (!this.#allowUnsignedLocalLeases && lease.authorityEpoch === undefined) {
+      throw new Error("CultMesh authority lease requires authorityEpoch unless allowUnsignedLocalLeases is enabled.");
+    }
+
+    if (lease.authorityEpoch !== undefined) {
+      const scopeKey = leaseScopeKey(lease.verseId, lease.peerId);
       const previousEpoch = this.#maxEpochByScope.get(scopeKey);
       if (previousEpoch !== undefined && lease.authorityEpoch < previousEpoch) {
         throw new Error("CultMesh authority lease authorityEpoch must not regress.");
@@ -4558,7 +4578,7 @@ export class CultMeshAuthorityLeaseCatalog {
       if (!Number.isInteger(lease.authorityEpoch) || lease.authorityEpoch < 0) {
         return false;
       }
-      const scopeKey = `${lease.verseId}\u001f${lease.peerId}`;
+      const scopeKey = leaseScopeKey(lease.verseId, lease.peerId);
       const maxEpoch = this.#maxEpochByScope.get(scopeKey);
       if (maxEpoch !== undefined && lease.authorityEpoch < maxEpoch) {
         return false;

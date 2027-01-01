@@ -1414,21 +1414,35 @@ test("CultMesh TS authority lease catalog fails closed on unsigned, unverified, 
     expiresAt: new Date(now + 60_000),
   };
 
-  // Default catalog without allowUnsignedLocalLeases fails closed even if a lease is present.
+  // Default catalog without allowUnsignedLocalLeases fails closed at upsert time.
   const defaultCatalog = CultMesh.createAuthorityLeaseCatalog();
-  defaultCatalog.upsert(unsignedLease);
+  assert.throws(() => defaultCatalog.upsert(unsignedLease), /signatureVerifier/i);
   assert.equal(defaultCatalog.isAuthorized(peer, "shard-primary"), false);
 
-  // Verifier-backed catalog rejects unsigned and forged signatures.
+  // Verifier-backed catalog rejects unsigned and forged signatures before mutating state.
   const verifiedCatalog = CultMesh.createAuthorityLeaseCatalog({
     signatureVerifier: (lease) => verifier.verify(lease),
   });
-  verifiedCatalog.upsert(unsignedLease);
+  assert.throws(() => verifiedCatalog.upsert(unsignedLease), /signature verification/i);
   assert.equal(verifiedCatalog.isAuthorized(peer, "shard-primary"), false);
-  verifiedCatalog.upsert({ ...unsignedLease, signature: "hmac-sha256:forged" });
+  assert.throws(
+    () => verifiedCatalog.upsert({ ...unsignedLease, signature: "hmac-sha256:forged" }),
+    /signature verification/i,
+  );
   assert.equal(verifiedCatalog.isAuthorized(peer, "shard-primary"), false);
 
-  // Properly signed lease authorizes cleanly.
+  // Forged lease with authorityEpoch=MAX_SAFE_INTEGER and revoked=true must not poison epoch or revoke valid leases.
+  assert.throws(
+    () => verifiedCatalog.upsert({
+      ...unsignedLease,
+      authorityEpoch: Number.MAX_SAFE_INTEGER,
+      revoked: true,
+      signature: "hmac-sha256:forged-poison",
+    }),
+    /signature verification/i,
+  );
+
+  // Properly signed epoch 1 lease still authorizes cleanly (maxEpochByScope and revocation were not poisoned).
   const signedEpoch1 = verifier.issue(unsignedLease);
   verifiedCatalog.upsert(signedEpoch1);
   assert.equal(verifiedCatalog.isAuthorized(peer, "shard-primary"), true);
