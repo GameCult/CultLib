@@ -780,8 +780,7 @@ public sealed class CultMeshQuicRealtimeTransportTests
             ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
             ServerIdentity = serverIdentity,
             ClientTrust = QuicTrustPolicy.AllowList(new[] { clientIdentity.PeerId }),
-            MaxRetainedKeys = 2,
-            OutboundReliableCapacity = 4
+            MaxRetainedKeys = 2
         });
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -859,15 +858,70 @@ public sealed class CultMeshQuicRealtimeTransportTests
         // Server double-buffering fix: inbound client frames must not accumulate in per-client _received when _observer is set.
         await healthyClient.SendAsync(Frame(99, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
         (await server.ReceiveAsync(timeout.Token)).Sequence.Should().Be(99);
+        server.TotalBufferedClientInboxItems.Should().Be(0, "inbound frames must not double-buffer inside per-client _received when _observer is set");
 
-        // Stalled/non-draining client must never HoL-block BroadcastAsync for healthy clients.
+        // Stalled/non-draining client must never HoL-block BroadcastAsync for healthy clients, and once its queue/inbox overflows it is evicted.
         using var stalledClient = await connector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target, timeout.Token);
-        for (long seq = 1; seq <= 10; seq++)
+        await WaitUntilAsync(() => server.ConnectionCount == 2);
+
+        const int burstCount = 1100;
+        var healthyDrain = Task.Run(async () =>
+        {
+            for (long seq = 1; seq <= burstCount; seq++)
+            {
+                var ok = await healthyClient.ReceiveAsync(timeout.Token);
+                ok.Sequence.Should().Be(seq);
+            }
+        });
+
+        for (long seq = 1; seq <= burstCount; seq++)
         {
             await server.BroadcastAsync(Frame(seq, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
-            var ok = await healthyClient.ReceiveAsync(timeout.Token);
-            ok.Sequence.Should().Be(seq);
+            if (seq % 32 == 0)
+            {
+                await Task.Yield();
+            }
         }
+
+        await healthyDrain;
+        await WaitUntilAsync(() => server.ConnectionCount == 1);
+        server.ConnectionCount.Should().Be(1, "overflowed/stalled peer must be evicted while healthy peer stays online");
+    }
+
+    [Test]
+    public async Task ReliableOutboundOverflow_FailsClosedWithWaitSemantics_InsteadOfDropWrite()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        using var clientIdentity = QuicRpkIdentity.Generate();
+        await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ServerIdentity = serverIdentity,
+            ClientTrust = QuicTrustPolicy.AllowList(new[] { clientIdentity.PeerId })
+        });
+
+        using var runtime = new QuicRuntime();
+        var endpoint = QuicEndpoint.BindClient(
+            runtime,
+            new IPEndPoint(IPAddress.Loopback, 0),
+            clientIdentity,
+            QuicTrustPolicy.AllowList(new[] { serverIdentity.PeerId }),
+            CultMeshRealtimeWireProtocol.ApplicationProtocolName);
+        var connection = await endpoint.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, server.LocalEndPoint.Port),
+            serverIdentity.PeerId,
+            "localhost");
+
+        // Construct an unstarted transport (so no reader drains _reliableOutboundQueue) with capacity 2.
+        using var transport = new CultMeshQuicRealtimeTransport(
+            "cultmesh-state+quic://test",
+            connection,
+            outboundReliableCapacity: 2);
+        var encoded = CultMeshRealtimeWireProtocol.EncodeFrame(Frame(1, CultMeshRealtimeDelivery.ReliableOrdered));
+
+        transport.TryPublishReliable(encoded).Should().BeTrue();
+        transport.TryPublishReliable(encoded).Should().BeTrue();
+        transport.TryPublishReliable(encoded).Should().BeFalse("Wait mode must report false on overflow instead of DropWrite silently dropping frames");
     }
 
     [Test]

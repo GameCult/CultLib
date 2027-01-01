@@ -327,7 +327,7 @@ network events update the same watched value.
 using GameCult.Caching;
 using GameCult.Mesh;
 
-var player = node.Database.Document<PlayerTransform>(new CultRecordKey("player:alice"));
+var player = node.Document<PlayerTransform>(new CultRecordKey("player:alice"), verse);
 
 using var subscription = player.Watch().Subscribe(current => Render(current));
 

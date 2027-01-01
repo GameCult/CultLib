@@ -1090,7 +1090,15 @@ namespace GameCult.Mesh
                         lastError = new ObjectDisposedException(nameof(CultMeshSessionManager));
                         break;
                     }
-                    session.ReplacePhysicalChannel(replacement.Client);
+                    try
+                    {
+                        session.ReplacePhysicalChannel(replacement.Client);
+                    }
+                    catch
+                    {
+                        replacement.Client.Dispose();
+                        throw;
+                    }
                     session.Transition(new CultMeshSessionState(
                         CultMeshSessionStatus.Online,
                         _options.Clock.UtcNow,

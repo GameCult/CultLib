@@ -643,6 +643,14 @@ namespace GameCult.Mesh
             }
         }
 
+        /// <summary>Number of inbound ReliableOrdered frames rejected due to server inbox capacity.</summary>
+        public long DroppedReliableCount => _received.DroppedReliableCount;
+
+        /// <summary>Number of inbound Unreliable frames dropped due to server inbox capacity.</summary>
+        public long DroppedUnreliableCount => _received.DroppedUnreliableCount;
+
+        internal int TotalBufferedClientInboxItems => _clients.Keys.Sum(client => client.ReceivedInbox.BufferedCount);
+
         /// <summary>Completes if the listener's background accept loop fails.</summary>
         public Task<Exception> BackgroundFailure => _backgroundFailure.Task;
 
@@ -745,6 +753,7 @@ namespace GameCult.Mesh
             {
                 var key = BuildChannelBodyKey(frame.ChannelId, frame.BodyId);
                 var candidate = new CultMeshQuicRealtimeTransport.CultMeshGeneration(frame.ProducerEpoch, frame.Sequence);
+                List<CultMeshQuicRealtimeTransport>? deadClients = null;
                 lock (_retainedGate)
                 {
                     if (_retainedMap.TryGetValue(key, out var node))
@@ -754,10 +763,9 @@ namespace GameCult.Mesh
                                 current.ProducerEpoch, current.Sequence)) > 0)
                         {
                             node.Value = new RetainedEntry(key, frame, encoded);
+                            _retainedOrder.Remove(node);
+                            _retainedOrder.AddLast(node);
                         }
-
-                        _retainedOrder.Remove(node);
-                        _retainedOrder.AddLast(node);
                     }
                     else
                     {
@@ -776,7 +784,18 @@ namespace GameCult.Mesh
                     foreach (var client in _clients.Keys)
                     {
                         if (client.TryPublishLatest(frame, encoded)) continue;
-                        if (_clients.TryRemove(client, out _)) client.Dispose();
+                        if (_clients.TryRemove(client, out _))
+                        {
+                            (deadClients ??= new List<CultMeshQuicRealtimeTransport>()).Add(client);
+                        }
+                    }
+                }
+
+                if (deadClients != null)
+                {
+                    foreach (var dead in deadClients)
+                    {
+                        dead.Dispose();
                     }
                 }
 
@@ -785,21 +804,27 @@ namespace GameCult.Mesh
 
             if (frame.Delivery == CultMeshRealtimeDelivery.Unreliable)
             {
+                ArgumentOutOfRangeException? sizeError = null;
                 foreach (var client in _clients.Keys)
                 {
                     try
                     {
                         client.SendEncodedUnreliable(encoded);
                     }
-                    catch (ArgumentOutOfRangeException)
+                    catch (ArgumentOutOfRangeException ex)
                     {
-                        throw;
+                        sizeError ??= ex;
                     }
                     catch
                     {
                         if (_clients.TryRemove(client, out _))
                             client.Dispose();
                     }
+                }
+
+                if (sizeError != null)
+                {
+                    throw sizeError;
                 }
 
                 return Task.CompletedTask;
@@ -934,7 +959,7 @@ namespace GameCult.Mesh
         private readonly SemaphoreSlim _reliableSendGate = new(1, 1);
         private readonly CultMeshRealtimeInbox _outbound;
         private readonly Channel<byte[]> _reliableOutboundQueue;
-        private readonly Action<CultMeshRealtimeFrame>? _observer;
+        private readonly Func<CultMeshRealtimeFrame, bool>? _observer;
         private readonly CultMeshSessionTarget? _target;
         private readonly string _routeGeneration;
         private Task _completion = Task.CompletedTask;
@@ -945,13 +970,16 @@ namespace GameCult.Mesh
         private bool _shutdownDisposed;
 
         internal int ActiveStreamReaderCount => _streamReaders.Count;
+        internal CultMeshRealtimeInbox ReceivedInbox => _received;
+        internal long DroppedReliableCount => _received.DroppedReliableCount;
+        internal long DroppedUnreliableCount => _received.DroppedUnreliableCount;
 
         public CultMeshQuicRealtimeTransport(
             string endpoint,
             QuicConnection connection,
             QuicEndpoint? ownedEndpoint = null,
             IDisposable? runtimeLease = null,
-            Action<CultMeshRealtimeFrame>? observer = null,
+            Func<CultMeshRealtimeFrame, bool>? observer = null,
             CultMeshSessionTarget? target = null,
             string routeGeneration = "",
             int maxTrackedGenerations = 8192,
@@ -976,7 +1004,7 @@ namespace GameCult.Mesh
             {
                 SingleReader = true,
                 SingleWriter = false,
-                FullMode = BoundedChannelFullMode.DropWrite
+                FullMode = BoundedChannelFullMode.Wait
             });
         }
 
@@ -1036,6 +1064,7 @@ namespace GameCult.Mesh
             }
 
             _received.ResetGenerations();
+            _outbound.ResetGenerations();
         }
 
         internal bool TryPublishLatest(CultMeshRealtimeFrame frame, byte[]? preEncoded = null)
@@ -1443,13 +1472,12 @@ namespace GameCult.Mesh
                 }
             }
 
-            if (_observer != null)
+            var accepted = _observer != null
+                ? _observer(frame)
+                : _received.Publish(frame);
+            if (!accepted && frame.Delivery == CultMeshRealtimeDelivery.ReliableOrdered)
             {
-                _observer(frame);
-            }
-            else
-            {
-                _received.Publish(frame);
+                throw new IOException("Realtime receive inbox reliable capacity exceeded.");
             }
         }
 
@@ -1585,6 +1613,7 @@ namespace GameCult.Mesh
 
         public long DroppedReliableCount => Interlocked.Read(ref _droppedReliableCount);
         public long DroppedUnreliableCount => Interlocked.Read(ref _droppedUnreliableCount);
+        public int BufferedCount { get { lock (_gate) return _reliable.Count + _unreliable.Count + _latestMap.Count; } }
 
         public void ResetGenerations()
         {

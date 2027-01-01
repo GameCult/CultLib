@@ -1233,10 +1233,13 @@ static async Task WaitForeverAsync(CancellationToken cancellationToken)
 static async Task QuicRealtimeServeAsync(QuicRealtimeServeConfig config)
 {
     using var serverIdentity = QuicRpkIdentity.Generate();
+    // Loopback interop harness spawns ephemeral peer processes whose generated RPK PeerIds
+    // are not passed via CLI; opt in explicitly here instead of the fail-closed server default.
     await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
     {
         ListenEndPoint = new IPEndPoint(IPAddress.Loopback, config.Port),
-        ServerIdentity = serverIdentity
+        ServerIdentity = serverIdentity,
+        ClientTrust = QuicTrustPolicy.AllowAnyRpkInsecureOptIn()
     });
     var endpoint = $"cultmesh-state+quic://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
     WriteJsonLine(new { status = "ready", endpoint });
