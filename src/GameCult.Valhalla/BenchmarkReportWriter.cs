@@ -80,7 +80,7 @@ namespace GameCult.Valhalla
                 sb.AppendLine(string.Format(
                     CultureInfo.InvariantCulture,
                     "| {0} | {1} | {2} | {3}-{4}-{5} | {6} | {7} | {8} | {9} | {10} |",
-                    e.BotId,
+                    EscapeMarkdownCell(e.BotId),
                     e.Status,
                     e.Matches,
                     e.Wins,
@@ -133,12 +133,12 @@ namespace GameCult.Valhalla
             return JsonSerializer.Serialize(dto, JsonOptions);
         }
 
-        /// <summary>Writes <see cref="FormatJson"/> to <paramref name="path"/> as UTF-8 without BOM.</summary>
+        /// <summary>Writes <see cref="FormatJson"/> to <paramref name="path"/> atomically as UTF-8 without BOM.</summary>
         public static void WriteJson(BenchmarkRunResult result, string path)
         {
             if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("Path cannot be null or whitespace.", nameof(path));
             string json = FormatJson(result);
-            File.WriteAllText(path, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            WriteTextAtomically(path, json);
         }
 
         /// <summary>Formats per-fixture, per-side telemetry rows as NDJSON.</summary>
@@ -180,12 +180,68 @@ namespace GameCult.Valhalla
             return sb.ToString();
         }
 
-        /// <summary>Writes <see cref="FormatTelemetryNdjson"/> to <paramref name="path"/> as UTF-8 without BOM.</summary>
+        /// <summary>Writes <see cref="FormatTelemetryNdjson"/> to <paramref name="path"/> atomically as UTF-8 without BOM.</summary>
         public static void WriteTelemetryNdjson(BenchmarkRunResult result, string path)
         {
             if (string.IsNullOrWhiteSpace(path)) throw new ArgumentException("Path cannot be null or whitespace.", nameof(path));
             string ndjson = FormatTelemetryNdjson(result);
-            File.WriteAllText(path, ndjson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            WriteTextAtomically(path, ndjson);
+        }
+
+        private static string EscapeMarkdownCell(string? value)
+        {
+            if (string.IsNullOrEmpty(value)) return string.Empty;
+            return value!
+                .Replace("\r\n", " ")
+                .Replace("\r", " ")
+                .Replace("\n", " ")
+                .Replace("|", "\\|");
+        }
+
+        private static void WriteTextAtomically(string path, string content)
+        {
+            string fullPath = Path.GetFullPath(path);
+            string? directory = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            string tmpPath = Path.Combine(
+                directory ?? ".",
+                $".{Path.GetFileName(fullPath)}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                File.WriteAllText(tmpPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                if (File.Exists(fullPath))
+                {
+                    File.Replace(tmpPath, fullPath, destinationBackupFileName: null);
+                }
+                else
+                {
+                    try
+                    {
+                        File.Move(tmpPath, fullPath);
+                    }
+                    catch (IOException) when (File.Exists(fullPath))
+                    {
+                        File.Replace(tmpPath, fullPath, destinationBackupFileName: null);
+                    }
+                }
+            }
+            finally
+            {
+                if (File.Exists(tmpPath))
+                {
+                    try
+                    {
+                        File.Delete(tmpPath);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
         }
 
         /// <summary>Formats a concise Markdown card for a <see cref="BenchmarkSubmissionReport"/>.</summary>

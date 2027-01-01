@@ -518,6 +518,9 @@ namespace GameCult.Valhalla.Caching
 
         [Key(10)]
         public int CreatedOffsetMinutes { get; set; }
+
+        [Key(11)]
+        public string? OntologyDigest { get; set; }
     }
 
     [CultDocument("valhalla.hypothesis", "v1")]

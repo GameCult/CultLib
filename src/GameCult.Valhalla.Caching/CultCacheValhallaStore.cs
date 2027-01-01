@@ -13,16 +13,14 @@ namespace GameCult.Valhalla.Caching
     /// </summary>
     public sealed class CultCacheValhallaStore : IValhallaStore, IDisposable
     {
-        private const int MaxCommitAttempts = 8;
+        private const int MaxCommitAttempts = 16;
 
-        private static readonly string[] ForbiddenStoreMarkers =
+        private static readonly string[] DefaultForbiddenStoreMarkers =
         {
             "run.cc",
             "player.cc",
-            "Aetheria.cc",
             "run.cc.records",
-            "player.cc.records",
-            "Aetheria.cc.records"
+            "player.cc.records"
         };
 
         private readonly string _directoryPath;
@@ -33,7 +31,11 @@ namespace GameCult.Valhalla.Caching
         /// <summary>
         /// Opens or creates a Valhalla CultCache v4 directory store at <paramref name="directoryPath"/>.
         /// </summary>
-        public CultCacheValhallaStore(string directoryPath, bool readOnly = false, Func<DateTimeOffset>? clock = null)
+        public CultCacheValhallaStore(
+            string directoryPath,
+            bool readOnly = false,
+            Func<DateTimeOffset>? clock = null,
+            IEnumerable<string>? forbiddenStoreMarkers = null)
         {
             if (string.IsNullOrWhiteSpace(directoryPath))
             {
@@ -41,15 +43,7 @@ namespace GameCult.Valhalla.Caching
             }
 
             string fullDir = Path.GetFullPath(directoryPath);
-            for (int i = 0; i < ForbiddenStoreMarkers.Length; i++)
-            {
-                string markerPath = Path.Combine(fullDir, ForbiddenStoreMarkers[i]);
-                if (File.Exists(markerPath) || Directory.Exists(markerPath))
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing to open Valhalla store in '{fullDir}': forbidden store marker '{ForbiddenStoreMarkers[i]}' is present.");
-                }
-            }
+            ValidateDirectoryMarkers(fullDir, forbiddenStoreMarkers);
 
             if (!readOnly && !Directory.Exists(fullDir))
             {
@@ -99,6 +93,15 @@ namespace GameCult.Valhalla.Caching
         public void Dispose()
         {
             _cache.Dispose();
+        }
+
+        /// <inheritdoc />
+        public void Refresh()
+        {
+            lock (_commitLock)
+            {
+                _cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
+            }
         }
 
         /// <inheritdoc />
@@ -221,29 +224,29 @@ namespace GameCult.Valhalla.Caching
                     ValhallaChampionDocument nextDoc = MapChampionToDoc(nextChampion, mergedHistory);
                     ValhallaHypothesisDocument hypDoc = MapHypothesisToDoc(hypothesis);
 
-                    CultCommitOutcome outcome = _cache.TryCommit(batch =>
+                    bool committed;
+                    try
                     {
-                        batch.Expect(champKey, currentChamp);
-                        batch.Expect(hypKey, currentHyp);
-                        batch.Expect(candKey, currentCand);
-                        batch.Upsert(nextDoc, new CultRecordHandle<ValhallaChampionDocument>(champKey));
-                        batch.Upsert(hypDoc, new CultRecordHandle<ValhallaHypothesisDocument>(hypKey));
-                    });
+                        committed = _cache.Commit(batch =>
+                        {
+                            batch.Expect(champKey, currentChamp);
+                            batch.Expect(hypKey, currentHyp);
+                            batch.Expect(candKey, currentCand);
+                            batch.Upsert(nextDoc, new CultRecordHandle<ValhallaChampionDocument>(champKey));
+                            batch.Upsert(hypDoc, new CultRecordHandle<ValhallaHypothesisDocument>(hypKey));
+                        });
+                    }
+                    catch (CultWriteConflictException conflict) when (conflict.InnerException == null)
+                    {
+                        committed = false;
+                    }
 
-                    if (outcome == CultCommitOutcome.Committed)
+                    if (committed)
                     {
                         return true;
                     }
 
-                    if (outcome == CultCommitOutcome.Mismatch)
-                    {
-                        _cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
-                    }
-                    else if (outcome == CultCommitOutcome.Contended)
-                    {
-                        Thread.Yield();
-                        if (attempt > 1) Thread.Sleep(attempt);
-                    }
+                    _cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
                 }
 
                 throw new InvalidOperationException(
@@ -270,6 +273,12 @@ namespace GameCult.Valhalla.Caching
             if (!double.IsFinite(conservativeScore) || !double.IsFinite(elo) || !double.IsFinite(mu) || !double.IsFinite(sigma) || sigma <= 0.0)
             {
                 throw new ArgumentOutOfRangeException(nameof(sigma), "Rating values must be finite with positive sigma.");
+            }
+            if (Math.Abs(conservativeScore - (mu - 3.0 * sigma)) > 1e-6)
+            {
+                throw new ArgumentException(
+                    $"ConservativeScore ({conservativeScore}) must match Mu - 3 * Sigma ({mu - 3.0 * sigma}).",
+                    nameof(conservativeScore));
             }
             ThrowIfReadOnly();
 
@@ -371,11 +380,24 @@ namespace GameCult.Valhalla.Caching
             ThrowIfReadOnly();
 
             var key = new CultRecordKey(ValhallaKeyEncoding.HypothesisKey(hypothesis.VerseId, hypothesis.LeagueId, hypothesis.HypothesisId));
+            ValhallaHypothesisDocument nextDoc = MapHypothesisToDoc(hypothesis);
             lock (_commitLock)
             {
                 CultUpdateResult<ValhallaHypothesisDocument> result = _cache.Update<ValhallaHypothesisDocument>(
                     key,
-                    _ => MapHypothesisToDoc(hypothesis),
+                    existing =>
+                    {
+                        if (existing != null)
+                        {
+                            if (HypothesisContentEquals(existing, nextDoc))
+                            {
+                                return null;
+                            }
+                            throw new InvalidOperationException(
+                                $"Hypothesis '{hypothesis.HypothesisId}' already exists in ({hypothesis.VerseId}, {hypothesis.LeagueId}) with different content; refusing to overwrite.");
+                        }
+                        return nextDoc;
+                    },
                     maxAttempts: MaxCommitAttempts);
 
                 if (result.Outcome == CultUpdateOutcome.LostRace)
@@ -453,37 +475,37 @@ namespace GameCult.Valhalla.Caching
                         }
                     }
 
-                    CultCommitOutcome outcome = _cache.TryCommit(batch =>
+                    bool committed;
+                    try
                     {
-                        batch.Expect(summaryKey, curSummary);
-                        batch.Expect(telemetryKey, curTelemetry);
-                        for (int i = 0; i < inlineReplays.Count; i++)
+                        committed = _cache.Commit(batch =>
                         {
-                            batch.Expect(inlineReplays[i].Key, curReplays[i]);
-                        }
+                            batch.Expect(summaryKey, curSummary);
+                            batch.Expect(telemetryKey, curTelemetry);
+                            for (int i = 0; i < inlineReplays.Count; i++)
+                            {
+                                batch.Expect(inlineReplays[i].Key, curReplays[i]);
+                            }
 
-                        batch.Upsert(summaryDoc, new CultRecordHandle<ValhallaRunSummaryDocument>(summaryKey));
-                        batch.Upsert(telemetryDoc, new CultRecordHandle<ValhallaRunTelemetryDocument>(telemetryKey));
-                        for (int i = 0; i < inlineReplays.Count; i++)
-                        {
-                            batch.Upsert(inlineReplays[i].Doc, new CultRecordHandle<ValhallaReplayDocument>(inlineReplays[i].Key));
-                        }
-                    });
+                            batch.Upsert(summaryDoc, new CultRecordHandle<ValhallaRunSummaryDocument>(summaryKey));
+                            batch.Upsert(telemetryDoc, new CultRecordHandle<ValhallaRunTelemetryDocument>(telemetryKey));
+                            for (int i = 0; i < inlineReplays.Count; i++)
+                            {
+                                batch.Upsert(inlineReplays[i].Doc, new CultRecordHandle<ValhallaReplayDocument>(inlineReplays[i].Key));
+                            }
+                        });
+                    }
+                    catch (CultWriteConflictException conflict) when (conflict.InnerException == null)
+                    {
+                        committed = false;
+                    }
 
-                    if (outcome == CultCommitOutcome.Committed)
+                    if (committed)
                     {
                         return;
                     }
 
-                    if (outcome == CultCommitOutcome.Mismatch)
-                    {
-                        _cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
-                    }
-                    else if (outcome == CultCommitOutcome.Contended)
-                    {
-                        Thread.Yield();
-                        if (attempt > 1) Thread.Sleep(attempt);
-                    }
+                    _cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
                 }
 
                 throw new InvalidOperationException($"SaveRun '{m.RunId}' failed after {MaxCommitAttempts} attempts.");
@@ -616,11 +638,24 @@ namespace GameCult.Valhalla.Caching
             ThrowIfReadOnly();
 
             var key = new CultRecordKey(ValhallaKeyEncoding.ReplayKey(verseId, leagueId, runId, fixtureIndex));
+            ValhallaReplayDocument nextDoc = MapReplayToDoc(verseId, leagueId, runId, fixtureIndex, replay);
             lock (_commitLock)
             {
                 CultUpdateResult<ValhallaReplayDocument> result = _cache.Update<ValhallaReplayDocument>(
                     key,
-                    _ => MapReplayToDoc(verseId, leagueId, runId, fixtureIndex, replay),
+                    existing =>
+                    {
+                        if (existing != null)
+                        {
+                            if (ReplayContentEquals(existing, nextDoc))
+                            {
+                                return null;
+                            }
+                            throw new InvalidOperationException(
+                                $"Replay for run '{runId}' fixture {fixtureIndex} already exists in ({verseId}, {leagueId}) with different content; refusing to overwrite.");
+                        }
+                        return nextDoc;
+                    },
                     maxAttempts: MaxCommitAttempts);
 
                 if (result.Outcome == CultUpdateOutcome.LostRace)
@@ -701,6 +736,81 @@ namespace GameCult.Valhalla.Caching
                 .ThenBy(d => d.SubmissionId, StringComparer.Ordinal)
                 .Select(MapDocToSubmission)
                 .ToArray();
+        }
+
+        private static void ValidateDirectoryMarkers(string fullDir, IEnumerable<string>? extraForbiddenMarkers)
+        {
+            for (int i = 0; i < DefaultForbiddenStoreMarkers.Length; i++)
+            {
+                string marker = DefaultForbiddenStoreMarkers[i];
+                string markerPath = Path.Combine(fullDir, marker);
+                if (File.Exists(markerPath) || Directory.Exists(markerPath))
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to open Valhalla store in '{fullDir}': forbidden store marker '{marker}' is present.");
+                }
+            }
+
+            if (extraForbiddenMarkers != null)
+            {
+                foreach (string marker in extraForbiddenMarkers)
+                {
+                    if (string.IsNullOrWhiteSpace(marker))
+                    {
+                        throw new ArgumentException("Forbidden store markers cannot contain null or whitespace entries.", nameof(extraForbiddenMarkers));
+                    }
+                    string markerPath = Path.Combine(fullDir, marker);
+                    if (File.Exists(markerPath) || Directory.Exists(markerPath))
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to open Valhalla store in '{fullDir}': forbidden store marker '{marker}' is present.");
+                    }
+                }
+            }
+
+            if (Directory.Exists(fullDir))
+            {
+                foreach (string entryPath in Directory.EnumerateFileSystemEntries(fullDir))
+                {
+                    string name = Path.GetFileName(entryPath);
+                    if ((name.EndsWith(".cc", StringComparison.OrdinalIgnoreCase) &&
+                         !string.Equals(name, "valhalla.cc", StringComparison.OrdinalIgnoreCase)) ||
+                        (name.EndsWith(".cc.records", StringComparison.OrdinalIgnoreCase) &&
+                         !string.Equals(name, "valhalla.cc.records", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing to open Valhalla store in '{fullDir}': foreign CultCache store '{name}' is present.");
+                    }
+                }
+            }
+        }
+
+        private static bool HypothesisContentEquals(ValhallaHypothesisDocument a, ValhallaHypothesisDocument b)
+        {
+            return string.Equals(a.HypothesisId, b.HypothesisId, StringComparison.Ordinal)
+                && string.Equals(a.VerseId, b.VerseId, StringComparison.Ordinal)
+                && string.Equals(a.LeagueId, b.LeagueId, StringComparison.Ordinal)
+                && a.CreatedUtcTicks == b.CreatedUtcTicks
+                && a.CreatedOffsetMinutes == b.CreatedOffsetMinutes
+                && string.Equals(a.Title, b.Title, StringComparison.Ordinal)
+                && string.Equals(a.Summary, b.Summary, StringComparison.Ordinal)
+                && string.Equals(a.CandidateBotId, b.CandidateBotId, StringComparison.Ordinal)
+                && string.Equals(a.IncumbentBotId, b.IncumbentBotId, StringComparison.Ordinal)
+                && string.Equals(a.EvalRunId, b.EvalRunId, StringComparison.Ordinal)
+                && a.Accepted == b.Accepted
+                && string.Equals(a.VerdictReason, b.VerdictReason, StringComparison.Ordinal);
+        }
+
+        private static bool ReplayContentEquals(ValhallaReplayDocument a, ValhallaReplayDocument b)
+        {
+            if (!string.Equals(a.VerseId, b.VerseId, StringComparison.Ordinal) ||
+                !string.Equals(a.LeagueId, b.LeagueId, StringComparison.Ordinal) ||
+                !string.Equals(a.RunId, b.RunId, StringComparison.Ordinal) ||
+                a.FixtureIndex != b.FixtureIndex)
+            {
+                return false;
+            }
+            return a.EnvelopeBytes.AsSpan().SequenceEqual(b.EnvelopeBytes);
         }
 
         private void ThrowIfReadOnly()
@@ -914,7 +1024,8 @@ namespace GameCult.Valhalla.Caching
             PolicyDslSource = spec.PolicyDslSource,
             Notes = spec.Notes,
             CreatedUtcTicks = spec.CreatedUtc.UtcTicks,
-            CreatedOffsetMinutes = (int)spec.CreatedUtc.Offset.TotalMinutes
+            CreatedOffsetMinutes = (int)spec.CreatedUtc.Offset.TotalMinutes,
+            OntologyDigest = spec.OntologyDigest
         };
 
         private static BotCandidateSpec MapDocToCandidate(ValhallaCandidateDocument doc) => new BotCandidateSpec(
@@ -927,7 +1038,8 @@ namespace GameCult.Valhalla.Caching
             sourceSha256: doc.SourceSha256,
             createdUtc: FromTicksAndOffset(doc.CreatedUtcTicks, doc.CreatedOffsetMinutes),
             policyDslSource: doc.PolicyDslSource,
-            notes: doc.Notes);
+            notes: doc.Notes,
+            ontologyDigest: doc.OntologyDigest);
 
         private static ValhallaHypothesisDocument MapHypothesisToDoc(HypothesisRecord h) => new ValhallaHypothesisDocument
         {

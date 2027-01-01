@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace GameCult.Valhalla
 {
@@ -1259,12 +1260,15 @@ namespace GameCult.Valhalla
             IVerseHost<TBrain> host,
             MatchFixture fixture,
             IReadOnlyList<TBrain> sideBrains,
-            IReadOnlyList<string>? submissionHashes = null)
+            IReadOnlyList<string>? submissionHashes = null,
+            CancellationToken cancellationToken = default)
         {
             if (expected == null) throw new ArgumentNullException(nameof(expected));
             if (host == null) throw new ArgumentNullException(nameof(host));
             if (fixture == null) throw new ArgumentNullException(nameof(fixture));
             if (sideBrains == null) throw new ArgumentNullException(nameof(sideBrains));
+
+            cancellationToken.ThrowIfCancellationRequested();
 
             VerseConfig config = host.Config ?? throw new InvalidOperationException("Host Config cannot be null.");
             if (!expected.HostClass.Equals(config.HostClass))
@@ -1375,7 +1379,8 @@ namespace GameCult.Valhalla
                 fixture,
                 sideBrains,
                 captureReplay: true,
-                submissionHashes: effectiveHashes);
+                submissionHashes: effectiveHashes,
+                cancellationToken: cancellationToken);
 
             return Verify(expected, rerun.Replay!);
         }

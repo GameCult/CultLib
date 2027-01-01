@@ -73,10 +73,18 @@ namespace GameCult.Valhalla
         /// <summary>64-character lowercase SHA-256 hex digest of the submission payload.</summary>
         public string SourceSha256 { get; }
 
+        /// <summary>Optional canonical ontology schema digest associated with this competitor (e.g., from <c>PolicySubmissionResult.OntologyDigest</c>).</summary>
+        public string? OntologyDigest { get; }
+
         /// <summary>
         /// Initializes a <see cref="BotEntryMeta"/>.
         /// </summary>
-        public BotEntryMeta(string architectureId, string strategyId, SubmissionKind sourceKind, string sourceSha256)
+        public BotEntryMeta(
+            string architectureId,
+            string strategyId,
+            SubmissionKind sourceKind,
+            string sourceSha256,
+            string? ontologyDigest = null)
         {
             if (string.IsNullOrWhiteSpace(architectureId))
             {
@@ -99,6 +107,7 @@ namespace GameCult.Valhalla
             StrategyId = strategyId;
             SourceKind = sourceKind;
             SourceSha256 = sourceSha256;
+            OntologyDigest = string.IsNullOrWhiteSpace(ontologyDigest) ? null : ontologyDigest;
         }
 
         /// <summary>
@@ -174,6 +183,9 @@ namespace GameCult.Valhalla
         /// <summary>Caller-supplied UTC creation timestamp.</summary>
         public DateTimeOffset CreatedUtc { get; }
 
+        /// <summary>Optional canonical ontology schema digest bound to this candidate (e.g., from <c>PolicySubmissionResult.OntologyDigest</c>).</summary>
+        public string? OntologyDigest { get; }
+
         /// <summary>
         /// Initializes a <see cref="BotCandidateSpec"/>.
         /// </summary>
@@ -187,7 +199,8 @@ namespace GameCult.Valhalla
             string sourceSha256,
             DateTimeOffset createdUtc,
             string? policyDslSource = null,
-            string notes = "")
+            string notes = "",
+            string? ontologyDigest = null)
         {
             if (string.IsNullOrWhiteSpace(botId)) throw new ArgumentException("BotId cannot be null or whitespace.", nameof(botId));
             if (string.IsNullOrWhiteSpace(verseId)) throw new ArgumentException("VerseId cannot be null or whitespace.", nameof(verseId));
@@ -222,6 +235,7 @@ namespace GameCult.Valhalla
             CreatedUtc = createdUtc;
             PolicyDslSource = policyDslSource;
             Notes = notes ?? string.Empty;
+            OntologyDigest = string.IsNullOrWhiteSpace(ontologyDigest) ? null : ontologyDigest;
         }
     }
 
@@ -821,99 +835,6 @@ namespace GameCult.Valhalla
             FixtureCount = fixtureCount;
             SeedCount = seedCount;
             Mirrors = mirrors;
-        }
-    }
-
-    /// <summary>
-    /// Flattened per-fixture, per-side telemetry row exported to NDJSON.
-    /// </summary>
-    public sealed class MatchSlotTelemetryRow
-    {
-        /// <summary>0-based fixture index.</summary>
-        public int FixtureIndex { get; }
-
-        /// <summary>0-based side identifier.</summary>
-        public int SideId { get; }
-
-        /// <summary>Side role identifier.</summary>
-        public string RoleId { get; }
-
-        /// <summary>Unit count on this side.</summary>
-        public int UnitCount { get; }
-
-        /// <summary>Scenario identifier.</summary>
-        public string ScenarioId { get; }
-
-        /// <summary>Simulation seed.</summary>
-        public int Seed { get; }
-
-        /// <summary>Optional scenario variant tag.</summary>
-        public string VariantTag { get; }
-
-        /// <summary>Bot identifier.</summary>
-        public string BotId { get; }
-
-        /// <summary>1-based finish rank.</summary>
-        public int Rank { get; }
-
-        /// <summary>Fixture end reason.</summary>
-        public MatchEndReason EndReason { get; }
-
-        /// <summary>True when this side was disqualified.</summary>
-        public bool Disqualified { get; }
-
-        /// <summary>True when this side faulted.</summary>
-        public bool Faulted { get; }
-
-        /// <summary>Total metered decision calls.</summary>
-        public long DecisionCalls { get; }
-
-        /// <summary>Mean decision duration in milliseconds.</summary>
-        public double AvgCpuMs { get; }
-
-        /// <summary>Maximum single-decision duration in milliseconds.</summary>
-        public double MaxCpuMs { get; }
-
-        /// <summary>Host-reported numeric metrics.</summary>
-        public IReadOnlyDictionary<string, double> Metrics { get; }
-
-        /// <summary>
-        /// Initializes a <see cref="MatchSlotTelemetryRow"/>.
-        /// </summary>
-        public MatchSlotTelemetryRow(
-            int fixtureIndex,
-            int sideId,
-            string roleId,
-            int unitCount,
-            string scenarioId,
-            int seed,
-            string variantTag,
-            string botId,
-            int rank,
-            MatchEndReason endReason,
-            bool disqualified,
-            bool faulted,
-            long decisionCalls,
-            double avgCpuMs,
-            double maxCpuMs,
-            IReadOnlyDictionary<string, double> metrics)
-        {
-            FixtureIndex = fixtureIndex;
-            SideId = sideId;
-            RoleId = roleId ?? string.Empty;
-            UnitCount = unitCount;
-            ScenarioId = scenarioId ?? string.Empty;
-            Seed = seed;
-            VariantTag = variantTag ?? string.Empty;
-            BotId = botId ?? string.Empty;
-            Rank = rank;
-            EndReason = endReason;
-            Disqualified = disqualified;
-            Faulted = faulted;
-            DecisionCalls = decisionCalls;
-            AvgCpuMs = avgCpuMs;
-            MaxCpuMs = maxCpuMs;
-            Metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
         }
     }
 

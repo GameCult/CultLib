@@ -98,22 +98,19 @@ namespace GameCult.Valhalla
                 reasons.Add($"Candidate '{candidateBotId}' not found in Leaderboard.");
             }
 
-            // Derive authoritative counts directly from Fixtures
+            // Derive authoritative counts directly from Fixtures (per-bot scenario stats avoid dilution by unrelated bots)
             var derived = new Dictionary<string, DerivedBotStats>(StringComparer.Ordinal);
-            var scenarioTotals = new Dictionary<string, int>(StringComparer.Ordinal);
-            var scenarioCompleted = new Dictionary<string, int>(StringComparer.Ordinal);
+            var unionFind = new BotUnionFind();
 
             for (int i = 0; i < runResult.Fixtures.Count; i++)
             {
                 MatchFixtureResult fx = runResult.Fixtures[i];
                 string scen = fx.Fixture.ScenarioId;
-                scenarioTotals.TryGetValue(scen, out int tot);
-                scenarioTotals[scen] = tot + 1;
-                if (fx.EndReason == MatchEndReason.Completed)
-                {
-                    scenarioCompleted.TryGetValue(scen, out int comp);
-                    scenarioCompleted[scen] = comp + 1;
-                }
+                bool isCompleted = fx.EndReason == MatchEndReason.Completed;
+                bool isRated = (fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) && !fx.HasCpuForfeit;
+
+                var seenInFixture = new HashSet<string>(StringComparer.Ordinal);
+                string? firstBot = null;
 
                 for (int s = 0; s < fx.SideResults.Count; s++)
                 {
@@ -130,9 +127,34 @@ namespace GameCult.Valhalla
                     d.RoleCounts.TryGetValue(sr.RoleId, out int rc);
                     d.RoleCounts[sr.RoleId] = rc + 1;
 
-                    if (fx.EndReason == MatchEndReason.Completed && !sr.Disqualified && fx.TickCount > 0 && sr.DecisionCalls <= 0)
+                    if (seenInFixture.Add(sr.BotId))
+                    {
+                        d.ScenarioTotals.TryGetValue(scen, out int st);
+                        d.ScenarioTotals[scen] = st + 1;
+                        if (isCompleted)
+                        {
+                            d.ScenarioCompleted.TryGetValue(scen, out int sc);
+                            d.ScenarioCompleted[scen] = sc + 1;
+                        }
+                    }
+
+                    if ((fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) &&
+                        !sr.Disqualified && fx.TickCount > 0 && sr.DecisionCalls <= 0)
                     {
                         d.HasZeroDecisionCompletedFixture = true;
+                    }
+
+                    if (isRated)
+                    {
+                        unionFind.Ensure(sr.BotId);
+                        if (firstBot == null)
+                        {
+                            firstBot = sr.BotId;
+                        }
+                        else
+                        {
+                            unionFind.Union(firstBot, sr.BotId);
+                        }
                     }
                 }
             }
@@ -141,6 +163,11 @@ namespace GameCult.Valhalla
             {
                 ValidateEntryAgainstDerived(candEntry, "Candidate", derived, minMatches, reasons);
                 ValidateSubmissionHash(candEntry, runResult.SubmissionHashesByBotId, "Candidate", reasons);
+
+                if (candEntry.SourceKind == SubmissionKind.PolicyDsl && string.IsNullOrWhiteSpace(meta.OntologyDigest))
+                {
+                    reasons.Add("OntologyDigest must be non-empty when evaluating SubmissionKind.PolicyDsl.");
+                }
 
                 if (!meta.Roster.IsSymmetric)
                 {
@@ -156,44 +183,49 @@ namespace GameCult.Valhalla
                 }
             }
 
-            // Per-ScenarioId completion rate
+            // Per-ScenarioId completion rate scoped to candidate (and incumbent when present)
+            derived.TryGetValue(candidateBotId, out DerivedBotStats? candDerived);
+            DerivedBotStats? incDerived = incumbent != null && derived.TryGetValue(incumbent.BotId, out DerivedBotStats? id) ? id : null;
+
             var scenariosToCheck = new List<string>();
             if (requiredScenarioIds != null && requiredScenarioIds.Count > 0)
             {
+                var seenScen = new HashSet<string>(StringComparer.Ordinal);
                 for (int i = 0; i < requiredScenarioIds.Count; i++)
                 {
-                    if (!string.IsNullOrWhiteSpace(requiredScenarioIds[i]))
+                    string s = requiredScenarioIds[i];
+                    if (!string.IsNullOrWhiteSpace(s) && seenScen.Add(s))
                     {
-                        scenariosToCheck.Add(requiredScenarioIds[i]);
+                        scenariosToCheck.Add(s);
                     }
                 }
             }
             if (scenariosToCheck.Count == 0)
             {
-                foreach (string scen in scenarioTotals.Keys)
+                var unionScen = new HashSet<string>(StringComparer.Ordinal);
+                if (candDerived != null)
                 {
-                    scenariosToCheck.Add(scen);
+                    foreach (string scen in candDerived.ScenarioTotals.Keys) unionScen.Add(scen);
                 }
+                if (incDerived != null)
+                {
+                    foreach (string scen in incDerived.ScenarioTotals.Keys) unionScen.Add(scen);
+                }
+                scenariosToCheck.AddRange(unionScen);
                 scenariosToCheck.Sort(StringComparer.Ordinal);
             }
 
             for (int i = 0; i < scenariosToCheck.Count; i++)
             {
                 string scen = scenariosToCheck[i];
-                if (!scenarioTotals.TryGetValue(scen, out int total) || total <= 0)
+                CheckParticipantCompletionRate("Candidate", candidateBotId, candDerived, scen, minCompletionRate, reasons);
+                if (incumbent != null && incDerived != null)
                 {
-                    reasons.Add($"Required scenario '{scen}' has 0 fixtures.");
-                    continue;
-                }
-                scenarioCompleted.TryGetValue(scen, out int comp);
-                double rate = comp / (double)total;
-                if (rate + 1e-12 < minCompletionRate)
-                {
-                    reasons.Add($"Scenario '{scen}' completion rate {rate:F3} < {minCompletionRate:F3}.");
+                    CheckParticipantCompletionRate("Incumbent", incumbent.BotId, incDerived, scen, minCompletionRate, reasons);
                 }
             }
 
-            double conservativeLift = candEntry != null ? candEntry.ConservativeScore : double.NaN;
+            double conservativeLift = incumbent == null && candEntry != null ? candEntry.ConservativeScore : double.NaN;
             if (candEntry != null && !double.IsFinite(candEntry.ConservativeScore))
             {
                 reasons.Add("Candidate ConservativeScore is not finite.");
@@ -254,9 +286,20 @@ namespace GameCult.Valhalla
                 {
                     ValidateEntryAgainstDerived(incEntry, "Incumbent", derived, minMatches, reasons);
                     ValidateSubmissionHash(incEntry, runResult.SubmissionHashesByBotId, "Incumbent", reasons);
+                    if (incEntry.SourceKind == SubmissionKind.PolicyDsl &&
+                        (candEntry == null || candEntry.SourceKind != SubmissionKind.PolicyDsl) &&
+                        string.IsNullOrWhiteSpace(meta.OntologyDigest))
+                    {
+                        reasons.Add("OntologyDigest must be non-empty when evaluating SubmissionKind.PolicyDsl.");
+                    }
                     if (!string.Equals(incEntry.SourceSha256, incumbent.SourceSha256, StringComparison.Ordinal))
                     {
                         reasons.Add($"Incumbent Leaderboard SourceSha256 '{incEntry.SourceSha256}' != ChampionSlot SourceSha256 '{incumbent.SourceSha256}'.");
+                    }
+
+                    if (!unionFind.AreConnected(candidateBotId, incumbent.BotId))
+                    {
+                        reasons.Add($"Candidate '{candidateBotId}' and incumbent '{incumbent.BotId}' do not share a connected rated fixture graph component.");
                     }
 
                     if (candEntry != null)
@@ -311,9 +354,14 @@ namespace GameCult.Valhalla
             {
                 reasons.Add($"{label} '{entry.BotId}' DecisionCalls={entry.DecisionCalls} (must be > 0).");
             }
-            if (!double.IsFinite(entry.Mu) || !double.IsFinite(entry.Sigma))
+            if (!double.IsFinite(entry.Mu) || !double.IsFinite(entry.Sigma) || entry.Sigma <= 0.0)
             {
-                reasons.Add($"{label} '{entry.BotId}' Mu/Sigma must be finite (Mu={entry.Mu}, Sigma={entry.Sigma}).");
+                reasons.Add($"{label} '{entry.BotId}' Mu/Sigma must be finite with Sigma > 0 (Mu={entry.Mu}, Sigma={entry.Sigma}).");
+            }
+            else if (!double.IsFinite(entry.ConservativeScore) ||
+                     Math.Abs(entry.ConservativeScore - (entry.Mu - 3.0 * entry.Sigma)) > 1e-6)
+            {
+                reasons.Add($"{label} '{entry.BotId}' ConservativeScore ({entry.ConservativeScore}) does not match Mu - 3 * Sigma ({entry.Mu - 3.0 * entry.Sigma}).");
             }
 
             if (!derivedByBot.TryGetValue(entry.BotId, out DerivedBotStats? derived))
@@ -333,7 +381,34 @@ namespace GameCult.Valhalla
 
             if (derived.HasZeroDecisionCompletedFixture)
             {
-                reasons.Add($"{label} '{entry.BotId}' had 0 DecisionCalls in a completed non-forfeited fixture with TickCount > 0.");
+                reasons.Add($"{label} '{entry.BotId}' had 0 DecisionCalls in a completed/timeout non-forfeited fixture with TickCount > 0.");
+            }
+        }
+
+        private static void CheckParticipantCompletionRate(
+            string label,
+            string botId,
+            DerivedBotStats? stats,
+            string scenarioId,
+            double minCompletionRate,
+            List<string> reasons)
+        {
+            int total = 0;
+            int completed = 0;
+            if (stats != null && stats.ScenarioTotals.TryGetValue(scenarioId, out int t))
+            {
+                total = t;
+                stats.ScenarioCompleted.TryGetValue(scenarioId, out completed);
+            }
+            if (total <= 0)
+            {
+                reasons.Add($"{label} '{botId}' has 0 fixtures in scenario '{scenarioId}'.");
+                return;
+            }
+            double rate = completed / (double)total;
+            if (rate + 1e-12 < minCompletionRate)
+            {
+                reasons.Add($"{label} '{botId}' scenario '{scenarioId}' completion rate {rate:F3} < {minCompletionRate:F3}.");
             }
         }
 
@@ -376,6 +451,55 @@ namespace GameCult.Valhalla
             public long DecisionCalls;
             public bool HasZeroDecisionCompletedFixture;
             public readonly Dictionary<string, int> RoleCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            public readonly Dictionary<string, int> ScenarioTotals = new Dictionary<string, int>(StringComparer.Ordinal);
+            public readonly Dictionary<string, int> ScenarioCompleted = new Dictionary<string, int>(StringComparer.Ordinal);
+        }
+
+        private sealed class BotUnionFind
+        {
+            private readonly Dictionary<string, string> _parent = new Dictionary<string, string>(StringComparer.Ordinal);
+
+            public void Ensure(string botId)
+            {
+                if (!_parent.ContainsKey(botId))
+                {
+                    _parent[botId] = botId;
+                }
+            }
+
+            public string Find(string botId)
+            {
+                string root = botId;
+                while (_parent.TryGetValue(root, out string? p) && !string.Equals(p, root, StringComparison.Ordinal))
+                {
+                    root = p;
+                }
+                string cur = botId;
+                while (_parent.TryGetValue(cur, out string? p) && !string.Equals(p, root, StringComparison.Ordinal))
+                {
+                    _parent[cur] = root;
+                    cur = p;
+                }
+                return root;
+            }
+
+            public void Union(string a, string b)
+            {
+                Ensure(a);
+                Ensure(b);
+                string ra = Find(a);
+                string rb = Find(b);
+                if (!string.Equals(ra, rb, StringComparison.Ordinal))
+                {
+                    _parent[rb] = ra;
+                }
+            }
+
+            public bool AreConnected(string a, string b)
+            {
+                return _parent.ContainsKey(a) && _parent.ContainsKey(b) &&
+                       string.Equals(Find(a), Find(b), StringComparison.Ordinal);
+            }
         }
     }
 }

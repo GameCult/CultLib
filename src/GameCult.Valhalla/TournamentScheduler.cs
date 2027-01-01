@@ -96,6 +96,7 @@ namespace GameCult.Valhalla
                 throw new ArgumentOutOfRangeException(nameof(mirrors), "Mirrors must be >= 1.");
             }
 
+            var canonicalBots = new string[botIds.Count];
             var seenBots = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < botIds.Count; i++)
             {
@@ -108,7 +109,9 @@ namespace GameCult.Valhalla
                 {
                     throw new ArgumentException($"Duplicate botId '{id}' in botIds.", nameof(botIds));
                 }
+                canonicalBots[i] = id;
             }
+            Array.Sort(canonicalBots, StringComparer.Ordinal);
 
             for (int i = 0; i < seeds.Count; i++)
             {
@@ -118,7 +121,12 @@ namespace GameCult.Valhalla
                 }
             }
 
-            int b = botIds.Count;
+            int b = canonicalBots.Length;
+            var botHashes = new uint[b];
+            for (int i = 0; i < b; i++)
+            {
+                botHashes[i] = ComputeFnv1a(canonicalBots[i]);
+            }
             int k = roster.SideCount;
             var sidesTemplate = new SideSpec[k];
             for (int i = 0; i < k; i++)
@@ -194,7 +202,7 @@ namespace GameCult.Valhalla
                             int candDisc = (s == 0 || !sharesComponent) ? 0 : 1;
                             int candTotal = totalAppearances[cand];
                             int candScenario = scenarioCounts[cand];
-                            ulong candTie = DeterministicMix(sIdx, scenarioHash, seedSpec.Seed, cand);
+                            ulong candTie = DeterministicMix(sIdx, scenarioHash, seedSpec.Seed, botHashes[cand]);
 
                             if (candTotal < bestTotal ||
                                 (candTotal == bestTotal &&
@@ -250,7 +258,7 @@ namespace GameCult.Valhalla
                             int candTotal = totalAppearances[cand];
                             int candScenario = scenarioCounts[cand];
                             int candWithin = withinFixtureCount[cand];
-                            ulong candTie = DeterministicMix(sIdx, scenarioHash, seedSpec.Seed, cand);
+                            ulong candTie = DeterministicMix(sIdx, scenarioHash, seedSpec.Seed, botHashes[cand]);
 
                             if (candTotal < bestTotal ||
                                 (candTotal == bestTotal &&
@@ -336,7 +344,7 @@ namespace GameCult.Valhalla
                     for (int q = 0; q < k; q++)
                     {
                         int botIdx = tuple[(q + bestShift) % k];
-                        sideBotIds[q] = botIds[botIdx];
+                        sideBotIds[q] = canonicalBots[botIdx];
                         roleAppearances[sidesTemplate[q].RoleId][botIdx]++;
                     }
 
@@ -377,7 +385,7 @@ namespace GameCult.Valhalla
             }
         }
 
-        private static ulong DeterministicMix(int seedIndex, uint scenarioHash, int seed, int botIndex)
+        private static ulong DeterministicMix(int seedIndex, uint scenarioHash, int seed, uint botIdHash)
         {
             unchecked
             {
@@ -388,7 +396,7 @@ namespace GameCult.Valhalla
                 x *= 0x94D049BB133111EBUL;
                 x ^= (uint)seed;
                 x *= 0xBF58476D1CE4E5B9UL;
-                x ^= (uint)botIndex;
+                x ^= botIdHash;
                 x ^= x >> 30;
                 x *= 0xBF58476D1CE4E5B9UL;
                 x ^= x >> 27;
