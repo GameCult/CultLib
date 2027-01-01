@@ -294,7 +294,7 @@ namespace GameCult.Caching.Tests
         }
 
         [Test]
-        public void IsLockHeldDetectsSharedHandleWriterAndAllowsUnheldReadOnlyLock()
+        public void IsLockHeldDoesNotAcquireExclusiveLockAndDetectsContendedWriter()
         {
             var isLockHeld = typeof(SingleFileMessagePackBackingStore).BaseType!.GetMethod(
                 "IsLockHeld",
@@ -304,7 +304,15 @@ namespace GameCult.Caching.Tests
             var lockPath = Path.Combine(_directory, "shared-probe.cc.lock");
             Assert.That((bool)isLockHeld!.Invoke(null, new object[] { lockPath })!, Is.False);
 
-            using (var holder = new FileStream(lockPath, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+            // An un-locked FileShare.ReadWrite handle (as Rust/TS/Py hold before LockFileEx) is NOT contended
+            // and must NOT collide with IsLockHeld (which never opens with FileShare.None).
+            using (var uncontended = new FileStream(lockPath, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+            {
+                Assert.That((bool)isLockHeld.Invoke(null, new object[] { lockPath })!, Is.False);
+            }
+
+            // A C# writer holding FileShare.None IS detected as held.
+            using (var exclusiveWriter = new FileStream(lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             {
                 Assert.That((bool)isLockHeld.Invoke(null, new object[] { lockPath })!, Is.True);
             }
@@ -319,6 +327,122 @@ namespace GameCult.Caching.Tests
             finally
             {
                 File.SetAttributes(lockPath, File.GetAttributes(lockPath) & ~FileAttributes.ReadOnly);
+            }
+        }
+
+        [Test]
+        public void LinkedLockAndCommitLockAreRefused()
+        {
+            var registry = CultDocumentRegistry.ForTypes(new[] { typeof(Doc) });
+
+            var singlePath = Path.Combine(_directory, "linked-lock.cc");
+            var singleLock = singlePath + ".lock";
+            var lockTarget = Path.Combine(_directory, "lock-target");
+            Directory.CreateDirectory(lockTarget);
+            CreateDanglingLink(singleLock, lockTarget);
+
+            using (var store = new SingleFileMessagePackBackingStore(singlePath))
+            {
+                store.UseRegistry(registry);
+                Assert.That(() => store.PullAll(), Throws.TypeOf<CultStoreLinkedException>());
+                Assert.That(
+                    () => store.WriteDocument(new CultRecordKey("k"), new Doc { Name = "x" }, registry: registry),
+                    Throws.TypeOf<CultStoreLinkedException>());
+            }
+
+            var dirManifest = Path.Combine(_directory, "linked-commit.cc");
+            var recordsDir = DirectoryMessagePackBackingStore.DefaultRecordDirectoryPath(dirManifest);
+            Directory.CreateDirectory(recordsDir);
+            var commitLock = Path.Combine(recordsDir, ".commit.lock");
+            CreateDanglingLink(commitLock, lockTarget);
+            try
+            {
+                using var dirStore = new DirectoryMessagePackBackingStore(dirManifest, recordsDir);
+                dirStore.UseRegistry(registry);
+                Assert.That(() => dirStore.PullAll(), Throws.TypeOf<CultStoreLinkedException>());
+                dirStore.Push(new CultStoredDocument(
+                    new CultRecordKey("k"),
+                    "2026-01-01T00:00:00.0000000+00:00",
+                    registry.GetRequired<Doc>(),
+                    new Doc { Name = "x" }));
+                Assert.That(() => dirStore.PushAll(soft: false), Throws.TypeOf<CultStoreLinkedException>());
+            }
+            finally
+            {
+                if (Directory.Exists(commitLock))
+                    Directory.Delete(commitLock, false);
+                else if (File.Exists(commitLock))
+                    File.Delete(commitLock);
+            }
+        }
+
+        [Test]
+        public void ReadPersistedRecordRejectsShortSlotsAndNilRequiredFields()
+        {
+            // 3 slots (missing payload) -> refused
+            var shortRecord = MessagePackSerializer.Serialize(new object?[] { "k", "s", "t" });
+            var shortStore = MessagePackSerializer.Serialize(new object?[]
+            {
+                "cultcache.store.v1",
+                Array.Empty<object>(),
+                new object[] { MessagePackSerializer.Deserialize<object>(shortRecord) }
+            });
+            Assert.That(
+                () => CultDocumentMessagePackSerialization.ReadStore(shortStore),
+                Throws.TypeOf<CultStoreUnreadableException>());
+
+            // 4 slots with nil key, schemaId, storedAt, or payload -> refused
+            foreach (var bad in new object?[][]
+            {
+                new object?[] { null, "s", "t", Array.Empty<byte>() },
+                new object?[] { "k", null, "t", Array.Empty<byte>() },
+                new object?[] { "k", "s", null, Array.Empty<byte>() },
+                new object?[] { "k", "s", "t", null },
+            })
+            {
+                var reader = new MessagePackReader(MessagePackSerializer.Serialize(bad));
+                var thrown = false;
+                try
+                {
+                    CultDocumentMessagePackSerialization.ReadPersistedRecord(ref reader);
+                }
+                catch (InvalidDataException)
+                {
+                    thrown = true;
+                }
+                Assert.That(thrown, Is.True, "Expected InvalidDataException for nil slot in ReadPersistedRecord");
+            }
+        }
+
+        [Test]
+        public void FileLoggerPrunesDeadPathGates()
+        {
+            var pathGatesField = typeof(FileLogger).GetField("PathGates", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+            var lockField = typeof(FileLogger).GetField("PathGatesLock", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+            var gateLock = lockField.GetValue(null)!;
+
+            [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+            void CreateAndLogBatch(int start, int count)
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    var logger = new FileLogger(Path.Combine(_directory, "prune", $"dyn-{start + i}-{Guid.NewGuid():N}.log"));
+                    logger.LogInfo("line");
+                }
+            }
+
+            CreateAndLogBatch(0, 150);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+
+            // Cross the doubled prune threshold (256) with fresh loggers so dead entries from batch 1 are pruned.
+            CreateAndLogBatch(150, 130);
+
+            lock (gateLock)
+            {
+                var count = ((System.Collections.ICollection)pathGatesField.GetValue(null)!).Count;
+                Assert.That(count, Is.LessThan(150));
             }
         }
 

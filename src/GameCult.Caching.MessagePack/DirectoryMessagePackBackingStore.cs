@@ -466,9 +466,9 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             .OrderBy(record => record.Key, StringComparer.Ordinal)
             .ToArray(), header);
 
-        DeleteUnreferencedRecordPages(currentIndex.Values);
-
         // The manifest names what this store wrote now: that is what it last read of those keys.
+        // Settle in-memory state immediately after the durable manifest commit so best-effort
+        // orphan cleanup below can never trigger a rollback in CommitBatch.
         foreach (var key in _deletedKeys.Keys)
             Forgot(key);
         foreach (var key in written)
@@ -476,6 +476,8 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
         _dirtyKeys.Clear();
         _deletedKeys.Clear();
         MarkFlushSucceeded();
+
+        DeleteUnreferencedRecordPages(currentIndex.Values);
     }
 
     // The index records are this store's own and are encoded from their fields; a catalog entry the manifest already held is written
@@ -717,22 +719,40 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
         var referenced = durableRecords
             .Select(ContentAddressedRecordPath)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var file in _recordDirectory.EnumerateFiles("*.msgpack"))
+        IEnumerable<FileInfo> files;
+        try
         {
-            if (referenced.Contains(file.FullName))
-                continue;
-            try
+            files = _recordDirectory.EnumerateFiles("*.msgpack");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Cleanup is best effort and never changes the committed generation.
+            return;
+        }
+
+        try
+        {
+            foreach (var file in files)
             {
-                File.Delete(file.FullName);
+                if (referenced.Contains(file.FullName))
+                    continue;
+                try
+                {
+                    File.Delete(file.FullName);
+                }
+                catch (IOException)
+                {
+                    // An orphan is harmless: no committed manifest references it.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Cleanup is best effort and never changes the committed generation.
+                }
             }
-            catch (IOException)
-            {
-                // An orphan is harmless: no committed manifest references it.
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // Cleanup is best effort and never changes the committed generation.
-            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Enumeration may also throw mid-iteration; never roll back a committed manifest.
         }
     }
 
@@ -826,9 +846,11 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             Directory.CreateDirectory(_recordDirectory.FullName);
         }
         var lockPath = Path.Combine(_recordDirectory.FullName, ".commit.lock");
+        CultStoreLinks.Refuse(lockPath);
         var started = Stopwatch.StartNew();
         while (true)
         {
+            CultStoreLinks.Refuse(lockPath);
             FileStream held;
             try
             {
@@ -873,6 +895,7 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             {
                 try
                 {
+                    CultStoreLinks.Refuse(lockPath);
                     CultStoreLinks.Refuse(_manifestFile.FullName);
                 }
                 catch

@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -12,10 +12,12 @@ namespace GameCult.Logging
     /// </summary>
     public class FileLogger : ILogger
     {
-        private static readonly ConcurrentDictionary<string, object> PathGates = new(
+        private static readonly object PathGatesLock = new();
+        private static readonly Dictionary<string, WeakReference<object>> PathGates = new(
             RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
                 ? StringComparer.OrdinalIgnoreCase
                 : StringComparer.Ordinal);
+        private static int _pruneThreshold = 64;
 
         private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
         private const int MaxWriteAttempts = 10;
@@ -24,7 +26,6 @@ namespace GameCult.Logging
         private readonly string? _directory;
         private readonly bool _enableDebug;
         private readonly object _gate;
-        private bool _directoryEnsured;
 
         /// <summary>
         /// Initializes a new file-backed logger.
@@ -41,8 +42,51 @@ namespace GameCult.Logging
             _fullPath = Path.GetFullPath(logPath);
             _enableDebug = enableDebug;
             _directory = Path.GetDirectoryName(_fullPath);
-            _gate = PathGates.GetOrAdd(_fullPath, static _ => new object());
+            _gate = AcquireGate(_fullPath);
             EnsureParentDirectory();
+        }
+
+        private static object AcquireGate(string fullPath)
+        {
+            lock (PathGatesLock)
+            {
+                if (PathGates.TryGetValue(fullPath, out var existing) && existing.TryGetTarget(out var gate))
+                {
+                    return gate;
+                }
+
+                if (PathGates.Count >= _pruneThreshold)
+                {
+                    PruneDeadGates();
+                }
+
+                gate = new object();
+                PathGates[fullPath] = new WeakReference<object>(gate);
+                return gate;
+            }
+        }
+
+        private static void PruneDeadGates()
+        {
+            List<string>? dead = null;
+            foreach (var pair in PathGates)
+            {
+                if (!pair.Value.TryGetTarget(out _))
+                {
+                    dead ??= new List<string>();
+                    dead.Add(pair.Key);
+                }
+            }
+
+            if (dead != null)
+            {
+                foreach (var key in dead)
+                {
+                    PathGates.Remove(key);
+                }
+            }
+
+            _pruneThreshold = Math.Max(64, PathGates.Count * 2);
         }
 
         private void EnsureParentDirectory()
@@ -51,7 +95,6 @@ namespace GameCult.Logging
             {
                 Directory.CreateDirectory(_directory);
             }
-            _directoryEnsured = true;
         }
 
         private void WriteLine(string line)
@@ -70,11 +113,6 @@ namespace GameCult.Logging
             var line = $"[{DateTimeOffset.UtcNow:O}] [{level}] {message}\n";
             lock (_gate)
             {
-                if (!_directoryEnsured)
-                {
-                    EnsureParentDirectory();
-                }
-
                 for (var attempt = 1; ; attempt++)
                 {
                     try
