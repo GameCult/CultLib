@@ -47,6 +47,26 @@ namespace GameCult.Networking
         public ICultNetRemoteWriteAuthority? RemoteWriteAuthority { get; set; }
 
         /// <summary>
+        /// Gets or sets the authority asked for remote database reads (snapshots, selections, shard catalog, shard logs,
+        /// and subscriptions). When <c>null</c> and <see cref="AllowRemotePlayerDataReads"/> is <c>false</c> (the default),
+        /// <see cref="PlayerData"/> records are denied to remote peers across all read surfaces.
+        /// </summary>
+        public ICultNetDatabaseReadAuthority? RemoteReadAuthority { get; set; }
+
+        /// <summary>
+        /// Gets or sets whether <see cref="PlayerData"/> records may be read by remote peers when no
+        /// <see cref="RemoteReadAuthority"/> is configured. Defaults to <c>false</c> so account credentials and
+        /// session versions are never exposed over <see cref="CultNetDatabaseServer"/>.
+        /// </summary>
+        public bool AllowRemotePlayerDataReads { get; set; }
+
+        /// <summary>
+        /// Gets or sets the maximum number of shard log entries returned per response when a request omits
+        /// <c>limit</c> or specifies a larger limit. Defaults to 1000.
+        /// </summary>
+        public int MaxShardLogEntriesPerResponse { get; set; } = 1000;
+
+        /// <summary>
         /// Gets or sets the maximum number of active subscriptions allowed per peer. Defaults to 64.
         /// </summary>
         public int MaxSubscriptionsPerPeer { get; set; } = 64;

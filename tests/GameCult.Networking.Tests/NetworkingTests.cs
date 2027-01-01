@@ -4268,7 +4268,10 @@ namespace GameCult.Networking.Tests
                 DocumentRegistry = registry
             });
             using var server = new Server(cache, DevelopmentServerSecurity);
-            using var databaseServer = new CultNetDatabaseServer(server, database);
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                AllowRemotePlayerDataReads = true
+            });
             var player = new PlayerData
             {
                 PlayerId = Guid.NewGuid(),
@@ -4622,7 +4625,10 @@ namespace GameCult.Networking.Tests
                 ]
             });
             using var server = new Server(cache, DevelopmentServerSecurity);
-            using var databaseServer = new CultNetDatabaseServer(server, database);
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                AllowRemotePlayerDataReads = true
+            });
 
             var response = databaseServer.CreateShardCatalogResponse(new CultNetShardCatalogRequestMessage
             {
@@ -5719,6 +5725,10 @@ namespace GameCult.Networking.Tests
             {
                 StartServer = false,
                 EnableDurableShardLogs = true,
+                DatabaseServerOptions = new CultNetDatabaseServerOptions
+                {
+                    AllowRemotePlayerDataReads = true
+                },
                 DatabaseOptions = new CultNetDatabaseOptions
                 {
                     DocumentRegistry = registry,
@@ -5911,7 +5921,10 @@ namespace GameCult.Networking.Tests
                 ]
             });
             using var server = new Server(cache, DevelopmentServerSecurity);
-            using var databaseServer = new CultNetDatabaseServer(server, database);
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                AllowRemotePlayerDataReads = true
+            });
             var first = new PlayerData { PlayerId = Guid.NewGuid(), Email = "one@example.test", PasswordHash = "hash", Username = "One" };
             var second = new PlayerData { PlayerId = Guid.NewGuid(), Email = "two@example.test", PasswordHash = "hash", Username = "Two" };
 
@@ -5964,7 +5977,10 @@ namespace GameCult.Networking.Tests
                 ]
             });
             using var server = new Server(cache, DevelopmentServerSecurity);
-            using var databaseServer = new CultNetDatabaseServer(server, database);
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                AllowRemotePlayerDataReads = true
+            });
             var key = new CultRecordKey("player:delete-log");
 
             await database.PutAsync(
@@ -6031,7 +6047,10 @@ namespace GameCult.Networking.Tests
                 Shards = [shard]
             });
             using var server = new Server(restartedCache, DevelopmentServerSecurity);
-            using var databaseServer = new CultNetDatabaseServer(server, restartedDatabase);
+            using var databaseServer = new CultNetDatabaseServer(server, restartedDatabase, new CultNetDatabaseServerOptions
+            {
+                AllowRemotePlayerDataReads = true
+            });
 
             var response = databaseServer.CreateShardLogResponse(new CultNetShardLogRequestMessage
             {
@@ -6077,7 +6096,10 @@ namespace GameCult.Networking.Tests
                 ]
             });
             using var server = new Server(cache, DevelopmentServerSecurity);
-            using var databaseServer = new CultNetDatabaseServer(server, database);
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                AllowRemotePlayerDataReads = true
+            });
 
             await database.PutAsync(
                 new CultRecordKey("player:first"),
@@ -6154,7 +6176,10 @@ namespace GameCult.Networking.Tests
                 ]
             });
             using var server = new Server(sourceCache, DevelopmentServerSecurity);
-            using var databaseServer = new CultNetDatabaseServer(server, sourceDatabase);
+            using var databaseServer = new CultNetDatabaseServer(server, sourceDatabase, new CultNetDatabaseServerOptions
+            {
+                AllowRemotePlayerDataReads = true
+            });
             var key = new CultRecordKey("player:replica");
             var player = new PlayerData
             {
@@ -6222,7 +6247,10 @@ namespace GameCult.Networking.Tests
                 Shards = [Shard(false)]
             });
             using var server = new Server(sourceCache, DevelopmentServerSecurity);
-            using var databaseServer = new CultNetDatabaseServer(server, sourceDatabase);
+            using var databaseServer = new CultNetDatabaseServer(server, sourceDatabase, new CultNetDatabaseServerOptions
+            {
+                AllowRemotePlayerDataReads = true
+            });
             var key = new CultRecordKey("player:replica-delete");
             var player = new PlayerData { PlayerId = Guid.NewGuid(), Email = "d@example.test", PasswordHash = "hash", Username = "D" };
 
@@ -6306,7 +6334,10 @@ namespace GameCult.Networking.Tests
                 ]
             });
             using var server = new Server(cache, DevelopmentServerSecurity);
-            using var databaseServer = new CultNetDatabaseServer(server, database);
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                AllowRemotePlayerDataReads = true
+            });
 
             await database.PutAsync(
                 new CultRecordKey("a:one"),
@@ -6349,7 +6380,10 @@ namespace GameCult.Networking.Tests
                 ]
             });
             using var server = new Server(cache, DevelopmentServerSecurity);
-            using var databaseServer = new CultNetDatabaseServer(server, database);
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                AllowRemotePlayerDataReads = true
+            });
 
             await database.PutAsync(
                 new CultRecordKey("a:one"),
@@ -7345,7 +7379,10 @@ namespace GameCult.Networking.Tests
                 DocumentRegistry = registry
             });
             using var server = new Server(cache, DevelopmentServerSecurity);
-            using var databaseServer = new CultNetDatabaseServer(server, database);
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                AllowRemotePlayerDataReads = true
+            });
             var key = new CultRecordKey("player:change");
             var player = new PlayerData
             {

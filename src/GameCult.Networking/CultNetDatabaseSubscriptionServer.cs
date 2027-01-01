@@ -27,6 +27,8 @@ namespace GameCult.Networking
         private readonly Func<CultNetSchemaCatalogRequestMessage, ICultNetSchemaServerPeer, Task> _catalog;
         private readonly Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, bool>? _authorizeRequest;
         private readonly Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, string, string, bool>? _authorizeRecord;
+        private readonly int _maxSubscriptionsPerPeer;
+        private readonly bool _allowRemotePlayerDataReads;
         private readonly ICultNetSchemaServerPeerLifecycle? _peerLifecycle;
         private readonly ConcurrentDictionary<SubscriptionKey, IDisposable> _subscriptions =
             new ConcurrentDictionary<SubscriptionKey, IDisposable>(SubscriptionKeyComparer.Instance);
@@ -42,12 +44,22 @@ namespace GameCult.Networking
             ICultNetSchemaServer server,
             CultNetDatabase database,
             Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, bool>? authorizeRequest = null,
-            Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, string, string, bool>? authorizeRecord = null)
+            Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, string, string, bool>? authorizeRecord = null,
+            int maxSubscriptionsPerPeer = 64,
+            bool allowRemotePlayerDataReads = false)
         {
             _server = server ?? throw new ArgumentNullException(nameof(server));
             _database = database ?? throw new ArgumentNullException(nameof(database));
+            if (maxSubscriptionsPerPeer <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(maxSubscriptionsPerPeer),
+                    "MaxSubscriptionsPerPeer must be greater than zero.");
+            }
             _authorizeRequest = authorizeRequest;
             _authorizeRecord = authorizeRecord;
+            _maxSubscriptionsPerPeer = maxSubscriptionsPerPeer;
+            _allowRemotePlayerDataReads = allowRemotePlayerDataReads;
             _subscribe = HandleSubscribeAsync;
             _subscribeV1 = HandleSubscribeV1Async;
             _unsubscribe = HandleUnsubscribeAsync;
@@ -60,6 +72,9 @@ namespace GameCult.Networking
             if (_peerLifecycle != null)
                 _peerLifecycle.PeerDisconnected += HandlePeerDisconnected;
         }
+
+        /// <summary>Gets the maximum number of active subscriptions allowed per peer.</summary>
+        public int MaxSubscriptionsPerPeer => _maxSubscriptionsPerPeer;
 
         /// <summary>
         /// Raised when an exact subscription is activated or withdrawn. Providers can use
@@ -132,6 +147,7 @@ namespace GameCult.Networking
             var schemas = _database.Cache.Registry.AllDescriptors
                 .Where(descriptor =>
                     (kinds == null || kinds.Contains("document_payload")) &&
+                    (_allowRemotePlayerDataReads || !IsPlayerDataDescriptor(descriptor)) &&
                     (request.SchemaIds == null || CultNetSchemaAliasMatching.MatchesAny(request.SchemaIds, descriptor)) &&
                     (_authorizeRequest == null || _authorizeRequest(new CultNetDatabaseSubscribeMessage
                     {
@@ -205,6 +221,13 @@ namespace GameCult.Networking
                 return Task.CompletedTask;
             }
 
+            var legacyRequest = request.ToLegacyShape(subscriptionId);
+            if (_authorizeRequest?.Invoke(legacyRequest, peer) == false)
+            {
+                peer.SendCultNet(new CultNetErrorMessage { Error = "Database subscription is not authorized for this peer." });
+                return Task.CompletedTask;
+            }
+
             try
             {
                 request.Selection.Validate(_database.Cache.Registry.AllDescriptors.ToArray());
@@ -215,16 +238,22 @@ namespace GameCult.Networking
                 return Task.CompletedTask;
             }
 
-            var legacyRequest = request.ToLegacyShape(subscriptionId);
-            if (_authorizeRequest?.Invoke(legacyRequest, peer) == false)
-            {
-                peer.SendCultNet(new CultNetErrorMessage { Error = "Database subscription is not authorized for this peer." });
-                return Task.CompletedTask;
-            }
-
             lock (_lifecycleGate)
             {
                 var key = new SubscriptionKey(peer, subscriptionId);
+                if (!_subscriptions.ContainsKey(key))
+                {
+                    var peerSubscriptionCount = _subscriptions.Keys.Count(candidate =>
+                        SubscriptionKeyComparer.SamePeer(candidate.Peer, peer));
+                    if (peerSubscriptionCount >= _maxSubscriptionsPerPeer)
+                    {
+                        peer.SendCultNet(new CultNetErrorMessage
+                        {
+                            Error = $"Peer subscription limit ({_maxSubscriptionsPerPeer}) exceeded."
+                        });
+                        return Task.CompletedTask;
+                    }
+                }
                 Withdraw(key, sendRemovals: true, forgetRequest: true);
                 var projection = new SubscriptionProjectionState();
                 _projections[key] = projection;
@@ -504,7 +533,9 @@ namespace GameCult.Networking
                 ordinalOf: (schemaId, key) => _database.LastWriteSequence(schemaId, key) ?? 0,
                 asOf: _database.CurrentAsOf(),
                 options: null,
-                rowFilter: _database.Owns,
+                rowFilter: (descriptor, key) =>
+                    _database.Owns(descriptor, key) &&
+                    (_allowRemotePlayerDataReads || !IsPlayerDataDescriptor(descriptor)),
                 out var cacheSequence);
             // The snapshot is one row per record key by construction, so the duplicate-key throw this
             // used to guard can no longer fire (docs/cultnet-selection-cut.md, S2-2); deleted rather
@@ -725,6 +756,8 @@ namespace GameCult.Networking
                 return null;
 
             var descriptor = _database.Cache.Registry.GetRequired(forDescriptor.GetType());
+            if (!_allowRemotePlayerDataReads && IsPlayerDataDescriptor(descriptor))
+                return null;
             var selection = new CultNetSelection
             {
                 Schemas = request.Selection.Schemas,
@@ -751,6 +784,18 @@ namespace GameCult.Networking
 
             CultNetDocumentRegistry.RefuseVariantChange(_database.Cache, key);
             return _database.Documents.ToRawRecord(descriptor, key, document, DateTimeOffset.UtcNow.ToString("O"));
+        }
+
+        private bool IsPlayerDataDescriptor(CultDocumentDescriptor descriptor)
+        {
+            if (descriptor.DocumentType == typeof(PlayerData) ||
+                CultNetSchemaAliasMatching.Matches("gamecult.player_data", descriptor))
+            {
+                return true;
+            }
+
+            var binding = _database.Documents.GetByDocumentType(typeof(PlayerData));
+            return binding != null && string.Equals(binding.SchemaId, descriptor.SchemaId, StringComparison.Ordinal);
         }
 
         // R-A: the one internal shape both a lowered v0 subscribe and a v1 subscribe carry through

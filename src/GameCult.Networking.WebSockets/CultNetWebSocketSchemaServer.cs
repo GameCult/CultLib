@@ -41,6 +41,12 @@ public sealed class CultNetWebSocketEndpointOptions
 
     /// <summary>Maximum number of concurrent upgraded WebSocket peers permitted on this endpoint.</summary>
     public int MaxConnections { get; init; } = 1024;
+
+    /// <summary>
+    /// Optional per-message receive idle timeout. When set, connections that send no frames within this
+    /// duration are closed cleanly. Defaults to <c>null</c> (no idle timeout).
+    /// </summary>
+    public TimeSpan? ReceiveIdleTimeout { get; init; }
 }
 
 /// <summary>
@@ -120,11 +126,14 @@ public sealed class CultNetWebSocketSchemaServer :
         WebSocket socket,
         EndPoint? remoteEndPoint = null,
         int maxMessageBytes = 4 * 1024 * 1024,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TimeSpan? receiveIdleTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(socket);
         ThrowIfDisposed();
         if (maxMessageBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maxMessageBytes));
+        if (receiveIdleTimeout is { } timeout && timeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(receiveIdleTimeout));
 
         if (!TryReserveConnectionSlot())
         {
@@ -133,7 +142,7 @@ public sealed class CultNetWebSocketSchemaServer :
             return;
         }
 
-        await ServeReservedAsync(socket, remoteEndPoint, maxMessageBytes, routeLimiter: null, cancellationToken)
+        await ServeReservedAsync(socket, remoteEndPoint, maxMessageBytes, routeLimiter: null, receiveIdleTimeout, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -142,6 +151,7 @@ public sealed class CultNetWebSocketSchemaServer :
         EndPoint? remoteEndPoint,
         int maxMessageBytes,
         CultNetWebSocketConnectionLimiter? routeLimiter,
+        TimeSpan? receiveIdleTimeout,
         CancellationToken cancellationToken)
     {
         var peer = new WebSocketPeer(socket, remoteEndPoint, maxMessageBytes, DefaultOutboundQueueCapacity, DefaultWriteTimeout);
@@ -157,8 +167,30 @@ public sealed class CultNetWebSocketSchemaServer :
         {
             while (!_disposed && socket.State == WebSocketState.Open && !cancellationToken.IsCancellationRequested)
             {
-                var payload = await CultNetWebSocketMessageIO.ReceiveAsync(socket, maxMessageBytes, cancellationToken)
-                    .ConfigureAwait(false);
+                byte[]? payload;
+                if (receiveIdleTimeout is { } timeout)
+                {
+                    var receiveTask = CultNetWebSocketMessageIO.ReceiveAsync(socket, maxMessageBytes, cancellationToken);
+                    using var timerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    var timeoutTask = Task.Delay(timeout, timerCts.Token);
+                    var completed = await Task.WhenAny(receiveTask, timeoutTask).ConfigureAwait(false);
+                    if (completed == timeoutTask)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        await CloseRejectedSocketAsync(socket, WebSocketCloseStatus.NormalClosure, "WebSocket idle timeout.")
+                            .ConfigureAwait(false);
+                        _ = await Task.WhenAny(receiveTask, Task.Delay(TimeSpan.FromMilliseconds(250), CancellationToken.None))
+                            .ConfigureAwait(false);
+                        break;
+                    }
+                    timerCts.Cancel();
+                    payload = await receiveTask.ConfigureAwait(false);
+                }
+                else
+                {
+                    payload = await CultNetWebSocketMessageIO.ReceiveAsync(socket, maxMessageBytes, cancellationToken)
+                        .ConfigureAwait(false);
+                }
                 if (payload == null) break;
 
                 ICultNetSchemaMessage message;
@@ -202,7 +234,13 @@ public sealed class CultNetWebSocketSchemaServer :
             {
                 if (removed)
                 {
-                    PeerDisconnected?.Invoke(peer);
+                    try
+                    {
+                        PeerDisconnected?.Invoke(peer);
+                    }
+                    catch
+                    {
+                    }
                 }
             }
         }
@@ -239,7 +277,13 @@ public sealed class CultNetWebSocketSchemaServer :
         _peers.Clear();
         foreach (var peer in peers)
         {
-            PeerDisconnected?.Invoke(peer);
+            try
+            {
+                PeerDisconnected?.Invoke(peer);
+            }
+            catch
+            {
+            }
             await peer.DisposeAsync().ConfigureAwait(false);
         }
         _handlers.Clear();
@@ -408,6 +452,8 @@ public static class CultNetWebSocketEndpointRouteBuilderExtensions
         ArgumentNullException.ThrowIfNull(options);
         if (options.MaxMessageBytes <= 0) throw new ArgumentOutOfRangeException(nameof(options.MaxMessageBytes));
         if (options.MaxConnections <= 0) throw new ArgumentOutOfRangeException(nameof(options.MaxConnections));
+        if (options.ReceiveIdleTimeout is { } idleTimeout && idleTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(options.ReceiveIdleTimeout));
         if (options.AuthorizeAsync == null && !options.AllowAnonymousDevelopment)
             throw new InvalidOperationException(
                 "CultNet WebSocket endpoints require AuthorizeAsync unless AllowAnonymousDevelopment is explicitly enabled.");
@@ -452,7 +498,13 @@ public static class CultNetWebSocketEndpointRouteBuilderExtensions
                     ? null
                     : new IPEndPoint(context.Connection.RemoteIpAddress, context.Connection.RemotePort);
                 handedOff = true;
-                await server.ServeReservedAsync(socket, endPoint, options.MaxMessageBytes, routeLimiter, context.RequestAborted)
+                await server.ServeReservedAsync(
+                        socket,
+                        endPoint,
+                        options.MaxMessageBytes,
+                        routeLimiter,
+                        options.ReceiveIdleTimeout,
+                        context.RequestAborted)
                     .ConfigureAwait(false);
             }
             catch when (!handedOff)

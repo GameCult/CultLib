@@ -785,7 +785,14 @@ namespace GameCult.Networking
         public CultNetSnapshotResponseRawMessage CreateShardSnapshotResponse(
             CultNetShardDescriptor shard,
             string messageId,
-            CultNetSnapshotRequestMessage? filter = null)
+            CultNetSnapshotRequestMessage? filter = null) =>
+            CreateShardSnapshotResponse(shard, messageId, filter, rowFilter: null);
+
+        internal CultNetSnapshotResponseRawMessage CreateShardSnapshotResponse(
+            CultNetShardDescriptor shard,
+            string messageId,
+            CultNetSnapshotRequestMessage? filter,
+            Func<CultDocumentDescriptor, CultRecordKey, bool>? rowFilter)
         {
             ThrowIfDisposed();
             if (shard == null) throw new ArgumentNullException(nameof(shard));
@@ -818,7 +825,9 @@ namespace GameCult.Networking
                 Projection = CultNetSelectionProjections.Document
             };
             bool RowFilter(CultDocumentDescriptor descriptor, CultRecordKey key) =>
-                !string.IsNullOrWhiteSpace(key.Value) && shard.Matches(descriptor.SchemaId, key);
+                !string.IsNullOrWhiteSpace(key.Value) &&
+                shard.Matches(descriptor.SchemaId, key) &&
+                (rowFilter == null || rowFilter(descriptor, key));
 
             // R-G: one evaluation answers the whole shard snapshot, not a loop that re-filters and
             // re-sorts the shard's row set once per 200-row page.
