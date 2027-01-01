@@ -55,6 +55,7 @@ const MAX_STREAM_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_HANDSHAKES: usize = 128;
 const MAX_ENDPOINT_CONNECTIONS: usize = 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ALLOW_LIST_COUNT: usize = 1_048_576;
 const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -666,7 +667,14 @@ async fn drive_stream_send(
     mut rx: mpsc::Receiver<StreamOutboundWrite>,
     mut cancel_rx: watch::Receiver<bool>,
     mut peer_reset_rx: watch::Receiver<bool>,
+    mut local_close_rx: watch::Receiver<bool>,
 ) -> SendOutcome {
+    let mut graceful_deadline: Option<tokio::time::Instant> = if *local_close_rx.borrow() {
+        Some(tokio::time::Instant::now() + GRACEFUL_CLOSE_TIMEOUT)
+    } else {
+        None
+    };
+
     loop {
         if *cancel_rx.borrow() {
             let code = entry.abort_code.load(Ordering::Acquire);
@@ -674,6 +682,10 @@ async fn drive_stream_send(
             return SendOutcome::Cancelled;
         }
         if *peer_reset_rx.borrow() {
+            return SendOutcome::Cancelled;
+        }
+        if graceful_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
+            let _ = send.reset(VarInt::from_u32(0));
             return SendOutcome::Cancelled;
         }
         tokio::select! {
@@ -690,6 +702,15 @@ async fn drive_stream_send(
                     return SendOutcome::Cancelled;
                 }
             }
+            res = local_close_rx.changed(), if graceful_deadline.is_none() => {
+                if res.is_ok() && *local_close_rx.borrow_and_update() {
+                    graceful_deadline = Some(tokio::time::Instant::now() + GRACEFUL_CLOSE_TIMEOUT);
+                }
+            }
+            _ = async { tokio::time::sleep_until(graceful_deadline.unwrap()).await }, if graceful_deadline.is_some() => {
+                let _ = send.reset(VarInt::from_u32(0));
+                return SendOutcome::Cancelled;
+            }
             cmd = rx.recv() => {
                 match cmd {
                     Some(StreamOutboundWrite { data, fin, _reservation }) => {
@@ -698,8 +719,59 @@ async fn drive_stream_send(
                             let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
                             return SendOutcome::Cancelled;
                         }
-                        if !data.is_empty() && send.write_all(&data).await.is_err() {
-                            return SendOutcome::Error(1);
+                        if !data.is_empty() {
+                            let write_res = if let Some(dl) = graceful_deadline {
+                                tokio::select! {
+                                    biased;
+                                    res = cancel_rx.changed() => {
+                                        let _ = res;
+                                        let code = entry.abort_code.load(Ordering::Acquire);
+                                        let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                                        return SendOutcome::Cancelled;
+                                    }
+                                    _ = tokio::time::sleep_until(dl) => {
+                                        let _ = send.reset(VarInt::from_u32(0));
+                                        return SendOutcome::Cancelled;
+                                    }
+                                    r = send.write_all(&data) => r,
+                                }
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    res = cancel_rx.changed() => {
+                                        let _ = res;
+                                        let code = entry.abort_code.load(Ordering::Acquire);
+                                        let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                                        return SendOutcome::Cancelled;
+                                    }
+                                    res = local_close_rx.changed() => {
+                                        if res.is_ok() && *local_close_rx.borrow_and_update() {
+                                            let dl = tokio::time::Instant::now() + GRACEFUL_CLOSE_TIMEOUT;
+                                            graceful_deadline = Some(dl);
+                                            tokio::select! {
+                                                biased;
+                                                res2 = cancel_rx.changed() => {
+                                                    let _ = res2;
+                                                    let code = entry.abort_code.load(Ordering::Acquire);
+                                                    let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                                                    return SendOutcome::Cancelled;
+                                                }
+                                                _ = tokio::time::sleep_until(dl) => {
+                                                    let _ = send.reset(VarInt::from_u32(0));
+                                                    return SendOutcome::Cancelled;
+                                                }
+                                                r = send.write_all(&data) => r,
+                                            }
+                                        } else {
+                                            send.write_all(&data).await
+                                        }
+                                    }
+                                    r = send.write_all(&data) => r,
+                                }
+                            };
+                            if write_res.is_err() {
+                                return SendOutcome::Error(1);
+                            }
                         }
                         if *cancel_rx.borrow() {
                             let code = entry.abort_code.load(Ordering::Acquire);
@@ -846,7 +918,15 @@ async fn drive_stream(
     let send_fut = async {
         match (send, rx) {
             (Some(s), Some(r)) => {
-                drive_stream_send(Arc::clone(&entry), s, r, cancel_rx.clone(), peer_reset_rx).await
+                drive_stream_send(
+                    Arc::clone(&entry),
+                    s,
+                    r,
+                    cancel_rx.clone(),
+                    peer_reset_rx,
+                    entry.local_close_tx.subscribe(),
+                )
+                .await
             }
             _ => SendOutcome::Finished,
         }
@@ -1681,7 +1761,10 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
         let entry_clone = Arc::clone(&conn_entry);
         spawn_on_runtime(&guard.inner, async move {
             let connect_res = tokio::select! {
-                res = ep_clone.endpoint.connect(remote_addr, &server_name, expected_peer) => Some(res),
+                res = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    ep_clone.endpoint.connect(remote_addr, &server_name, expected_peer),
+                ) => Some(res),
                 changed = cancel_rx.changed() => {
                     let _ = changed;
                     None
@@ -1691,11 +1774,19 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
                 None => {
                     emit_connection_shutdown_once(&inner_clone, &entry_clone, 0, "closed locally");
                 }
-                Some(Err(err)) => {
+                Some(Err(_elapsed)) => {
+                    emit_connection_shutdown_once(
+                        &inner_clone,
+                        &entry_clone,
+                        1,
+                        "connection handshake timed out",
+                    );
+                }
+                Some(Ok(Err(err))) => {
                     let reason = err.to_string();
                     emit_connection_shutdown_once(&inner_clone, &entry_clone, 1, &reason);
                 }
-                Some(Ok(quic_conn)) => {
+                Some(Ok(Ok(quic_conn))) => {
                     {
                         let conn_state = entry_clone.state.lock().unwrap_or_else(|e| e.into_inner());
                         if *cancel_rx.borrow() || conn_state.shutdown_emitted {
@@ -1716,6 +1807,17 @@ pub unsafe extern "C" fn cultnet_quic_connection_open(
                         }
                         if let Ok(mut p) = entry_clone.peer_id.lock() {
                             *p = Some(remote_pid);
+                        }
+                        if expected_peer.is_none() && !ep_clone.endpoint.is_peer_allowed(remote_pid) {
+                            drop(conn_state);
+                            quic_conn.close(0, b"peer trust revoked");
+                            emit_connection_shutdown_once(
+                                &inner_clone,
+                                &entry_clone,
+                                0,
+                                "peer trust revoked",
+                            );
+                            return;
                         }
                         if !inner_clone.try_push_lifecycle_event(
                             CultNetQuicEvent {

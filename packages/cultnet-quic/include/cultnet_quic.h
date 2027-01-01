@@ -181,6 +181,12 @@ CULTNET_QUIC_API int32_t cultnet_quic_stream_open(
     int32_t bidirectional,
     uint64_t* out_stream_id);
 
+/* Enqueues up to length bytes on stream_id (and optional FIN when fin != 0).
+ * Maximum single send length and per-stream queued outbound byte budget are capped at
+ * MAX_STREAM_OUTBOUND_BYTES (4 MiB = 4 * 1024 * 1024 bytes): larger payloads return
+ * CULTNET_QUIC_ERR_BAD_ARGUMENT, and exceeding the per-stream budget returns
+ * CULTNET_QUIC_ERR_BACKPRESSURE.
+ */
 CULTNET_QUIC_API int32_t cultnet_quic_stream_send(
     void* runtime,
     uint64_t stream_id,
@@ -188,11 +194,18 @@ CULTNET_QUIC_API int32_t cultnet_quic_stream_send(
     int32_t length,
     int32_t fin);
 
+/* Closes stream_id. error_code == 0 performs a bounded graceful close (draining queued
+ * outbound writes + FIN before timing out); non-zero resets/stops immediately with error_code.
+ */
 CULTNET_QUIC_API void cultnet_quic_stream_close(
     void* runtime,
     uint64_t stream_id,
     uint64_t error_code);
 
+/* Polls the next queued runtime event.
+ * timeout_ms == 0 polls non-blocking; timeout_ms > 0 waits up to timeout_ms milliseconds;
+ * negative timeout_ms (< 0) waits indefinitely until an event arrives or the runtime closes.
+ */
 CULTNET_QUIC_API int32_t cultnet_quic_next_event(
     void* runtime,
     int32_t timeout_ms,
