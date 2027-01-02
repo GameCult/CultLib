@@ -36,3 +36,49 @@ test("codecs.slots decode defines __proto__ as an own data property without prot
   assert.equal((decoded as { polluted?: boolean }).polluted, undefined);
   assert.equal(decoded.normal, "ok");
 });
+
+test("codecs.slots rejects null on present(...) non-optional reference slots on encode and decode", () => {
+  const inner = codecs.slots<{ tag: string }>({
+    0: ["tag", codecs.present(codecs.string)],
+  });
+  const choice = codecs.union<{ kind: "A" }>("Choice", {
+    0: ["A", codecs.unit],
+  });
+  const rec = codecs.slots<{
+    path: string;
+    items: string[];
+    nested: { tag: string };
+    choice: { kind: "A" };
+    lazyPath: string;
+    legacyOpt: string | null;
+  }>({
+    0: ["path", codecs.present(codecs.string)],
+    1: ["items", codecs.present(codecs.list(codecs.string))],
+    2: ["nested", codecs.present(inner)],
+    3: ["choice", codecs.present(choice)],
+    4: ["lazyPath", codecs.lazy(() => codecs.present(codecs.string))],
+    5: ["legacyOpt", codecs.string],
+  });
+
+  const valid = {
+    path: "a/b",
+    items: ["x"],
+    nested: { tag: "t" },
+    choice: { kind: "A" as const },
+    lazyPath: "z",
+    legacyOpt: null,
+  };
+  assert.deepEqual(rec.decode(rec.encode(valid)), valid);
+
+  assert.throws(() => rec.encode({ ...valid, path: null as unknown as string }), /path \(slot 0\): expected a present value, found nil/);
+  assert.throws(() => rec.encode({ ...valid, items: null as unknown as string[] }), /items \(slot 1\): expected a present value, found nil/);
+  assert.throws(() => rec.encode({ ...valid, nested: null as unknown as { tag: string } }), /nested \(slot 2\): expected a present value, found nil/);
+  assert.throws(() => rec.encode({ ...valid, choice: null as unknown as { kind: "A" } }), /choice \(slot 3\): expected a present value, found nil/);
+  assert.throws(() => rec.encode({ ...valid, lazyPath: null as unknown as string }), /lazyPath \(slot 4\): expected a present value, found nil/);
+
+  assert.throws(() => rec.decode([null, ["x"], ["t"], [0, []], "z", null]), /path \(slot 0\): expected a present value, found nil/);
+  assert.throws(() => rec.decode(["a/b", null, ["t"], [0, []], "z", null]), /items \(slot 1\): expected a present value, found nil/);
+  assert.throws(() => rec.decode(["a/b", ["x"], null, [0, []], "z", null]), /nested \(slot 2\): expected a present value, found nil/);
+  assert.throws(() => rec.decode(["a/b", ["x"], ["t"], null, "z", null]), /choice \(slot 3\): expected a present value, found nil/);
+  assert.throws(() => rec.decode(["a/b", ["x"], ["t"], [0, []], null, null]), /lazyPath \(slot 4\): expected a present value, found nil/);
+});
