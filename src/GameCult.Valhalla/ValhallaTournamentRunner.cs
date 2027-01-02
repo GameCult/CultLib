@@ -48,6 +48,10 @@ namespace GameCult.Valhalla
             if (brainFactory == null) throw new ArgumentNullException(nameof(brainFactory));
             if (mirrors < 1) throw new ArgumentOutOfRangeException(nameof(mirrors), "Mirrors must be >= 1.");
             if (maxParallelism < 1) throw new ArgumentOutOfRangeException(nameof(maxParallelism), "MaxParallelism must be >= 1.");
+            if (openSkillConfig != null)
+            {
+                OpenSkillEngine.ValidateConfig(openSkillConfig, nameof(openSkillConfig));
+            }
 
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -152,8 +156,21 @@ namespace GameCult.Valhalla
             for (int i = 0; i < fixtureResults.Length; i++)
             {
                 MatchFixtureResult res = fixtureResults[i];
+                bool hasAnySideFault = false;
+                for (int s = 0; s < res.SideResults.Count; s++)
+                {
+                    if (res.SideResults[s].Faulted)
+                    {
+                        hasAnySideFault = true;
+                        break;
+                    }
+                }
+                bool isHostFault = res.EndReason == MatchEndReason.Faulted && !hasAnySideFault;
                 bool hasCpuForfeit = res.HasCpuForfeit;
-                bool ratedMatch = (res.EndReason == MatchEndReason.Completed || res.EndReason == MatchEndReason.Timeout) && !hasCpuForfeit;
+                bool ratedMatch = (res.EndReason == MatchEndReason.Completed || res.EndReason == MatchEndReason.Timeout) &&
+                                  !hasCpuForfeit &&
+                                  !hasAnySideFault &&
+                                  res.TickCount > 0;
 
                 if (ratedMatch)
                 {
@@ -172,6 +189,10 @@ namespace GameCult.Valhalla
                 else if (hasCpuForfeit && res.EndReason != MatchEndReason.Disqualified)
                 {
                     warnings.Add($"Fixture {res.Fixture.FixtureIndex} ({res.Fixture.ScenarioId}:{res.Fixture.Seed}) had a CPU-forfeited side and was excluded from OpenSkill.");
+                }
+                else if ((res.EndReason == MatchEndReason.Completed || res.EndReason == MatchEndReason.Timeout) && (hasAnySideFault || res.TickCount <= 0))
+                {
+                    warnings.Add($"Fixture {res.Fixture.FixtureIndex} ({res.Fixture.ScenarioId}:{res.Fixture.Seed}) ended with {res.EndReason} (TickCount={res.TickCount}, SideFault={hasAnySideFault}) and was excluded from OpenSkill.");
                 }
                 else
                 {
@@ -196,17 +217,6 @@ namespace GameCult.Valhalla
                         }
                     }
                 }
-
-                bool hasAnySideFault = false;
-                for (int s = 0; s < res.SideResults.Count; s++)
-                {
-                    if (res.SideResults[s].Faulted)
-                    {
-                        hasAnySideFault = true;
-                        break;
-                    }
-                }
-                bool isHostFault = res.EndReason == MatchEndReason.Faulted && !hasAnySideFault;
 
                 for (int s = 0; s < res.SideResults.Count; s++)
                 {

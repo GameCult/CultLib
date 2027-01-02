@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -691,8 +692,8 @@ namespace GameCult.Valhalla.Tests
                 id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
                 ts,
                 mirrors: 2);
-            var incumbentSlot = new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", Sha("ont"), Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 8.0,
-                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 8.0) });
+            var incumbentSlot = new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", Sha("ont"), Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 25.0 / 3.0,
+                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 25.0 / 3.0) });
 
             // Sigma <= 0 rejected
             var zeroSigmaLb = baseRun.Leaderboard.Select(e => e.BotId == "cand"
@@ -715,8 +716,8 @@ namespace GameCult.Valhalla.Tests
             // Empty OntologyDigest with PolicyDsl rejected
             var emptyOntMeta = new BenchmarkRunMetadata("gate-no-ont", ts, BenchmarkTrack.Eval, cfg.VerseId, cfg.LeagueId, cfg.Revision, cfg.CodeRev, cfg.CatalogRev,
                 "", hc, cfg.CpuBudgetMs, cfg.CpuPolicy, cfg.Roster, null, baseRun.Fixtures.Count, seeds.Length, 2);
-            var noOntInc = new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", "", Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 8.0,
-                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 8.0) });
+            var noOntInc = new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", "", Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 25.0 / 3.0,
+                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 25.0 / 3.0) });
             PromotionGate.Evaluate(new BenchmarkRunResult(emptyOntMeta, baseRun.Leaderboard, baseRun.Fixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings), "cand", noOntInc)
                 .Accepted.Should().BeFalse();
 
@@ -794,12 +795,13 @@ namespace GameCult.Valhalla.Tests
             var fxCandInc = new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" });
             var fxUnrel1 = new MatchFixture(1, "s1", 2, "", roster.Sides.ToArray(), new[] { "unrelated1", "unrelated2" });
             var fxUnrel2 = new MatchFixture(2, "s1", 3, "", roster.Sides.ToArray(), new[] { "unrelated1", "unrelated2" });
+            double ndAvgCpuMs = (10 * 1000.0 / Stopwatch.Frequency) / 3;
             var nonDilutedRun = new BenchmarkRunResult(
                 new BenchmarkRunMetadata("nd", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 3, 3, 1),
                 new[]
                 {
-                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, 0.1, 0.1, ndOpenSkill.GetConservativeMu("cand"), ndOpenSkill.GetElo("cand"), candNdRating.Mu, candNdRating.Sigma, roleC, emptyM, Sha("ont")),
-                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, 0.1, 0.1, ndOpenSkill.GetConservativeMu("inc"), ndOpenSkill.GetElo("inc"), incNdRating.Mu, incNdRating.Sigma, roleC, emptyM, Sha("ont"))
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, ndAvgCpuMs, 0.1, ndOpenSkill.GetConservativeMu("cand"), ndOpenSkill.GetElo("cand"), candNdRating.Mu, candNdRating.Sigma, roleC, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, ndAvgCpuMs, 0.1, ndOpenSkill.GetConservativeMu("inc"), ndOpenSkill.GetElo("inc"), incNdRating.Mu, incNdRating.Sigma, roleC, emptyM, Sha("ont"))
                 },
                 new[]
                 {
@@ -866,12 +868,15 @@ namespace GameCult.Valhalla.Tests
                 cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont2"),
                 cpuWarmupCalls: 0, cpuConsecutiveViolationsToForfeit: 1);
             var fx1 = new MatchFixture(0, "s1", 1, "m0", roster.Sides.ToArray(), new[] { "inc", "cand" });
+            string[] pairHashes = { Sha("inc"), Sha("cand") };
             MatchFixtureResult mrWarm = ValhallaMatchRunner.Run(new PipelineTestHost(cfgWarm, 3, "cand"), fx1,
                 new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
-                captureReplay: true);
+                captureReplay: true,
+                submissionHashes: pairHashes);
             MatchFixtureResult mrDefault = ValhallaMatchRunner.Run(new PipelineTestHost(cfgDefault, 3, "cand"), fx1,
                 new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
-                captureReplay: true);
+                captureReplay: true,
+                submissionHashes: pairHashes);
 
             byte[] warmBytes = mrWarm.Replay!.ToBytes();
             ValhallaReplayEnvelope decodedWarm = ValhallaReplayEnvelope.Read(warmBytes);
@@ -881,7 +886,8 @@ namespace GameCult.Valhalla.Tests
             ValhallaReplayVerifier.Verify(decodedWarm, mrWarm.Replay!).IsMatch.Should().BeTrue();
             ValhallaReplayVerifier.Verify(mrWarm.Replay, mrDefault.Replay!).IsMatch.Should().BeFalse();
             ValhallaReplayVerifier.Verify(mrWarm.Replay, new PipelineTestHost(cfgDefault, 3, "cand"), fx1,
-                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) })
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
+                pairHashes)
                 .IsMatch.Should().BeFalse();
 
             var cfgWarmConsecDiff = new VerseConfig("escort", 2, "escort", "code2", "cat2", hc, roster, 1.0, 0.1,
@@ -889,10 +895,12 @@ namespace GameCult.Valhalla.Tests
                 cpuWarmupCalls: 2, cpuConsecutiveViolationsToForfeit: 1);
             MatchFixtureResult mrConsecDiff = ValhallaMatchRunner.Run(new PipelineTestHost(cfgWarmConsecDiff, 3, "cand"), fx1,
                 new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
-                captureReplay: true);
+                captureReplay: true,
+                submissionHashes: pairHashes);
             ValhallaReplayVerifier.Verify(mrWarm.Replay, mrConsecDiff.Replay!).IsMatch.Should().BeFalse();
             ValhallaReplayVerifier.Verify(mrWarm.Replay, new PipelineTestHost(cfgWarmConsecDiff, 3, "cand"), fx1,
-                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) })
+                new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
+                pairHashes)
                 .IsMatch.Should().BeFalse();
 
             // 2. P3d & P3b: Warmup within budget finishes Ok & passes gate; exceeding gate limits or 0 post-warmup calls fails
@@ -1368,8 +1376,8 @@ namespace GameCult.Valhalla.Tests
                 id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
                 ts, mirrors: 2);
             var incumbent = new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", Sha("ont"), Sha("inc"), ts, "prev",
-                0.0, 1200.0, 25.0, 8.0,
-                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 8.0) });
+                0.0, 1200.0, 25.0, 25.0 / 3.0,
+                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 25.0 / 3.0) });
             PromotionGate.Evaluate(baseRun, "cand", incumbent).Accepted.Should().BeTrue();
 
             // 1. Forged Mu/Sigma/ConservativeScore (even when ConservativeScore == Mu - 3 * Sigma) rejected via OpenSkill replay
@@ -1434,7 +1442,7 @@ namespace GameCult.Valhalla.Tests
                 Assert.Throws<ArgumentException>(() =>
                     new BotCandidateSpec("cand", "v1", "l1", "dsl", "s", SubmissionKind.BuiltIn, Sha("cand"), ts, ontologyDigest: badOnt));
                 Assert.Throws<ArgumentException>(() =>
-                    new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", badOnt, Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 8.0));
+                    new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", badOnt, Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 25.0 / 3.0));
                 Assert.Throws<ArgumentException>(() =>
                     new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.BuiltIn, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 1, 0.1, 0.1,
                         0.0, 1200.0, 25.0, 25.0 / 3.0, new Dictionary<string, int>(StringComparer.Ordinal), new Dictionary<string, double>(StringComparer.Ordinal), badOnt));
@@ -1491,8 +1499,8 @@ namespace GameCult.Valhalla.Tests
                 },
                 new Dictionary<string, string>(StringComparer.Ordinal) { ["cand"] = Sha("cand"), ["inc"] = Sha("inc"), ["other"] = Sha("other") },
                 Array.Empty<string>());
-            var asymInc = new ChampionSlot("asym", "asym", "dsl", "s", "inc", hc, 1, "c1", "k1", Sha("ont"), Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 8.0,
-                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 8.0) });
+            var asymInc = new ChampionSlot("asym", "asym", "dsl", "s", "inc", hc, 1, "c1", "k1", Sha("ont"), Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 25.0 / 3.0,
+                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 25.0 / 3.0) });
             PromotionVerdict asymVerdict = PromotionGate.Evaluate(asymRun, "cand", asymInc, minMatches: 1, minMatchesPerRole: 1);
             asymVerdict.Accepted.Should().BeFalse();
             asymVerdict.Reasons.Should().Contain(r => r.Contains("Incumbent role 'convoy'"));
@@ -1542,6 +1550,222 @@ namespace GameCult.Valhalla.Tests
             }
         }
 
+        [Test]
+        public void R5_PromotionGateBypasses_ChampionValidation_TournamentPreValidation_AndMatchFaultIsolation()
+        {
+            var hc = HostDeterminismClass.Current();
+            var roster = VerseRosterSpec.Symmetric(2, 1, "contender");
+            var cfg = new VerseConfig("v1", 1, "l1", "c1", "k1", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont"));
+            var ts = new DateTimeOffset(2027, 1, 2, 4, 0, 0, TimeSpan.Zero);
+            var seeds = new[] { new ScenarioSeedSpec("s1", 1), new ScenarioSeedSpec("s1", 2) };
+            var bots = new[] { "inc", "cand" };
+            var meta = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), Sha("ont")),
+                ["cand"] = new BotEntryMeta("dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), Sha("ont"))
+            };
+
+            BenchmarkRunResult baseRun = ValhallaTournamentRunner.Run(
+                "r5-base", BenchmarkTrack.Eval, cfg, seeds, bots, meta,
+                () => new PipelineTestHost(cfg, 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts, mirrors: 2);
+            var incumbent = new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", Sha("ont"), Sha("inc"), ts, "prev",
+                0.0, 1200.0, 25.0, 25.0 / 3.0,
+                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 25.0 / 3.0) });
+
+            // 1. Blocker 4.1: OpenSkillConfig null smuggling rejected (meta.OpenSkillConfig == null vs custom expectedOpenSkillConfig)
+            var customOs = new OpenSkillConfig(initialMu: 50.0, initialSigma: 10.0);
+            PromotionVerdict nullSmuggle = PromotionGate.Evaluate(baseRun, "cand", incumbent, expectedOpenSkillConfig: customOs);
+            nullSmuggle.Accepted.Should().BeFalse();
+            nullSmuggle.Reasons.Should().Contain(r => r.Contains("OpenSkillConfig"));
+
+            // 2. Blocker 4.2: Zero-tick Timeout fixture rejected as HasZeroDecisionCompletedFixture AND excluded from isRated
+            var zeroTimeoutFx = new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" });
+            var emptyM = new Dictionary<string, double>(StringComparer.Ordinal);
+            var roleC = new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 2 };
+            var osZeroTimeout = new OpenSkillEngine();
+            osZeroTimeout.EnsureBot("cand");
+            osZeroTimeout.EnsureBot("inc");
+            // Only fixture 1 (TickCount > 0) would be rated if zero-tick Timeout is excluded
+            osZeroTimeout.UpdateMatch(new[] { new TeamPerformance(1, new[] { "cand" }), new TeamPerformance(2, new[] { "inc" }) });
+            double fx1AvgCpu = (10 * 1000.0 / Stopwatch.Frequency) / 3;
+            var zeroTimeoutRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("r5-zt", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 2, 2, 1),
+                new[]
+                {
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 2, 1, 0, 0, 0, 0, 3, fx1AvgCpu, 0.1,
+                        osZeroTimeout.GetConservativeMu("cand"), osZeroTimeout.GetElo("cand"), osZeroTimeout.GetRating("cand").Mu, osZeroTimeout.GetRating("cand").Sigma, roleC, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 2, 0, 1, 0, 0, 0, 3, fx1AvgCpu, 0.1,
+                        osZeroTimeout.GetConservativeMu("inc"), osZeroTimeout.GetElo("inc"), osZeroTimeout.GetRating("inc").Mu, osZeroTimeout.GetRating("inc").Sigma, roleC, emptyM, Sha("ont"))
+                },
+                new[]
+                {
+                    new MatchFixtureResult(zeroTimeoutFx, MatchEndReason.Timeout, 0.0, tickCount: 0, 0UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 0, 0, 0.0, emptyM),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 0, 0, 0.0, emptyM)
+                    }, null),
+                    new MatchFixtureResult(new MatchFixture(1, "s1", 2, "", roster.Sides.ToArray(), new[] { "cand", "inc" }), MatchEndReason.Completed, 0.3, tickCount: 3, 2UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 10, 3, 0.1, emptyM),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null)
+                },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["cand"] = Sha("cand"), ["inc"] = Sha("inc") },
+                Array.Empty<string>());
+            PromotionVerdict ztVerdict = PromotionGate.Evaluate(zeroTimeoutRun, "cand", incumbent, minCompletionRate: 0.5);
+            ztVerdict.Accepted.Should().BeFalse();
+            ztVerdict.Reasons.Should().Contain(r => r.Contains("0-tick"));
+
+            // Also verify zero-tick Timeout is excluded from isRated (even if forged ratings included it)
+            var osForgedBoth = new OpenSkillEngine();
+            osForgedBoth.EnsureBot("cand");
+            osForgedBoth.EnsureBot("inc");
+            osForgedBoth.UpdateMatch(new[] { new TeamPerformance(1, new[] { "cand" }), new TeamPerformance(2, new[] { "inc" }) });
+            osForgedBoth.UpdateMatch(new[] { new TeamPerformance(1, new[] { "cand" }), new TeamPerformance(2, new[] { "inc" }) });
+            var forgedZeroTimeoutRun = new BenchmarkRunResult(
+                zeroTimeoutRun.Metadata,
+                new[]
+                {
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 2, 2, 0, 0, 0, 0, 3, fx1AvgCpu, 0.1,
+                        osForgedBoth.GetConservativeMu("cand"), osForgedBoth.GetElo("cand"), osForgedBoth.GetRating("cand").Mu, osForgedBoth.GetRating("cand").Sigma, roleC, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 2, 0, 2, 0, 0, 0, 3, fx1AvgCpu, 0.1,
+                        osForgedBoth.GetConservativeMu("inc"), osForgedBoth.GetElo("inc"), osForgedBoth.GetRating("inc").Mu, osForgedBoth.GetRating("inc").Sigma, roleC, emptyM, Sha("ont"))
+                },
+                zeroTimeoutRun.Fixtures,
+                zeroTimeoutRun.SubmissionHashesByBotId,
+                Array.Empty<string>());
+            PromotionGate.Evaluate(forgedZeroTimeoutRun, "cand", incumbent, minCompletionRate: 0.5)
+                .Reasons.Should().Contain(r => r.Contains("recomputed fixture ratings"));
+
+            // 3. Blocker 4.3: Side-faulted Completed fixture excluded from isRated (must not distort OpenSkill ratings)
+            var osSideFaultedForged = new OpenSkillEngine();
+            osSideFaultedForged.EnsureBot("cand");
+            osSideFaultedForged.EnsureBot("inc");
+            osSideFaultedForged.UpdateMatch(new[] { new TeamPerformance(1, new[] { "cand" }), new TeamPerformance(2, new[] { "inc" }) });
+            var sideFaultedCompletedRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("r5-sf", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1),
+                new[]
+                {
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, fx1AvgCpu, 0.1,
+                        osSideFaultedForged.GetConservativeMu("cand"), osSideFaultedForged.GetElo("cand"), osSideFaultedForged.GetRating("cand").Mu, osSideFaultedForged.GetRating("cand").Sigma,
+                        new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 1 }, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 1, 3, fx1AvgCpu, 0.1,
+                        osSideFaultedForged.GetConservativeMu("inc"), osSideFaultedForged.GetElo("inc"), osSideFaultedForged.GetRating("inc").Mu, osSideFaultedForged.GetRating("inc").Sigma,
+                        new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 1 }, emptyM, Sha("ont"))
+                },
+                new[]
+                {
+                    new MatchFixtureResult(new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" }), MatchEndReason.Completed, 0.3, 3, 1UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 10, 3, 0.1, emptyM),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, faulted: true, "boom", 10, 3, 0.1, emptyM)
+                    }, null)
+                },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["cand"] = Sha("cand"), ["inc"] = Sha("inc") },
+                Array.Empty<string>());
+            PromotionVerdict sfVerdict = PromotionGate.Evaluate(sideFaultedCompletedRun, "cand", incumbent);
+            sfVerdict.Accepted.Should().BeFalse();
+            sfVerdict.Reasons.Should().Contain(r => r.Contains("recomputed fixture ratings"));
+
+            // 4. Blocker 4.4: postWarmupAvgCpuMs > CpuBudgetMs rejected AND forged AvgCpuMs/MaxCpuMs rejected
+            long overBudgetTicks = (long)(Stopwatch.Frequency * 0.05); // 50 ms per call > 10 ms budget
+            double overAvgMs = (overBudgetTicks * 1000.0 / Stopwatch.Frequency) / 3;
+            var overBudgetRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("r5-overcpu", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1),
+                new[]
+                {
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, overAvgMs, overAvgMs,
+                        osSideFaultedForged.GetConservativeMu("cand"), osSideFaultedForged.GetElo("cand"), osSideFaultedForged.GetRating("cand").Mu, osSideFaultedForged.GetRating("cand").Sigma,
+                        new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 1 }, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, fx1AvgCpu, 0.1,
+                        osSideFaultedForged.GetConservativeMu("inc"), osSideFaultedForged.GetElo("inc"), osSideFaultedForged.GetRating("inc").Mu, osSideFaultedForged.GetRating("inc").Sigma,
+                        new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 1 }, emptyM, Sha("ont"))
+                },
+                new[]
+                {
+                    new MatchFixtureResult(new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" }), MatchEndReason.Completed, 0.3, 3, 1UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, overBudgetTicks, 3, overAvgMs, emptyM),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null)
+                },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["cand"] = Sha("cand"), ["inc"] = Sha("inc") },
+                Array.Empty<string>());
+            PromotionVerdict overCpuVerdict = PromotionGate.Evaluate(overBudgetRun, "cand", incumbent);
+            overCpuVerdict.Accepted.Should().BeFalse();
+            overCpuVerdict.Reasons.Should().Contain(r => r.Contains("post-warmup AvgCpuMs"));
+
+            LeaderboardEntry[] forgedCpuLb = baseRun.Leaderboard.Select(e => e.BotId == "cand"
+                ? new LeaderboardEntry(e.BotId, e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256,
+                    e.Status, e.Matches, e.Wins, e.Losses, e.Draws, e.Disqualified, e.Faulted, e.DecisionCalls,
+                    avgCpuMs: 99.9, maxCpuMs: 199.9, e.ConservativeScore, e.Elo, e.Mu, e.Sigma, e.RoleCounts, e.Metrics, e.OntologyDigest)
+                : e).ToArray();
+            PromotionVerdict forgedCpuVerdict = PromotionGate.Evaluate(
+                new BenchmarkRunResult(baseRun.Metadata, forgedCpuLb, baseRun.Fixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings),
+                "cand", incumbent);
+            forgedCpuVerdict.Accepted.Should().BeFalse();
+            forgedCpuVerdict.Reasons.Should().Contain(r => r.Contains("CPU telemetry"));
+
+            // 5. Blocker 3: ChampionHistoryEntry & ChampionSlot invariants
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                new ChampionHistoryEntry(1, ts, null, "b", "r", Sha("b"), 0.0, 1200.0, 25.0, 0.0));
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                new ChampionHistoryEntry(1, ts, null, "b", "r", Sha("b"), double.NaN, 1200.0, 25.0, 8.0));
+            Assert.Throws<ArgumentException>(() =>
+                new ChampionHistoryEntry(1, ts, null, "b", "r", Sha("b"), 99.0, 1200.0, 25.0, 8.0));
+            Assert.Throws<ArgumentException>(() =>
+                new ChampionSlot("v1", "l1", "dsl", "s", "b", hc, 1, "c1", "k1", Sha("ont"), Sha("b"), ts, "r", 99.0, 1200.0, 25.0, 8.0));
+
+            var h1 = new ChampionHistoryEntry(2, ts, null, "b1", "r1", Sha("b1"), 1.0, 1200.0, 25.0, 8.0);
+            var h2Same = new ChampionHistoryEntry(2, ts, null, "b2", "r2", Sha("b2"), 1.0, 1200.0, 25.0, 8.0);
+            var h2Lower = new ChampionHistoryEntry(1, ts, null, "b2", "r2", Sha("b2"), 1.0, 1200.0, 25.0, 8.0);
+            Assert.Throws<ArgumentException>(() =>
+                new ChampionSlot("v1", "l1", "dsl", "s", "b", hc, 1, "c1", "k1", Sha("ont"), Sha("b"), ts, "r", 1.0, 1200.0, 25.0, 8.0, new[] { h1, h2Same }));
+            Assert.Throws<ArgumentException>(() =>
+                new ChampionSlot("v1", "l1", "dsl", "s", "b", hc, 1, "c1", "k1", Sha("ont"), Sha("b"), ts, "r", 1.0, 1200.0, 25.0, 8.0, new[] { h1, h2Lower }));
+
+            // 6. High Friction: ValhallaTournamentRunner validates openSkillConfig BEFORE calling hostFactory/brainFactory
+            int hostsCreated = 0;
+            int brainsCreated = 0;
+            var badOs = new OpenSkillConfig(initialSigma: -1.0);
+            Assert.Throws<ArgumentException>(() => ValhallaTournamentRunner.Run(
+                "r5-bad-os", BenchmarkTrack.Quick, cfg, seeds, bots, meta,
+                () => { Interlocked.Increment(ref hostsCreated); return new PipelineTestHost(cfg, 2); },
+                id => { Interlocked.Increment(ref brainsCreated); return new TestBrain(id, 0, (t, s) => new[] { (byte)t }); },
+                ts, openSkillConfig: badOs));
+            hostsCreated.Should().Be(0);
+            brainsCreated.Should().Be(0);
+
+            // 7. High Friction: ValhallaMatchRunner isolates bad replay event ticks / side IDs AND clears _faultedSide across caught side faults on the same step
+            var fxSingle = new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "inc", "cand" });
+            foreach (HostFaultMode replayBadMode in new[] { HostFaultMode.BadReplayEventTick, HostFaultMode.BadReplaySideId })
+            {
+                MatchFixtureResult badReplayRes = ValhallaMatchRunner.Run(
+                    new HostFaultProbeHost(cfg, replayBadMode),
+                    fxSingle,
+                    new[] { new TestBrain("inc", 0, (t, s) => new[] { (byte)t }), new TestBrain("cand", 0, (t, s) => new[] { (byte)t }) },
+                    captureReplay: true);
+                badReplayRes.EndReason.Should().Be(MatchEndReason.Faulted);
+                badReplayRes.Replay.Should().BeNull();
+                badReplayRes.SideResults.Should().OnlyContain(sr => !sr.Faulted);
+            }
+
+            MatchFixtureResult sameStepRes = ValhallaMatchRunner.Run(
+                new HostFaultProbeHost(cfg, HostFaultMode.RecoverSide0AndHostThrowSameStep),
+                fxSingle,
+                new[]
+                {
+                    new TestBrain("inc", 0, (t, s) => throw new InvalidOperationException("side0 caught boom")),
+                    new TestBrain("cand", 0, (t, s) => new[] { (byte)t })
+                });
+            sameStepRes.EndReason.Should().Be(MatchEndReason.Faulted);
+            sameStepRes.FaultMessage.Should().Contain("same step host boom");
+            sameStepRes.SideResults.Should().OnlyContain(sr => !sr.Faulted);
+        }
+
         private enum HostFaultMode
         {
             None,
@@ -1562,7 +1786,10 @@ namespace GameCult.Valhalla.Tests
             LoopHeaderTickCountThrow,
             LoopHeaderTickCountRogueOce,
             RecoverTick1AndHostThrowTick2Step,
-            SimTimeThrowWithValidHigherTick
+            SimTimeThrowWithValidHigherTick,
+            BadReplayEventTick,
+            BadReplaySideId,
+            RecoverSide0AndHostThrowSameStep
         }
 
         private sealed class HostFaultProbeHost : IVerseHost<TestBrain>
@@ -1625,6 +1852,21 @@ namespace GameCult.Valhalla.Tests
                 {
                     throw new InvalidOperationException("tick 2 host step boom");
                 }
+                if (_mode == HostFaultMode.RecoverSide0AndHostThrowSameStep)
+                {
+                    try
+                    {
+                        if (decisionMeter != null) decisionMeter.Measure(0, () => _brains[0].Decide(_tick, 0));
+                        else _brains[0].Decide(_tick, 0);
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // host caught side 0 exception
+                    }
+                    if (decisionMeter != null) decisionMeter.Measure(1, () => _brains[1].Decide(_tick, 1));
+                    else _brains[1].Decide(_tick, 1);
+                    throw new InvalidOperationException("same step host boom");
+                }
                 for (int s = 0; s < _brains.Count; s++)
                 {
                     int captured = s;
@@ -1673,10 +1915,22 @@ namespace GameCult.Valhalla.Tests
             {
                 if (_mode == HostFaultMode.DrainCommandsThrow && _tick >= 2) throw new InvalidOperationException("Drain boom");
                 if (_mode == HostFaultMode.DrainCommandsRogueOce) throw new OperationCanceledException();
+                if (_mode == HostFaultMode.BadReplaySideId) return new[] { new RecordedSideCommand(99, new byte[] { 1 }) };
                 return new[] { new RecordedSideCommand(0, new byte[] { 1 }) };
             }
 
-            public IReadOnlyList<RecordedSystemEvent> DrainSystemEvents() => Array.Empty<RecordedSystemEvent>();
+            public IReadOnlyList<RecordedSystemEvent> DrainSystemEvents()
+            {
+                if (_mode == HostFaultMode.BadReplayEventTick && _tick >= 2)
+                {
+                    return new[]
+                    {
+                        new RecordedSystemEvent(2L, RecordedSystemEventKind.HostDiagnostic, Array.Empty<byte>()),
+                        new RecordedSystemEvent(1L, RecordedSystemEventKind.HostDiagnostic, Array.Empty<byte>())
+                    };
+                }
+                return Array.Empty<RecordedSystemEvent>();
+            }
         }
 
         private sealed class StreamingOversizeEnvelopeStream : Stream

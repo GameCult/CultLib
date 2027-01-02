@@ -335,7 +335,7 @@ namespace GameCult.Valhalla.Tests
                 bw.Write("duelist");
                 bw.Write("c");
                 bw.Write("k");
-                bw.Write("ont");
+                bw.Write(Sha("ont"));
                 bw.Write("s");
                 bw.Write(42);
                 bw.Write("std");
@@ -502,7 +502,7 @@ namespace GameCult.Valhalla.Tests
                 bw.Write("duelist");
                 bw.Write("c");
                 bw.Write("k");
-                bw.Write("ont");
+                bw.Write(Sha("ont"));
                 bw.Write("s");
                 bw.Write(42);
                 bw.Write("std");
@@ -551,6 +551,77 @@ namespace GameCult.Valhalla.Tests
             var asymVerifyHost = new DeterministicTestHost(asymCfg, completeAtTick: 3);
             ValhallaReplayVerifier.Verify(asymEnv, asymVerifyHost, asymSwappedFixture, normalBrains).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
             asymVerifyHost.TickCount.Should().Be(0);
+
+            // R5 High Friction: Seekable stream > MaxEnvelopeBytes rejected, invalid OntologyDigest rejected, empty SubmissionHashes rejected in Verify
+            using (var seekableOversize = new SeekableOversizeStream(ValhallaReplayEnvelope.MaxEnvelopeBytes + 1))
+            {
+                Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(seekableOversize));
+            }
+            Assert.Throws<ArgumentException>(() => new ValhallaReplayEnvelope(
+                "v", 1, "duelist", "c", "k", "bad-hex", "s", 1, "", roster, new[] { "a", "b" },
+                MatchEndReason.Completed, 1.0, 0.5, 5, 0.1, 0.0, CpuBudgetPolicy.Advisory,
+                hc, Array.Empty<string>(), Array.Empty<ReplayCommandFrame>(), Array.Empty<ReplayDigestFrame>(), Array.Empty<ReplaySystemEvent>(), 0UL));
+            byte[] badOntBytes;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
+            {
+                bw.Write(ValhallaReplayEnvelope.BinaryMagic);
+                bw.Write(ValhallaReplayEnvelope.FormatVersion);
+                bw.Write("v");
+                bw.Write(1);
+                bw.Write("duelist");
+                bw.Write("c");
+                bw.Write("k");
+                bw.Write("bad-hex");
+                bw.Write("s");
+                bw.Write(42);
+                bw.Write("std");
+                bw.Write("net10-win-x64");
+                bw.Write((int)MatchEndReason.Completed);
+                bw.Write(1.0);
+                bw.Write(0.5);
+                bw.Write(0L);
+                bw.Write(0.1);
+                bw.Write(0.0);
+                bw.Write((int)CpuBudgetPolicy.Advisory);
+                bw.Write(1);
+                bw.Write("contender");
+                bw.Write(1);
+                bw.Write("b0");
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0UL);
+                bw.Write(0);
+                bw.Write(1);
+                bw.Flush();
+                badOntBytes = ms.ToArray();
+            }
+            Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(badOntBytes));
+
+            ValhallaReplayEnvelope noHashEnv = CloneWith(subs: Array.Empty<string>());
+            ValhallaReplayVerifier.Verify(noHashEnv, noHashEnv).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
+            var cleanVerifyHost = new DeterministicTestHost(cfg, completeAtTick: 5);
+            ValhallaReplayVerifier.Verify(noHashEnv, cleanVerifyHost, fixture, normalBrains).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
+            cleanVerifyHost.TickCount.Should().Be(0);
+        }
+
+        private sealed class SeekableOversizeStream : Stream
+        {
+            private readonly long _length;
+            private long _pos;
+            public SeekableOversizeStream(long length) => _length = length;
+            public override bool CanRead => true;
+            public override bool CanSeek => true;
+            public override bool CanWrite => false;
+            public override long Length => _length;
+            public override long Position { get => _pos; set => _pos = value; }
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => 0;
+            public override long Seek(long offset, SeekOrigin origin) => _pos = offset;
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
 
         private sealed class NonSeekableStream : Stream

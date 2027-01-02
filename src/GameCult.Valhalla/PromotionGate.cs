@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 
 namespace GameCult.Valhalla
 {
@@ -64,7 +65,8 @@ namespace GameCult.Valhalla
             var reasons = new List<string>();
             BenchmarkRunMetadata meta = runResult.Metadata;
             OpenSkillConfig expectedOs = expectedOpenSkillConfig ?? OpenSkillConfig.Default;
-            if (meta.OpenSkillConfig != null && !meta.OpenSkillConfig.Equals(expectedOs))
+            OpenSkillConfig effectiveOs = meta.OpenSkillConfig ?? OpenSkillConfig.Default;
+            if (!effectiveOs.Equals(expectedOs))
             {
                 reasons.Add("Metadata.OpenSkillConfig does not match expectedOpenSkillConfig.");
             }
@@ -198,16 +200,8 @@ namespace GameCult.Valhalla
 
                 string scen = fx.Fixture.ScenarioId;
                 bool isCompleted = fx.EndReason == MatchEndReason.Completed;
-                bool isRated = (fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) && !fx.HasCpuForfeit;
-                bool hasSideFault = false;
-                for (int s = 0; s < fx.SideResults.Count; s++)
-                {
-                    if (fx.SideResults[s].Faulted)
-                    {
-                        hasSideFault = true;
-                        break;
-                    }
-                }
+                bool hasSideFault = HasAnySideFault(fx);
+                bool isRated = IsRatedFixture(fx, hasSideFault);
                 if (fx.EndReason == MatchEndReason.Faulted && !hasSideFault)
                 {
                     hostFaultedFixtures++;
@@ -262,8 +256,23 @@ namespace GameCult.Valhalla
                     }
                     if (sr.Disqualified) d.Disqualified++;
                     if (sr.Faulted) d.Faulted++;
-                    d.DecisionCalls += sr.DecisionCalls;
-                    d.PostWarmupDecisionCalls += sr.PostWarmupDecisionCalls;
+                    if (sr.DecisionStopwatchTicks < 0 || sr.DecisionCalls < 0 ||
+                        sr.PostWarmupDecisionStopwatchTicks < 0 || sr.PostWarmupDecisionCalls < 0 ||
+                        !double.IsFinite(sr.MaxDecisionMs) || sr.MaxDecisionMs < 0.0)
+                    {
+                        reasons.Add($"Fixture {fxIdx} SideResults[{s}] has invalid negative or non-finite CPU telemetry.");
+                    }
+                    else
+                    {
+                        d.DecisionStopwatchTicks += sr.DecisionStopwatchTicks;
+                        d.DecisionCalls += sr.DecisionCalls;
+                        d.PostWarmupDecisionStopwatchTicks += sr.PostWarmupDecisionStopwatchTicks;
+                        d.PostWarmupDecisionCalls += sr.PostWarmupDecisionCalls;
+                        if (sr.MaxDecisionMs > d.MaxCpuMs)
+                        {
+                            d.MaxCpuMs = sr.MaxDecisionMs;
+                        }
+                    }
                     d.RoleCounts.TryGetValue(sr.RoleId, out int rc);
                     d.RoleCounts[sr.RoleId] = rc + 1;
 
@@ -278,9 +287,8 @@ namespace GameCult.Valhalla
                         }
                     }
 
-                    if ((fx.EndReason == MatchEndReason.Completed && fx.TickCount <= 0) ||
-                        ((fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) &&
-                         !sr.Disqualified && fx.TickCount > 0 && sr.DecisionCalls <= 0))
+                    if ((fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) &&
+                        (fx.TickCount <= 0 || (!sr.Disqualified && sr.DecisionCalls <= 0)))
                     {
                         d.HasZeroDecisionCompletedFixture = true;
                     }
@@ -320,7 +328,7 @@ namespace GameCult.Valhalla
             for (int i = 0; i < replaySource.Count; i++)
             {
                 MatchFixtureResult fx = replaySource[i];
-                bool isRated = (fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) && !fx.HasCpuForfeit;
+                bool isRated = IsRatedFixture(fx, HasAnySideFault(fx));
                 if (!isRated || fx.SideResults.Count == 0)
                 {
                     continue;
@@ -353,7 +361,7 @@ namespace GameCult.Valhalla
 
             if (candEntry != null)
             {
-                ValidateEntryAgainstDerived(candEntry, "Candidate", derived, minMatches, reasons);
+                ValidateEntryAgainstDerived(candEntry, "Candidate", derived, meta, minMatches, reasons);
                 ValidateSubmissionHash(candEntry, runResult.SubmissionHashesByBotId, "Candidate", reasons);
                 ValidateEntryOntologyDigest(candEntry, "Candidate", meta, reasons);
                 ValidateRoleMatches(candEntry, "Candidate", meta.Roster, minMatchesPerRole, reasons);
@@ -468,7 +476,7 @@ namespace GameCult.Valhalla
                 }
                 else
                 {
-                    ValidateEntryAgainstDerived(incEntry, "Incumbent", derived, minMatches, reasons);
+                    ValidateEntryAgainstDerived(incEntry, "Incumbent", derived, meta, minMatches, reasons);
                     ValidateSubmissionHash(incEntry, runResult.SubmissionHashesByBotId, "Incumbent", reasons);
                     ValidateEntryOntologyDigest(incEntry, "Incumbent", meta, reasons);
                     ValidateRoleMatches(incEntry, "Incumbent", meta.Roster, minMatchesPerRole, reasons);
@@ -527,9 +535,21 @@ namespace GameCult.Valhalla
                 {
                     reasons.Add($"Leaderboard '{entry.BotId}' summary counts (M={entry.Matches}, W-L-D={entry.Wins}-{entry.Losses}-{entry.Draws}, DQ={entry.Disqualified}, F={entry.Faulted}, Calls={entry.DecisionCalls}) do not match derived fixture telemetry.");
                 }
+
+                double expectedAvgCpuMs = derived.DecisionCalls > 0
+                    ? (derived.DecisionStopwatchTicks * 1000.0 / Stopwatch.Frequency) / derived.DecisionCalls
+                    : 0.0;
+                if (!double.IsFinite(entry.AvgCpuMs) || !double.IsFinite(entry.MaxCpuMs) ||
+                    Math.Abs(entry.AvgCpuMs - expectedAvgCpuMs) > 1e-6 ||
+                    Math.Abs(entry.MaxCpuMs - derived.MaxCpuMs) > 1e-6)
+                {
+                    reasons.Add($"Leaderboard '{entry.BotId}' CPU telemetry (AvgCpuMs={entry.AvgCpuMs:F6}, MaxCpuMs={entry.MaxCpuMs:F6}) does not match derived fixture telemetry (Avg={expectedAvgCpuMs:F6}, Max={derived.MaxCpuMs:F6}).");
+                }
             }
             else if (entry.Matches != 0 || entry.Wins != 0 || entry.Losses != 0 || entry.Draws != 0 ||
-                     entry.Disqualified != 0 || entry.Faulted != 0 || entry.DecisionCalls != 0 || entry.RoleCounts.Count != 0)
+                     entry.Disqualified != 0 || entry.Faulted != 0 || entry.DecisionCalls != 0 || entry.RoleCounts.Count != 0 ||
+                     !double.IsFinite(entry.AvgCpuMs) || !double.IsFinite(entry.MaxCpuMs) ||
+                     entry.AvgCpuMs != 0.0 || entry.MaxCpuMs != 0.0)
             {
                 reasons.Add($"Leaderboard '{entry.BotId}' reports non-zero telemetry with zero fixture appearances.");
             }
@@ -584,6 +604,7 @@ namespace GameCult.Valhalla
             LeaderboardEntry entry,
             string label,
             IReadOnlyDictionary<string, DerivedBotStats> derivedByBot,
+            BenchmarkRunMetadata meta,
             int minMatches,
             List<string> reasons)
         {
@@ -637,11 +658,19 @@ namespace GameCult.Valhalla
 
             if (derived.HasZeroDecisionCompletedFixture)
             {
-                reasons.Add($"{label} '{entry.BotId}' had a 0-tick completed fixture or 0 DecisionCalls in a completed/timeout non-forfeited fixture.");
+                reasons.Add($"{label} '{entry.BotId}' had a 0-tick completed or timeout fixture or 0 DecisionCalls in a completed/timeout non-forfeited fixture.");
             }
             if (derived.PostWarmupDecisionCalls <= 0)
             {
                 reasons.Add($"{label} '{entry.BotId}' had 0 post-warmup DecisionCalls (cannot verify CPU compliance).");
+            }
+            else if (meta.CpuBudgetMs > 0.0)
+            {
+                double postWarmupAvgCpuMs = (derived.PostWarmupDecisionStopwatchTicks * 1000.0 / Stopwatch.Frequency) / derived.PostWarmupDecisionCalls;
+                if (!double.IsFinite(postWarmupAvgCpuMs) || postWarmupAvgCpuMs > meta.CpuBudgetMs)
+                {
+                    reasons.Add($"{label} '{entry.BotId}' post-warmup AvgCpuMs ({postWarmupAvgCpuMs:F4} ms) exceeds CpuBudgetMs ({meta.CpuBudgetMs:F4} ms).");
+                }
             }
         }
 
@@ -736,6 +765,26 @@ namespace GameCult.Valhalla
             return true;
         }
 
+        private static bool HasAnySideFault(MatchFixtureResult fx)
+        {
+            for (int s = 0; s < fx.SideResults.Count; s++)
+            {
+                if (fx.SideResults[s].Faulted)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsRatedFixture(MatchFixtureResult fx, bool hasSideFault)
+        {
+            return (fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) &&
+                   !fx.HasCpuForfeit &&
+                   !hasSideFault &&
+                   fx.TickCount > 0;
+        }
+
         private sealed class DerivedBotStats
         {
             public int Matches;
@@ -744,8 +793,11 @@ namespace GameCult.Valhalla
             public int Draws;
             public int Disqualified;
             public int Faulted;
+            public long DecisionStopwatchTicks;
             public long DecisionCalls;
+            public long PostWarmupDecisionStopwatchTicks;
             public long PostWarmupDecisionCalls;
+            public double MaxCpuMs;
             public bool HasZeroDecisionCompletedFixture;
             public readonly Dictionary<string, int> RoleCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             public readonly Dictionary<string, int> ScenarioTotals = new Dictionary<string, int>(StringComparer.Ordinal);
