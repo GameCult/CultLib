@@ -652,4 +652,44 @@ public sealed class ExprTests
         Assert.Throws<ArgumentNullException>(() => ExprGraph.Create(ExprGraph.FormatVersion, new string[] { null! }, emptyStrings, emptyInts, emptyStrings, emptyInts, emptyNodes));
         Assert.Throws<ArgumentNullException>(() => ExprGraph.Create(ExprGraph.FormatVersion, emptyStrings, emptyStrings, emptyInts, emptyStrings, emptyInts, new ExprNode[] { null! }));
     }
+
+    [Fact]
+    public void EvaluateAndSubstituteGuardNullOverlapAndZeroOutputInputShapes()
+    {
+        var b = new ExprBuilder();
+        b.Output("o", b.Call("neg", b.Input("x")));
+        var graph = b.Build();
+        var bindings = ExprBindings.Bind(graph);
+
+        Assert.Throws<ArgumentNullException>(() => ExprBindings.Bind(null!));
+        Assert.Throws<ArgumentNullException>(() => ExprEvaluator.Evaluate(null!, bindings, ReadOnlySpan<float>.Empty, Span<float>.Empty));
+        Assert.Throws<ArgumentNullException>(() => ExprEvaluator.Evaluate(graph, null!, ReadOnlySpan<float>.Empty, Span<float>.Empty));
+
+        var aliased = new float[4];
+        Assert.Throws<ArgumentException>(() => ExprEvaluator.Evaluate(graph, bindings, aliased, aliased));
+        Assert.Throws<ArgumentException>(() => ExprEvaluator.Evaluate(graph, bindings, aliased.AsSpan(0, 3), aliased.AsSpan(1, 3)));
+
+        var zeroOutBuilder = new ExprBuilder();
+        zeroOutBuilder.Input("x");
+        zeroOutBuilder.Input("y");
+        var zeroOutWithInputs = zeroOutBuilder.Build();
+        var zeroOutBindings = ExprBindings.Bind(zeroOutWithInputs);
+        ExprEvaluator.Evaluate(zeroOutWithInputs, zeroOutBindings, new float[4], Span<float>.Empty);
+        Assert.Equal("column-shape", Assert.Throws<ExprGraphException>(() =>
+            ExprEvaluator.Evaluate(zeroOutWithInputs, zeroOutBindings, new float[3], Span<float>.Empty)).Rule);
+        Assert.Equal("column-shape", Assert.Throws<ExprGraphException>(() =>
+            ExprEvaluator.Evaluate(zeroOutWithInputs, zeroOutBindings, ReadOnlySpan<float>.Empty, new float[1])).Rule);
+
+        var none = new ExprBuilder().Build();
+        Assert.Equal("column-shape", Assert.Throws<ExprGraphException>(() =>
+            ExprEvaluator.Evaluate(none, ExprBindings.Bind(none), new float[1], Span<float>.Empty)).Rule);
+
+        var host = new ExprBuilder();
+        Assert.Throws<ArgumentNullException>(() => host.Substitute(null!, new Dictionary<string, ExprValue>()));
+        Assert.Throws<ArgumentNullException>(() => host.Substitute(graph, null!));
+        Assert.Throws<ArgumentNullException>(() => host.Call("neg", null!));
+        Assert.Throws<ArgumentNullException>(() => host.Call("neg", new ExprValue[] { null! }));
+        Assert.Throws<ArgumentNullException>(() => host.Pick(null!, 0));
+        Assert.Throws<ArgumentNullException>(() => host.Output("o", null!));
+    }
 }

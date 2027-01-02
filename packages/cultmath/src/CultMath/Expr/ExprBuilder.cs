@@ -56,6 +56,7 @@ public sealed class ExprBuilder
 
     public ExprValue Call(string op, params ExprValue[] operands)
     {
+        if (operands is null) throw new ArgumentNullException(nameof(operands));
         var indices = new int[operands.Length];
         for (var i = 0; i < operands.Length; i++) indices[i] = Own(operands[i]);
         return Intern(ExprNode.Call(op, indices));
@@ -105,6 +106,8 @@ public sealed class ExprBuilder
     /// </summary>
     public IReadOnlyDictionary<string, ExprValue> Substitute(ExprGraph graph, IReadOnlyDictionary<string, ExprValue> replacements)
     {
+        if (graph is null) throw new ArgumentNullException(nameof(graph));
+        if (replacements is null) throw new ArgumentNullException(nameof(replacements));
         foreach (var pair in replacements)
         {
             if (!graph.InputNames.Contains(pair.Key)) throw new ExprGraphException("unknown-input");
@@ -191,6 +194,7 @@ public sealed class ExprBuilder
 
     private int Own(ExprValue value)
     {
+        if (value is null) throw new ArgumentNullException(nameof(value));
         if (value.Owner != this) throw new ExprGraphException("foreign-operand", nodes.Count);
         return value.Index;
     }

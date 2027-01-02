@@ -19,6 +19,10 @@ The package license expression is therefore `MIT AND MPL-2.0 AND Apache-2.0`,
 matching the `GameCult.Math` NuGet package. MPL-2.0 and Apache-2.0 are file-level:
 each applies to its files and not to the rest of CultMath.
 
+Source Code Form for the Covered Software (including `CultMath.dll` in the
+`GameCult.Math` NuGet package) is available at
+<https://github.com/GameCult/CultLib> (`packages/cultmath`).
+
 Third-party code retains its original license. See `THIRD-PARTY-NOTICES.md`.
 
 ---
