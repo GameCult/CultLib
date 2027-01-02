@@ -970,3 +970,57 @@ fn an_ending_does_not_forget_what_was_received_from_the_peer() -> Result<()> {
     assert!(server.receive(&s2, 1_002)?.delivered.is_empty(), "the ending forgot what was received");
     Ok(())
 }
+
+#[test]
+fn accept_resends_are_capped_at_8_and_defaults_match_cross_runtime_contract() -> Result<()> {
+    let hub_opts = CultNetRudpServerHubOptions::new("defaults-hub", socket()?, CONNECTION_ID);
+    assert_eq!(hub_opts.max_pending_reliable_packets, Some(256));
+    assert_eq!(hub_opts.peer_timeout, Some(Duration::from_secs(60)));
+    assert_eq!(CultNetRudpSessionOptions::default().max_pending_reliable_packets, Some(256));
+
+    let mut client = raw_session(CONNECTION_ID);
+    let mut server = raw_session(CONNECTION_ID);
+    let connect = client.create_connect(0, Vec::new())?;
+    assert_eq!(server.accept_connect(&connect, 0, Vec::new())?.packet_type, CultNetRudpPacketType::Accept);
+    for i in 1..=8 {
+        assert_eq!(server.accept_connect(&connect, i, Vec::new())?.packet_type, CultNetRudpPacketType::Accept);
+    }
+    assert_eq!(server.accept_connect(&connect, 9, Vec::new())?.packet_type, CultNetRudpPacketType::Ack);
+
+    // Fragment reliable/sequenced mismatch must be rejected.
+    let mut frag_client = raw_session(CONNECTION_ID);
+    let mut frag_server = raw_session(CONNECTION_ID);
+    let frag_accept = frag_server.accept_connect(&frag_client.create_connect(0, Vec::new())?, 0, Vec::new())?;
+    frag_client.receive(&frag_accept, 0)?;
+    frag_server.receive(&CultNetRudpPacket {
+        packet_type: CultNetRudpPacketType::Data,
+        connection_id: CONNECTION_ID,
+        sequence: 10,
+        ack: 0,
+        ack_mask: 0,
+        channel_id: "schema".to_string(),
+        reliable: true,
+        ordered: true,
+        sequenced: false,
+        fragment_id: 42,
+        fragment_index: 0,
+        fragment_count: 2,
+        payload: vec![1],
+    }, 1)?;
+    assert!(frag_server.receive(&CultNetRudpPacket {
+        packet_type: CultNetRudpPacketType::Data,
+        connection_id: CONNECTION_ID,
+        sequence: 0,
+        ack: 0,
+        ack_mask: 0,
+        channel_id: "schema".to_string(),
+        reliable: false,
+        ordered: true,
+        sequenced: false,
+        fragment_id: 42,
+        fragment_index: 1,
+        fragment_count: 2,
+        payload: vec![2],
+    }, 2).is_err());
+    Ok(())
+}

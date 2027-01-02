@@ -38,12 +38,12 @@ const MAX_CHANNEL_ID_BYTES = 255;
 export const CULTNET_RUDP_RELIABLE_SEND_WINDOW_PACKETS = 32;
 const RUDP_RECEIVED_SEQUENCE_WINDOW = 4_096;
 const RUDP_DEFAULT_MAX_PENDING_RELIABLE_PACKETS = 256;
-const RUDP_MAX_FRAGMENTS_PER_SET = 256;
+const RUDP_MAX_FRAGMENTS_PER_SET = 4_096;
 const RUDP_MAX_PENDING_FRAGMENT_BYTES = 4 * 1024 * 1024;
 const RUDP_MAX_TRACKED_CHANNELS = 64;
 const RUDP_RECEIVE_AHEAD_WINDOW = 1_024;
-const RUDP_MAX_ORDERED_BUFFERED_FRAMES = 256;
-const RUDP_MAX_ORDERED_BUFFERED_BYTES = 1024 * 1024;
+const RUDP_MAX_ORDERED_BUFFERED_FRAMES = 1_024;
+const RUDP_MAX_ORDERED_BUFFERED_BYTES = 4 * 1024 * 1024;
 const RUDP_MAX_ACCEPT_RESENDS = 8;
 // Flow window: a reliable packet is admitted only while its sequence is at most RUDP_FLOW_WINDOW_SEQUENCES above the
 // lowest unacked one and the payload above that sequence stays within RUDP_FLOW_WINDOW_BYTES.
@@ -1060,7 +1060,12 @@ export class CultNetRudpSession {
       this.#fragmentBuffers.delete(key);
       this.#fragmentBuffers.set(key, buffer);
     }
-    if (buffer.fragmentCount !== fragmentCount || buffer.ordered !== (packet.ordered ?? false)) {
+    if (
+      buffer.fragmentCount !== fragmentCount ||
+      buffer.reliable !== (packet.reliable ?? false) ||
+      buffer.ordered !== (packet.ordered ?? false) ||
+      buffer.sequenced !== (packet.sequenced ?? false)
+    ) {
       throw new Error("RUDP fragment metadata changed within a fragment set.");
     }
 

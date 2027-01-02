@@ -58,6 +58,7 @@ const RUDP_RECEIVE_AHEAD_WINDOW: u32 = 1_024;
 const RUDP_CONNECT_ATTEMPT_MS: u64 = 3_000;
 const RUDP_MAX_ORDERED_BUFFERED_FRAMES: usize = 1_024;
 const RUDP_MAX_ORDERED_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
+const RUDP_MAX_ACCEPT_RESENDS: usize = 8;
 /// The sender's flow window: a reliable packet goes on the wire only while its
 /// sequence is at most this far above the lowest unacked one, and the payload
 /// above that sequence stays within the byte bound. A receiver holds
@@ -129,7 +130,7 @@ impl Default for CultNetRudpSessionOptions {
             connection_id: 0,
             initial_sequence: None,
             resend_delay_ms: 250,
-            max_pending_reliable_packets: None,
+            max_pending_reliable_packets: Some(256),
         }
     }
 }
@@ -225,13 +226,16 @@ pub enum CultNetRudpReliableSendStatus {
 struct PendingReliablePacket {
     packet: CultNetRudpPacket,
     last_sent_at_ms: u64,
+    resend_count: usize,
     expires_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FragmentBuffer {
     channel_id: String,
+    reliable: bool,
     ordered: bool,
+    sequenced: bool,
     fragment_count: u16,
     payloads: BTreeMap<u16, Vec<u8>>,
     sequences: BTreeMap<u16, u32>,
@@ -386,11 +390,18 @@ impl CultNetRudpSession {
     }
 
     fn pending_accept_for_resend(&mut self, now_ms: u64) -> Option<CultNetRudpPacket> {
-        let pending = self
+        let seq = self
             .pending_reliable
-            .values_mut()
-            .find(|pending| pending.packet.packet_type == CultNetRudpPacketType::Accept)?;
+            .iter()
+            .find(|(_, pending)| pending.packet.packet_type == CultNetRudpPacketType::Accept)
+            .map(|(seq, _)| *seq)?;
+        let pending = self.pending_reliable.get_mut(&seq)?;
+        if pending.resend_count >= RUDP_MAX_ACCEPT_RESENDS {
+            self.pending_reliable.remove(&seq);
+            return None;
+        }
         pending.last_sent_at_ms = now_ms;
+        pending.resend_count += 1;
         Some(pending.packet.clone())
     }
 
@@ -461,6 +472,10 @@ impl CultNetRudpSession {
 
     pub fn set_max_payload_bytes(&mut self, max_payload_bytes: Option<usize>) {
         self.max_payload_bytes = max_payload_bytes;
+    }
+
+    pub fn set_max_pending_reliable_packets(&mut self, max_pending_reliable_packets: Option<usize>) {
+        self.max_pending_reliable_packets = max_pending_reliable_packets;
     }
 
     pub fn set_max_pending_fragment_sets(
@@ -1076,11 +1091,22 @@ impl CultNetRudpSession {
         }
         let lowest = self.lowest_pending_sequence();
         let mut due = Vec::new();
-        for pending in self.pending_reliable.values_mut() {
+        let mut exhausted_accept_seqs = Vec::new();
+        for (&sequence, pending) in &mut self.pending_reliable {
             if now_ms.saturating_sub(pending.last_sent_at_ms) >= self.resend_delay_ms {
+                if pending.packet.packet_type == CultNetRudpPacketType::Accept
+                    && pending.resend_count >= RUDP_MAX_ACCEPT_RESENDS
+                {
+                    exhausted_accept_seqs.push(sequence);
+                    continue;
+                }
                 pending.last_sent_at_ms = now_ms;
+                pending.resend_count += 1;
                 due.push(pending.packet.clone());
             }
+        }
+        for sequence in exhausted_accept_seqs {
+            self.pending_reliable.remove(&sequence);
         }
         if let Some(anchor) = lowest {
             due.sort_by_key(|packet| packet.sequence.wrapping_sub(anchor));
@@ -1189,6 +1215,7 @@ impl CultNetRudpSession {
             PendingReliablePacket {
                 packet,
                 last_sent_at_ms: now_ms,
+                resend_count: 0,
                 expires_at_ms,
             },
         );
@@ -1447,7 +1474,11 @@ impl CultNetRudpSession {
 
         let key = (packet.channel_id.clone(), packet.fragment_id);
         let (replaced_bytes, current_set_bytes) = if let Some(existing) = self.fragment_buffers.get(&key) {
-            if existing.fragment_count != packet.fragment_count || existing.ordered != packet.ordered {
+            if existing.fragment_count != packet.fragment_count
+                || existing.reliable != packet.reliable
+                || existing.ordered != packet.ordered
+                || existing.sequenced != packet.sequenced
+            {
                 return Err(anyhow!(
                     "RUDP fragment metadata changed within a fragment set"
                 ));
@@ -1510,7 +1541,9 @@ impl CultNetRudpSession {
             .entry(key.clone())
             .or_insert_with(|| FragmentBuffer {
                 channel_id: packet.channel_id.clone(),
+                reliable: packet.reliable,
                 ordered: packet.ordered,
+                sequenced: packet.sequenced,
                 fragment_count: packet.fragment_count,
                 payloads: BTreeMap::new(),
                 sequences: BTreeMap::new(),
@@ -1715,7 +1748,7 @@ impl CultNetRudpSocketTransportOptions {
             transport_id: None,
             max_payload_bytes: None,
             max_fragment_bytes: None,
-            max_pending_reliable_packets: None,
+            max_pending_reliable_packets: Some(256),
             reconnect_policy: None,
         }
     }
@@ -1734,7 +1767,7 @@ impl CultNetRudpSocketTransportOptions {
             transport_id: None,
             max_payload_bytes: None,
             max_fragment_bytes: None,
-            max_pending_reliable_packets: None,
+            max_pending_reliable_packets: Some(256),
             reconnect_policy: None,
         }
     }
@@ -1783,9 +1816,9 @@ impl CultNetRudpServerHubOptions {
             transport_id: None,
             max_payload_bytes: None,
             max_fragment_bytes: None,
-            max_pending_reliable_packets: None,
+            max_pending_reliable_packets: Some(256),
             max_peers: 256,
-            peer_timeout: None,
+            peer_timeout: Some(Duration::from_secs(60)),
         }
     }
 }
