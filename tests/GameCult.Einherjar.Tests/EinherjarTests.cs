@@ -2167,6 +2167,71 @@ namespace GameCult.Einherjar.Tests
                 .Kind.Should().Be(TacticalIntentKind.LootNearest);
         }
 
+        [Test]
+        public void BuiltinBrains_NanOrNonFiniteHealthRatio_FailsClosedToRetreatAcrossAllThreeArchitectures()
+        {
+            var selfPos = new Vector3(100f, 0f, 100f);
+            var enemy = new EinheriContact(
+                10UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                new Vector3(130f, 0f, 100f),
+                threatScore: 1f,
+                isLiveSensed: true);
+            var repair = new EinheriContact(
+                20UL,
+                EinheriContactKind.RepairPickup,
+                EinheriContactFlags.Visible,
+                new Vector3(60f, 0f, 100f));
+
+            foreach (float badHealth in new[] { float.NaN, float.PositiveInfinity, float.NegativeInfinity })
+            {
+                var badHealthSelf = new EinheriSelfState(
+                    selfPos,
+                    Vector3.Zero,
+                    Vector3.UnitX,
+                    healthRatio: badHealth,
+                    shieldOrArmorRatio: 1f,
+                    heatOrResourceLoad: 0f,
+                    maxSpeed: 20f,
+                    maxWeaponRange: 120f,
+                    preferredRange: 55f,
+                    is3D: false,
+                    canFire: true);
+                var obsWithEnemyOnly = new EinheriObservation(
+                    new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                    badHealthSelf,
+                    new[] { enemy });
+                var obsWithRepair = new EinheriObservation(
+                    new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                    badHealthSelf,
+                    new[] { enemy, repair });
+
+                foreach (IEinherjarBrain brain in new IEinherjarBrain[]
+                {
+                    new UtilityEinherjarBrain(),
+                    new GoapEinherjarBrain(),
+                    new BehaviorTreeEinherjarBrain()
+                })
+                {
+                    brain.Reset(1, 1, 1);
+                    TacticalIntent intentNoRepair = brain.Decide(in obsWithEnemyOnly);
+                    intentNoRepair.Kind.Should().Be(
+                        TacticalIntentKind.RetreatAndRepair,
+                        $"{brain.GetType().Name} must fail closed on non-finite HealthRatio={badHealth}");
+                    float.IsFinite(intentNoRepair.TargetPosition.X).Should().BeTrue();
+                    float.IsFinite(intentNoRepair.TargetPosition.Z).Should().BeTrue();
+
+                    brain.Reset(1, 1, 1);
+                    TacticalIntent intentWithRepair = brain.Decide(in obsWithRepair);
+                    intentWithRepair.Kind.Should().Be(
+                        TacticalIntentKind.RetreatAndRepair,
+                        $"{brain.GetType().Name} must fail closed with repair pickup on non-finite HealthRatio={badHealth}");
+                    intentWithRepair.TargetHandle.Should().Be(repair.HandleId);
+                }
+            }
+        }
+
         private enum PlanTestState { A, B, C, Clear }
         private enum PlanTestVerb { DirectToC, StepB, StepC, ClearFromC }
 

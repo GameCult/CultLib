@@ -67,6 +67,8 @@ namespace GameCult.Hamr.Tests
             HamrReadyState ready = ReadJson<HamrReadyState>(Path.Combine(_tempDir, "ready.json"));
             ready.DefaultCaptureMode.Should().Be(HamrCaptureMode.None);
             ready.FramePath.Should().BeNull();
+            ready.FfmpegProbed.Should().BeFalse();
+            ready.FfmpegAvailable.Should().BeFalse();
             ready.SchemaPath.Should().NotBeNullOrEmpty();
             File.Exists(ready.SchemaPath!).Should().BeTrue();
 
@@ -134,6 +136,43 @@ namespace GameCult.Hamr.Tests
             });
             session.StepProcessFrame(1.0 / 60.0);
             recorder.HasProbed.Should().BeTrue();
+        }
+
+        [Test]
+        public void ReadyJson_VideoAndFrame_ProbesFfmpegAndReportsActualAvailability()
+        {
+            var actor = new TelemetryActor();
+            var host = new TelemetryRichHost(actor, BuildTestOntology());
+            var lazyRecorder = new FfmpegFrameRecorder(probeOnInit: false);
+            var options = new HamrSessionOptions(_tempDir)
+            {
+                DefaultCaptureMode = HamrCaptureMode.VideoAndFrame,
+                InitialSettleFrames = 1,
+                EnableVideoEncoding = true
+            };
+
+            string? originalPath = Environment.GetEnvironmentVariable("PATH");
+            string emptyBinDir = Path.Combine(_tempDir, "empty-path");
+            Directory.CreateDirectory(emptyBinDir);
+            try
+            {
+                Environment.SetEnvironmentVariable("PATH", emptyBinDir);
+                var session = new HamrSession(host, options, recorder: lazyRecorder);
+                session.BeginSession();
+                session.StepProcessFrame(1.0 / 60.0);
+
+                session.Phase.Should().Be(HamrSessionPhase.IdleWaitingForCommand);
+                lazyRecorder.HasProbed.Should().BeTrue();
+                lazyRecorder.IsAvailable.Should().BeFalse();
+
+                HamrReadyState ready = ReadJson<HamrReadyState>(Path.Combine(_tempDir, "ready.json"));
+                ready.FfmpegProbed.Should().BeTrue();
+                ready.FfmpegAvailable.Should().BeFalse();
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("PATH", originalPath);
+            }
         }
 
         [Test]

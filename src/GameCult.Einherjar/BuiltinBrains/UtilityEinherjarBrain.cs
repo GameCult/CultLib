@@ -128,10 +128,10 @@ namespace GameCult.Einherjar.BuiltinBrains
                 }
             }
 
-            // 3. Retreat & repair when hull is low or overheated.
+            // 3. Retreat & repair when hull is low or overheated (non-finite health fails closed as damaged).
             bool hasFiniteHealth = float.IsFinite(obs.Self.HealthRatio);
             bool hasFiniteHeat = float.IsFinite(obs.Self.HeatOrResourceLoad);
-            float lowHull = hasFiniteHealth ? UtilityCurves.Inverse(obs.Self.HealthRatio, slope: 1.5f) : 0f;
+            float lowHull = hasFiniteHealth ? UtilityCurves.Inverse(obs.Self.HealthRatio, slope: 1.5f) : 1f;
             float highHeat = hasFiniteHeat ? UtilityCurves.Quadratic(obs.Self.HeatOrResourceLoad, 2f) : 0f;
             if (lowHull > 0.35f || highHeat > 0.72f || (hasFiniteHealth && sensed.HasRepair && obs.Self.HealthRatio < 0.75f))
             {
@@ -150,7 +150,7 @@ namespace GameCult.Einherjar.BuiltinBrains
             float fireReadiness = obs.Self.CanFire ? 1f : 0.25f;
             float hullReadiness = hasFiniteHealth
                 ? UtilityCurves.Clamp01(0.20f + 0.80f * UtilityCurves.Clamp01(obs.Self.HealthRatio / 0.45f))
-                : 1f;
+                : 0.20f;
             float heatReadiness = 1f - 0.65f * highHeat;
             float combatReadiness = fireReadiness * hullReadiness * heatReadiness;
 

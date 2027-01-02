@@ -110,6 +110,7 @@ namespace GameCult.Einherjar.BuiltinBrains
 
                 new BtSequence<Blackboard>(
                     new BtCondition<Blackboard>(bb =>
+                        !float.IsFinite(bb.Self.HealthRatio) ||
                         bb.Self.HealthRatio < 0.32f ||
                         !float.IsFinite(bb.Self.HeatOrResourceLoad) ||
                         bb.Self.HeatOrResourceLoad >= 0.90f),

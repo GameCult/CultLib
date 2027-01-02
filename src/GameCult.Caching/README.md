@@ -334,6 +334,30 @@ reads if the manifest moves mid-load). The operator procedures for a leftover te
 file and for backing up two stores are in the same contract document, "Operating
 a single-file store".
 
+### Windows replace and crash durability
+
+Every single-file write stages its bytes in a temp file beside the store with
+write-through and `Flush(flushToDisk: true)` before replacing the store file
+(`StoreReplace.Replace`).
+
+- **Windows (`FILE_RENAME_FLAG_POSIX_SEMANTICS` by default):** `StoreReplace`
+  attempts `SetFileInformationByHandle` (`FileRenameInfoEx`) with
+  `FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS` first
+  so lock-free readers normally observe an atomic swap rather than an absent
+  path (though a stalled rename was measured leaving the path absent for
+  5–47 ms, which `ReadDisk` tolerates with a bounded retry while the lock is
+  held). Where POSIX rename semantics are unsupported (e.g., FAT, exFAT, or
+  pre-Windows 10 1607) or unresolved, it falls back to `MoveFileExW` with
+  `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`, and finally `File.Replace`
+  if `MoveFileExW` itself does not resolve.
+- **Crash-durability posture:** On POSIX hosts, `StoreReplace` follows the
+  rename with `fsync` on the parent directory. On **Windows**, the staged file
+  is flushed to disk (`Flush(true)`), and the rename is atomic via NTFS,
+  **without a full `fsync`-directory barrier** on Windows after the rename.
+  On a sudden power loss or kernel crash, the file itself is never torn
+  mid-write, but the directory entry swap is not behind an explicit directory
+  flush barrier on Windows and could still resolve to the prior generation.
+
 ## Schema migration diagnostics
 
 CultCache does not quietly fall back from exact `schemaId` resolution to

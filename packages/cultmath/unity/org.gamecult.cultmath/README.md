@@ -19,6 +19,24 @@ current C# language and remains owned by the normal .NET project. The package
 imports only the tracked auto-referenced precompiled assembly, so consumers do
 not need `csc.rsp` language overrides or an asmdef propagation shim.
 
+## Runtime & Licensing Model
+
+- **Pure managed C# / Burst-compatible (no native P/Invoke dependency):**
+  `org.gamecult.cultmath` on Unity and IL2CPP ships pure managed C# (`CultMath.dll`
+  for `netstandard2.1` plus the `CultMath.UnityBridge` managed conversion
+  assembly) and HLSL shader mirrors. It has no native plugin or P/Invoke
+  dependency; the `cultmath-core` native Rust library (`cultmath_core`) is
+  desktop/native only (`Voronoi.SampleTones` falls back to its managed parity
+  path whenever `cultmath_core` is absent, and Unity/IL2CPP builds never bundle
+  or require `cultmath_core`).
+- **Single combined assembly + HLSL entry point (`MIT AND MPL-2.0 AND Apache-2.0`):**
+  CultMath ships as a single combined assembly (`CultMath.dll`) alongside the
+  `Shaders/CultMath.hlsl` entry point (and its included HLSL files) under the
+  combined SPDX expression `MIT AND MPL-2.0 AND Apache-2.0` (`LICENSE.md`),
+  matching `GameCult.Math` (`CultMath.csproj` and `package.json`). Phacelle
+  sources carry file-level `MPL-2.0` and Cycles sources carry file-level
+  `Apache-2.0`, while the rest of CultMath is `MIT`.
+
 Build and inspect the package from the repository root:
 
 ```powershell

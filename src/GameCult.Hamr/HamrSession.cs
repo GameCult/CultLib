@@ -1270,6 +1270,12 @@ namespace GameCult.Hamr
 
             HamrSchemaDto schemaObj = BuildSchema(registeredBrains);
             HamrCaptureMode initialMode = ResolveCaptureMode(null);
+            if (_options.EnableVideoEncoding && initialMode == HamrCaptureMode.VideoAndFrame)
+            {
+                _recorder.EnsureProbed();
+            }
+            bool ffmpegProbed = _recorder.HasProbed;
+            bool ffmpegAvailable = ffmpegProbed && _recorder.IsAvailable;
             List<HamrSeatReadySummary>? rootSeats = _isMultiSeat
                 ? new List<HamrSeatReadySummary>(_seats.Count)
                 : null;
@@ -1317,7 +1323,8 @@ namespace GameCult.Hamr
                     Capabilities = (uint)seat.HostSeat.Actor.Capabilities,
                     StatePath = statePath,
                     FramePath = savedFrame,
-                    FfmpegAvailable = _recorder.IsAvailable,
+                    FfmpegAvailable = ffmpegAvailable,
+                    FfmpegProbed = ffmpegProbed,
                     CaptureWidth = _options.CaptureWidth,
                     CaptureHeight = _options.CaptureHeight,
                     RegisteredBrains = registeredBrains,
@@ -1369,7 +1376,8 @@ namespace GameCult.Hamr
                     Capabilities = 0,
                     StatePath = string.Empty,
                     FramePath = null,
-                    FfmpegAvailable = _recorder.IsAvailable,
+                    FfmpegAvailable = ffmpegAvailable,
+                    FfmpegProbed = ffmpegProbed,
                     CaptureWidth = _options.CaptureWidth,
                     CaptureHeight = _options.CaptureHeight,
                     RegisteredBrains = registeredBrains,

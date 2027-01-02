@@ -11,6 +11,7 @@ import { resolveDocumentFormatter } from "./document-formatter";
 import type { NotedSlots } from "./codec";
 import type { DocumentPayload } from "./document";
 import { CultCacheWriteConflictError, SchemaConflictError, schemaIdForEnvelope, writtenOwns } from "./store-format";
+import { laterStoredAt } from "./stored-at";
 import type {
   AnyCultCacheDocumentDefinition,
   CacheBackingStore,
@@ -851,7 +852,7 @@ export class CultCache {
       schemaId: registered.catalogEntry.schemaId,
       catalogEntry: registered.catalogEntry,
     };
-    const outcome = await this.#writeNow(registered, entry, parsed, unreadSlots, expected);
+    const outcome = await this.#writeNow(registered, entry, parsed, unreadSlots, expected, true);
     return outcome === "committed" ? { outcome, value: parsed } : { outcome };
   }
 
@@ -866,6 +867,7 @@ export class CultCache {
     value: unknown,
     unreadSlots?: NotedSlots,
     expected?: WriteCondition,
+    bumpStamp = false,
   ): Promise<"committed" | "mismatch"> {
     const home = this.#homeStore(entry.type);
     const retyped = this.#judge(registered, entry.key, entry);
@@ -882,6 +884,14 @@ export class CultCache {
       // this read never saw, so the held identity no longer judges the write: lose the race and read again.
       if (home !== undefined || this.#hydrated.entries.get(this.#entryId(entry.type, entry.key)) !== expected.held) {
         return "mismatch";
+      }
+    }
+    if (bumpStamp) {
+      const prior = retyped ?? this.#hydrated.entries.get(this.#entryId(entry.type, entry.key));
+      if (prior !== undefined) {
+        const bumped = laterStoredAt(entry.storedAt, prior.storedAt);
+        entry = { ...entry, storedAt: bumped };
+        hydrated.storedAt = bumped;
       }
     }
     const hasUniqueIndex = registered.indexAccessors.size > 0;

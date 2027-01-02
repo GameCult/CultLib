@@ -385,7 +385,7 @@ namespace GameCult.Einherjar.BuiltinBrains
             uint state = 0u;
             bool insideZone = !obs.Zone.HasActiveZone || (obs.Zone.SignedDistanceToEdge > 4f && obs.Zone.Urgency < 0.7f);
             if (insideZone) state |= FactInsideSafeZone;
-            if (obs.Self.HealthRatio >= 0.32f) state |= FactHealthyHull;
+            if (float.IsFinite(obs.Self.HealthRatio) && obs.Self.HealthRatio >= 0.32f) state |= FactHealthyHull;
             if (obs.Self.HeatOrResourceLoad < 0.85f) state |= FactThermalReady;
             if (!sensed.HasOrdnance || sensed.OrdnanceDist > 25f) state |= FactOrdnanceSafe;
             if (sensed.HasEnemy)

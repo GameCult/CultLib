@@ -527,34 +527,37 @@ test("the ledger holds under contention: the stored value is the number of updat
   });
 });
 
-test("a flush of an unchanged cache rewrites the file byte for byte, and an update does not lose a race to it", async () => {
+test("a pushAll over existing records bumps storedAt, and an update with maxAttempts 1 loses the race to it", async () => {
   await withDirectory(async (path) => {
     const cache = await open(path);
     await cache.put(counterDocument, KEY, { value: 1 });
     await cache.put(counterDocument, "other", { value: 7 });
     const store = new SingleFileMessagePackBackingStore(path);
-    const before = await readFile(path);
-    // What CultMesh.flush does: push the whole stored image, twice.
+    const before = readSingleFileStore(path).envelopes;
     await store.pushAll(await store.pullAll());
-    await store.pushAll(await store.pullAll());
-    assert.deepEqual(await readFile(path), before);
+    const after = readSingleFileStore(path).envelopes;
+    for (const entry of before) {
+      const updated = after.find((candidate) => candidate.key === entry.key)!;
+      assert.ok(Date.parse(updated.storedAt) > Date.parse(entry.storedAt), `${entry.key}: pushAll mints a strictly later storedAt`);
+    }
     const result = await cache.update(counterDocument, KEY, async (current) => {
       await store.pushAll(await store.pullAll());
       return { value: current!.value + 1 };
     }, { maxAttempts: 1 });
-    assert.equal(result.outcome, "updated");
-    assert.equal(stored(path), 2);
+    assert.equal(result.outcome, "lostRace");
+    assert.equal(stored(path), 1);
   });
 });
 
-test("a changed record is re-stamped later than the one it replaces, and a revert to earlier bytes too", async () => {
+test("every replacing write is re-stamped later than the one it replaces, including same-bytes rewrites and reverts", async () => {
   await withDirectory(async (path) => {
     const store = new SingleFileMessagePackBackingStore(path);
     const cache = await open(path);
     await cache.put(counterDocument, KEY, { value: 1 });
     const first = readSingleFileStore(path).envelopes[0]!;
-    const same = await store.push({ ...first, storedAt: "2099-01-01T00:00:00.000Z" });
-    assert.equal(same.storedAt, first.storedAt, "identical content keeps its stamp");
+    const same = await store.push({ ...first });
+    assert.ok(Date.parse(same.storedAt) > Date.parse(first.storedAt), "same-bytes rewrite mints a strictly later stamp");
+    assert.equal(readSingleFileStore(path).envelopes[0]!.storedAt, same.storedAt);
     await cache.put(counterDocument, KEY, { value: 2 });
     const second = readSingleFileStore(path).envelopes[0]!;
     const reverted = await store.push({ ...first, storedAt: second.storedAt });
@@ -573,7 +576,7 @@ test("a push result that is not a parseable stamp is ignored", async () => {
   }
 });
 
-test("a rewrite of identical content keeps the stamp but writes the writer's type and catalog entry", async () => {
+test("a rewrite of identical content bumps the stamp and writes the writer's type and catalog entry", async () => {
   await withDirectory(async (path) => {
     const old = defineDocumentType({ type: "update.rn.old", schemaId: "update.rn.v1", schemaName: "update.rn.old", schemaVersion: "update.rn.v1", schema: z.object({ value: z.number().int() }) });
     const renamed = defineDocumentType({ type: "update.rn.new", schemaId: "update.rn.v1", schemaName: "update.rn.new", schemaVersion: "update.rn.v1", schema: z.object({ value: z.number().int() }) });
@@ -581,7 +584,7 @@ test("a rewrite of identical content keeps the stamp but writes the writer's typ
     const before = readSingleFileStore(path).envelopes[0]!;
     await (await open(path, defineDocumentRegistry(renamed))).put(renamed, KEY, { value: 1 });
     const after = readSingleFileStore(path).envelopes[0]!;
-    assert.equal(after.storedAt, before.storedAt, "identical content keeps its stamp");
+    assert.ok(Date.parse(after.storedAt) > Date.parse(before.storedAt), "identical content mints a strictly later stamp");
     assert.equal(after.type, "update.rn.new", "the writer's type is what the file says");
   });
 });
@@ -596,5 +599,37 @@ test("a rewrite of the same bytes under another schema id is a changed record: s
     const after = readSingleFileStore(path).envelopes[0]!;
     assert.ok(Date.parse(after.storedAt) > Date.parse(before.storedAt));
     assert.equal(schemaIdForEnvelope(after), "update.sid.v2");
+  });
+});
+
+test("same-bytes rewrite via put and update with a pinned clock mints a strictly later storedAt", async () => {
+  await withDirectory(async (path) => {
+    const pinned = () => new Date("2026-03-04T05:06:07.000Z");
+    const store = new SingleFileMessagePackBackingStore(path);
+    const cache = new CultCache({ clock: pinned });
+    cache.registerDocumentType(counterDocument);
+    await cache.addGenericBackingStore(store);
+    await cache.pullAllBackingStores();
+
+    await cache.put(counterDocument, KEY, { value: 1 });
+    const first = cache.getEnvelope(counterDocument, KEY)!.storedAt;
+    assert.equal(first, "2026-03-04T05:06:07.000Z");
+
+    await cache.put(counterDocument, KEY, { value: 1 });
+    const second = cache.getEnvelope(counterDocument, KEY)!.storedAt;
+    assert.equal(second, "2026-03-04T05:06:07.001Z");
+    assert.equal(readSingleFileStore(path).envelopes[0]!.storedAt, second);
+
+    const updated = await cache.update(counterDocument, KEY, (current) => ({ value: current!.value }));
+    assert.equal(updated.outcome, "updated");
+    const third = cache.getEnvelope(counterDocument, KEY)!.storedAt;
+    assert.equal(third, "2026-03-04T05:06:07.002Z");
+    assert.equal(readSingleFileStore(path).envelopes[0]!.storedAt, third);
+
+    const memoryOnly = new CultCache({ clock: pinned });
+    memoryOnly.registerDocumentType(counterDocument);
+    await memoryOnly.put(counterDocument, KEY, { value: 1 });
+    await memoryOnly.put(counterDocument, KEY, { value: 1 });
+    assert.equal(memoryOnly.getEnvelope(counterDocument, KEY)!.storedAt, "2026-03-04T05:06:07.001Z");
   });
 });

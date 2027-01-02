@@ -31,3 +31,23 @@ export function isStoredAtStamp(text: unknown): text is string {
   last.setUTCHours(23, 59, 59, 999);
   return utcMs >= first.getTime() && utcMs <= last.getTime();
 }
+
+/**
+ * Returns `storedAt` if it is strictly later than `prior`, else `prior` plus one millisecond.
+ * A `storedAt` that does not parse is not later; a `prior` that does not parse leaves nothing to be later than.
+ */
+export function laterStoredAt(storedAt: string, prior: string): string {
+  const priorMs = Date.parse(prior);
+  if (Number.isNaN(priorMs)) {
+    return storedAt;
+  }
+  const storedMs = Date.parse(storedAt);
+  if (!(Number.isNaN(storedMs) || storedMs <= priorMs)) {
+    return storedAt;
+  }
+  // The stamp is ISO-8601 with a four-digit year; one past 9999-12-31T23:59:59.999Z would print as an extended year.
+  if (priorMs + 1 > Date.UTC(9999, 11, 31, 23, 59, 59, 999)) {
+    throw new RangeError(`CultCache cannot stamp a write later than the record it replaces (${prior}): the stamp would leave the four-digit years.`);
+  }
+  return new Date(priorMs + 1).toISOString();
+}
