@@ -815,6 +815,161 @@ class Wave2PythonHardeningTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             session.commit_quorum_candidates([snake_case_forbidden], peer=peer, at=now)
 
+    def test_server_and_session_enforce_observation_weight_resolver(self) -> None:
+        from cultnet_py import CultNetPeerError
+
+        verifier = CultMeshHmacAuthorityLeaseVerifier({"odin": b"secret-key"})
+        leases = CultMeshAuthorityLeaseCatalog(signature_verifier=verifier.verify)
+        peers = CultMeshPeerCatalog()
+        now = datetime.now(UTC)
+        for witness_id in ("forged-peer", "honest-1", "honest-2", "trusted-arbiter"):
+            leases.upsert(
+                verifier.issue(
+                    CultMeshAuthorityLease(
+                        lease_id=f"lease:{witness_id}",
+                        verse_id="local",
+                        peer_id=witness_id,
+                        roles=("simulation-observer",),
+                        shard_ids=("arena",),
+                        valid_from=now - timedelta(seconds=5),
+                        expires_at=now + timedelta(minutes=5),
+                        issuer_runtime_id="odin",
+                        authority_epoch=1,
+                    )
+                )
+            )
+            peers.upsert(
+                CultMeshPeerCard(
+                    peer_id=witness_id,
+                    verse_id="local",
+                    endpoints=("rudp://127.0.0.1:0",),
+                    roles=("simulation-observer",),
+                    shard_ids=("arena",),
+                    authority_lease_id=f"lease:{witness_id}",
+                )
+            )
+
+        honest_hash = compute_simulation_claim_hash("hit", "honest")
+        forged_hash = compute_simulation_claim_hash("hit", "forged")
+
+        # 1. Default server-side resolver caps every network peer at 1.0.
+        session = CultMesh.create_game_session(
+            CultMesh.create_node(runtime_id="obs-weight-host"),
+            CultMeshGameSessionOptions(
+                peer_catalog=peers,
+                authority_leases=leases,
+                consensus_options=CultNetSimulationConsensusOptions(
+                    minimum_witnesses=2,
+                    minimum_weight=2.0,
+                    quorum_ratio=0.5,
+                ),
+            ),
+        )
+        server = session.serve(display_name="Weight Enforced Server")
+        try:
+            client = CultMesh.create_client("127.0.0.1", server.port, timeout_seconds=2.0)
+
+            for bad_weight in (50.0, True, False, None, float("nan"), float("inf"), 0.0, -1.0, 100.1):
+                forged_msg = simulation_observation(
+                    message_id="obs-forged",
+                    witness_runtime_id="forged-peer",
+                    shard_id="arena",
+                    shard_epoch=1,
+                    frame=10,
+                    subject_id="bob",
+                    claim_kind="hit",
+                    claim_hash=forged_hash,
+                ).to_wire()
+                forged_msg["observation"]["weight"] = bad_weight
+                with self.assertRaises(CultNetPeerError) as raised:
+                    client.request(
+                        forged_msg,
+                        expected_schema_version="cultnet.simulation_consensus_candidate.v0",
+                    )
+                self.assertEqual(raised.exception.response["code"], "invalid_observation")
+                self.assertEqual(len(session.observation_hub.observations), 0)
+
+                # Local session.submit_observation rejects invalid / over-resolved weights too.
+                with self.assertRaises(ValueError):
+                    session.submit_observation(forged_msg)
+                self.assertEqual(len(session.observation_hub.observations), 0)
+
+            for witness_id in ("honest-1", "honest-2"):
+                cand = client.request(
+                    simulation_observation(
+                        message_id=f"obs-{witness_id}",
+                        witness_runtime_id=witness_id,
+                        shard_id="arena",
+                        shard_epoch=1,
+                        frame=10,
+                        subject_id="bob",
+                        claim_kind="hit",
+                        claim_hash=honest_hash,
+                        weight=1.0,
+                    ),
+                    expected_schema_version="cultnet.simulation_consensus_candidate.v0",
+                )
+            self.assertEqual(cand["claimHash"], honest_hash)
+            self.assertTrue(cand["hasQuorum"])
+            self.assertEqual(cand["supportWeight"], 2.0)
+            self.assertEqual(len(session.observation_hub.observations), 2)
+        finally:
+            server.stop()
+
+        # 2. Custom server-side resolver grants trusted-arbiter weight 3.0 and rejects 3.1.
+        arbiter_session = CultMesh.create_game_session(
+            CultMesh.create_node(runtime_id="obs-arbiter-host"),
+            CultMeshGameSessionOptions(
+                peer_catalog=peers,
+                authority_leases=leases,
+                observation_weight_resolver=lambda msg, _peer: (
+                    3.0
+                    if (msg.get("observation", msg) if isinstance(msg, dict) else {}).get("witnessRuntimeId")
+                    == "trusted-arbiter"
+                    else 1.0
+                ),
+            ),
+        )
+        arbiter_server = arbiter_session.serve(display_name="Arbiter Weight Server")
+        try:
+            client = CultMesh.create_client("127.0.0.1", arbiter_server.port, timeout_seconds=2.0)
+            ok_cand = client.request(
+                simulation_observation(
+                    message_id="obs-arbiter-ok",
+                    witness_runtime_id="trusted-arbiter",
+                    shard_id="arena",
+                    shard_epoch=1,
+                    frame=20,
+                    subject_id="bob",
+                    claim_kind="hit",
+                    claim_hash=honest_hash,
+                    weight=3.0,
+                ),
+                expected_schema_version="cultnet.simulation_consensus_candidate.v0",
+            )
+            self.assertEqual(ok_cand["supportWeight"], 3.0)
+            self.assertEqual(len(arbiter_session.observation_hub.observations), 1)
+
+            with self.assertRaises(CultNetPeerError) as over_err:
+                client.request(
+                    simulation_observation(
+                        message_id="obs-arbiter-over",
+                        witness_runtime_id="trusted-arbiter",
+                        shard_id="arena",
+                        shard_epoch=1,
+                        frame=21,
+                        subject_id="bob",
+                        claim_kind="hit",
+                        claim_hash=forged_hash,
+                        weight=3.1,
+                    ),
+                    expected_schema_version="cultnet.simulation_consensus_candidate.v0",
+                )
+            self.assertEqual(over_err.exception.response["code"], "invalid_observation")
+            self.assertEqual(len(arbiter_session.observation_hub.observations), 1)
+        finally:
+            arbiter_server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

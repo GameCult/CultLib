@@ -7381,6 +7381,69 @@ namespace GameCult.Networking.Tests
             Assert.That(candidates[0].HasQuorum, Is.True);
         }
 
+        [Test]
+        public void CultNetSimulationConsensus_ValidateWeight_AndServerWeightResolver_EnforceBounds()
+        {
+            Assert.That(CultNetSimulationConsensus.ValidateWeight(1d), Is.Null);
+            Assert.That(CultNetSimulationConsensus.ValidateWeight(100d), Is.Null);
+            Assert.That(CultNetSimulationConsensus.ValidateWeight(double.NaN), Is.Not.Null);
+            Assert.That(CultNetSimulationConsensus.ValidateWeight(double.PositiveInfinity), Is.Not.Null);
+            Assert.That(CultNetSimulationConsensus.ValidateWeight(double.NegativeInfinity), Is.Not.Null);
+            Assert.That(CultNetSimulationConsensus.ValidateWeight(0d), Is.Not.Null);
+            Assert.That(CultNetSimulationConsensus.ValidateWeight(-1d), Is.Not.Null);
+            Assert.That(CultNetSimulationConsensus.ValidateWeight(100.1d), Is.Not.Null);
+
+            var cache = new CultCache();
+            using var server = new Server(cache, DevelopmentServerSecurity);
+            using var hub = new CultNetSimulationObservationHub();
+            using var observationServer = new CultNetSimulationObservationServer(
+                server,
+                hub,
+                authorizeObservation: null,
+                peerAware: true,
+                resolveObservationWeight: (msg, _) =>
+                    msg.Observation?.WitnessRuntimeId == "arbiter" ? 3d : 1d);
+
+            var forged = new CultNetSimulationObservationMessage
+            {
+                MessageId = "forged-weight",
+                Observation = new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-1",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 1,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "1"),
+                    Weight = 2d
+                }
+            };
+            var ex = Assert.Throws<ArgumentOutOfRangeException>(() => observationServer.CreateCandidateMessages(forged));
+            Assert.That(ex!.ParamName, Is.EqualTo("weight"));
+            Assert.That(hub.Observations, Is.Empty);
+
+            var arbiter = new CultNetSimulationObservationMessage
+            {
+                MessageId = "arbiter-weight",
+                Observation = new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "arbiter",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 1,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "1"),
+                    Weight = 3d
+                }
+            };
+            var candidates = observationServer.CreateCandidateMessages(arbiter);
+            Assert.That(candidates, Has.Length.EqualTo(1));
+            Assert.That(candidates[0].SupportWeight, Is.EqualTo(3d));
+            Assert.That(hub.Observations, Has.Count.EqualTo(1));
+        }
+
         private sealed class TestAllowSignatureVerifier : ICultMeshAuthoritySignatureVerifier
         {
             public bool Verify(CultMeshAuthorityLease lease) => !string.IsNullOrWhiteSpace(lease.Signature);

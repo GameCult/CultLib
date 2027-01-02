@@ -69,6 +69,12 @@ namespace GameCult.Mesh
         /// Gets or sets an explicit authority epoch override for local session operations.
         /// </summary>
         public long? AuthorityEpoch { get; set; }
+
+        /// <summary>
+        /// Gets or sets an optional server-side observation weight resolver for incoming network observations.
+        /// When omitted, network observations are capped at unit weight (<c>1.0</c>).
+        /// </summary>
+        public Func<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?, double>? ResolveObservationWeight { get; set; }
     }
 
     /// <summary>
@@ -126,7 +132,8 @@ namespace GameCult.Mesh
                     Node.Server,
                     ObservationHub,
                     AuthorizeNetworkObservation,
-                    peerAware: true));
+                    peerAware: true,
+                    resolveObservationWeight: options.ResolveObservationWeight));
             }
 
             if (options.ServeVerseDiscovery)
@@ -215,6 +222,17 @@ namespace GameCult.Mesh
             if (observation.ShardEpoch < 0)
             {
                 throw new ArgumentOutOfRangeException(nameof(observation), "Shard epoch must be non-negative.");
+            }
+
+            var validationError = ObservationHub.ValidateObservation(observation);
+            if (validationError != null)
+            {
+                if (CultNetSimulationConsensus.ValidateWeight(observation.Weight, ObservationHub.MaxObservationWeight) != null)
+                {
+                    throw new ArgumentOutOfRangeException("weight", validationError);
+                }
+
+                throw new ArgumentException(validationError, nameof(observation));
             }
 
             var witnessPeer = ResolveWitnessPeer(observation.WitnessRuntimeId);

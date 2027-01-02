@@ -12,6 +12,7 @@ namespace GameCult.Networking
         private readonly ICultNetSchemaServer _server;
         private readonly CultNetSimulationObservationHub _hub;
         private readonly Action<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?>? _authorizeObservation;
+        private readonly Func<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?, double>? _resolveObservationWeight;
         private readonly Func<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer, Task> _observationHandler;
         private volatile bool _disposed;
 
@@ -27,23 +28,27 @@ namespace GameCult.Networking
                 hub,
                 authorizeObservation == null
                     ? null
-                    : (Action<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?>)((message, _) => authorizeObservation(message)))
+                    : (Action<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?>)((message, _) => authorizeObservation(message)),
+                peerAware: true,
+                resolveObservationWeight: null)
         {
         }
 
         /// <summary>
-        /// Creates and attaches a peer-aware simulation observation bridge.
+        /// Creates and attaches a peer-aware simulation observation bridge with optional server-side weight resolution.
         /// </summary>
         public CultNetSimulationObservationServer(
             ICultNetSchemaServer server,
             CultNetSimulationObservationHub hub,
             Action<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?>? authorizeObservation,
-            bool peerAware = true)
+            bool peerAware = true,
+            Func<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?, double>? resolveObservationWeight = null)
         {
             _ = peerAware;
             _server = server ?? throw new ArgumentNullException(nameof(server));
             _hub = hub ?? throw new ArgumentNullException(nameof(hub));
             _authorizeObservation = authorizeObservation;
+            _resolveObservationWeight = resolveObservationWeight;
             _observationHandler = HandleObservationAsync;
             _server.OnCultNet(_observationHandler);
         }
@@ -68,7 +73,40 @@ namespace GameCult.Networking
             ICultNetSchemaServerPeer? peer)
         {
             if (message == null) throw new ArgumentNullException(nameof(message));
+            if (message.Observation == null)
+            {
+                throw new ArgumentException("Observation payload is required.", nameof(message));
+            }
+
             _authorizeObservation?.Invoke(message, peer);
+
+            var validationError = _hub.ValidateObservation(message.Observation);
+            if (validationError != null)
+            {
+                if (CultNetSimulationConsensus.ValidateWeight(message.Observation.Weight, _hub.MaxObservationWeight) != null)
+                {
+                    throw new ArgumentOutOfRangeException("weight", validationError);
+                }
+
+                throw new ArgumentException(validationError, nameof(message));
+            }
+
+            var resolvedWeight = _resolveObservationWeight?.Invoke(message, peer) ?? 1d;
+            var resolvedWeightError = CultNetSimulationConsensus.ValidateWeight(resolvedWeight, _hub.MaxObservationWeight);
+            if (resolvedWeightError != null)
+            {
+                throw new ArgumentOutOfRangeException(
+                    "weight",
+                    $"Server-resolved observation weight is invalid: {resolvedWeightError}");
+            }
+
+            if (message.Observation.Weight > resolvedWeight)
+            {
+                throw new ArgumentOutOfRangeException(
+                    "weight",
+                    $"Observation weight {message.Observation.Weight} exceeds server-resolved weight {resolvedWeight} for witness '{message.Observation.WitnessRuntimeId}'.");
+            }
+
             return _hub.Submit(message)
                 .Select(candidate => CultNetSimulationConsensusCandidateMessage.FromCandidate(
                     message.MessageId,
@@ -96,6 +134,13 @@ namespace GameCult.Networking
                 {
                     peer.SendCultNet(candidate);
                 }
+            }
+            catch (ArgumentException ex)
+            {
+                var field = string.Equals(ex.ParamName, "weight", StringComparison.Ordinal)
+                    ? "weight"
+                    : "observation";
+                peer.SendCultNet(CultNetErrorMessage.ForMessageInvalid(field, ex.Message));
             }
             catch (Exception ex)
             {

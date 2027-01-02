@@ -146,11 +146,15 @@ from .transport import (
     encode_rudp_packet,
 )
 from .simulation import (
+    DEFAULT_MAX_OBSERVATIONS,
+    DEFAULT_MAX_OBSERVATION_WEIGHT,
     CultNetSimulationConsensus,
     CultNetSimulationConsensusCandidate,
     CultNetSimulationConsensusOptions,
     CultNetSimulationObservation,
     CultNetSimulationObservationHub,
+    validate_observation_dict,
+    validate_observation_weight,
 )
 
 __all__ = [
@@ -219,11 +223,15 @@ __all__ = [
     "CultNetRawSnapshotResponse",
     "CultNetAppliedRecord",
     "CultNetClientAuthorityScope",
+    "DEFAULT_MAX_OBSERVATIONS",
+    "DEFAULT_MAX_OBSERVATION_WEIGHT",
     "CultNetSimulationConsensus",
     "CultNetSimulationConsensusCandidate",
     "CultNetSimulationConsensusOptions",
     "CultNetSimulationObservation",
     "CultNetSimulationObservationHub",
+    "validate_observation_dict",
+    "validate_observation_weight",
     "CultNetRudpDeliveredFrame",
     "CultNetRudpPacket",
     "CultNetRudpPacketType",

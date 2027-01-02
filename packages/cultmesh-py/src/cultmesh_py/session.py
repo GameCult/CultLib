@@ -17,6 +17,7 @@ from cultnet_py import (
     CultNetSimulationObservation,
     CultNetSimulationConsensusOptions,
     CultNetSimulationObservationHub,
+    validate_observation_weight,
 )
 
 from .node import CultMeshNode
@@ -116,6 +117,7 @@ class CultMeshGameSessionOptions:
     serve_verse_discovery: bool = True
     serve_peer_exchange: bool = True
     serve_simulation_observations: bool = True
+    observation_weight_resolver: Callable[[dict[str, Any] | CultNetSimulationObservation, Any | None], float] | None = None
 
 
 @dataclass
@@ -151,6 +153,7 @@ class CultMeshGameSession:
         self._serve_verse_discovery = options.serve_verse_discovery
         self._serve_peer_exchange = options.serve_peer_exchange
         self._serve_simulation_observations = options.serve_simulation_observations
+        self._observation_weight_resolver = options.observation_weight_resolver
 
     def is_peer_authorized(
         self,
@@ -202,6 +205,9 @@ class CultMeshGameSession:
             observation_hub=self.observation_hub if self._serve_simulation_observations else None,
             observation_authorizer=(
                 self._authorize_network_observation if self._serve_simulation_observations else None
+            ),
+            observation_weight_resolver=(
+                self._observation_weight_resolver if self._serve_simulation_observations else None
             ),
             write_authority=write_authority,
             host=host,
@@ -479,6 +485,33 @@ class CultMeshGameSession:
                 return (str(witness) if witness else None, str(shard) if shard else None)
         return (None, None)
 
+    def _enforce_observation_weight(
+        self,
+        observation_or_message: dict[str, Any] | CultNetSimulationObservation,
+        peer: Any | None = None,
+    ) -> None:
+        max_weight = self.observation_hub.options.max_observation_weight
+        if isinstance(observation_or_message, CultNetSimulationObservation):
+            raw_weight: Any = observation_or_message.weight
+        elif isinstance(observation_or_message, dict):
+            payload = observation_or_message.get("observation", observation_or_message)
+            if not isinstance(payload, dict):
+                raise ValueError("Simulation observation must be a map")
+            raw_weight = payload["weight"] if "weight" in payload else 1.0
+        else:
+            raise ValueError("Simulation observation must be a map or CultNetSimulationObservation")
+        client_weight = validate_observation_weight(raw_weight, max_weight=max_weight)
+        resolved_weight = (
+            self._observation_weight_resolver(observation_or_message, peer)
+            if self._observation_weight_resolver is not None
+            else 1.0
+        )
+        resolved_weight = validate_observation_weight(resolved_weight, max_weight=max_weight)
+        if client_weight > resolved_weight:
+            raise ValueError(
+                f"Observation weight {client_weight} exceeds server-resolved weight {resolved_weight}"
+            )
+
     def submit_observation_candidates(
         self,
         observation_or_message: dict[str, Any] | CultNetSimulationObservation,
@@ -497,6 +530,7 @@ class CultMeshGameSession:
             payload_shard_ids={obs_shard} if obs_shard else set(),
             at=at,
         )
+        self._enforce_observation_weight(observation_or_message, peer)
         return self.observation_hub.submit_candidate_objects(observation_or_message)
 
     def submit_observation(
@@ -517,6 +551,7 @@ class CultMeshGameSession:
             payload_shard_ids={obs_shard} if obs_shard else set(),
             at=at,
         )
+        self._enforce_observation_weight(observation_or_message, peer)
         return self.observation_hub.submit(observation_or_message)
 
     def submit_and_commit(

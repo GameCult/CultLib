@@ -40,9 +40,11 @@ from .cultmesh_contracts import (
 
 from .messages import (
     MSGPACK_UNPACK_LIMITS,
+    message_invalid_error as _message_invalid_error,
     unsupported_schema_version_error as _unsupported_schema_version_error,
 )
 from .schema_catalog import INTEROP_WIRE_CONTRACT, wire_message_schema_descriptors
+from .simulation import DEFAULT_MAX_OBSERVATION_WEIGHT, validate_observation_weight
 from .client import create_rudp_schema_transport
 from .transport import (
     CultNetRudpPacket,
@@ -607,6 +609,10 @@ def simulation_candidate_responses(state: PeerState, message: dict[str, Any]) ->
     witness_id = str(observation.get("witnessRuntimeId") or "")
     if not all(group) or not witness_id:
         return []
+    try:
+        observation_weight(observation)
+    except ValueError as error:
+        return [_message_invalid_error("weight", str(error)).to_wire()]
     with state.observations_lock:
         witnesses = state.observations.setdefault(group, {})
         witnesses[witness_id] = observation
@@ -659,11 +665,13 @@ def build_simulation_candidates(message_id: str, observations: list[dict[str, An
     return candidates
 
 
-def observation_weight(observation: dict[str, Any]) -> float:
-    weight = observation.get("weight")
-    if isinstance(weight, (int, float)):
-        return float(weight)
-    return 1.0
+def observation_weight(
+    observation: dict[str, Any],
+    *,
+    max_weight: float = DEFAULT_MAX_OBSERVATION_WEIGHT,
+) -> float:
+    raw = observation["weight"] if "weight" in observation else 1.0
+    return validate_observation_weight(raw, max_weight=max_weight)
 
 
 def database_change_notifications(message: dict[str, Any], document: dict[str, Any], subscriptions: dict[str, DatabaseSubscription]) -> list[dict[str, Any]]:
