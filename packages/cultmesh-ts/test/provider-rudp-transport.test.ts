@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createSocket } from "node:dgram";
-import { documentPayloadBytes } from "@gamecult/cultcache-ts";
+import { documentPayloadBytes, defineDocumentType } from "@gamecult/cultcache-ts";
 import { decodeWireValue } from "@gamecult/cultnet-ts/wire";
+import { z } from "zod";
 import {
   CultNetDocumentRegistry,
   CultNetRudpSession,
   decodeRudpPacket,
+  defineCultNetDocumentBinding,
   encodeRudpPacket,
   type CultNetOperationRequestMessage,
   type CultNetRudpPacket,
@@ -17,6 +19,7 @@ import {
   CultMeshGrantAllWrites,
   CultMeshProviderRudpTransport,
   CultMeshProviderSessionBroker,
+  CultMeshRudpWriteUnconfirmedError,
   CULTMESH_PROVIDER_SESSION_SERVICE_ID,
   cultMeshProviderSessionOperations,
   cultMeshProviderSessionSchemas,
@@ -467,6 +470,141 @@ test("createRudpPeer closes the socket and resend timer when handshake times out
   );
   await waitFor(() => closed, "timed-out createRudpPeer socket close");
   assert.equal(closed, true, "timed-out createRudpPeer must close its UDP socket and timer");
+});
+
+test("publishRudpDocumentOnce handles post-handshake transport error events without ERR_UNHANDLED_ERROR", async () => {
+  const connectionId = 0x43554c58;
+  const note = defineDocumentType({
+    type: "cultmesh.post_handshake_error_note",
+    schemaId: "cultmesh.post_handshake_error_note.v0",
+    schema: z.object({ noteId: z.string(), text: z.string() }),
+    name: "noteId",
+  });
+  const binding = defineCultNetDocumentBinding({ definition: note });
+
+  const serverSocket = createSocket("udp4");
+  await new Promise<void>(resolve => serverSocket.bind(0, "127.0.0.1", resolve));
+  const serverPort = (serverSocket.address() as { port: number }).port;
+  const serverSession = new CultNetRudpSession({ connectionId, resendDelayMs: 50 });
+
+  const clientSocket = createSocket("udp4");
+  await new Promise<void>(resolve => clientSocket.bind(0, "127.0.0.1", resolve));
+
+  let emittedPostHandshakeError = false;
+  serverSocket.on("message", (wire, remote) => {
+    const packet = decodeRudpPacket(wire);
+    if (packet.packetType === "connect") {
+      serverSocket.send(
+        encodeRudpPacket(serverSession.acceptConnect(packet, Date.now())),
+        remote.port,
+        remote.address,
+      );
+      return;
+    }
+    serverSession.receive(packet, Date.now());
+    if (packet.packetType === "data" && !emittedPostHandshakeError) {
+      emittedPostHandshakeError = true;
+      clientSocket.emit(
+        "error",
+        Object.assign(new Error("connect ECONNREFUSED 127.0.0.1"), { code: "ECONNREFUSED" }),
+      );
+    }
+  });
+
+  try {
+    const startedAt = Date.now();
+    await assert.rejects(
+      CultMesh.publishRudpDocumentOnce(
+        "post-handshake-error-client",
+        connectionId,
+        `rudp://127.0.0.1:${serverPort}`,
+        binding,
+        "tests:post-handshake-error:a",
+        { noteId: "a", text: "boom" },
+        {
+          socket: clientSocket,
+          resendDelayMs: 50,
+          resendPollMs: 5,
+          connectTimeoutMs: 1_000,
+          resultWindowMs: 500,
+        },
+      ),
+      error => error instanceof CultMeshRudpWriteUnconfirmedError && error.reason === "local_send_failed",
+    );
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(elapsedMs < 500, `expected fast rejection on transport error, took ${elapsedMs}ms`);
+    assert.equal(emittedPostHandshakeError, true, "expected post-handshake transport error to be emitted");
+  } finally {
+    serverSocket.close();
+  }
+});
+
+test("publishRudpDocumentAndWaitForReceipt rejects cleanly on post-handshake transport error without unhandled rejection", async () => {
+  const connectionId = 0x43554c59;
+  const note = defineDocumentType({
+    type: "cultmesh.post_handshake_receipt_error_note",
+    schemaId: "cultmesh.post_handshake_receipt_error_note.v0",
+    schema: z.object({ noteId: z.string(), text: z.string() }),
+    name: "noteId",
+  });
+  const binding = defineCultNetDocumentBinding({ definition: note });
+
+  const serverSocket = createSocket("udp4");
+  await new Promise<void>(resolve => serverSocket.bind(0, "127.0.0.1", resolve));
+  const serverPort = (serverSocket.address() as { port: number }).port;
+  const serverSession = new CultNetRudpSession({ connectionId, resendDelayMs: 50 });
+
+  const clientSocket = createSocket("udp4");
+  await new Promise<void>(resolve => clientSocket.bind(0, "127.0.0.1", resolve));
+
+  let emittedPostHandshakeError = false;
+  serverSocket.on("message", (wire, remote) => {
+    const packet = decodeRudpPacket(wire);
+    if (packet.packetType === "connect") {
+      serverSocket.send(
+        encodeRudpPacket(serverSession.acceptConnect(packet, Date.now())),
+        remote.port,
+        remote.address,
+      );
+      return;
+    }
+    serverSession.receive(packet, Date.now());
+    if (packet.packetType === "data" && !emittedPostHandshakeError) {
+      emittedPostHandshakeError = true;
+      clientSocket.emit(
+        "error",
+        Object.assign(new Error("connect ECONNREFUSED 127.0.0.1"), { code: "ECONNREFUSED" }),
+      );
+    }
+  });
+
+  try {
+    const startedAt = Date.now();
+    await assert.rejects(
+      CultMesh.publishRudpDocumentAndWaitForReceipt(
+        "post-handshake-receipt-error-client",
+        connectionId,
+        `rudp://127.0.0.1:${serverPort}`,
+        binding,
+        "tests:post-handshake-receipt-error:a",
+        { noteId: "a", text: "boom" },
+        binding,
+        {
+          socket: clientSocket,
+          resendDelayMs: 50,
+          resendPollMs: 5,
+          connectTimeoutMs: 1_000,
+          receiptTimeoutMs: 2_000,
+        },
+      ),
+      /ECONNREFUSED/,
+    );
+    const elapsedMs = Date.now() - startedAt;
+    assert.ok(elapsedMs < 1_000, `expected fast rejection on transport error, took ${elapsedMs}ms`);
+    assert.equal(emittedPostHandshakeError, true, "expected post-handshake transport error to be emitted");
+  } finally {
+    serverSocket.close();
+  }
 });
 
 function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {

@@ -1,4 +1,5 @@
 import { createSocket, type RemoteInfo, type Socket } from "node:dgram";
+import { isIP } from "node:net";
 import { decode, encode } from "@msgpack/msgpack";
 
 import { SAFE_MSGPACK_DECODE_OPTIONS } from "./wire-value";
@@ -77,7 +78,8 @@ export async function startCultNetOperationServer(
 ): Promise<CultNetOperationServer> {
   if (!options.runtimeId) throw new Error("CultNet operation server requires runtimeId.");
   if (!options.handler) throw new Error("CultNet operation server requires a handler.");
-  const socket = createSocket("udp4");
+  const host = (options.host ?? "127.0.0.1").replace(/^\[(.*)\]$/, "$1");
+  const socket = createSocket(isIP(host) === 6 || host.includes(":") ? "udp6" : "udp4");
   const connectionId = options.connectionId ?? DEFAULT_CONNECTION_ID;
   const sessions = new Map<string, RemoteSession>();
   let packetsDropped = 0;
@@ -113,7 +115,7 @@ export async function startCultNetOperationServer(
         packetsDropped += 1;
       });
   });
-  await bindSocket(socket, options.port ?? 0, options.host ?? "127.0.0.1");
+  await bindSocket(socket, options.port ?? 0, host);
   socket.on("error", () => {
     sendFailures += 1;
   });
@@ -140,7 +142,10 @@ export async function startCultNetOperationServer(
   }, 25);
   resendTimer.unref?.();
   const address = socket.address();
-  const endpoint = `rudp://${address.address}:${address.port}`;
+  const endpointHost = address.address.includes(":") && !address.address.startsWith("[")
+    ? `[${address.address}]`
+    : address.address;
+  const endpoint = `rudp://${endpointHost}:${address.port}`;
   return {
     endpoint,
     get packetsDropped() { return packetsDropped; },
@@ -165,7 +170,7 @@ export async function invokeCultNetOperation(
 ): Promise<CultNetOperationResponseMessage> {
   const target = parseRudpEndpoint(endpoint);
   const bindHost = await rudpClientBindHost(target.host);
-  const socket = createSocket(bindHost.includes(":") ? "udp6" : "udp4");
+  const socket = createSocket(isIP(bindHost) === 6 || bindHost.includes(":") ? "udp6" : "udp4");
   await bindSocket(socket, 0, bindHost);
   const transport = new CultNetRudpSocketTransportConnection({
     mode: "client",
@@ -217,7 +222,7 @@ async function handleServerDatagram(
     return false;
   }
   if (packet.connectionId !== connectionId) return false;
-  const key = `${remote.address}:${remote.port}`;
+  const key = remote.address.includes(":") ? `[${remote.address}]:${remote.port}` : `${remote.address}:${remote.port}`;
   let peer = sessions.get(key);
   if (packet.packetType === "connect") {
     if (peer) {
@@ -248,22 +253,39 @@ async function handleServerDatagram(
     endSession(sessions, key, peer, socket);
     return false;
   }
-  if (result.reply) sendPacket(key, peer, result.reply);
-  for (const ready of result.readyToSend ?? []) sendPacket(key, peer, ready);
-  if (result.disconnected) {
-    sessions.delete(key);
-    return true;
-  }
   // A request belongs to the session generation it arrived on. If that generation ends while a
   // handler runs (a goodbye, a refusal, a timeout, a new Connect from the same endpoint), what
   // the handler returns or throws belongs to no live session, and nothing of it may reach the
   // endpoint: a client that connected again there owns it now.
   const generation = peer.session.generation;
+  const sessionAlive = (): boolean =>
+    !peer.unsendable && peer.session.connected && peer.session.generation === generation;
+  if (result.reply && !sendPacket(key, peer, result.reply)) return true;
+  for (const ready of result.readyToSend ?? []) {
+    if (!sendPacket(key, peer, ready)) return true;
+  }
+  if (result.disconnected) {
+    sessions.delete(key);
+    return true;
+  }
+  if (!sessionAlive()) return true;
+  let acked = false;
+  const ackReceivedPacket = (): boolean => {
+    if (acked) return true;
+    if (packet.packetType === "data" || result.delivered.length > 0) {
+      acked = true;
+      return sendPacket(key, peer, peer.session.createAckForReceived(packet.sequence)) && sessionAlive();
+    }
+    return sessionAlive();
+  };
   for (const frame of result.delivered) {
     if (frame.channelId !== "schema") continue;
     try {
       const message = parseCultNetMessage(decode(frame.payload, SAFE_MSGPACK_DECODE_OPTIONS));
       if (message.schemaVersion !== "cultnet.operation_request.v0") continue;
+      // Acknowledge receipt of the authenticated request immediately before awaiting the
+      // handler so slow RPCs (>250ms) do not trigger unnecessary client RUDP retransmits.
+      if (!ackReceivedPacket() || !sessionAlive()) return true;
       peer.handling += 1;
       let response: CultNetOperationResponseMessage;
       try {
@@ -272,25 +294,25 @@ async function handleServerDatagram(
         peer.handling -= 1;
         peer.lastHandledAtMs = Date.now();
       }
-      if (peer.unsendable || !peer.session.connected || peer.session.generation !== generation) return true;
+      if (!sessionAlive()) return true;
       const payload = encode(encodeCultNetMessageForWire(response, "cultnet.schema.v0"));
       for (const responsePacket of peer.session.sendMany("schema", payload, {
         reliable: true,
         ordered: true,
         nowMs: Date.now(),
         maxFragmentBytes: options.maxFragmentBytes ?? 2048,
-      })) sendPacket(key, peer, responsePacket);
+      })) {
+        if (!sendPacket(key, peer, responsePacket)) break;
+      }
     } catch {
-      if (peer.unsendable || !peer.session.connected || peer.session.generation !== generation) return true;
+      if (!sessionAlive()) return true;
       // The session recorded this request's sequence, so keeping it would
       // acknowledge the retransmit of a request that was never handled.
       endSession(sessions, key, peer, socket);
       return false;
     }
   }
-  if (packet.packetType === "data" || result.delivered.length > 0) {
-    sendPacket(key, peer, peer.session.createAckForReceived(packet.sequence));
-  }
+  ackReceivedPacket();
   return true;
 }
 
@@ -316,8 +338,9 @@ function parseRudpEndpoint(endpoint: string): { host: string; port: number } {
   const url = new URL(endpoint);
   if (url.protocol !== "rudp:") throw new Error(`CultNet operation endpoint must use rudp://: ${endpoint}`);
   const port = Number(url.port);
-  if (!url.hostname || !Number.isInteger(port) || port <= 0) throw new Error(`Invalid CultNet operation endpoint: ${endpoint}`);
-  return { host: url.hostname, port };
+  const host = url.hostname.replace(/^\[(.*)\]$/, "$1");
+  if (!host || !Number.isInteger(port) || port <= 0) throw new Error(`Invalid CultNet operation endpoint: ${endpoint}`);
+  return { host, port };
 }
 
 function bindSocket(socket: Socket, port: number, host: string): Promise<void> {
