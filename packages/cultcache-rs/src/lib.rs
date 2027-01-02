@@ -2455,7 +2455,7 @@ impl SingleFileMessagePackBackingStore {
     /// when `<path>.lock` cannot be opened read+write due to read-only filesystem or permission denial and cannot
     /// be opened read-only for a shared lock. Never swallows symlink/reparse-point errors on `.lock`.
     fn open_lock_file_for_read(&self) -> Result<Option<File>> {
-        let lock_path = self.prepare_lock_dir()?;
+        let lock_path = self.lock_path();
         refuse_linked(&lock_path)?;
         match retry_while_busy(
             || open_lock_once(&lock_path),
@@ -2464,6 +2464,7 @@ impl SingleFileMessagePackBackingStore {
             LOCK_TIMEOUT,
         ) {
             Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) if is_read_only_lock_open_error(&error) => {
                 refuse_linked(&lock_path)?;
                 if is_absent(&lock_path)? {
@@ -5820,11 +5821,46 @@ impl ReplaceKernel for WindowsKernel {
 fn apply_no_follow(opts: &mut OpenOptions) {
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "arm", target_arch = "riscv64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x"
+        )
     ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0o400000);
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o100000);
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x20000);
     }
     #[cfg(any(
         target_os = "macos",
@@ -11071,6 +11107,18 @@ mod tests {
         handle.join().expect("restorer thread");
         assert_eq!(envelopes.len(), 1);
         assert_eq!(envelopes[0].key, "k1");
+        Ok(())
+    }
+
+    #[test]
+    fn open_lock_file_for_read_with_missing_parent_returns_none_without_creating_dir() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let missing_dir = temp.path().join("missing-subdir");
+        let store_path = missing_dir.join("cache.cc");
+        let store = SingleFileMessagePackBackingStore::new(&store_path);
+        assert!(store.open_lock_file_for_read()?.is_none());
+        assert!(store.pull_all()?.is_empty());
+        assert!(!missing_dir.exists(), "reading missing subdir must not create it");
         Ok(())
     }
 }
