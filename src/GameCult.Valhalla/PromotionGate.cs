@@ -24,7 +24,8 @@ namespace GameCult.Valhalla
             IReadOnlyList<string>? requiredScenarioIds = null,
             bool allowBaselineBootstrap = false,
             int maxCpuWarmupCalls = 0,
-            int maxCpuConsecutiveViolationsToForfeit = 1)
+            int maxCpuConsecutiveViolationsToForfeit = 1,
+            OpenSkillConfig? expectedOpenSkillConfig = null)
         {
             if (runResult == null) throw new ArgumentNullException(nameof(runResult));
             if (string.IsNullOrWhiteSpace(candidateBotId))
@@ -55,9 +56,18 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentOutOfRangeException(nameof(maxCpuConsecutiveViolationsToForfeit), "MaxCpuConsecutiveViolationsToForfeit must be >= 1.");
             }
+            if (expectedOpenSkillConfig != null)
+            {
+                OpenSkillEngine.ValidateConfig(expectedOpenSkillConfig, nameof(expectedOpenSkillConfig));
+            }
 
             var reasons = new List<string>();
             BenchmarkRunMetadata meta = runResult.Metadata;
+            OpenSkillConfig expectedOs = expectedOpenSkillConfig ?? OpenSkillConfig.Default;
+            if (meta.OpenSkillConfig != null && !meta.OpenSkillConfig.Equals(expectedOs))
+            {
+                reasons.Add("Metadata.OpenSkillConfig does not match expectedOpenSkillConfig.");
+            }
 
             if (meta.Track != BenchmarkTrack.Eval)
             {
@@ -82,6 +92,14 @@ namespace GameCult.Valhalla
             if (runResult.Fixtures.Count == 0)
             {
                 reasons.Add("Run has zero fixtures.");
+            }
+            if (meta.FixtureCount != runResult.Fixtures.Count)
+            {
+                reasons.Add($"Metadata FixtureCount {meta.FixtureCount} != Fixtures.Count {runResult.Fixtures.Count}.");
+            }
+            if (!string.IsNullOrEmpty(meta.OntologyDigest) && !ValhallaReplayEnvelope.IsValidSha256Hex(meta.OntologyDigest))
+            {
+                reasons.Add($"Metadata OntologyDigest '{meta.OntologyDigest}' is not a valid 64-character lowercase SHA-256 hex digest.");
             }
 
             var seenBots = new HashSet<string>(StringComparer.Ordinal);
@@ -120,10 +138,64 @@ namespace GameCult.Valhalla
             var derived = new Dictionary<string, DerivedBotStats>(StringComparer.Ordinal);
             var unionFind = new BotUnionFind();
             int hostFaultedFixtures = 0;
+            bool fixtureIndicesValid = true;
+            var seenFixtureIndices = new bool[runResult.Fixtures.Count];
+            var orderedFixtures = new MatchFixtureResult[runResult.Fixtures.Count];
 
             for (int i = 0; i < runResult.Fixtures.Count; i++)
             {
                 MatchFixtureResult fx = runResult.Fixtures[i];
+                int fxIdx = fx.Fixture.FixtureIndex;
+                if ((uint)fxIdx >= (uint)runResult.Fixtures.Count)
+                {
+                    fixtureIndicesValid = false;
+                    reasons.Add($"FixtureIndex {fxIdx} is outside contiguous range [0, {runResult.Fixtures.Count - 1}].");
+                }
+                else if (seenFixtureIndices[fxIdx])
+                {
+                    fixtureIndicesValid = false;
+                    reasons.Add($"Duplicate FixtureIndex {fxIdx} in Fixtures.");
+                }
+                else
+                {
+                    seenFixtureIndices[fxIdx] = true;
+                    orderedFixtures[fxIdx] = fx;
+                }
+
+                if (fx.SideResults.Count != fx.Fixture.SideBotIds.Length ||
+                    fx.SideResults.Count != meta.Roster.SideCount ||
+                    fx.Fixture.Sides.Length != meta.Roster.SideCount)
+                {
+                    reasons.Add(
+                        $"Fixture {fxIdx} side counts (SideResults={fx.SideResults.Count}, SideBotIds={fx.Fixture.SideBotIds.Length}, Sides={fx.Fixture.Sides.Length}) " +
+                        $"do not match Metadata.Roster.SideCount ({meta.Roster.SideCount}).");
+                }
+                else
+                {
+                    for (int s = 0; s < fx.SideResults.Count; s++)
+                    {
+                        SideMatchResult srCheck = fx.SideResults[s];
+                        if (srCheck.SideId != s)
+                        {
+                            reasons.Add($"Fixture {fxIdx} SideResults[{s}].SideId ({srCheck.SideId}) != {s}.");
+                        }
+                        if (!string.Equals(srCheck.BotId, fx.Fixture.SideBotIds[s], StringComparison.Ordinal))
+                        {
+                            reasons.Add($"Fixture {fxIdx} SideResults[{s}].BotId '{srCheck.BotId}' != Fixture.SideBotIds[{s}] '{fx.Fixture.SideBotIds[s]}'.");
+                        }
+                        if (!string.Equals(srCheck.RoleId, fx.Fixture.Sides[s].RoleId, StringComparison.Ordinal) ||
+                            srCheck.UnitCount != fx.Fixture.Sides[s].UnitCount)
+                        {
+                            reasons.Add($"Fixture {fxIdx} SideResults[{s}] ({srCheck.RoleId}x{srCheck.UnitCount}) != Fixture.Sides[{s}] ({fx.Fixture.Sides[s].RoleId}x{fx.Fixture.Sides[s].UnitCount}).");
+                        }
+                        if (!string.Equals(srCheck.RoleId, meta.Roster.Sides[s].RoleId, StringComparison.Ordinal) ||
+                            srCheck.UnitCount != meta.Roster.Sides[s].UnitCount)
+                        {
+                            reasons.Add($"Fixture {fxIdx} SideResults[{s}] ({srCheck.RoleId}x{srCheck.UnitCount}) != Metadata.Roster.Sides[{s}] ({meta.Roster.Sides[s].RoleId}x{meta.Roster.Sides[s].UnitCount}).");
+                        }
+                    }
+                }
+
                 string scen = fx.Fixture.ScenarioId;
                 bool isCompleted = fx.EndReason == MatchEndReason.Completed;
                 bool isRated = (fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) && !fx.HasCpuForfeit;
@@ -141,6 +213,29 @@ namespace GameCult.Valhalla
                     hostFaultedFixtures++;
                 }
 
+                int minRank = int.MaxValue;
+                int minRankCount = 0;
+                if (isRated)
+                {
+                    for (int s = 0; s < fx.SideResults.Count; s++)
+                    {
+                        int r = fx.SideResults[s].Rank;
+                        if (r < 1)
+                        {
+                            reasons.Add($"Rated fixture {fxIdx} SideResults[{s}].Rank {r} < 1.");
+                        }
+                        if (r < minRank)
+                        {
+                            minRank = r;
+                            minRankCount = 1;
+                        }
+                        else if (r == minRank)
+                        {
+                            minRankCount++;
+                        }
+                    }
+                }
+
                 var seenInFixture = new HashSet<string>(StringComparer.Ordinal);
                 string? firstBot = null;
 
@@ -153,6 +248,18 @@ namespace GameCult.Valhalla
                         derived[sr.BotId] = d;
                     }
                     d.Matches++;
+                    if (isRated)
+                    {
+                        if (sr.Rank == minRank)
+                        {
+                            if (minRankCount == 1) d.Wins++;
+                            else d.Draws++;
+                        }
+                        else
+                        {
+                            d.Losses++;
+                        }
+                    }
                     if (sr.Disqualified) d.Disqualified++;
                     if (sr.Faulted) d.Faulted++;
                     d.DecisionCalls += sr.DecisionCalls;
@@ -171,8 +278,9 @@ namespace GameCult.Valhalla
                         }
                     }
 
-                    if ((fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) &&
-                        !sr.Disqualified && fx.TickCount > 0 && sr.DecisionCalls <= 0)
+                    if ((fx.EndReason == MatchEndReason.Completed && fx.TickCount <= 0) ||
+                        ((fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) &&
+                         !sr.Disqualified && fx.TickCount > 0 && sr.DecisionCalls <= 0))
                     {
                         d.HasZeroDecisionCompletedFixture = true;
                     }
@@ -197,24 +305,58 @@ namespace GameCult.Valhalla
                 reasons.Add($"Run contains {hostFaultedFixtures} host/non-decision faulted fixture(s); cannot promote from a faulted run.");
             }
 
+            // Re-run OpenSkillEngine in canonical FixtureIndex order to verify Leaderboard ratings & W-L-D counts
+            var openSkill = new OpenSkillEngine(meta.OpenSkillConfig);
+            for (int i = 0; i < runResult.Leaderboard.Count; i++)
+            {
+                string botId = runResult.Leaderboard[i].BotId;
+                if (!string.IsNullOrWhiteSpace(botId))
+                {
+                    openSkill.EnsureBot(botId);
+                }
+            }
+
+            IReadOnlyList<MatchFixtureResult> replaySource = fixtureIndicesValid ? orderedFixtures : runResult.Fixtures;
+            for (int i = 0; i < replaySource.Count; i++)
+            {
+                MatchFixtureResult fx = replaySource[i];
+                bool isRated = (fx.EndReason == MatchEndReason.Completed || fx.EndReason == MatchEndReason.Timeout) && !fx.HasCpuForfeit;
+                if (!isRated || fx.SideResults.Count == 0)
+                {
+                    continue;
+                }
+
+                bool allValidBotIds = true;
+                var teams = new TeamPerformance[fx.SideResults.Count];
+                for (int s = 0; s < fx.SideResults.Count; s++)
+                {
+                    SideMatchResult sr = fx.SideResults[s];
+                    if (string.IsNullOrWhiteSpace(sr.BotId))
+                    {
+                        allValidBotIds = false;
+                        reasons.Add($"Rated fixture {fx.Fixture.FixtureIndex} SideResults[{s}] has empty BotId.");
+                        break;
+                    }
+                    teams[s] = new TeamPerformance(sr.Rank, new[] { sr.BotId });
+                }
+
+                if (allValidBotIds)
+                {
+                    openSkill.UpdateMatch(teams);
+                }
+            }
+
+            for (int i = 0; i < runResult.Leaderboard.Count; i++)
+            {
+                ValidateLeaderboardEntrySummary(runResult.Leaderboard[i], derived, openSkill, meta.AnchorBotId, reasons);
+            }
+
             if (candEntry != null)
             {
                 ValidateEntryAgainstDerived(candEntry, "Candidate", derived, minMatches, reasons);
                 ValidateSubmissionHash(candEntry, runResult.SubmissionHashesByBotId, "Candidate", reasons);
                 ValidateEntryOntologyDigest(candEntry, "Candidate", meta, reasons);
-
-                if (!meta.Roster.IsSymmetric)
-                {
-                    for (int r = 0; r < meta.Roster.DistinctRoles.Count; r++)
-                    {
-                        string role = meta.Roster.DistinctRoles[r];
-                        int roleCount = candEntry.RoleCounts.TryGetValue(role, out int c) ? c : 0;
-                        if (roleCount < minMatchesPerRole)
-                        {
-                            reasons.Add($"Candidate role '{role}' match count {roleCount} < minMatchesPerRole {minMatchesPerRole}.");
-                        }
-                    }
-                }
+                ValidateRoleMatches(candEntry, "Candidate", meta.Roster, minMatchesPerRole, reasons);
             }
 
             // Per-ScenarioId completion rate scoped to candidate (and incumbent when present)
@@ -264,9 +406,17 @@ namespace GameCult.Valhalla
             {
                 reasons.Add("Candidate ConservativeScore is not finite.");
             }
+            if (incumbent == null && candEntry != null && double.IsFinite(conservativeLift) && minLift > 0.0 && conservativeLift < minLift)
+            {
+                reasons.Add($"ConservativeScore {conservativeLift:F4} < minLift {minLift:F4} (no incumbent).");
+            }
 
             if (incumbent != null)
             {
+                if (!string.IsNullOrEmpty(incumbent.OntologyDigest) && !ValhallaReplayEnvelope.IsValidSha256Hex(incumbent.OntologyDigest))
+                {
+                    reasons.Add($"Incumbent OntologyDigest '{incumbent.OntologyDigest}' is not a valid 64-character lowercase SHA-256 hex digest.");
+                }
                 if (!string.Equals(meta.VerseId, incumbent.VerseId, StringComparison.Ordinal))
                 {
                     reasons.Add($"VerseId mismatch: run '{meta.VerseId}' != incumbent '{incumbent.VerseId}'.");
@@ -321,6 +471,7 @@ namespace GameCult.Valhalla
                     ValidateEntryAgainstDerived(incEntry, "Incumbent", derived, minMatches, reasons);
                     ValidateSubmissionHash(incEntry, runResult.SubmissionHashesByBotId, "Incumbent", reasons);
                     ValidateEntryOntologyDigest(incEntry, "Incumbent", meta, reasons);
+                    ValidateRoleMatches(incEntry, "Incumbent", meta.Roster, minMatchesPerRole, reasons);
                     if (!string.Equals(incEntry.SourceSha256, incumbent.SourceSha256, StringComparison.Ordinal))
                     {
                         reasons.Add($"Incumbent Leaderboard SourceSha256 '{incEntry.SourceSha256}' != ChampionSlot SourceSha256 '{incumbent.SourceSha256}'.");
@@ -354,6 +505,79 @@ namespace GameCult.Valhalla
                 incumbentEntry: incEntry,
                 candidateBotId: candidateBotId,
                 incumbentBotId: incumbent?.BotId);
+        }
+
+        private static void ValidateLeaderboardEntrySummary(
+            LeaderboardEntry entry,
+            IReadOnlyDictionary<string, DerivedBotStats> derivedByBot,
+            OpenSkillEngine openSkill,
+            string? anchorBotId,
+            List<string> reasons)
+        {
+            if (derivedByBot.TryGetValue(entry.BotId, out DerivedBotStats? derived))
+            {
+                if (derived.Matches != entry.Matches ||
+                    derived.Wins != entry.Wins ||
+                    derived.Losses != entry.Losses ||
+                    derived.Draws != entry.Draws ||
+                    derived.Disqualified != entry.Disqualified ||
+                    derived.Faulted != entry.Faulted ||
+                    derived.DecisionCalls != entry.DecisionCalls ||
+                    !RoleCountsEqual(derived.RoleCounts, entry.RoleCounts))
+                {
+                    reasons.Add($"Leaderboard '{entry.BotId}' summary counts (M={entry.Matches}, W-L-D={entry.Wins}-{entry.Losses}-{entry.Draws}, DQ={entry.Disqualified}, F={entry.Faulted}, Calls={entry.DecisionCalls}) do not match derived fixture telemetry.");
+                }
+            }
+            else if (entry.Matches != 0 || entry.Wins != 0 || entry.Losses != 0 || entry.Draws != 0 ||
+                     entry.Disqualified != 0 || entry.Faulted != 0 || entry.DecisionCalls != 0 || entry.RoleCounts.Count != 0)
+            {
+                reasons.Add($"Leaderboard '{entry.BotId}' reports non-zero telemetry with zero fixture appearances.");
+            }
+
+            if (!double.IsFinite(entry.Mu) || !double.IsFinite(entry.Sigma) || entry.Sigma <= 0.0 ||
+                !double.IsFinite(entry.ConservativeScore) || !double.IsFinite(entry.Elo))
+            {
+                reasons.Add($"Leaderboard '{entry.BotId}' OpenSkill/Elo ratings must be finite with Sigma > 0 (Mu={entry.Mu}, Sigma={entry.Sigma}, Conservative={entry.ConservativeScore}, Elo={entry.Elo}).");
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(entry.BotId))
+            {
+                SkillRating expected = openSkill.GetRating(entry.BotId);
+                double expectedConservative = openSkill.GetConservativeMu(entry.BotId);
+                double expectedElo = openSkill.GetElo(entry.BotId, anchorBotId);
+                if (Math.Abs(entry.Mu - expected.Mu) > 1e-4 ||
+                    Math.Abs(entry.Sigma - expected.Sigma) > 1e-4 ||
+                    Math.Abs(entry.ConservativeScore - expectedConservative) > 1e-4 ||
+                    Math.Abs(entry.Elo - expectedElo) > 1e-3)
+                {
+                    reasons.Add(
+                        $"Leaderboard '{entry.BotId}' OpenSkill/Elo ratings (Mu={entry.Mu:F6}, Sigma={entry.Sigma:F6}, Conservative={entry.ConservativeScore:F6}, Elo={entry.Elo:F3}) " +
+                        $"do not match recomputed fixture ratings (Mu={expected.Mu:F6}, Sigma={expected.Sigma:F6}, Conservative={expectedConservative:F6}, Elo={expectedElo:F3}).");
+                }
+            }
+        }
+
+        private static void ValidateRoleMatches(
+            LeaderboardEntry entry,
+            string label,
+            VerseRosterSpec roster,
+            int minMatchesPerRole,
+            List<string> reasons)
+        {
+            if (roster.IsSymmetric)
+            {
+                return;
+            }
+            for (int r = 0; r < roster.DistinctRoles.Count; r++)
+            {
+                string role = roster.DistinctRoles[r];
+                int roleCount = entry.RoleCounts.TryGetValue(role, out int c) ? c : 0;
+                if (roleCount < minMatchesPerRole)
+                {
+                    reasons.Add($"{label} role '{role}' match count {roleCount} < minMatchesPerRole {minMatchesPerRole}.");
+                }
+            }
         }
 
         private static void ValidateEntryAgainstDerived(
@@ -400,6 +624,9 @@ namespace GameCult.Valhalla
             }
 
             if (derived.Matches != entry.Matches ||
+                derived.Wins != entry.Wins ||
+                derived.Losses != entry.Losses ||
+                derived.Draws != entry.Draws ||
                 derived.Disqualified != entry.Disqualified ||
                 derived.Faulted != entry.Faulted ||
                 derived.DecisionCalls != entry.DecisionCalls ||
@@ -410,7 +637,7 @@ namespace GameCult.Valhalla
 
             if (derived.HasZeroDecisionCompletedFixture)
             {
-                reasons.Add($"{label} '{entry.BotId}' had 0 DecisionCalls in a completed/timeout non-forfeited fixture with TickCount > 0.");
+                reasons.Add($"{label} '{entry.BotId}' had a 0-tick completed fixture or 0 DecisionCalls in a completed/timeout non-forfeited fixture.");
             }
             if (derived.PostWarmupDecisionCalls <= 0)
             {
@@ -424,6 +651,10 @@ namespace GameCult.Valhalla
             BenchmarkRunMetadata meta,
             List<string> reasons)
         {
+            if (!string.IsNullOrEmpty(entry.OntologyDigest) && !ValhallaReplayEnvelope.IsValidSha256Hex(entry.OntologyDigest))
+            {
+                reasons.Add($"{label} '{entry.BotId}' OntologyDigest '{entry.OntologyDigest}' is not a valid 64-character lowercase SHA-256 hex digest.");
+            }
             if (entry.SourceKind == SubmissionKind.PolicyDsl)
             {
                 if (string.IsNullOrWhiteSpace(meta.OntologyDigest))
@@ -508,6 +739,9 @@ namespace GameCult.Valhalla
         private sealed class DerivedBotStats
         {
             public int Matches;
+            public int Wins;
+            public int Losses;
+            public int Draws;
             public int Disqualified;
             public int Faulted;
             public long DecisionCalls;

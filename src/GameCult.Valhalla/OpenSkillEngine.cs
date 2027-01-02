@@ -8,6 +8,9 @@ namespace GameCult.Valhalla
     /// </summary>
     public sealed class OpenSkillConfig : IEquatable<OpenSkillConfig>
     {
+        /// <summary>Default Weng &amp; Lin OpenSkill configuration.</summary>
+        public static OpenSkillConfig Default { get; } = new OpenSkillConfig();
+
         /// <summary>Initial prior skill mean <c>mu</c>.</summary>
         public double InitialMu { get; }
 
@@ -200,15 +203,20 @@ namespace GameCult.Valhalla
         public OpenSkillEngine(OpenSkillConfig? config = null)
         {
             Config = config ?? new OpenSkillConfig();
-            if (!double.IsFinite(Config.InitialMu) ||
-                !double.IsFinite(Config.InitialSigma) || Config.InitialSigma <= 0.0 ||
-                !double.IsFinite(Config.Beta) || Config.Beta < 0.0 ||
-                !double.IsFinite(Config.Tau) || Config.Tau < 0.0 ||
-                !double.IsFinite(Config.Kappa) || Config.Kappa <= 0.0 || Config.Kappa >= 1.0 ||
-                !double.IsFinite(Config.EloScale) || Config.EloScale <= 0.0 ||
-                !double.IsFinite(Config.BaselineElo))
+            ValidateConfig(Config, nameof(config));
+        }
+
+        internal static void ValidateConfig(OpenSkillConfig config, string paramName)
+        {
+            if (!double.IsFinite(config.InitialMu) ||
+                !double.IsFinite(config.InitialSigma) || config.InitialSigma <= 0.0 ||
+                !double.IsFinite(config.Beta) || config.Beta < 0.0 ||
+                !double.IsFinite(config.Tau) || config.Tau < 0.0 ||
+                !double.IsFinite(config.Kappa) || config.Kappa <= 0.0 || config.Kappa >= 1.0 ||
+                !double.IsFinite(config.EloScale) || config.EloScale <= 0.0 ||
+                !double.IsFinite(config.BaselineElo))
             {
-                throw new ArgumentException("Invalid OpenSkillConfig parameters.", nameof(config));
+                throw new ArgumentException("Invalid OpenSkillConfig parameters.", paramName);
             }
         }
 

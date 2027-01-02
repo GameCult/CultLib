@@ -101,12 +101,16 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentException("SourceSha256 must be a 64-character lowercase SHA-256 hex digest.", nameof(sourceSha256));
             }
+            if (!string.IsNullOrEmpty(ontologyDigest) && !ValhallaReplayEnvelope.IsValidSha256Hex(ontologyDigest))
+            {
+                throw new ArgumentException("OntologyDigest must be null/empty or a 64-character lowercase SHA-256 hex digest.", nameof(ontologyDigest));
+            }
 
             ArchitectureId = architectureId;
             StrategyId = strategyId;
             SourceKind = sourceKind;
             SourceSha256 = sourceSha256;
-            OntologyDigest = string.IsNullOrWhiteSpace(ontologyDigest) ? null : ontologyDigest;
+            OntologyDigest = string.IsNullOrEmpty(ontologyDigest) ? null : ontologyDigest;
         }
 
         /// <summary>
@@ -211,6 +215,10 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentException("SourceSha256 must be a 64-character lowercase SHA-256 hex digest.", nameof(sourceSha256));
             }
+            if (!string.IsNullOrEmpty(ontologyDigest) && !ValhallaReplayEnvelope.IsValidSha256Hex(ontologyDigest))
+            {
+                throw new ArgumentException("OntologyDigest must be null/empty or a 64-character lowercase SHA-256 hex digest.", nameof(ontologyDigest));
+            }
             if (sourceKind == SubmissionKind.PolicyDsl)
             {
                 if (string.IsNullOrWhiteSpace(policyDslSource))
@@ -234,7 +242,7 @@ namespace GameCult.Valhalla
             CreatedUtc = createdUtc;
             PolicyDslSource = policyDslSource;
             Notes = notes ?? string.Empty;
-            OntologyDigest = string.IsNullOrWhiteSpace(ontologyDigest) ? null : ontologyDigest;
+            OntologyDigest = string.IsNullOrEmpty(ontologyDigest) ? null : ontologyDigest;
         }
     }
 
@@ -409,6 +417,10 @@ namespace GameCult.Valhalla
             if (!ValhallaReplayEnvelope.IsValidSha256Hex(sourceSha256))
             {
                 throw new ArgumentException("SourceSha256 must be a 64-character lowercase SHA-256 hex digest.", nameof(sourceSha256));
+            }
+            if (!string.IsNullOrEmpty(ontologyDigest) && !ValhallaReplayEnvelope.IsValidSha256Hex(ontologyDigest))
+            {
+                throw new ArgumentException("OntologyDigest must be null/empty or a 64-character lowercase SHA-256 hex digest.", nameof(ontologyDigest));
             }
             if (!double.IsFinite(conservativeScore) || !double.IsFinite(elo) || !double.IsFinite(mu) || !double.IsFinite(sigma) || sigma <= 0.0)
             {
@@ -666,6 +678,10 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentOutOfRangeException(nameof(sourceKind), "Invalid SubmissionKind.");
             }
+            if (!string.IsNullOrEmpty(ontologyDigest) && !ValhallaReplayEnvelope.IsValidSha256Hex(ontologyDigest))
+            {
+                throw new ArgumentException("OntologyDigest must be null/empty or a 64-character lowercase SHA-256 hex digest.", nameof(ontologyDigest));
+            }
             BotId = botId ?? string.Empty;
             ArchitectureId = architectureId ?? string.Empty;
             StrategyId = strategyId ?? string.Empty;
@@ -687,7 +703,7 @@ namespace GameCult.Valhalla
             Sigma = sigma;
             RoleCounts = roleCounts ?? throw new ArgumentNullException(nameof(roleCounts));
             Metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
-            OntologyDigest = string.IsNullOrWhiteSpace(ontologyDigest) ? null : ontologyDigest;
+            OntologyDigest = string.IsNullOrEmpty(ontologyDigest) ? null : ontologyDigest;
         }
     }
 
@@ -801,6 +817,9 @@ namespace GameCult.Valhalla
         /// <summary>Consecutive over-budget decision calls required to trigger CPU budget enforcement.</summary>
         public int CpuConsecutiveViolationsToForfeit { get; }
 
+        /// <summary>Optional OpenSkill configuration used to compute leaderboard ratings (null implies default <see cref="OpenSkillConfig"/>).</summary>
+        public OpenSkillConfig? OpenSkillConfig { get; }
+
         /// <summary>
         /// Initializes a <see cref="BenchmarkRunMetadata"/>.
         /// </summary>
@@ -823,18 +842,27 @@ namespace GameCult.Valhalla
             int seedCount,
             int mirrors,
             int cpuWarmupCalls = 0,
-            int cpuConsecutiveViolationsToForfeit = 1)
+            int cpuConsecutiveViolationsToForfeit = 1,
+            OpenSkillConfig? openSkillConfig = null)
         {
             if (string.IsNullOrWhiteSpace(runId)) throw new ArgumentException("RunId cannot be null or whitespace.", nameof(runId));
             if (!Enum.IsDefined(typeof(BenchmarkTrack), track)) throw new ArgumentOutOfRangeException(nameof(track));
             if (string.IsNullOrWhiteSpace(verseId)) throw new ArgumentException("VerseId cannot be null or whitespace.", nameof(verseId));
             if (string.IsNullOrWhiteSpace(leagueId)) throw new ArgumentException("LeagueId cannot be null or whitespace.", nameof(leagueId));
+            if (!string.IsNullOrEmpty(ontologyDigest) && !ValhallaReplayEnvelope.IsValidSha256Hex(ontologyDigest))
+            {
+                throw new ArgumentException("OntologyDigest must be null/empty or a 64-character lowercase SHA-256 hex digest.", nameof(ontologyDigest));
+            }
             if (hostClass == null) throw new ArgumentNullException(nameof(hostClass));
             if (!double.IsFinite(cpuBudgetMs) || cpuBudgetMs < 0.0) throw new ArgumentOutOfRangeException(nameof(cpuBudgetMs), "CpuBudgetMs must be finite and >= 0.");
             if (!Enum.IsDefined(typeof(CpuBudgetPolicy), cpuPolicy)) throw new ArgumentOutOfRangeException(nameof(cpuPolicy), "Invalid CpuBudgetPolicy.");
             if (roster == null) throw new ArgumentNullException(nameof(roster));
             if (cpuWarmupCalls < 0) throw new ArgumentOutOfRangeException(nameof(cpuWarmupCalls), "CpuWarmupCalls must be >= 0.");
             if (cpuConsecutiveViolationsToForfeit < 1) throw new ArgumentOutOfRangeException(nameof(cpuConsecutiveViolationsToForfeit), "CpuConsecutiveViolationsToForfeit must be >= 1.");
+            if (openSkillConfig != null)
+            {
+                OpenSkillEngine.ValidateConfig(openSkillConfig, nameof(openSkillConfig));
+            }
 
             RunId = runId;
             TimestampUtc = timestampUtc;
@@ -855,6 +883,7 @@ namespace GameCult.Valhalla
             Mirrors = mirrors;
             CpuWarmupCalls = cpuWarmupCalls;
             CpuConsecutiveViolationsToForfeit = cpuConsecutiveViolationsToForfeit;
+            OpenSkillConfig = openSkillConfig;
         }
     }
 

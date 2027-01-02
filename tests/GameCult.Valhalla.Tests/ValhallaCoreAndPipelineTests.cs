@@ -781,6 +781,16 @@ namespace GameCult.Valhalla.Tests
             PromotionGate.Evaluate(timeoutZeroRun, "cand", incumbentSlot, minCompletionRate: 0.5).Accepted.Should().BeFalse();
 
             // Unrelated bots timing out does NOT dilute candidate/incumbent completion rate
+            var ndOpenSkill = new OpenSkillEngine();
+            ndOpenSkill.EnsureBot("cand");
+            ndOpenSkill.EnsureBot("inc");
+            ndOpenSkill.UpdateMatch(new[]
+            {
+                new TeamPerformance(1, new[] { "cand" }),
+                new TeamPerformance(2, new[] { "inc" })
+            });
+            SkillRating candNdRating = ndOpenSkill.GetRating("cand");
+            SkillRating incNdRating = ndOpenSkill.GetRating("inc");
             var fxCandInc = new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" });
             var fxUnrel1 = new MatchFixture(1, "s1", 2, "", roster.Sides.ToArray(), new[] { "unrelated1", "unrelated2" });
             var fxUnrel2 = new MatchFixture(2, "s1", 3, "", roster.Sides.ToArray(), new[] { "unrelated1", "unrelated2" });
@@ -788,8 +798,8 @@ namespace GameCult.Valhalla.Tests
                 new BenchmarkRunMetadata("nd", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 3, 3, 1),
                 new[]
                 {
-                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, 0.1, 0.1, 4.0, 1250.0, 28.0, 8.0, roleC, emptyM, Sha("ont")),
-                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, 0.1, 0.1, 1.0, 1200.0, 25.0, 8.0, roleC, emptyM, Sha("ont"))
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, 0.1, 0.1, ndOpenSkill.GetConservativeMu("cand"), ndOpenSkill.GetElo("cand"), candNdRating.Mu, candNdRating.Sigma, roleC, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, 0.1, 0.1, ndOpenSkill.GetConservativeMu("inc"), ndOpenSkill.GetElo("inc"), incNdRating.Mu, incNdRating.Sigma, roleC, emptyM, Sha("ont"))
                 },
                 new[]
                 {
@@ -1334,6 +1344,202 @@ namespace GameCult.Valhalla.Tests
             simThrowValidTickRes.EndReason.Should().Be(MatchEndReason.Faulted);
             simThrowValidTickRes.TickCount.Should().Be(5L);
             simThrowValidTickRes.Replay!.TickCount.Should().Be(5L);
+        }
+
+        [Test]
+        public void R4_PromotionGate_EnforcesFixtureReplay_OntologyHex_AsymIncumbentRole_ZeroTick_AndUnseededMinLift()
+        {
+            var hc = HostDeterminismClass.Current();
+            var roster = VerseRosterSpec.Symmetric(2, 1, "contender");
+            var cfg = new VerseConfig("v1", 1, "l1", "c1", "k1", hc, roster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont"));
+            var ts = new DateTimeOffset(2027, 1, 2, 2, 0, 0, TimeSpan.Zero);
+            var seeds = new[] { new ScenarioSeedSpec("s1", 1), new ScenarioSeedSpec("s1", 2) };
+            var bots = new[] { "inc", "cand" };
+            var meta = new Dictionary<string, BotEntryMeta>(StringComparer.Ordinal)
+            {
+                ["inc"] = new BotEntryMeta("dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), Sha("ont")),
+                ["cand"] = new BotEntryMeta("dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), Sha("ont"))
+            };
+
+            BenchmarkRunResult baseRun = ValhallaTournamentRunner.Run(
+                "r4-base", BenchmarkTrack.Eval, cfg, seeds, bots, meta,
+                () => new PipelineTestHost(cfg, 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts, mirrors: 2);
+            var incumbent = new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", Sha("ont"), Sha("inc"), ts, "prev",
+                0.0, 1200.0, 25.0, 8.0,
+                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 8.0) });
+            PromotionGate.Evaluate(baseRun, "cand", incumbent).Accepted.Should().BeTrue();
+
+            // 1. Forged Mu/Sigma/ConservativeScore (even when ConservativeScore == Mu - 3 * Sigma) rejected via OpenSkill replay
+            LeaderboardEntry[] forgedScoreLb = baseRun.Leaderboard.Select(e => e.BotId == "cand"
+                ? new LeaderboardEntry(e.BotId, e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256,
+                    e.Status, e.Matches, e.Wins, e.Losses, e.Draws, e.Disqualified, e.Faulted, e.DecisionCalls,
+                    e.AvgCpuMs, e.MaxCpuMs, 999.0 - 3.0 * 1.0, e.Elo, 999.0, 1.0, e.RoleCounts, e.Metrics, e.OntologyDigest)
+                : e).ToArray();
+            PromotionVerdict forgedScoreVerdict = PromotionGate.Evaluate(
+                new BenchmarkRunResult(baseRun.Metadata, forgedScoreLb, baseRun.Fixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings),
+                "cand", incumbent);
+            forgedScoreVerdict.Accepted.Should().BeFalse();
+            forgedScoreVerdict.Reasons.Should().Contain(r => r.Contains("recomputed fixture ratings"));
+
+            // 2. Forged Wins/Losses/Draws rejected
+            LeaderboardEntry[] forgedWldLb = baseRun.Leaderboard.Select(e => e.BotId == "cand"
+                ? new LeaderboardEntry(e.BotId, e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256,
+                    e.Status, e.Matches, e.Wins + 1, Math.Max(0, e.Losses - 1), e.Draws, e.Disqualified, e.Faulted, e.DecisionCalls,
+                    e.AvgCpuMs, e.MaxCpuMs, e.ConservativeScore, e.Elo, e.Mu, e.Sigma, e.RoleCounts, e.Metrics, e.OntologyDigest)
+                : e).ToArray();
+            PromotionGate.Evaluate(
+                new BenchmarkRunResult(baseRun.Metadata, forgedWldLb, baseRun.Fixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings),
+                "cand", incumbent).Accepted.Should().BeFalse();
+
+            // 3. Metadata.FixtureCount mismatch and FixtureIndex gap/duplicate rejected
+            var badCountMeta = new BenchmarkRunMetadata("r4-bad-cnt", ts, BenchmarkTrack.Eval, cfg.VerseId, cfg.LeagueId, cfg.Revision,
+                cfg.CodeRev, cfg.CatalogRev, cfg.OntologyDigest, hc, cfg.CpuBudgetMs, cfg.CpuPolicy, cfg.Roster, null,
+                fixtureCount: baseRun.Fixtures.Count + 1, seedCount: 2, mirrors: 2);
+            PromotionGate.Evaluate(
+                new BenchmarkRunResult(badCountMeta, baseRun.Leaderboard, baseRun.Fixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings),
+                "cand", incumbent).Accepted.Should().BeFalse();
+
+            MatchFixtureResult[] dupIndexFixtures = baseRun.Fixtures.Select((f, idx) =>
+                idx == 1
+                    ? new MatchFixtureResult(
+                        new MatchFixture(0, f.Fixture.ScenarioId, f.Fixture.Seed, f.Fixture.VariantTag, f.Fixture.Sides, f.Fixture.SideBotIds),
+                        f.EndReason, f.SimTime, f.TickCount, f.FinalDigest, f.FaultMessage, f.SideResults, null)
+                    : f).ToArray();
+            PromotionGate.Evaluate(
+                new BenchmarkRunResult(baseRun.Metadata, baseRun.Leaderboard, dupIndexFixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings),
+                "cand", incumbent).Accepted.Should().BeFalse();
+
+            // 4. SideResults[s].BotId / RoleId mismatch against Fixture rejected
+            MatchFixtureResult[] swappedSideBotFixtures = baseRun.Fixtures.Select((f, idx) =>
+                idx == 0
+                    ? new MatchFixtureResult(
+                        new MatchFixture(f.Fixture.FixtureIndex, f.Fixture.ScenarioId, f.Fixture.Seed, f.Fixture.VariantTag, f.Fixture.Sides,
+                            new[] { f.Fixture.SideBotIds[1], f.Fixture.SideBotIds[0] }),
+                        f.EndReason, f.SimTime, f.TickCount, f.FinalDigest, f.FaultMessage, f.SideResults, null)
+                    : f).ToArray();
+            PromotionGate.Evaluate(
+                new BenchmarkRunResult(baseRun.Metadata, baseRun.Leaderboard, swappedSideBotFixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings),
+                "cand", incumbent).Accepted.Should().BeFalse();
+
+            // 5. Strict 64-hex lowercase SHA-256 check on OntologyDigest across models
+            foreach (string badOnt in new[] { "ont-1", "   ", new string('A', 64), new string('g', 64), new string('a', 63) })
+            {
+                Assert.Throws<ArgumentException>(() =>
+                    new VerseConfig("v1", 1, "l1", "c1", "k1", hc, roster, 1.0, 0.1, ontologyDigest: badOnt));
+                Assert.Throws<ArgumentException>(() =>
+                    new BotEntryMeta("dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), badOnt));
+                Assert.Throws<ArgumentException>(() =>
+                    new BotCandidateSpec("cand", "v1", "l1", "dsl", "s", SubmissionKind.BuiltIn, Sha("cand"), ts, ontologyDigest: badOnt));
+                Assert.Throws<ArgumentException>(() =>
+                    new ChampionSlot("v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", badOnt, Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 8.0));
+                Assert.Throws<ArgumentException>(() =>
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.BuiltIn, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 1, 0.1, 0.1,
+                        0.0, 1200.0, 25.0, 25.0 / 3.0, new Dictionary<string, int>(StringComparer.Ordinal), new Dictionary<string, double>(StringComparer.Ordinal), badOnt));
+                Assert.Throws<ArgumentException>(() =>
+                    new BenchmarkRunMetadata("r", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", badOnt, hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1));
+            }
+
+            // 6. minMatchesPerRole enforced symmetrically for Incumbent on asymmetric rosters
+            var asymRoster = VerseRosterSpec.Asymmetric(new SideSpec("convoy", 1), new SideSpec("raider", 1));
+            var asymCfg = new VerseConfig("asym", 1, "asym", "c1", "k1", hc, asymRoster, 1.0, 0.1,
+                cpuBudgetMs: 10.0, cpuPolicy: CpuBudgetPolicy.ForfeitSide, ontologyDigest: Sha("ont"));
+            var asymFx0 = new MatchFixture(0, "s1", 1, "", asymRoster.Sides.ToArray(), new[] { "cand", "inc" });
+            var asymFx1 = new MatchFixture(1, "s1", 2, "", asymRoster.Sides.ToArray(), new[] { "cand", "other" });
+            var asymFx2 = new MatchFixture(2, "s1", 3, "", asymRoster.Sides.ToArray(), new[] { "other", "cand" });
+            var asymOs = new OpenSkillEngine();
+            asymOs.EnsureBot("cand");
+            asymOs.EnsureBot("inc");
+            asymOs.EnsureBot("other");
+            asymOs.UpdateMatch(new[] { new TeamPerformance(1, new[] { "cand" }), new TeamPerformance(2, new[] { "inc" }) });
+            asymOs.UpdateMatch(new[] { new TeamPerformance(1, new[] { "cand" }), new TeamPerformance(2, new[] { "other" }) });
+            asymOs.UpdateMatch(new[] { new TeamPerformance(1, new[] { "cand" }), new TeamPerformance(2, new[] { "other" }) });
+            var emptyM = new Dictionary<string, double>(StringComparer.Ordinal);
+            var asymRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("asym-run", ts, BenchmarkTrack.Eval, "asym", "asym", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, asymRoster, null, 3, 3, 1),
+                new[]
+                {
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 3, 3, 0, 0, 0, 0, 9, 0.1, 0.1,
+                        asymOs.GetConservativeMu("cand"), asymOs.GetElo("cand"), asymOs.GetRating("cand").Mu, asymOs.GetRating("cand").Sigma,
+                        new Dictionary<string, int>(StringComparer.Ordinal) { ["convoy"] = 2, ["raider"] = 1 }, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, 0.1, 0.1,
+                        asymOs.GetConservativeMu("inc"), asymOs.GetElo("inc"), asymOs.GetRating("inc").Mu, asymOs.GetRating("inc").Sigma,
+                        new Dictionary<string, int>(StringComparer.Ordinal) { ["raider"] = 1 }, emptyM, Sha("ont")),
+                    new LeaderboardEntry("other", "b", "s", SubmissionKind.BuiltIn, Sha("other"), CompetitorStatus.Ok, 2, 0, 2, 0, 0, 0, 6, 0.1, 0.1,
+                        asymOs.GetConservativeMu("other"), asymOs.GetElo("other"), asymOs.GetRating("other").Mu, asymOs.GetRating("other").Sigma,
+                        new Dictionary<string, int>(StringComparer.Ordinal) { ["convoy"] = 1, ["raider"] = 1 }, emptyM)
+                },
+                new[]
+                {
+                    new MatchFixtureResult(asymFx0, MatchEndReason.Completed, 0.3, 3, 1UL, null, new[]
+                    {
+                        new SideMatchResult(0, "convoy", 1, "cand", 1, false, false, null, 10, 3, 0.1, emptyM),
+                        new SideMatchResult(1, "raider", 1, "inc", 2, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null),
+                    new MatchFixtureResult(asymFx1, MatchEndReason.Completed, 0.3, 3, 2UL, null, new[]
+                    {
+                        new SideMatchResult(0, "convoy", 1, "cand", 1, false, false, null, 10, 3, 0.1, emptyM),
+                        new SideMatchResult(1, "raider", 1, "other", 2, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null),
+                    new MatchFixtureResult(asymFx2, MatchEndReason.Completed, 0.3, 3, 3UL, null, new[]
+                    {
+                        new SideMatchResult(0, "convoy", 1, "other", 2, false, false, null, 10, 3, 0.1, emptyM),
+                        new SideMatchResult(1, "raider", 1, "cand", 1, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null)
+                },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["cand"] = Sha("cand"), ["inc"] = Sha("inc"), ["other"] = Sha("other") },
+                Array.Empty<string>());
+            var asymInc = new ChampionSlot("asym", "asym", "dsl", "s", "inc", hc, 1, "c1", "k1", Sha("ont"), Sha("inc"), ts, "prev", 0.0, 1200.0, 25.0, 8.0,
+                new[] { new ChampionHistoryEntry(1, ts, null, "inc", "prev", Sha("inc"), 0.0, 1200.0, 25.0, 8.0) });
+            PromotionVerdict asymVerdict = PromotionGate.Evaluate(asymRun, "cand", asymInc, minMatches: 1, minMatchesPerRole: 1);
+            asymVerdict.Accepted.Should().BeFalse();
+            asymVerdict.Reasons.Should().Contain(r => r.Contains("Incumbent role 'convoy'"));
+
+            // 7. Zero-tick completed fixture rejected (even when DecisionCalls > 0)
+            BenchmarkRunResult zeroTickRun = ValhallaTournamentRunner.Run(
+                "r4-zero-tick", BenchmarkTrack.Eval, cfg, new[] { new ScenarioSeedSpec("s1", 1) }, bots, meta,
+                () => new PipelineTestHost(cfg, completeAtTick: 0, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts, mirrors: 1);
+            PromotionGate.Evaluate(zeroTickRun, "cand", incumbent).Accepted.Should().BeFalse();
+
+            // 8. minLift enforced when incumbent == null and minLift > 0
+            PromotionGate.Evaluate(baseRun, "cand", incumbent: null, minLift: 0.0).Accepted.Should().BeTrue();
+            PromotionGate.Evaluate(baseRun, "cand", incumbent: null, minLift: 100.0).Accepted.Should().BeFalse();
+
+            // 9. Custom OpenSkillConfig propagates into BenchmarkRunMetadata; PromotionGate rejects smuggled OpenSkillConfig unless expectedOpenSkillConfig matches
+            var customOsCfg = new OpenSkillConfig(initialMu: 50.0, initialSigma: 10.0, beta: 5.0, tau: 0.05, kappa: 0.01);
+            BenchmarkRunResult customOsRun = ValhallaTournamentRunner.Run(
+                "r4-custom-os", BenchmarkTrack.Eval, cfg, seeds, bots, meta,
+                () => new PipelineTestHost(cfg, 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts, mirrors: 2, openSkillConfig: customOsCfg);
+            customOsRun.Metadata.OpenSkillConfig.Should().Be(customOsCfg);
+            PromotionGate.Evaluate(customOsRun, "cand", incumbent).Accepted.Should().BeFalse();
+            PromotionGate.Evaluate(customOsRun, "cand", incumbent, expectedOpenSkillConfig: customOsCfg).Accepted.Should().BeTrue();
+
+            var smuggledOsCfg = new OpenSkillConfig(initialMu: 1000.0, initialSigma: 1000.0);
+            BenchmarkRunResult smuggledOsRun = ValhallaTournamentRunner.Run(
+                "r4-smuggled-os", BenchmarkTrack.Eval, cfg, seeds, bots, meta,
+                () => new PipelineTestHost(cfg, 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts, mirrors: 2, openSkillConfig: smuggledOsCfg);
+            PromotionGate.Evaluate(smuggledOsRun, "cand", incumbent: null, minLift: 10.0).Accepted.Should().BeFalse();
+
+            // 10. Forged Elo (NaN or 999999) rejected by PromotionGate.Evaluate
+            foreach (double badElo in new[] { double.NaN, 999999.0 })
+            {
+                LeaderboardEntry[] forgedEloLb = baseRun.Leaderboard.Select(e => e.BotId == "cand"
+                    ? new LeaderboardEntry(e.BotId, e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256,
+                        e.Status, e.Matches, e.Wins, e.Losses, e.Draws, e.Disqualified, e.Faulted, e.DecisionCalls,
+                        e.AvgCpuMs, e.MaxCpuMs, e.ConservativeScore, badElo, e.Mu, e.Sigma, e.RoleCounts, e.Metrics, e.OntologyDigest)
+                    : e).ToArray();
+                PromotionGate.Evaluate(
+                    new BenchmarkRunResult(baseRun.Metadata, forgedEloLb, baseRun.Fixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings),
+                    "cand", incumbent).Accepted.Should().BeFalse();
+            }
         }
 
         private enum HostFaultMode
