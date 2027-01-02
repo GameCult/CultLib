@@ -918,29 +918,106 @@ impl std::fmt::Display for PayloadTooDeep {
 
 impl std::error::Error for PayloadTooDeep {}
 
-/// Walks the MessagePack headers of one payload without recursion, counting every array and map and
-/// refusing the first container past [`MAX_PAYLOAD_DEPTH`]. Scalars are skipped by length and nothing
-/// is allocated per element. Only the first value is walked; a payload that ends early is the
-/// decoder's to refuse. A depth-only probe: [`decode_payload`] also refuses bytes after the value.
+/// Walks the MessagePack headers of one or more values without recursion, counting every array and
+/// map and refusing the first container past [`MAX_PAYLOAD_DEPTH`]. Scalars are skipped by length
+/// and nothing is allocated per element. Trailing bytes after a complete value are also scanned for
+/// excessive nesting; payloads that end early or contain `0xc1` return `Ok(())` so callers asking
+/// only about depth leave framing errors to the decoder.
+///
+/// For untrusted raw blobs validated before persistence, prefer [`validate_msgpack_payload`], which
+/// additionally rejects empty input, invalid `0xc1` markers, truncated headers/scalars/containers,
+/// and trailing bytes after the first complete MessagePack value.
 pub fn check_payload_depth(bytes: &[u8]) -> std::result::Result<(), PayloadTooDeep> {
-    first_value_end(bytes).map(|_| ())
+    let mut position = 0usize;
+    while position < bytes.len() {
+        match scan_value_end(bytes, position) {
+            Ok(next_pos) => position = next_pos,
+            Err(ScanFailure::TooDeep(deep)) => return Err(deep),
+            Err(_) => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+/// Validates that `bytes` holds exactly one complete MessagePack value within
+/// [`MAX_PAYLOAD_DEPTH`], rejecting empty input, invalid `0xc1` markers, truncated headers, scalars
+/// or `bin`/`str`/`ext` payloads whose declared length exceeds `bytes.len()`, unclosed containers,
+/// and trailing bytes after the first value.
+pub fn validate_msgpack_payload(bytes: &[u8]) -> Result<()> {
+    match scan_value_end(bytes, 0) {
+        Ok(end) => {
+            if end < bytes.len() {
+                bail!("payload has {} bytes after its first MessagePack value", bytes.len() - end);
+            }
+            Ok(())
+        }
+        Err(ScanFailure::TooDeep(deep)) => Err(anyhow::Error::new(deep)),
+        Err(ScanFailure::Empty) => bail!("payload is empty"),
+        Err(ScanFailure::InvalidMarker { position }) => {
+            bail!("payload contains invalid MessagePack marker 0xc1 at offset {position}")
+        }
+        Err(ScanFailure::TruncatedHeader { position }) => {
+            bail!("payload ends inside MessagePack header at offset {position}")
+        }
+        Err(ScanFailure::TruncatedScalar { position, needed_end }) => {
+            bail!(
+                "payload scalar at offset {position} requires {needed_end} bytes, but payload is {} bytes",
+                bytes.len()
+            )
+        }
+        Err(ScanFailure::TruncatedContainer { depth }) => {
+            bail!("payload ends with {depth} unclosed MessagePack container(s)")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanFailure {
+    Empty,
+    InvalidMarker { position: usize },
+    TruncatedHeader { position: usize },
+    TruncatedScalar { position: usize, needed_end: usize },
+    TruncatedContainer { depth: usize },
+    TooDeep(PayloadTooDeep),
 }
 
 /// Where the first MessagePack value of `bytes` ends, walking only that value (its tail is never
-/// read). `None` when the payload ends inside a header; a final scalar cut short ends past the
-/// payload's length, which is not bytes after the value either. Both are the decoder's to refuse.
+/// read). `None` when the payload ends inside a header, container, scalar, or `0xc1` marker.
+#[allow(dead_code)]
 fn first_value_end(bytes: &[u8]) -> std::result::Result<Option<usize>, PayloadTooDeep> {
+    match scan_value_end(bytes, 0) {
+        Ok(end) => Ok(Some(end)),
+        Err(ScanFailure::TooDeep(deep)) => Err(deep),
+        Err(_) => Ok(None),
+    }
+}
+
+fn scan_value_end(bytes: &[u8], start: usize) -> std::result::Result<usize, ScanFailure> {
+    if start >= bytes.len() {
+        return Err(ScanFailure::Empty);
+    }
     let mut remaining = [0usize; MAX_PAYLOAD_DEPTH];
     let mut depth = 0usize;
-    let mut position = 0usize;
+    let mut position = start;
     while position < bytes.len() {
-        let Some((advance, children)) = element_header(bytes, position) else {
-            return Ok(None);
-        };
-        position = position.saturating_add(advance);
+        let (advance, children) = element_header_checked(bytes, position)?;
+        let next_pos = position.checked_add(advance).ok_or(ScanFailure::TruncatedScalar {
+            position,
+            needed_end: usize::MAX,
+        })?;
+        if children.is_none() && next_pos > bytes.len() {
+            return Err(ScanFailure::TruncatedScalar {
+                position,
+                needed_end: next_pos,
+            });
+        }
+        position = next_pos;
         if let Some(children) = children {
             if depth == MAX_PAYLOAD_DEPTH {
-                return Err(PayloadTooDeep { depth: MAX_PAYLOAD_DEPTH + 1, limit: MAX_PAYLOAD_DEPTH });
+                return Err(ScanFailure::TooDeep(PayloadTooDeep {
+                    depth: MAX_PAYLOAD_DEPTH + 1,
+                    limit: MAX_PAYLOAD_DEPTH,
+                }));
             }
             if children > 0 {
                 remaining[depth] = children;
@@ -957,44 +1034,53 @@ fn first_value_end(bytes: &[u8]) -> std::result::Result<Option<usize>, PayloadTo
             depth -= 1;
         }
         if depth == 0 {
-            return Ok(Some(position));
+            return Ok(position);
         }
     }
-    Ok(None)
+    Err(ScanFailure::TruncatedContainer { depth })
 }
 
-/// The one rule for "is this payload one value": the nesting bound, then no bytes after the first
-/// value. The count is all it reports; the tail is never walked or quoted.
+/// The one rule for "is this payload one value": complete single MessagePack value within the
+/// nesting bound, with valid markers, in-bounds lengths, and no bytes after the first value.
 fn check_record_payload(bytes: &[u8]) -> Result<()> {
-    if let Some(end) = first_value_end(bytes)? {
-        if end < bytes.len() {
-            bail!("payload has {} bytes after its first MessagePack value", bytes.len() - end);
-        }
-    }
-    Ok(())
+    validate_msgpack_payload(bytes)
 }
 
 /// The element at `position`: how many bytes to advance past it (its whole length for a scalar, its
-/// header for a container) and, for a container, how many child elements follow. `None` when the
-/// payload ends inside the header.
-fn element_header(bytes: &[u8], position: usize) -> Option<(usize, Option<usize>)> {
+/// header for a container) and, for a container, how many child elements follow. Rejects `0xc1`
+/// explicitly and reports truncated header length prefixes.
+fn element_header_checked(
+    bytes: &[u8],
+    position: usize,
+) -> std::result::Result<(usize, Option<usize>), ScanFailure> {
     // The big-endian length after the code byte.
-    let length = |width: usize| -> Option<usize> {
-        let field = bytes.get(position + 1..position + 1 + width)?;
-        Some(field.iter().fold(0usize, |length, byte| (length << 8) | usize::from(*byte)))
+    let length = |width: usize| -> std::result::Result<usize, ScanFailure> {
+        let field = bytes
+            .get(position + 1..position + 1 + width)
+            .ok_or(ScanFailure::TruncatedHeader { position })?;
+        Ok(field.iter().fold(0usize, |acc, byte| (acc << 8) | usize::from(*byte)))
+    };
+    let scalar_len = |header: usize, width: usize| -> std::result::Result<(usize, Option<usize>), ScanFailure> {
+        let len = length(width)?;
+        let total = header.checked_add(len).ok_or(ScanFailure::TruncatedScalar {
+            position,
+            needed_end: usize::MAX,
+        })?;
+        Ok((total, None))
     };
     let code = bytes[position];
-    Some(match code {
-        0x00..=0x7f | 0xe0..=0xff | 0xc0..=0xc3 => (1, None),
+    Ok(match code {
+        0x00..=0x7f | 0xe0..=0xff | 0xc0 | 0xc2 | 0xc3 => (1, None),
+        0xc1 => return Err(ScanFailure::InvalidMarker { position }),
         0x80..=0x8f => (1, Some(2 * usize::from(code & 0x0f))),
         0x90..=0x9f => (1, Some(usize::from(code & 0x0f))),
         0xa0..=0xbf => (1 + usize::from(code & 0x1f), None),
-        0xc4 | 0xd9 => (2usize.saturating_add(length(1)?), None),
-        0xc5 | 0xda => (3usize.saturating_add(length(2)?), None),
-        0xc6 | 0xdb => (5usize.saturating_add(length(4)?), None),
-        0xc7 => (3usize.saturating_add(length(1)?), None),
-        0xc8 => (4usize.saturating_add(length(2)?), None),
-        0xc9 => (6usize.saturating_add(length(4)?), None),
+        0xc4 | 0xd9 => scalar_len(2, 1)?,
+        0xc5 | 0xda => scalar_len(3, 2)?,
+        0xc6 | 0xdb => scalar_len(5, 4)?,
+        0xc7 => scalar_len(3, 1)?,
+        0xc8 => scalar_len(4, 2)?,
+        0xc9 => scalar_len(6, 4)?,
         0xca | 0xce | 0xd2 => (5, None),
         0xcb | 0xcf | 0xd3 => (9, None),
         0xcc | 0xd0 => (2, None),
@@ -8229,7 +8315,7 @@ mod tests {
         store.push(&CultCacheEnvelope {
             key: "app".to_string(),
             r#type: "settings".to_string(),
-            payload: vec![0xc1],
+            payload: vec![0x91, 0x01],
             stored_at: "2026-01-01T00:00:00Z".to_string(),
             schema_id: Some("settings".to_string()),
         })?;
@@ -8295,7 +8381,7 @@ mod tests {
         let envelope = CultCacheEnvelope {
             key: "app".to_string(),
             r#type: Settings::TYPE.to_string(),
-            payload: vec![0xc1],
+            payload: vec![0x91, 0x01],
             stored_at: "2026-01-01T00:00:00Z".to_string(),
             schema_id: Some("dynamic.settings.v1".to_string()),
         };
@@ -11231,6 +11317,77 @@ mod tests {
             assert!(
                 ro_err.get_ref().and_then(|e| e.downcast_ref::<StoreLinkedError>()).is_some(),
                 "open_lock_read_only_once on file symlink must return StoreLinkedError, got: {ro_err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_msgpack_payload_and_depth_check_catch_odin_r3_defects() -> Result<()> {
+        // Valid single values including depth exactly at MAX_PAYLOAD_DEPTH succeed.
+        validate_msgpack_payload(&[0xc0])?;
+        validate_msgpack_payload(&[0x91, 0x01])?;
+        let mut at_limit = vec![0x91u8; MAX_PAYLOAD_DEPTH - 1];
+        at_limit.push(0x90);
+        validate_msgpack_payload(&at_limit)?;
+        check_payload_depth(&at_limit)?;
+
+        // Over-deep standalone preserves PayloadTooDeep on downcast.
+        let mut too_deep = vec![0x91u8; MAX_PAYLOAD_DEPTH];
+        too_deep.push(0x90);
+        let deep_err = validate_msgpack_payload(&too_deep).unwrap_err();
+        assert_eq!(
+            deep_err.downcast_ref::<PayloadTooDeep>(),
+            Some(&PayloadTooDeep { depth: MAX_PAYLOAD_DEPTH + 1, limit: MAX_PAYLOAD_DEPTH })
+        );
+
+        // Trailing >256-deep structure after a leading scalar must still fail check_payload_depth and validate_msgpack_payload.
+        let mut trailing_deep = vec![0x01u8];
+        trailing_deep.extend_from_slice(&too_deep);
+        assert_eq!(
+            check_payload_depth(&trailing_deep),
+            Err(PayloadTooDeep { depth: MAX_PAYLOAD_DEPTH + 1, limit: MAX_PAYLOAD_DEPTH })
+        );
+        assert!(validate_msgpack_payload(&trailing_deep).is_err());
+
+        // Empty input, bin32/str32/ext32 past EOF, truncated array32/map32, and invalid 0xc1 markers fail cleanly.
+        assert!(validate_msgpack_payload(&[]).is_err());
+        for case in [
+            &[0xc6, 0xff, 0xff, 0xff, 0xff][..],
+            &[0xdb, 0xff, 0xff, 0xff, 0xff][..],
+            &[0xc9, 0xff, 0xff, 0xff, 0xff, 0x01][..],
+            &[0xdd, 0x7f, 0xff, 0xff, 0xff][..],
+            &[0xdf, 0x7f, 0xff, 0xff, 0xff][..],
+            &[0xc1][..],
+            &[0x91, 0xc1][..],
+        ] {
+            assert!(validate_msgpack_payload(case).is_err(), "expected Err for {case:02x?}");
+            assert!(check_record_payload(case).is_err(), "expected Err for {case:02x?}");
+        }
+
+        // Trailing scalar after a valid scalar fails with the trailing-byte count.
+        let trail_err = validate_msgpack_payload(&[0x01, 0x02]).unwrap_err().to_string();
+        assert!(trail_err.contains("payload has 1 bytes after its first MessagePack value"), "{trail_err}");
+
+        // put_raw_envelope also refuses invalid 0xc1 marker and truncated containers/scalars before persistence.
+        let temp = tempfile::tempdir()?;
+        let store_path = temp.path().join("validated.cc");
+        let mut cache = CultCache::new();
+        cache.register_entry_type::<Settings>()?;
+        cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&store_path))?;
+        cache.pull_all_backing_stores()?;
+        for bad in [&[0xc1][..], &[0x91, 0xc1], &[0xc6, 0xff, 0xff, 0xff, 0xff], &[0xdd, 0x7f, 0xff, 0xff, 0xff]] {
+            assert!(
+                cache
+                    .put_raw_envelope(CultCacheEnvelope {
+                        key: "app".to_string(),
+                        r#type: Settings::TYPE.to_string(),
+                        payload: bad.to_vec(),
+                        stored_at: "2026-01-01T00:00:00Z".to_string(),
+                        schema_id: Some("dynamic.settings.v1".to_string()),
+                    })
+                    .is_err(),
+                "put_raw_envelope accepted invalid payload {bad:02x?}"
             );
         }
         Ok(())
