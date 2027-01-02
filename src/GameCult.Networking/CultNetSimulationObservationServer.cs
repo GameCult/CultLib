@@ -9,17 +9,17 @@ namespace GameCult.Networking
     /// </summary>
     public sealed class CultNetSimulationObservationServer : IDisposable
     {
-        private readonly Server _server;
+        private readonly ICultNetSchemaServer _server;
         private readonly CultNetSimulationObservationHub _hub;
-        private readonly Action<CultNetSimulationObservationMessage, CultNetServerPeer?>? _authorizeObservation;
-        private readonly Func<CultNetSimulationObservationMessage, CultNetServerPeer, Task> _observationHandler;
+        private readonly Action<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?>? _authorizeObservation;
+        private readonly Func<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer, Task> _observationHandler;
         private volatile bool _disposed;
 
         /// <summary>
         /// Creates and attaches a simulation observation bridge.
         /// </summary>
         public CultNetSimulationObservationServer(
-            Server server,
+            ICultNetSchemaServer server,
             CultNetSimulationObservationHub hub,
             Action<CultNetSimulationObservationMessage>? authorizeObservation = null)
             : this(
@@ -27,7 +27,7 @@ namespace GameCult.Networking
                 hub,
                 authorizeObservation == null
                     ? null
-                    : (Action<CultNetSimulationObservationMessage, CultNetServerPeer?>)((message, _) => authorizeObservation(message)))
+                    : (Action<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?>)((message, _) => authorizeObservation(message)))
         {
         }
 
@@ -35,9 +35,9 @@ namespace GameCult.Networking
         /// Creates and attaches a peer-aware simulation observation bridge.
         /// </summary>
         public CultNetSimulationObservationServer(
-            Server server,
+            ICultNetSchemaServer server,
             CultNetSimulationObservationHub hub,
-            Action<CultNetSimulationObservationMessage, CultNetServerPeer?>? authorizeObservation,
+            Action<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?>? authorizeObservation,
             bool peerAware = true)
         {
             _ = peerAware;
@@ -65,7 +65,7 @@ namespace GameCult.Networking
         /// </summary>
         public CultNetSimulationConsensusCandidateMessage[] CreateCandidateMessages(
             CultNetSimulationObservationMessage message,
-            CultNetServerPeer? peer)
+            ICultNetSchemaServerPeer? peer)
         {
             if (message == null) throw new ArgumentNullException(nameof(message));
             _authorizeObservation?.Invoke(message, peer);
@@ -88,7 +88,7 @@ namespace GameCult.Networking
             _server.RemoveCultNetMessageListener<CultNetSimulationObservationMessage>(_observationHandler);
         }
 
-        private Task HandleObservationAsync(CultNetSimulationObservationMessage message, CultNetServerPeer peer)
+        private Task HandleObservationAsync(CultNetSimulationObservationMessage message, ICultNetSchemaServerPeer peer)
         {
             try
             {

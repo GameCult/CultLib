@@ -86,8 +86,8 @@ namespace GameCult.Networking.Tests
             });
             peer ??= (CultNetServerPeer)RuntimeHelpers.GetUninitializedObject(typeof(CultNetServerPeer));
             const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
-            var put = (Func<CultNetDocumentPutRawMessage, CultNetServerPeer, Task>)typeof(CultNetDatabaseServer).GetField("_putHandler", flags)!.GetValue(databaseServer)!;
-            var delete = (Func<CultNetDocumentDeleteMessage, CultNetServerPeer, Task>)typeof(CultNetDatabaseServer).GetField("_deleteHandler", flags)!.GetValue(databaseServer)!;
+            var put = (Func<CultNetDocumentPutRawMessage, ICultNetSchemaServerPeer, Task>)typeof(CultNetDatabaseServer).GetField("_putHandler", flags)!.GetValue(databaseServer)!;
+            var delete = (Func<CultNetDocumentDeleteMessage, ICultNetSchemaServerPeer, Task>)typeof(CultNetDatabaseServer).GetField("_deleteHandler", flags)!.GetValue(databaseServer)!;
             var rig = new Rig
             {
                 Cache = cache,

@@ -345,7 +345,7 @@ namespace GameCult.Mesh
             _commitGate.Dispose();
         }
 
-        private void AuthorizeNetworkObservation(CultNetSimulationObservationMessage message, CultNetServerPeer? peer)
+        private void AuthorizeNetworkObservation(CultNetSimulationObservationMessage message, ICultNetSchemaServerPeer? peer)
         {
             ThrowIfDisposed();
             if (message == null)
@@ -365,16 +365,21 @@ namespace GameCult.Mesh
 
             if (peer != null)
             {
-                if (string.IsNullOrWhiteSpace(peer.AuthenticatedUsername))
+                if (peer is not ICultNetAuthenticatedSchemaPeer authPeer
+                    || !authPeer.IsAuthenticated
+                    || string.IsNullOrWhiteSpace(authPeer.AuthenticatedUsername))
                 {
+                    var endpoint = peer is ICultNetSchemaServerPeerLocation location
+                        ? location.RemoteEndPoint?.ToString() ?? "unknown"
+                        : "unknown";
                     throw new UnauthorizedAccessException(
-                        $"CultMesh game session denied '{nameof(CultNetSimulationObservationServer)}' because transport peer '{peer.RemoteEndPoint}' is not authenticated.");
+                        $"CultMesh game session denied '{nameof(CultNetSimulationObservationServer)}' because transport peer '{endpoint}' is not authenticated.");
                 }
 
-                if (!string.Equals(peer.AuthenticatedUsername, message.Observation.WitnessRuntimeId, StringComparison.Ordinal))
+                if (!string.Equals(authPeer.AuthenticatedUsername, message.Observation.WitnessRuntimeId, StringComparison.Ordinal))
                 {
                     throw new UnauthorizedAccessException(
-                        $"CultMesh game session denied '{nameof(CultNetSimulationObservationServer)}' because authenticated peer '{peer.AuthenticatedUsername}' cannot impersonate witness '{message.Observation.WitnessRuntimeId}'.");
+                        $"CultMesh game session denied '{nameof(CultNetSimulationObservationServer)}' because authenticated peer '{authPeer.AuthenticatedUsername}' cannot impersonate witness '{message.Observation.WitnessRuntimeId}'.");
                 }
             }
 

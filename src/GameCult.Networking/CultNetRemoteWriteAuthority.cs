@@ -37,7 +37,7 @@ namespace GameCult.Networking
         /// Creates a request.
         /// </summary>
         public CultNetRemoteWriteRequest(
-            CultNetServerPeer peer,
+            ICultNetSchemaServerPeer peer,
             CultNetRemoteWriteOperation operation,
             string schemaId,
             CultRecordKey recordKey,
@@ -53,7 +53,7 @@ namespace GameCult.Networking
         }
 
         /// <summary>Gets the peer connection the message arrived on (endpoint and transport only).</summary>
-        public CultNetServerPeer Peer { get; }
+        public ICultNetSchemaServerPeer Peer { get; }
 
         /// <summary>Gets the operation.</summary>
         public CultNetRemoteWriteOperation Operation { get; }

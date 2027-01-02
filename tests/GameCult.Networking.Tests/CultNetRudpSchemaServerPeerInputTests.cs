@@ -465,5 +465,91 @@ namespace GameCult.Networking.Tests
             Assert.That(scene.Logger.Errors[0], Does.Contain(nameof(MessagePackSerializationException)));
             Assert.That(scene.Logger.Errors[0], Does.Not.Contain(Canary));
         }
+
+        [Test]
+        public async Task PipelinedFramesQueuedForAPeerWhoseSessionEndsViaRequestEndPeerSessionAreDropped()
+        {
+            using var server = new RudpCultNetSchemaServer(new RudpCultNetSchemaServerOptions
+            {
+                RuntimeId = "csharp-end-peer-drops-queued",
+                ConnectionId = ConnectionId
+            });
+            var served = new List<string>();
+            var disconnected = new List<EndPoint>();
+            server.PeerDisconnected += peer => disconnected.Add(((RudpCultNetSchemaServerPeer)peer).RemoteEndPoint);
+            server.OnCultNet<CultNetShardCatalogRequestMessage>((message, peer) =>
+            {
+                served.Add(message.MessageId);
+                if (message.MessageId == "bad-1")
+                {
+                    ((ICultNetSchemaServerPeerIdentity)peer).End();
+                }
+            });
+
+            var bad = await Connect(server);
+            var good = await Connect(server);
+            try
+            {
+                var options = new CultNetRudpSendOptions { Reliable = true, Ordered = true };
+                var pkt1 = bad.Session.Send("schema", CultNetSchemaMessageSerialization.Serialize(
+                    new CultNetShardCatalogRequestMessage { MessageId = "bad-1" }), options);
+                var pkt2 = bad.Session.Send("schema", CultNetSchemaMessageSerialization.Serialize(
+                    new CultNetShardCatalogRequestMessage { MessageId = "bad-2-must-not-run" }), options);
+                // Send pkt2 first so pkt1 releases both pkt1 and pkt2 into _deliveredFrames together.
+                bad.Socket.SendTo(CultNetRudpPacketCodec.Encode(pkt2), server.LocalEndPoint);
+                bad.Socket.SendTo(CultNetRudpPacketCodec.Encode(pkt1), server.LocalEndPoint);
+                SendSchema(server, good, CultNetSchemaMessageSerialization.Serialize(
+                    new CultNetShardCatalogRequestMessage { MessageId = "good-1" }));
+
+                await server.PollAvailableAsync(16);
+
+                Assert.That(served, Is.EqualTo(new[] { "bad-1", "good-1" }));
+                Assert.That(disconnected, Is.EqualTo(new[] { bad.EndPoint }));
+                Assert.That(server.Peers.Select(p => p.RemoteEndPoint), Is.EqualTo(new[] { good.EndPoint }));
+                Assert.That(Drain(bad.Socket).Select(p => p.PacketType), Has.Some.EqualTo(CultNetRudpPacketType.Disconnect));
+            }
+            finally
+            {
+                bad.Socket.Dispose();
+                good.Socket.Dispose();
+            }
+        }
+
+        [Test]
+        public void SinglePeerRudpTransport_TryReceiveOnce_PropagatesReliableAndSequencedFlags()
+        {
+            using var serverSocket = Bind();
+            var serverEndpoint = (IPEndPoint)serverSocket.LocalEndPoint!;
+            var serverSession = new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = ConnectionId });
+
+            using var clientSocket = Bind();
+            using var client = new CultNetRudpSocketTransportConnection(new CultNetRudpSocketTransportOptions
+            {
+                RuntimeId = "rudp-single-peer-flags-client",
+                Mode = CultNetRudpSocketMode.Client,
+                Socket = clientSocket,
+                RemoteEndPoint = serverEndpoint,
+                ConnectionId = ConnectionId
+            });
+
+            client.Connect();
+            var connectWire = Drain(serverSocket).Single();
+            var acceptPkt = serverSession.AcceptConnect(connectWire, 0);
+            serverSocket.SendTo(CultNetRudpPacketCodec.Encode(acceptPkt), clientSocket.LocalEndPoint!);
+            Assert.That(client.TryReceiveOnce(out _), Is.True);
+            Assert.That(client.Connected, Is.True);
+
+            var unreliableSeq = serverSession.Send(
+                "latest",
+                Encoding.UTF8.GetBytes("probe"),
+                new CultNetRudpSendOptions { Reliable = false, Sequenced = true });
+            serverSocket.SendTo(CultNetRudpPacketCodec.Encode(unreliableSeq), clientSocket.LocalEndPoint!);
+
+            Assert.That(client.TryReceiveOnce(out var frame), Is.True);
+            Assert.That(frame, Is.Not.Null);
+            Assert.That(frame!.ChannelId, Is.EqualTo("latest"));
+            Assert.That(frame.Reliable, Is.False);
+            Assert.That(frame.Sequenced, Is.True);
+        }
     }
 }

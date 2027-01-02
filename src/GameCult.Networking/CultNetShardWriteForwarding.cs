@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Threading.Tasks;
+using GameCult.Logging;
 
 namespace GameCult.Networking
 {
@@ -70,6 +71,12 @@ namespace GameCult.Networking
         /// Gets or sets the maximum number of active subscriptions allowed per peer. Defaults to 64.
         /// </summary>
         public int MaxSubscriptionsPerPeer { get; set; } = 64;
+
+        /// <summary>
+        /// Gets or sets an optional logger override for <see cref="CultNetDatabaseServer"/>.
+        /// When omitted, the bridge reads <see cref="ICultNetSchemaServerLogger"/> from the host server if implemented.
+        /// </summary>
+        public ILogger? Logger { get; set; }
     }
 
     /// <summary>

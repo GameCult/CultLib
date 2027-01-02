@@ -41,7 +41,7 @@ namespace GameCult.Networking
         /// Creates a read request.
         /// </summary>
         public CultNetDatabaseReadRequest(
-            CultNetServerPeer? peer,
+            ICultNetSchemaServerPeer? peer,
             CultNetDatabaseReadOperation operation,
             string schemaId,
             CultRecordKey recordKey,
@@ -57,7 +57,7 @@ namespace GameCult.Networking
         }
 
         /// <summary>Gets the peer connection the request arrived on, or <c>null</c> for local server-side calls.</summary>
-        public CultNetServerPeer? Peer { get; }
+        public ICultNetSchemaServerPeer? Peer { get; }
 
         /// <summary>Gets the read operation.</summary>
         public CultNetDatabaseReadOperation Operation { get; }

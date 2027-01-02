@@ -3,11 +3,14 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using GameCult.Caching;
+using MessagePack;
 using NUnit.Framework;
 using static GameCult.Networking.Tests.NetworkingTests;
 
@@ -33,27 +36,46 @@ namespace GameCult.Networking.Tests
             }
         }
 
+        private sealed class FakePeer : ICultNetSchemaServerPeer, ICultNetSchemaServerPeerIdentity, ICultNetReceiptAwarePeer
+        {
+            private readonly Func<bool> _isUnsendable;
+            private readonly List<ICultNetSchemaMessage> _sent;
+
+            public FakePeer(CultNetWriteReceiptChannel channel, Func<bool> isUnsendable, List<ICultNetSchemaMessage> sent)
+            {
+                WriteReceiptChannel = channel;
+                _isUnsendable = isUnsendable;
+                _sent = sent;
+            }
+
+            public string PeerKey => $"fake:{RuntimeHelpers.GetHashCode(this)}";
+            public bool IsConnected => true;
+            public void End() => WriteReceiptChannel.End();
+            public CultNetWriteReceiptChannel WriteReceiptChannel { get; }
+
+            public void SendCultNet<TMessage>(TMessage message) where TMessage : ICultNetSchemaMessage
+            {
+                if (_isUnsendable()) throw new InvalidOperationException("the send queue is full");
+                var roundTrip = CultNetSchemaMessageSerialization.Deserialize(CultNetSchemaMessageSerialization.Serialize(message));
+                _sent.Add(roundTrip);
+            }
+        }
+
         private sealed class Wire
         {
             public List<ICultNetSchemaMessage> Sent { get; } = new();
             /// <summary>When set, the connection cannot queue what it is sent.</summary>
             public bool Unsendable { get; set; }
             public int Ended { get; private set; }
-            public LiteNetLibTransportConnection Transport { get; }
-            public CultNetServerPeer Peer { get; }
+            public CultNetWriteReceiptChannel Transport { get; }
+            public ICultNetSchemaServerPeer Peer { get; }
 
             public Wire()
             {
-                Transport = new LiteNetLibTransportConnection(
-                    bytes =>
-                    {
-                        if (Unsendable) throw new InvalidOperationException("the send queue is full");
-                        Sent.Add(LiteNetLibTransportConnection.DecodeSchema(LiteNetLibTransportConnection.Decode(bytes)));
-                    },
-                    () => Ended++);
-                Peer = (CultNetServerPeer)RuntimeHelpers.GetUninitializedObject(typeof(CultNetServerPeer));
-                typeof(CultNetServerPeer).GetField("<Transport>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)!
-                    .SetValue(Peer, Transport);
+                ICultNetSchemaServerPeer? peer = null;
+                Transport = new CultNetWriteReceiptChannel(message => peer!.SendCultNet(message), () => Ended++);
+                peer = new FakePeer(Transport, () => Unsendable, Sent);
+                Peer = peer;
             }
         }
 
@@ -64,9 +86,9 @@ namespace GameCult.Networking.Tests
             public CultNetDatabaseServer DatabaseServer = null!;
             public Authority Authority = null!;
             public string SchemaId = string.Empty;
-            public Func<CultNetDocumentPutRawMessage, CultNetServerPeer, Task> PutHandler = null!;
-            public Func<CultNetDocumentDeleteMessage, CultNetServerPeer, Task> DeleteHandler = null!;
-            public Func<CultNetHelloMessage, CultNetServerPeer, Task> HelloHandler = null!;
+            public Func<CultNetDocumentPutRawMessage, ICultNetSchemaServerPeer, Task> PutHandler = null!;
+            public Func<CultNetDocumentDeleteMessage, ICultNetSchemaServerPeer, Task> DeleteHandler = null!;
+            public Func<CultNetHelloMessage, ICultNetSchemaServerPeer, Task> HelloHandler = null!;
 
             public int LogLength => Database.GetMutationLog(ShardId).Count;
             public string? TextOf(CultRecordKey key) => Cache.Get<NetworkSchemaNote>(key)?.Text;
@@ -122,9 +144,9 @@ namespace GameCult.Networking.Tests
                 DatabaseServer = databaseServer,
                 Authority = authority,
                 SchemaId = schemaId,
-                PutHandler = Handler<Func<CultNetDocumentPutRawMessage, CultNetServerPeer, Task>>("_putHandler"),
-                DeleteHandler = Handler<Func<CultNetDocumentDeleteMessage, CultNetServerPeer, Task>>("_deleteHandler"),
-                HelloHandler = Handler<Func<CultNetHelloMessage, CultNetServerPeer, Task>>("_helloHandler")
+                PutHandler = Handler<Func<CultNetDocumentPutRawMessage, ICultNetSchemaServerPeer, Task>>("_putHandler"),
+                DeleteHandler = Handler<Func<CultNetDocumentDeleteMessage, ICultNetSchemaServerPeer, Task>>("_deleteHandler"),
+                HelloHandler = Handler<Func<CultNetHelloMessage, ICultNetSchemaServerPeer, Task>>("_helloHandler")
             };
         }
 
@@ -1288,8 +1310,8 @@ namespace GameCult.Networking.Tests
 
         // ---- Fixed text in v0 errors: an exception's own words never reach the wire ----
 
-        private static Func<TMessage, CultNetServerPeer, Task> HandlerOf<TMessage>(Rig rig, string field) =>
-            (Func<TMessage, CultNetServerPeer, Task>)typeof(CultNetDatabaseServer)
+        private static Func<TMessage, ICultNetSchemaServerPeer, Task> HandlerOf<TMessage>(Rig rig, string field) =>
+            (Func<TMessage, ICultNetSchemaServerPeer, Task>)typeof(CultNetDatabaseServer)
                 .GetField(field, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(rig.DatabaseServer)!;
 
         [Test]
@@ -1428,6 +1450,238 @@ namespace GameCult.Networking.Tests
             unowned.Refused(CultNetErrorMessage.ForUnownedSchema(new CultNetUnownedSchemaException("x", new CultRecordKey("k"))));
             Assert.That(((CultNetErrorV1Message)sent[^1]).Details!.Field, Is.EqualTo("schemaId"));
             Assert.That(((CultNetErrorV1Message)sent[^1]).Details!.Value, Is.Null);
+        }
+
+        [Test]
+        public async Task CultNetDatabaseServer_AttachesToRudpServer_AndSettlesWriteReceipts_AndReconcilesBadAndUnreliableFrames()
+        {
+            const uint connectionId = 0x10203097;
+            var cache = new CultCache();
+            var schemaId = cache.Registry.GetRequired<NetworkSchemaNote>().SchemaId;
+            var database = new CultNetDatabase(cache, new CultNetDatabaseOptions
+            {
+                Shards = [new CultNetShardDescriptor(ShardId, "primary", epoch: 1, isPrimary: true, schemaIds: [schemaId])]
+            });
+            var authority = new Authority();
+            authority.Denied.Add(KeyB.Value);
+
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            using var server = new RudpCultNetSchemaServer(new RudpCultNetSchemaServerOptions
+            {
+                RuntimeId = "rudp-receipt-server",
+                Socket = socket,
+                ConnectionId = connectionId
+            });
+            using var databaseServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                RemoteWriteAuthority = authority
+            });
+
+            var disconnected = new List<EndPoint>();
+            server.PeerDisconnected += peer => disconnected.Add(((RudpCultNetSchemaServerPeer)peer).RemoteEndPoint);
+
+            using var clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            clientSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            var clientSession = new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = connectionId });
+
+            List<CultNetRudpPacket> DrainClient()
+            {
+                var packets = new List<CultNetRudpPacket>();
+                var buffer = new byte[65535];
+                EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                while (clientSocket.Poll(20_000, SelectMode.SelectRead))
+                {
+                    var count = clientSocket.ReceiveFrom(buffer, ref from);
+                    packets.Add(CultNetRudpPacketCodec.Decode(buffer.AsSpan(0, count).ToArray()));
+                }
+                return packets;
+            }
+
+            clientSocket.SendTo(CultNetRudpPacketCodec.Encode(clientSession.CreateConnect(0)), server.LocalEndPoint);
+            await server.PollAvailableAsync(8);
+            clientSession.Receive(DrainClient().Single(p => p.PacketType == CultNetRudpPacketType.Accept), 0);
+
+            async Task<List<ICultNetSchemaMessage>> SendAndDrainAsync(byte[] payload, bool reliable = true, bool ordered = true)
+            {
+                var pkt = clientSession.Send("schema", payload, new CultNetRudpSendOptions { Reliable = reliable, Ordered = ordered });
+                clientSocket.SendTo(CultNetRudpPacketCodec.Encode(pkt), server.LocalEndPoint);
+                await server.PollAvailableAsync(16);
+                var messages = new List<ICultNetSchemaMessage>();
+                foreach (var packet in DrainClient())
+                {
+                    var received = clientSession.Receive(packet, 1);
+                    foreach (var frame in received.Delivered)
+                    {
+                        messages.Add(CultNetSchemaMessageSerialization.Deserialize(frame.Payload));
+                    }
+                }
+                return messages;
+            }
+
+            CultNetDocumentPutRawMessage MakePut(string id, CultRecordKey key, string text)
+            {
+                var msg = database.Documents.CreateRawDocumentPutMessage(id, new CultRecordHandle<NetworkSchemaNote>(key),
+                    new NetworkSchemaNote { Schema = "tests.networking_note.v1", Text = text });
+                msg.ShardId = ShardId;
+                msg.ShardEpoch = 1;
+                return msg;
+            }
+
+            // 1. Hello negotiates write-receipt capability over RUDP.
+            var helloReply = await SendAndDrainAsync(CultNetSchemaMessageSerialization.Serialize(HelloOf(BothFrames)));
+            Assert.That(helloReply.Single(), Is.InstanceOf<CultNetHelloMessage>());
+            var serverHello = (CultNetHelloMessage)helloReply.Single();
+            Assert.That(serverHello.SupportedMessageVersions, Does.Contain(CultNetSchemaVersions.WriteAdmitted));
+            Assert.That(serverHello.SupportedMessageVersions, Does.Contain(CultNetSchemaVersions.ErrorV1));
+
+            // 2. Reliable put is admitted and replayed without re-asking authority.
+            var putReply = await SendAndDrainAsync(CultNetSchemaMessageSerialization.Serialize(MakePut("rudp-put-1", KeyA, "from-rudp")));
+            AssertAdmitted(putReply.Single(), "rudp-put-1", "put", KeyA.Value);
+            Assert.That(cache.Get<NetworkSchemaNote>(KeyA)?.Text, Is.EqualTo("from-rudp"));
+            Assert.That(authority.Asked, Is.EqualTo(1));
+
+            var replayReply = await SendAndDrainAsync(CultNetSchemaMessageSerialization.Serialize(MakePut("rudp-put-1", KeyA, "from-rudp")));
+            AssertAdmitted(replayReply.Single(), "rudp-put-1", "put", KeyA.Value);
+            Assert.That(authority.Asked, Is.EqualTo(1));
+
+            // 3. Authority refusal returns error.v1 with messageId.
+            var deniedReply = await SendAndDrainAsync(CultNetSchemaMessageSerialization.Serialize(MakePut("rudp-put-denied", KeyB, "nope")));
+            AssertRefused(deniedReply.Single(), "rudp-put-denied", "write_not_authorized");
+
+            // 4. Unreliable schema write is refused with error.v1(channel) and not applied.
+            var unreliableReply = await SendAndDrainAsync(
+                CultNetSchemaMessageSerialization.Serialize(MakePut("rudp-unreliable-1", KeyA, "should-not-overwrite")),
+                reliable: false,
+                ordered: false);
+            var unreliableErr = AssertRefused(unreliableReply.Single(), "rudp-unreliable-1", "message_invalid");
+            Assert.That(unreliableErr.Details!.Field, Is.EqualTo("channel"));
+            Assert.That(cache.Get<NetworkSchemaNote>(KeyA)?.Text, Is.EqualTo("from-rudp"));
+
+            // 4b. Reliable+Sequenced schema write is also refused with error.v1(channel) and not applied.
+            var seqPkt = clientSession.Send(
+                "schema",
+                CultNetSchemaMessageSerialization.Serialize(MakePut("rudp-sequenced-1", KeyA, "should-not-overwrite-seq")),
+                new CultNetRudpSendOptions { Reliable = true, Sequenced = true });
+            clientSocket.SendTo(CultNetRudpPacketCodec.Encode(seqPkt), server.LocalEndPoint);
+            await server.PollAvailableAsync(16);
+            var seqMessages = new List<ICultNetSchemaMessage>();
+            foreach (var packet in DrainClient())
+            {
+                foreach (var frame in clientSession.Receive(packet, 1).Delivered)
+                {
+                    seqMessages.Add(CultNetSchemaMessageSerialization.Deserialize(frame.Payload));
+                }
+            }
+            var seqErr = AssertRefused(seqMessages.Single(), "rudp-sequenced-1", "message_invalid");
+            Assert.That(seqErr.Details!.Field, Is.EqualTo("channel"));
+            Assert.That(cache.Get<NetworkSchemaNote>(KeyA)?.Text, Is.EqualTo("from-rudp"));
+
+            // 5. One unreadable schema frame with messageId is answered ONCE with error.v1 and session stays alive.
+            var badWithId = MessagePackSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["schemaVersion"] = "cultnet.document_put_raw.v9",
+                ["messageId"] = "rudp-bad-1"
+            });
+            var badReply = await SendAndDrainAsync(badWithId);
+            Assert.That(badReply, Has.Count.EqualTo(1), "must not double-answer unreadable frame");
+            var badErr = AssertRefused(badReply.Single(), "rudp-bad-1", "message_invalid");
+            Assert.That(badErr.Details!.Field, Is.EqualTo("message"));
+            Assert.That(disconnected, Is.Empty, "single bad frame must not prematurely end RUDP session");
+
+            var afterBadReply = await SendAndDrainAsync(CultNetSchemaMessageSerialization.Serialize(MakePut("rudp-put-after-bad", KeyA, "still-alive")));
+            AssertAdmitted(afterBadReply.Single(), "rudp-put-after-bad", "put", KeyA.Value);
+
+            // 6. Eight consecutive unreadable frames reach MaxConsecutiveRefusedFrames and end the session once acknowledged.
+            for (var i = 0; i < RudpCultNetSchemaServer.MaxConsecutiveRefusedFrames; i++)
+            {
+                var reply = await SendAndDrainAsync(new byte[] { 0xC1 });
+                Assert.That(reply, Has.Count.EqualTo(1));
+                AssertRefused(reply.Single(), null, "message_invalid");
+                if (i < RudpCultNetSchemaServer.MaxConsecutiveRefusedFrames - 1)
+                {
+                    Assert.That(disconnected, Is.Empty);
+                }
+            }
+
+            clientSocket.SendTo(CultNetRudpPacketCodec.Encode(clientSession.CreateAck()), server.LocalEndPoint);
+            await server.PollAvailableAsync(16);
+            Assert.That(disconnected, Is.EqualTo(new[] { clientSocket.LocalEndPoint! }));
+        }
+
+        private sealed class PrefixPeer : ICultNetSchemaServerPeer, ICultNetSchemaServerPeerIdentity
+        {
+            public PrefixPeer(string peerKey) => PeerKey = peerKey;
+            public string PeerKey { get; }
+            public bool IsConnected { get; set; } = true;
+            public void End() => IsConnected = false;
+            public List<ICultNetSchemaMessage> Sent { get; } = new();
+            public void SendCultNet<TMessage>(TMessage message) where TMessage : ICultNetSchemaMessage => Sent.Add(message);
+        }
+
+        private sealed class StubSchemaServer : ICultNetSchemaServer, ICultNetSchemaServerPeerLifecycle
+        {
+            private readonly Dictionary<Type, Delegate> _handlers = new();
+            public event Action<ICultNetSchemaServerPeer>? PeerDisconnected;
+
+            public void OnCultNet<TMessage>(Func<TMessage, ICultNetSchemaServerPeer, Task> callback) where TMessage : ICultNetSchemaMessage =>
+                _handlers[typeof(TMessage)] = callback;
+
+            public void RemoveCultNetMessageListener<TMessage>(Delegate callback) where TMessage : ICultNetSchemaMessage =>
+                _handlers.Remove(typeof(TMessage));
+
+            public Task DispatchAsync<TMessage>(TMessage message, ICultNetSchemaServerPeer peer) where TMessage : ICultNetSchemaMessage =>
+                ((Func<TMessage, ICultNetSchemaServerPeer, Task>)_handlers[typeof(TMessage)])(message, peer);
+
+            public void Disconnect(ICultNetSchemaServerPeer peer) => PeerDisconnected?.Invoke(peer);
+        }
+
+        [Test]
+        public async Task CultNetDatabaseServer_PrefixOverlappingPeerKeys_DoNotCollideOnSubscribeQuotaUnsubscribeOrDisconnect()
+        {
+            var cache = new CultCache();
+            var schemaId = cache.Registry.GetRequired<NetworkSchemaNote>().SchemaId;
+            var database = new CultNetDatabase(cache, new CultNetDatabaseOptions
+            {
+                Shards = [new CultNetShardDescriptor(ShardId, "primary", epoch: 1, isPrimary: true, schemaIds: [schemaId])]
+            });
+            var stub = new StubSchemaServer();
+            using var dbServer = new CultNetDatabaseServer(stub, database, new CultNetDatabaseServerOptions
+            {
+                MaxSubscriptionsPerPeer = 1
+            });
+
+            var peerShort = new PrefixPeer("peer:1");
+            var peerLong = new PrefixPeer("peer:1:extra");
+
+            // Both subscribe with the same subscriptionId "sub": quota=1 on peerShort must not block peerLong, and keys must not collide.
+            await stub.DispatchAsync(new CultNetDatabaseSubscribeMessage { MessageId = "s1", SubscriptionId = "sub", IncludeSnapshot = false }, peerShort);
+            await stub.DispatchAsync(new CultNetDatabaseSubscribeMessage { MessageId = "s2", SubscriptionId = "sub", IncludeSnapshot = false }, peerLong);
+            Assert.That(peerShort.Sent.Last(), Is.InstanceOf<CultNetSnapshotResponseRawMessage>());
+            Assert.That(peerLong.Sent.Last(), Is.InstanceOf<CultNetSnapshotResponseRawMessage>());
+
+            // Second distinct subscription on peerShort hits its own quota=1.
+            await stub.DispatchAsync(new CultNetDatabaseSubscribeMessage { MessageId = "s3", SubscriptionId = "other", IncludeSnapshot = false }, peerShort);
+            Assert.That(((CultNetErrorMessage)peerShort.Sent.Last()).Error, Does.Contain("subscription limit"));
+
+            // Also ensure unsubscribing peerShort + subscriptionId "extra:sub" doesn't collide with peerLong + "sub".
+            await stub.DispatchAsync(new CultNetDatabaseUnsubscribeMessage { MessageId = "u-cross", SubscriptionId = "extra:sub" }, peerShort);
+
+            // Disconnecting peerShort drops peerShort's subscription without touching peerLong's.
+            peerShort.IsConnected = false;
+            stub.Disconnect(peerShort);
+            peerShort.Sent.Clear();
+            peerLong.Sent.Clear();
+
+            await database.PutAsync(KeyA, new NetworkSchemaNote { Schema = "tests.networking_note.v1", Text = "live" });
+            Assert.That(peerShort.Sent, Is.Empty);
+            Assert.That(peerLong.Sent.OfType<CultNetDatabaseChangeRawMessage>().Count(), Is.EqualTo(1));
+
+            // Unsubscribing peerLong cleanly stops further delivery.
+            peerLong.Sent.Clear();
+            await stub.DispatchAsync(new CultNetDatabaseUnsubscribeMessage { MessageId = "u1", SubscriptionId = "sub" }, peerLong);
+            await database.PutAsync(KeyB, new NetworkSchemaNote { Schema = "tests.networking_note.v1", Text = "after-unsub" });
+            Assert.That(peerLong.Sent, Is.Empty);
         }
     }
 }
