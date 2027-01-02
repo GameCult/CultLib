@@ -74,15 +74,18 @@ using var chunks = node.Database
     .Subscribe(change => ApplyChunk(change.Document));
 ```
 
-The record key is part of the contract. Rust and C# must compute the same key
-for the same geometry record, so stable fingerprints use the Rust canonical
-field order and encoding: vector/mesh float arrays hash as lowercase 8-character
-IEEE-754 float32 hex bits (normalizing `-0.0f` to `+0.0f` and canonicalizing any
-`NaN` bit pattern to quiet `7fc00000`), `CultGeometryBuildRequest` scalar floats
-(`ViewportHeightPixels`, `VerticalFovRadians`, `TargetError`) hash as round-trip
-`"R"` invariant text, array elements are `\u001e`-delimited, and document hash
-parts are `\u001f`-delimited into lowercase hex SHA-256. Each `CreateRecordKey`
-includes only the canonical content fields matching the Rust CSG contract:
+The record key is part of the `.v2` contract (`gamecult.geometry.*.v2`). Rust and C#
+compute bit-identical SHA-256 keys over a length-prefixed, prefix-free binary
+preimage (`u32`/`i32`/`u64` big-endian, `str(s)` as big-endian `u32` UTF-8 byte
+length followed by UTF-8 bytes, `opt<T>` as `0x00` or `0x01 || T`, `list<T>` as
+`u32(len) || elements...`, `bytes32` raw 32-byte digests, and `f32` as 8 lowercase
+ASCII hex characters of canonicalized IEEE-754 binary32 bits normalizing `-0.0f`
+to `00000000` and all `NaN` bit patterns to quiet `7fc00000`, prefixed by a `str`
+schema/type domain tag). Wire MessagePack arrays for `CultGeometryDomainNode`,
+`CultGeometryFeatureClaim`, and `CultGeometryContributionRow` always serialize
+their trailing `[CultElementId]` `Id` slot (`8`, `9`, and `14` elements
+respectively, emitting `""` when unset). Each `CreateRecordKey` includes only the
+canonical content fields matching the Rust CSG contract:
 
 - `CultGeometryDomainDocument.CreateRecordKey` (`geometry:domain:`): hashes
   `RootKey`, `SourceRuntime`, and `Root.StableFingerprint()` (per-node `Name`,

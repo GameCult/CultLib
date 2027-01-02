@@ -147,8 +147,8 @@ namespace GameCult.Geometry.Tests
             }
 
             var chainFingerprint = chain.StableFingerprint();
-            chainFingerprint.Should().StartWith("n4999\u001eChain\u001e");
-            chainFingerprint.Should().EndWith("\u001eleaf\u001eLeaf\u001e\u001e\u001e0");
+            chainFingerprint.Should().HaveLength(64);
+            chainFingerprint.Should().MatchRegex("^[0-9a-f]{64}$");
             var chainDoc = new CultGeometryDomainDocument { RootKey = "deep", SourceRuntime = "test", Root = chain };
             CultGeometryDomainDocument.CreateRecordKey(chainDoc).Value.Should().StartWith("geometry:domain:");
 
@@ -319,30 +319,53 @@ namespace GameCult.Geometry.Tests
         }
 
         [Test]
-        public void TriangleMesh_StableFingerprint_MatchesLegacyStringEncodingAcrossChunkBoundaries()
+        public void TriangleMesh_StableFingerprint_MatchesBinaryReferenceEncodingAcrossChunkBoundaries()
         {
-            static string LegacyFloatVector(float[] values) => string.Join(',', values.Select(v =>
+            static void WriteU32Be(Stream s, uint value)
             {
-                var bits = float.IsNaN(v)
-                    ? 0x7fc00000u
-                    : unchecked((uint)BitConverter.SingleToInt32Bits(v == 0f ? 0f : v));
-                return bits.ToString("x8", System.Globalization.CultureInfo.InvariantCulture);
-            }));
+                Span<byte> b = stackalloc byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(b, value);
+                s.Write(b);
+            }
 
-            static string LegacyMeshFingerprint(CultGeometryTriangleMesh m)
+            static void WriteFloatList(Stream s, float[] values)
             {
-                var joined = string.Join('\u001f',
-                    LegacyFloatVector(m.Positions),
-                    LegacyFloatVector(m.Normals),
-                    LegacyFloatVector(m.Uvs),
-                    string.Join(',', m.Indices.Select(u => u.ToString(System.Globalization.CultureInfo.InvariantCulture))),
-                    string.Join(',', m.TriangleMaterials.Select(u => u.ToString(System.Globalization.CultureInfo.InvariantCulture))));
-                var digest = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(joined));
+                WriteU32Be(s, (uint)values.Length);
+                foreach (var v in values)
+                {
+                    var bits = float.IsNaN(v)
+                        ? 0x7fc00000u
+                        : unchecked((uint)BitConverter.SingleToInt32Bits(v == 0f ? 0f : v));
+                    s.Write(System.Text.Encoding.ASCII.GetBytes(bits.ToString("x8", System.Globalization.CultureInfo.InvariantCulture)));
+                }
+            }
+
+            static void WriteU32List(Stream s, uint[] values)
+            {
+                WriteU32Be(s, (uint)values.Length);
+                foreach (var u in values)
+                {
+                    WriteU32Be(s, u);
+                }
+            }
+
+            static string ReferenceMeshFingerprint(CultGeometryTriangleMesh m)
+            {
+                using var ms = new MemoryStream();
+                var tag = System.Text.Encoding.UTF8.GetBytes("gamecult.geometry.triangle_mesh.v2");
+                WriteU32Be(ms, (uint)tag.Length);
+                ms.Write(tag);
+                WriteFloatList(ms, m.Positions);
+                WriteFloatList(ms, m.Normals);
+                WriteFloatList(ms, m.Uvs);
+                WriteU32List(ms, m.Indices);
+                WriteU32List(ms, m.TriangleMaterials);
+                var digest = System.Security.Cryptography.SHA256.HashData(ms.ToArray());
                 return Convert.ToHexString(digest).ToLowerInvariant();
             }
 
             var empty = new CultGeometryTriangleMesh();
-            empty.StableFingerprint().Should().Be(LegacyMeshFingerprint(empty));
+            empty.StableFingerprint().Should().Be(ReferenceMeshFingerprint(empty));
 
             var single = new CultGeometryTriangleMesh
             {
@@ -352,7 +375,7 @@ namespace GameCult.Geometry.Tests
                 Indices = [0u],
                 TriangleMaterials = [uint.MaxValue],
             };
-            single.StableFingerprint().Should().Be(LegacyMeshFingerprint(single));
+            single.StableFingerprint().Should().Be(ReferenceMeshFingerprint(single));
 
             var payloadNaN = BitConverter.Int32BitsToSingle(unchecked((int)0xffc01234));
             var positions = new float[1200];
@@ -394,7 +417,7 @@ namespace GameCult.Geometry.Tests
                 Indices = indices,
                 TriangleMaterials = materials,
             };
-            multi.StableFingerprint().Should().Be(LegacyMeshFingerprint(multi));
+            multi.StableFingerprint().Should().Be(ReferenceMeshFingerprint(multi));
         }
 
         [Test]
@@ -449,14 +472,25 @@ namespace GameCult.Geometry.Tests
         {
             var cache = new CultCache();
 
-            cache.Registry.GetRequired<CultGeometryDomainDocument>().SchemaVersion
-                .Should().Be(CultGeometrySchemaVersions.Domain);
-            cache.Registry.GetRequired<CultGeometryBuildRequest>().SchemaVersion
-                .Should().Be(CultGeometrySchemaVersions.BuildRequest);
-            cache.Registry.GetRequired<CultGeometrySelectedCutManifest>().SchemaVersion
-                .Should().Be(CultGeometrySchemaVersions.SelectedCut);
-            cache.Registry.GetRequired<CultGeometryChunkArtifact>().SchemaVersion
-                .Should().Be(CultGeometrySchemaVersions.ChunkArtifact);
+            CultGeometrySchemaVersions.Domain.Should().Be("gamecult.geometry.domain.v2");
+            CultGeometrySchemaVersions.BuildRequest.Should().Be("gamecult.geometry.build_request.v2");
+            CultGeometrySchemaVersions.SelectedCut.Should().Be("gamecult.geometry.selected_cut.v2");
+            CultGeometrySchemaVersions.ChunkArtifact.Should().Be("gamecult.geometry.chunk_artifact.v2");
+
+            var domainDescriptor = cache.Registry.GetRequired<CultGeometryDomainDocument>();
+            var requestDescriptor = cache.Registry.GetRequired<CultGeometryBuildRequest>();
+            var cutDescriptor = cache.Registry.GetRequired<CultGeometrySelectedCutManifest>();
+            var chunkDescriptor = cache.Registry.GetRequired<CultGeometryChunkArtifact>();
+
+            domainDescriptor.SchemaVersion.Should().Be(CultGeometrySchemaVersions.Domain);
+            requestDescriptor.SchemaVersion.Should().Be(CultGeometrySchemaVersions.BuildRequest);
+            cutDescriptor.SchemaVersion.Should().Be(CultGeometrySchemaVersions.SelectedCut);
+            chunkDescriptor.SchemaVersion.Should().Be(CultGeometrySchemaVersions.ChunkArtifact);
+
+            domainDescriptor.CompatibleSchemaIds.Should().BeEmpty();
+            requestDescriptor.CompatibleSchemaIds.Should().BeEmpty();
+            cutDescriptor.CompatibleSchemaIds.Should().BeEmpty();
+            chunkDescriptor.CompatibleSchemaIds.Should().BeEmpty();
         }
 
         [Test]
@@ -530,15 +564,7 @@ namespace GameCult.Geometry.Tests
         {
             var claim = SampleDomain().Root.Children[0].Claims[0];
 
-            claim.StableFingerprint().Should().Be(string.Join('\u001e',
-                "column-support-shell",
-                "00000000,00000000,00000000",
-                "00000000,00000000,00000000,3f800000",
-                "00000000,00000000,42340000",
-                "41900000,41900000,42c00000",
-                "SupportShell",
-                "10",
-                "RenderAndCollider"));
+            claim.StableFingerprint().Should().Be("eb8ba8e0b2fe981bcb2eaaa4c56236dd27153a58712350379ce07ad21420a596");
         }
 
         [Test]
@@ -551,7 +577,7 @@ namespace GameCult.Geometry.Tests
             domain.Root.Children.Should().NotBeEmpty();
             domain.Root.Children[0].Name.Should().Be("stellarator-column-00");
             CultGeometryDomainDocument.CreateRecordKey(domain).Value
-                .Should().Be("geometry:domain:02c9b5810977406b0c206f3a3494327a423abb9448192be1b9a1863cd0f2ed95");
+                .Should().Be("geometry:domain:1520f1f9e55295bcebfc579399075decba3ca94f77bc4ac835bc9952e2a9634d");
         }
 
         // A source-generated formatter is of no known family and passes the element-id door (ruling c2a-source-generated-formatters-defaulted).
@@ -577,7 +603,164 @@ namespace GameCult.Geometry.Tests
             chunk.RenderMesh.TriangleCount.Should().BeGreaterThan(0);
             chunk.SourceDomainKeys.Should().NotBeEmpty();
             CultGeometryChunkArtifact.CreateRecordKey(chunk).Value
-                .Should().Be("geometry:chunk:b94dcd7d6776df15d0fa5fcf7f4b24f1384876b13b2d38cc57c4468136521af5");
+                .Should().Be("geometry:chunk:c50d5f07240600daedbd342cb4b34c11be5e238545e0799805f53294ef423116");
+        }
+
+        [Test]
+        public void GoldenVectors_V1ThroughV6_MatchCrossLanguageSpec()
+        {
+            var options = CultDocumentMessagePackSerialization.Options;
+
+            // V1: CultGeometryFeatureClaim
+            var v2Domain = SampleDomain();
+            var v1Claim = v2Domain.Root.Children[0].Claims[0];
+            v1Claim.StableFingerprint().Should().Be("eb8ba8e0b2fe981bcb2eaaa4c56236dd27153a58712350379ce07ad21420a596");
+            Convert.ToHexString(MessagePackSerializer.Serialize(v1Claim, options)).ToLowerInvariant()
+                .Should().Be("99b4636f6c756d6e2d737570706f72742d7368656c6c93ca00000000ca00000000ca0000000094ca00000000ca00000000ca00000000ca3f80000093ca00000000ca00000000ca4234000093ca41900000ca41900000ca42c00000ac537570706f72745368656c6c0ab152656e646572416e64436f6c6c69646572a0");
+
+            // V2: CultGeometryDomainDocument + V2a Root node fingerprint
+            v2Domain.Root.StableFingerprint().Should().Be("4361cdd3600daa49a81752c542a6086397736cd135cc865a9b7e9955230969cd");
+            var v2Key = CultGeometryDomainDocument.CreateRecordKey(v2Domain);
+            v2Key.Value.Should().Be("geometry:domain:e9c68fe346fedc4a561ab4bb2a893adb2e9311ba09ddec9c2c427a9fc034dd71");
+            Convert.ToHexString(CultDocumentMessagePackSerialization.SerializeUntyped(v2Domain, typeof(CultGeometryDomainDocument))).ToLowerInvariant()
+                .Should().Be("95af7261676e61726f6b2d636f6c756d6eaf7261676e61726f6b2d636f6c756d6eb567616d6563756c742e67656f6d657472792e63736798af7261676e61726f6b2d636f6c756d6ea4526f6f7493ca00000000ca00000000ca0000000094ca00000000ca00000000ca00000000ca3f800000cd5eed909198b57374656c6c617261746f722d636f6c756d6e2d3030a6436f6c756d6e93ca00000000ca00000000ca0000000094ca00000000ca00000000ca00000000ca3f800000cec01100009199b4636f6c756d6e2d737570706f72742d7368656c6c93ca00000000ca00000000ca0000000094ca00000000ca00000000ca00000000ca3f80000093ca00000000ca00000000ca4234000093ca41900000ca41900000ca42c00000ac537570706f72745368656c6c0ab152656e646572416e64436f6c6c69646572a090a0a0bc323032362d30352d32395430303a30303a30302e303030303030305a");
+
+            // V3: CultGeometryBuildRequest
+            var v3Req = new CultGeometryBuildRequest
+            {
+                RequestId = "req-golden-0",
+                DomainKey = new CultRecordRef<CultGeometryDomainDocument>(v2Key),
+                WorkerGroup = "ragnarok-column-workers",
+                CameraPosition = [36f, -42f, 30f],
+                FrustumMin = [-75f, -75f, -30f],
+                FrustumMax = [75f, 75f, 120f],
+                ViewportHeightPixels = 1080f,
+                VerticalFovRadians = 1.0471976f,
+                TargetError = 0.01f,
+                TriangleBudget = 10_000,
+                ColliderBudget = 10_000,
+                SemanticFilter = ["Column", "RoadSpine"],
+                RequestedChunkKeys = ["chunk/a"],
+                DirtyDomainKeys = ["ragnarok-column/stellarator-column-00"],
+                CreatedAt = "2026-05-29T00:00:01.0000000Z"
+            };
+            var v3Key = CultGeometryBuildRequest.CreateRecordKey(v3Req);
+            v3Key.Value.Should().Be("geometry:request:92a9101b5cd1ea28821323418daf2eef5e25eb0c199bcb75957053e88279f72d");
+            Convert.ToHexString(CultDocumentMessagePackSerialization.SerializeUntyped(v3Req, typeof(CultGeometryBuildRequest))).ToLowerInvariant()
+                .Should().Be("9fac7265712d676f6c64656e2d30d95067656f6d657472793a646f6d61696e3a65396336386665333436666564633461353631616234626232613839336164623265393331316261303964646563396332633432376139666330333464643731b77261676e61726f6b2d636f6c756d6e2d776f726b65727393ca42100000cac2280000ca41f0000093cac2960000cac2960000cac1f0000093ca42960000ca42960000ca42f00000ca44870000ca3f860a92ca3c23d70acd2710cd271092a6436f6c756d6ea9526f61645370696e6591a76368756e6b2f6191d9257261676e61726f6b2d636f6c756d6e2f7374656c6c617261746f722d636f6c756d6e2d3030bc323032362d30352d32395430303a30303a30312e303030303030305a");
+
+            // V4: CultGeometrySelectedCutManifest
+            var v4Cut = new CultGeometrySelectedCutManifest
+            {
+                CutId = "cut-golden-0",
+                RequestKey = new CultRecordRef<CultGeometryBuildRequest>(v3Key),
+                SelectedNodes = ["ragnarok-column/stellarator-column-00"],
+                DeferredChildRequests = ["ragnarok-column/stellarator-column-00/child-0"],
+                ParentFallbackNodes = [],
+                Diagnostics =
+                [
+                    new CultGeometryContributionRow
+                    {
+                        DomainKey = "ragnarok-column/stellarator-column-00",
+                        Kind = "Column",
+                        Contribution = 1.5f,
+                        ProjectedScreenError = 2.25f,
+                        SemanticPriority = 0.5f,
+                        EstimatedTriangleCost = 100,
+                        ChildCost = 50,
+                        RemainingTriangleBudget = 900,
+                        Requested = true,
+                        Dirty = false,
+                        Selected = true,
+                        UsedFallback = false,
+                        DeferredByBudget = false,
+                        Id = string.Empty
+                    }
+                ]
+            };
+            CultGeometrySelectedCutManifest.CreateRecordKey(v4Cut).Value
+                .Should().Be("geometry:cut:3e52a374f9310ffbec62149d564e2700a68c14a006cda7a70659b79594d42d17");
+            Convert.ToHexString(CultDocumentMessagePackSerialization.SerializeUntyped(v4Cut, typeof(CultGeometrySelectedCutManifest))).ToLowerInvariant()
+                .Should().Be("96ac6375742d676f6c64656e2d30d95167656f6d657472793a726571756573743a3932613931303162356364316561323838323133323334313864616632656566356532356562306331393962636237353935373035336538383237396637326491d9257261676e61726f6b2d636f6c756d6e2f7374656c6c617261746f722d636f6c756d6e2d303091d92d7261676e61726f6b2d636f6c756d6e2f7374656c6c617261746f722d636f6c756d6e2d30302f6368696c642d3090919ed9257261676e61726f6b2d636f6c756d6e2f7374656c6c617261746f722d636f6c756d6e2d3030a6436f6c756d6eca3fc00000ca40100000ca3f0000006432cd0384c3c2c3c2c2a0");
+
+            // V5a: empty mesh
+            var v5aEmpty = new CultGeometryTriangleMesh();
+            v5aEmpty.StableFingerprint().Should().Be("5c2e9c85563f182c0c532da29cf9d0372093b9ea1149a078609e2dccc9b11402");
+            Convert.ToHexString(MessagePackSerializer.Serialize(v5aEmpty, options)).ToLowerInvariant()
+                .Should().Be("959090909090");
+
+            // V5b & V5c: sample mesh + chunk (ColliderMesh = null)
+            var v5cChunk = SampleChunk();
+            v5cChunk.RenderMesh.StableFingerprint().Should().Be("3a7781bc21d1a2e133b628ef9d2f9bde65366716b2bfb3af73be62e5e5b46538");
+            Convert.ToHexString(MessagePackSerializer.Serialize(v5cChunk.RenderMesh, options)).ToLowerInvariant()
+                .Should().Be("9599ca00000000ca00000000ca00000000ca3f800000ca00000000ca00000000ca00000000ca3f800000ca0000000099ca00000000ca00000000ca3f800000ca00000000ca00000000ca3f800000ca00000000ca00000000ca3f80000096ca00000000ca00000000ca3f800000ca00000000ca00000000ca3f800000930001029114");
+            CultGeometryChunkArtifact.CreateRecordKey(v5cChunk).Value
+                .Should().Be("geometry:chunk:06d4339ec3d806c8c6f67c916f7fe1b25b02c51a730b4cb56f8955193247e709");
+            Convert.ToHexString(CultDocumentMessagePackSerialization.SerializeUntyped(v5cChunk, typeof(CultGeometryChunkArtifact))).ToLowerInvariant()
+                .Should().Be("9ebf6368756e6b2f7261676e61726f6b2d636f6c756d6e2f636f6c756d6e2d3030b167656f6d657472793a6375743a74657374a86375742d7465737493cabf800000cabf800000ca0000000093ca3f800000ca3f800000ca3f80000091d9257261676e61726f6b2d636f6c756d6e2f7374656c6c617261746f722d636f6c756d6e2d303091d9337261676e61726f6b2d636f6c756d6e2f7374656c6c617261746f722d636f6c756d6e2d30302f636c61696d2f737570706f72749599ca00000000ca00000000ca00000000ca3f800000ca00000000ca00000000ca00000000ca3f800000ca0000000099ca00000000ca00000000ca3f800000ca00000000ca00000000ca3f800000ca00000000ca00000000ca3f80000096ca00000000ca00000000ca3f800000ca00000000ca00000000ca3f800000930001029114c0010000cd04d2c3");
+
+            // V5d: ChunkArtifact (ColliderMesh = empty mesh)
+            var v5dChunk = SampleChunk();
+            v5dChunk.ColliderMesh = v5aEmpty;
+            CultGeometryChunkArtifact.CreateRecordKey(v5dChunk).Value
+                .Should().Be("geometry:chunk:2d038ff67bd22645cc05aa4e931cd204aafcfed9512845a180c6af5db5a89e55");
+
+            // V6a/b/c: Domain key ambiguity & UTF-8 byte length
+            var v6a = CultGeometryDomainDocument.CreateRecordKey(new CultGeometryDomainDocument
+            {
+                RootKey = "a\u001fb",
+                SourceRuntime = "c",
+                Root = null!
+            });
+            var v6b = CultGeometryDomainDocument.CreateRecordKey(new CultGeometryDomainDocument
+            {
+                RootKey = "a",
+                SourceRuntime = "b\u001fc",
+                Root = null!
+            });
+            v6a.Value.Should().Be("geometry:domain:1067ed570f6aaa51affaa255367c3ad4997983b84b2a9aaf6891a00db4292566");
+            v6b.Value.Should().Be("geometry:domain:7952c24b2227d58f1e38428c987ca54c74e1652e8dd307058f19145c7d46fa21");
+            v6b.Should().NotBe(v6a);
+
+            var v6c = CultGeometryDomainDocument.CreateRecordKey(new CultGeometryDomainDocument
+            {
+                RootKey = "café",
+                SourceRuntime = "rt",
+                Root = null!
+            });
+            v6c.Value.Should().Be("geometry:domain:66c0eacbacdab52f5f9f2fcf5089c65588e89c235af9fc811e5953161e4fce62");
+
+            // V6d/e/f/g: SelectedCut list & delimiter separation
+            static CultRecordKey MakeCutKey(string[] selected) => CultGeometrySelectedCutManifest.CreateRecordKey(new CultGeometrySelectedCutManifest
+            {
+                RequestKey = new CultRecordRef<CultGeometryBuildRequest>(new CultRecordKey("r")),
+                CutId = "c",
+                SelectedNodes = selected,
+                DeferredChildRequests = [],
+                ParentFallbackNodes = []
+            });
+            var v6d = MakeCutKey([]);
+            var v6e = MakeCutKey([string.Empty]);
+            var v6f = MakeCutKey(["a\u001eb"]);
+            var v6g = MakeCutKey(["a", "b"]);
+            v6d.Value.Should().Be("geometry:cut:c06014c1966284bd031126feb9e60eace13a6aa0e93845b5fe1d863d3d56848e");
+            v6e.Value.Should().Be("geometry:cut:2a8b2a2fb5c8d0173ed73f7ed32511afff20129d9cbf1b823c4acd5eb30e0b4f");
+            v6e.Should().NotBe(v6d);
+            v6f.Value.Should().Be("geometry:cut:9df5fdf683359e1f5550348756cca30d4d61e0f5fc821d21de908def1dfe14bc");
+            v6g.Value.Should().Be("geometry:cut:0d4bc025744028b27631432d91e6578c610169c9bee2cf8fe26d0c2bd21c12ff");
+            v6g.Should().NotBe(v6f);
+
+            // V6h: Float canonicalization (-0.0 -> +0.0, all NaNs -> 7fc00000, +/-Inf preserved)
+            var v6hA = new CultGeometryTriangleMesh
+            {
+                Positions = [0.0f, float.NaN, float.PositiveInfinity, float.NegativeInfinity]
+            };
+            var v6hB = new CultGeometryTriangleMesh
+            {
+                Positions = [-0.0f, BitConverter.Int32BitsToSingle(unchecked((int)0xffc01234)), float.PositiveInfinity, float.NegativeInfinity]
+            };
+            v6hA.StableFingerprint().Should().Be("0c67255ecd52352e8a358a0bf58036d9201990b5ad8060f2db581eabf7a56d22");
+            v6hB.StableFingerprint().Should().Be(v6hA.StableFingerprint());
         }
 
         [Test]
@@ -767,7 +950,7 @@ namespace GameCult.Geometry.Tests
             return Path.Combine(
                 TestContext.CurrentContext.TestDirectory,
                 "Fixtures",
-                // Immutable interoperability fixtures emitted before the CSG package rename.
+                // .v2 interoperability fixtures emitted by ragnarok_cultcache_export.
                 "vg-csg-ragnarok",
                 fileName);
         }
