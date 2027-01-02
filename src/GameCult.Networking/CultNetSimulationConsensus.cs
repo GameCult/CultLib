@@ -301,6 +301,100 @@ namespace GameCult.Networking
                 hasQuorum);
         }
 
+        /// <summary>
+        /// Gets the maximum accepted weight for a single observation.
+        /// </summary>
+        public double MaxObservationWeight => _options.MaxObservationWeight;
+
+        /// <summary>
+        /// Validates an observation weight against finite/positive bounds and the configured cap.
+        /// Returns <c>null</c> when admissible, or a clear refusal reason otherwise.
+        /// </summary>
+        public static string? ValidateWeight(double weight, double maxObservationWeight = 100d)
+        {
+            if (double.IsNaN(maxObservationWeight) ||
+                double.IsInfinity(maxObservationWeight) ||
+                maxObservationWeight <= 0d)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(maxObservationWeight),
+                    "MaxObservationWeight must be finite and positive.");
+            }
+
+            if (double.IsNaN(weight) || double.IsInfinity(weight))
+            {
+                return "Observation weight must be finite.";
+            }
+
+            if (weight <= 0d)
+            {
+                return "Observation weight must be positive.";
+            }
+
+            if (weight > maxObservationWeight)
+            {
+                return "Observation weight exceeds the maximum allowed weight.";
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Validates non-weight observation fields and slot delimiters.
+        /// Returns <c>null</c> when valid, or a clear refusal reason otherwise.
+        /// </summary>
+        public static string? ValidateObservationFields(CultNetSimulationObservation? observation)
+        {
+            if (observation == null)
+            {
+                return "Observation payload is required.";
+            }
+
+            if (string.IsNullOrWhiteSpace(observation.WitnessRuntimeId))
+            {
+                return "Observation WitnessRuntimeId must be non-empty.";
+            }
+
+            if (string.IsNullOrWhiteSpace(observation.ShardId))
+            {
+                return "Observation ShardId must be non-empty.";
+            }
+
+            if (string.IsNullOrWhiteSpace(observation.SubjectId))
+            {
+                return "Observation SubjectId must be non-empty.";
+            }
+
+            if (string.IsNullOrWhiteSpace(observation.ClaimKind))
+            {
+                return "Observation ClaimKind must be non-empty.";
+            }
+
+            if (string.IsNullOrWhiteSpace(observation.ClaimHash))
+            {
+                return "Observation ClaimHash must be non-empty.";
+            }
+
+            if (observation.ShardId.IndexOf('\u001F') >= 0 ||
+                observation.SubjectId.IndexOf('\u001F') >= 0 ||
+                observation.ClaimKind.IndexOf('\u001F') >= 0)
+            {
+                return "Observation slot identifiers cannot contain U+001F.";
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Validates observation fields and weight against this consensus instance's configured options.
+        /// Returns <c>null</c> when admissible, or a clear refusal reason otherwise.
+        /// </summary>
+        public string? ValidateObservation(CultNetSimulationObservation? observation)
+        {
+            return ValidateObservationFields(observation)
+                ?? ValidateWeight(observation!.Weight, _options.MaxObservationWeight);
+        }
+
         internal static bool IsValid(CultNetSimulationObservation observation)
         {
             return observation != null &&
@@ -312,27 +406,19 @@ namespace GameCult.Networking
                    observation.ShardId.IndexOf('\u001F') < 0 &&
                    observation.SubjectId.IndexOf('\u001F') < 0 &&
                    observation.ClaimKind.IndexOf('\u001F') < 0 &&
-                   !double.IsNaN(observation.Weight) &&
-                   !double.IsInfinity(observation.Weight) &&
-                   observation.Weight > 0d;
+                   ValidateWeight(observation.Weight, double.MaxValue) == null;
         }
 
         internal bool IsAdmissible(CultNetSimulationObservation observation)
         {
-            return IsValid(observation) && observation.Weight <= _options.MaxObservationWeight;
+            return ValidateObservation(observation) == null;
         }
 
         private double WeightOf(CultNetSimulationObservation observation)
         {
-            if (double.IsNaN(observation.Weight) ||
-                double.IsInfinity(observation.Weight) ||
-                observation.Weight <= 0d ||
-                observation.Weight > _options.MaxObservationWeight)
-            {
-                return 0d;
-            }
-
-            return observation.Weight;
+            return ValidateWeight(observation.Weight, _options.MaxObservationWeight) == null
+                ? observation.Weight
+                : 0d;
         }
 
         private static string DeduplicationKey(CultNetSimulationObservation observation)
@@ -403,6 +489,18 @@ namespace GameCult.Networking
         }
 
         /// <summary>
+        /// Gets the maximum accepted weight for a single observation.
+        /// </summary>
+        public double MaxObservationWeight => _consensus.MaxObservationWeight;
+
+        /// <summary>
+        /// Validates an observation's fields and weight against this hub's consensus options.
+        /// Returns <c>null</c> when admissible, or a clear refusal reason otherwise.
+        /// </summary>
+        public string? ValidateObservation(CultNetSimulationObservation? observation) =>
+            _consensus.ValidateObservation(observation);
+
+        /// <summary>
         /// Gets a snapshot of observations currently held by the hub.
         /// </summary>
         public IReadOnlyList<CultNetSimulationObservation> Observations
@@ -411,7 +509,7 @@ namespace GameCult.Networking
             {
                 lock (_gate)
                 {
-                    return _observations.ToArray();
+                    return _observations.Select(CloneObservation).ToArray();
                 }
             }
         }
@@ -446,6 +544,7 @@ namespace GameCult.Networking
                 return Array.Empty<CultNetSimulationConsensusCandidate>();
             }
 
+            var stored = CloneObservation(observation);
             CultNetSimulationObservation[] snapshot;
             lock (_gate)
             {
@@ -455,13 +554,13 @@ namespace GameCult.Networking
                     _observations.Dequeue();
                 }
 
-                _observations.Enqueue(observation);
-                snapshot = _observations.ToArray();
+                _observations.Enqueue(stored);
+                snapshot = _observations.Select(CloneObservation).ToArray();
             }
 
             try
             {
-                _observationStream.OnNext(observation);
+                _observationStream.OnNext(CloneObservation(stored));
             }
             catch (ObjectDisposedException)
             {
@@ -469,7 +568,7 @@ namespace GameCult.Networking
             }
 
             var candidates = _consensus.BuildCandidates(snapshot)
-                .Where(candidate => MatchesSubject(candidate, observation))
+                .Where(candidate => MatchesSubject(candidate, stored))
                 .ToArray();
             foreach (var candidate in candidates)
             {
@@ -485,6 +584,21 @@ namespace GameCult.Networking
 
             return candidates;
         }
+
+        private static CultNetSimulationObservation CloneObservation(CultNetSimulationObservation observation) =>
+            new()
+            {
+                WitnessRuntimeId = observation.WitnessRuntimeId,
+                ShardId = observation.ShardId,
+                ShardEpoch = observation.ShardEpoch,
+                Frame = observation.Frame,
+                SubjectId = observation.SubjectId,
+                ClaimKind = observation.ClaimKind,
+                ClaimHash = observation.ClaimHash,
+                ClaimSummary = observation.ClaimSummary,
+                Weight = observation.Weight,
+                ObservedAt = observation.ObservedAt
+            };
 
         /// <summary>
         /// Adds an observation message and returns current candidates for the same observed subject.

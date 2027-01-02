@@ -24,11 +24,14 @@ from cultnet_py import (
     CultNetRudpSendOptions,
     CultNetRudpSession,
     CultNetRudpSessionOptions,
+    ObservationFieldError,
+    ObservationWeightError,
     TcpFramedTransportConnection,
     create_rudp_transport_profile,
     create_tcp_framed_transport_profile,
     decode_rudp_packet,
     encode_rudp_packet,
+    enforce_observation_weight,
     is_permanent_send_error,
     wire_message_schema_descriptors,
 )
@@ -131,6 +134,7 @@ class CultMeshLocalServer:
     peer_catalog: CultMeshPeerCatalog = field(default_factory=CultMeshPeerCatalog)
     observation_hub: CultNetSimulationObservationHub | None = None
     observation_authorizer: Callable[[dict[str, Any], CultMeshServerPeer | None], None] | None = None
+    observation_weight_resolver: Callable[[dict[str, Any], CultMeshServerPeer | None], float] | None = None
     # Asked once per peer put and delete. None refuses every one of them (write_not_authorized); a node's own
     # writes never come through here.
     write_authority: CultMeshRemoteWriteAuthority | None = None
@@ -1339,18 +1343,36 @@ class CultMeshLocalServer:
         if self.observation_authorizer is not None:
             try:
                 self.observation_authorizer(message, peer)
-            except (PermissionError, ValueError) as error:
+            except PermissionError as error:
                 return [self._error_response(
                     f"Simulation observation denied: {error}",
                     message_id=message_id,
                     code="observation_not_authorized",
                 )]
+            except ValueError as error:
+                return [message_invalid_error("observation", str(error)).to_wire()]
+            except Exception:
+                return [message_invalid_error("observation", "Simulation observation could not be authorized.").to_wire()]
+        try:
+            validated_observation = enforce_observation_weight(
+                message,
+                max_weight=self.observation_hub.options.max_observation_weight,
+                weight_resolver=self.observation_weight_resolver,
+                peer=peer,
+            )
+            candidates = self.observation_hub.submit_candidate_objects(validated_observation)
+        except ObservationFieldError as error:
+            return [message_invalid_error("observation", str(error)).to_wire()]
+        except (ObservationWeightError, ValueError) as error:
+            return [message_invalid_error("weight", str(error)).to_wire()]
+        except Exception:
+            return [message_invalid_error("weight", "Observation weight could not be resolved.").to_wire()]
         return [
             {
                 **candidate.to_wire(),
                 "messageId": message_id,
             }
-            for candidate in self.observation_hub.submit_candidate_objects(message)
+            for candidate in candidates
         ]
 
     def _schema_catalog_response(self, request: dict[str, Any]) -> dict[str, Any]:
