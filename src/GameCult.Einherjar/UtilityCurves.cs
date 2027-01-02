@@ -24,12 +24,19 @@ namespace GameCult.Einherjar
         /// </summary>
         public static float Normalize(float value, float min, float max)
         {
-            float span = max - min;
-            if (!float.IsFinite(span) || span <= 1e-6f)
+            if (float.IsNaN(value) || float.IsNaN(min) || float.IsNaN(max))
             {
-                return value >= max ? 1f : 0f;
+                return 0f;
             }
-            return Clamp01((value - min) / span);
+            double dMin = min;
+            double dMax = max;
+            double dVal = value;
+            double span = dMax - dMin;
+            if (!double.IsFinite(span) || span <= 1e-6)
+            {
+                return dVal >= dMax ? 1f : 0f;
+            }
+            return Clamp01((float)((dVal - dMin) / span));
         }
 
         /// <summary>
@@ -88,10 +95,14 @@ namespace GameCult.Einherjar
         }
 
         /// <summary>
-        /// Inverse linear response curve <c>1 - Linear(x, slope, offset)</c>.
+        /// Inverse linear response curve <c>1 - Linear(x, slope, offset)</c>, returning 0 for NaN.
         /// </summary>
         public static float Inverse(float x, float slope = 1f, float offset = 0f)
         {
+            if (float.IsNaN(x))
+            {
+                return 0f;
+            }
             return Clamp01(1f - Linear(x, slope, offset));
         }
 

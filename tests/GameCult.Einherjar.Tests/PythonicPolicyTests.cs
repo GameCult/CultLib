@@ -696,5 +696,198 @@ namespace GameCult.Einherjar.Tests
             intent.RawInput.PrimaryFire.Should().Be(1f);
             intent.RawInput.SecondaryFire.Should().Be(0f);
         }
+
+        [Test]
+        public void Readme_PythonicPolicySnippet_CompilesAndExecutesCleanly()
+        {
+            const string policySource = """
+                policy "boss_escort":
+                    danger = threats_within(60) + (1 - self.health)
+                    if self.health < 0.25:
+                        retreat_and_repair((0, 0, 0))
+                    elif danger > 0.2:
+                        orbit_or_flank(nearest_hostile, desired_range=45)
+                    else:
+                        move_to((0, 0, 120))
+                """;
+
+            PythonicPolicyParser.TryCompile(policySource, out CompiledPolicy compiled, out PolicyCompileError err)
+                .Should().BeTrue(err.ToString());
+
+            var brain = new EinherjarPolicyBrain(compiled);
+            brain.Reset(1, 1, 1);
+
+            var lowHpObs = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                new EinheriSelfState(new Vector3(10f, 0f, 0f), Vector3.Zero, Vector3.UnitZ, healthRatio: 0.15f),
+                ReadOnlySpan<EinheriContact>.Empty);
+            brain.Decide(in lowHpObs).Kind.Should().Be(TacticalIntentKind.RetreatAndRepair);
+
+            var patrolObs = new EinheriObservation(
+                new EinheriTickContext(2, 1f / 60f, 0.1f, 1, 1, 1),
+                new EinheriSelfState(new Vector3(10f, 0f, 0f), Vector3.Zero, Vector3.UnitZ, healthRatio: 1.0f),
+                ReadOnlySpan<EinheriContact>.Empty);
+            TacticalIntent patrolIntent = brain.Decide(in patrolObs);
+            patrolIntent.Kind.Should().Be(TacticalIntentKind.MoveTo);
+            patrolIntent.TargetPosition.Should().Be(new Vector3(0f, 0f, 120f));
+        }
+
+        [Test]
+        public void NestedBranches_InheritEnclosingPinnedHandle_WhenUnset()
+        {
+            const ulong parentHandle = 4242UL;
+            const ulong overrideHandle = 9001UL;
+
+            var spec = new EinherjarPolicySpec
+            {
+                Name = "nested_pin",
+                Branches = new[]
+                {
+                    new PolicyBranchSpec
+                    {
+                        Name = "outer",
+                        PinnedHandle = parentHandle,
+                        Branches = new[]
+                        {
+                            new PolicyBranchSpec
+                            {
+                                Name = "child_inherit",
+                                When = "pinned_target.exists && pinned_target.health > 0.5",
+                                Action = PolicyActionSpec.EngageTarget(PolicyTargetBinding.PinnedTarget)
+                            },
+                            new PolicyBranchSpec
+                            {
+                                Name = "child_override",
+                                PinnedHandle = overrideHandle,
+                                When = "pinned_target.exists",
+                                Action = PolicyActionSpec.EngageTarget(PolicyTargetBinding.PinnedTarget)
+                            }
+                        }
+                    }
+                }
+            };
+
+            EinherjarPolicyCompiler.TryCompile(spec, out CompiledPolicy compiled, out PolicyCompileError err)
+                .Should().BeTrue(err.ToString());
+
+            compiled.PinnedHandles.Should().Equal(parentHandle, parentHandle, overrideHandle);
+
+            var brain = new EinherjarPolicyBrain(compiled);
+            brain.Reset(1, 1, 1);
+
+            var contacts = new[]
+            {
+                new EinheriContact(
+                    parentHandle,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                    new Vector3(30f, 0f, 0f),
+                    healthRatio: 0.8f,
+                    isLiveSensed: true),
+                new EinheriContact(
+                    overrideHandle,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                    new Vector3(50f, 0f, 0f),
+                    healthRatio: 0.9f,
+                    isLiveSensed: true)
+            };
+
+            var obs1 = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX),
+                contacts);
+            TacticalIntent intent1 = brain.Decide(in obs1);
+            intent1.Kind.Should().Be(TacticalIntentKind.EngageTarget);
+            intent1.TargetHandle.Should().Be(parentHandle);
+
+            // When parent target drops below 0.5 health, child_override uses its own overrideHandle.
+            contacts[0] = new EinheriContact(
+                parentHandle,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                new Vector3(30f, 0f, 0f),
+                healthRatio: 0.2f,
+                isLiveSensed: true);
+            var obs2 = new EinheriObservation(
+                new EinheriTickContext(2, 1f / 60f, 0.1f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX),
+                contacts);
+            TacticalIntent intent2 = brain.Decide(in obs2);
+            intent2.TargetHandle.Should().Be(overrideHandle);
+        }
+
+        [Test]
+        public void ExpressionCompiler_RejectsChainedRelationalComparisons()
+        {
+            string[] chained =
+            {
+                "0.2 < self.health < 0.5",
+                "self.health >= 0.2 > 0.1",
+                "0.0 <= self.heat <= 1.0"
+            };
+            foreach (string expr in chained)
+            {
+                PolicyExpressionCompiler.TryCompileStandalone(expr, out _, out PolicyCompileError err)
+                    .Should().BeFalse($"chained comparison '{expr}' must be rejected");
+                err.HasError.Should().BeTrue();
+                err.Message.Should().Contain("Chained");
+            }
+
+            // Explicit parenthesized / boolean-combined forms still compile and work.
+            PolicyExpressionCompiler.TryCompileStandalone("0.2 < self.health and self.health < 0.5", out CompiledExpression okExpr, out PolicyCompileError okErr)
+                .Should().BeTrue(okErr.ToString());
+            var obs = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, healthRatio: 0.35f),
+                ReadOnlySpan<EinheriContact>.Empty);
+            PolicySenseCache sense = PolicySenseCache.Build(in obs);
+            var ctx = new PolicyEvalContext(in obs, in sense, PolicyContactSlot.Missing, ReadOnlySpan<float>.Empty, 0UL);
+            PolicyExpressionVm.EvaluateBool(in okExpr, in ctx).Should().BeTrue();
+        }
+
+        [Test]
+        public void PythonicPolicyParser_ValidatesNumericAffordanceHandles()
+        {
+            SmartObjectOntology ont = CreateTestOntology(out AffordanceHandle<DockVerb> dockHandle);
+            AffordanceHandle valid = dockHandle;
+            ulong validPacked = ((ulong)valid.OntologyId << 32) | ((ulong)valid.ArchetypeId << 16) | valid.AffordanceIndex;
+
+            // Valid packed handle compiles.
+            PythonicPolicyParser.TryCompile(
+                $"rule a:\n  interact_objective(nearest_objective, affordance={validPacked})\n",
+                out _,
+                out PolicyCompileError okErr,
+                ont).Should().BeTrue(okErr.ToString());
+
+            // 0 clears affordance and compiles.
+            PythonicPolicyParser.TryCompile(
+                "rule a:\n  interact_objective(nearest_objective, affordance=0)\n",
+                out _,
+                out PolicyCompileError zeroErr,
+                ont).Should().BeTrue(zeroErr.ToString());
+
+            // OntologyId == 0 (e.g. 1 or 0x00010001) is rejected even without ontology.
+            PythonicPolicyParser.TryCompile(
+                "rule a:\n  interact_objective(nearest_objective, affordance=1)\n",
+                out _,
+                out PolicyCompileError badOntZeroErr).Should().BeFalse();
+            badOntZeroErr.HasError.Should().BeTrue();
+
+            // Non-existent affordance index or wrong ontology/archetype is rejected when ontology is provided.
+            ulong wrongOnt = ((ulong)(valid.OntologyId + 99u) << 32) | ((ulong)valid.ArchetypeId << 16) | valid.AffordanceIndex;
+            ulong wrongArch = ((ulong)valid.OntologyId << 32) | ((ulong)(valid.ArchetypeId + 5) << 16) | valid.AffordanceIndex;
+            ulong wrongIdx = ((ulong)valid.OntologyId << 32) | ((ulong)valid.ArchetypeId << 16) | (ushort)(valid.AffordanceIndex + 10);
+
+            foreach (ulong bad in new[] { wrongOnt, wrongArch, wrongIdx })
+            {
+                PythonicPolicyParser.TryCompile(
+                    $"rule a:\n  interact_objective(nearest_objective, affordance={bad})\n",
+                    out _,
+                    out PolicyCompileError badErr,
+                    ont).Should().BeFalse($"unknown packed handle {bad} must fail");
+                badErr.HasError.Should().BeTrue();
+            }
+        }
     }
 }

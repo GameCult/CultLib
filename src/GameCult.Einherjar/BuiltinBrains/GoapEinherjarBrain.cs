@@ -372,8 +372,8 @@ namespace GameCult.Einherjar.BuiltinBrains
         {
             if (feedback.LastIntentKind == TacticalIntentKind.MoveTo)
             {
-                Vector3 dir = feedback.BlockerDirection.LengthSquared() > 1e-4f
-                    ? Vector3.Normalize(feedback.BlockerDirection)
+                Vector3 dir = BuiltinBrainHelpers.TryNormalize(feedback.BlockerDirection, out Vector3 blockerDir)
+                    ? blockerDir
                     : Vector3.UnitX;
                 return TacticalIntent.MoveTo(blockerPosition + dir * 10f, targetHandle: feedback.TargetHandle);
             }

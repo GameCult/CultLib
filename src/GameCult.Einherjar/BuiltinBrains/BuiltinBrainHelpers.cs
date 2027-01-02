@@ -254,7 +254,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                         float uncertaintyPenalty = float.IsFinite(c.PositionUncertaintyM)
                             ? MathF.Min(1.5f, c.PositionUncertaintyM * 0.02f)
                             : 1.5f;
-                        float score = c.ThreatScore * 1.6f + (1f - Math.Clamp(c.HealthRatio, 0f, 1f)) * 1.2f
+                        float score = c.ThreatScore * 1.6f + (1f - UtilityCurves.Clamp01(c.HealthRatio)) * 1.2f
                             + (c.HasLineOfSight ? 0.8f : 0f)
                             + ((c.Flags & EinheriContactFlags.IsPriority) != 0 ? 1.5f : 0f)
                             - uncertaintyPenalty
@@ -427,8 +427,8 @@ namespace GameCult.Einherjar.BuiltinBrains
                 aimPoint = solvedAim;
             }
 
-            Vector3 targetForward = target.Velocity.LengthSquared() > 1e-4f
-                ? Vector3.Normalize(target.Velocity)
+            Vector3 targetForward = TryNormalize(target.Velocity, out Vector3 targetFwdNorm)
+                ? targetFwdNorm
                 : default;
 
             var query = new EinheriTacticalQuery(
@@ -489,11 +489,59 @@ namespace GameCult.Einherjar.BuiltinBrains
                 reasonCode: reasonCode);
         }
 
+        public static bool TryNormalize(Vector3 v, out Vector3 normalized, float minLengthSq = 1e-4f)
+        {
+            if (!float.IsFinite(v.X) || !float.IsFinite(v.Y) || !float.IsFinite(v.Z))
+            {
+                normalized = default;
+                return false;
+            }
+
+            float maxAbs = MathF.Max(MathF.Abs(v.X), MathF.Max(MathF.Abs(v.Y), MathF.Abs(v.Z)));
+            if (maxAbs <= 0f)
+            {
+                normalized = default;
+                return false;
+            }
+
+            if (maxAbs < 1e15f && maxAbs > 1e-15f)
+            {
+                float lenSq = v.LengthSquared();
+                if (!(lenSq > minLengthSq))
+                {
+                    normalized = default;
+                    return false;
+                }
+                normalized = v / MathF.Sqrt(lenSq);
+                return true;
+            }
+
+            Vector3 scaled = v / maxAbs;
+            float scaledLen = scaled.Length();
+            if (!float.IsFinite(scaledLen) || scaledLen <= 0f)
+            {
+                normalized = default;
+                return false;
+            }
+
+            if (minLengthSq > 0f && maxAbs <= 1e-15f)
+            {
+                double exactLenSq = (double)v.X * v.X + (double)v.Y * v.Y + (double)v.Z * v.Z;
+                if (!(exactLenSq > minLengthSq))
+                {
+                    normalized = default;
+                    return false;
+                }
+            }
+
+            normalized = scaled / scaledLen;
+            return true;
+        }
+
         public static Vector3 ComputeZoneEscapeGoal(in EinheriObservation obs)
         {
-            if (obs.Zone.EscapeDirection.LengthSquared() > 1e-4f)
+            if (TryNormalize(obs.Zone.EscapeDirection, out Vector3 dir))
             {
-                Vector3 dir = Vector3.Normalize(obs.Zone.EscapeDirection);
                 float step = MathF.Max(30f, obs.Self.MaxSpeed * 2.5f);
                 Vector3 candidate = obs.Self.Position + dir * step;
                 return EinherjarSpatialTactics.ClampGoalToZone(obs.Self.Position, candidate, in obs.Zone, obs.Self.Is3D, margin: 8f);
@@ -537,19 +585,14 @@ namespace GameCult.Einherjar.BuiltinBrains
                 {
                     away.Y = 0f;
                 }
-                Vector3 dir;
-                if (away.LengthSquared() > 1e-4f)
-                {
-                    dir = Vector3.Normalize(away);
-                }
-                else
+                if (!TryNormalize(away, out Vector3 dir))
                 {
                     Vector3 fwd = obs.Self.Forward;
                     if (!obs.Self.Is3D)
                     {
                         fwd.Y = 0f;
                     }
-                    dir = fwd.LengthSquared() > 1e-4f ? -Vector3.Normalize(fwd) : Vector3.UnitX;
+                    dir = TryNormalize(fwd, out Vector3 fwdDir) ? -fwdDir : Vector3.UnitX;
                 }
                 float maxSpeed = float.IsFinite(obs.Self.MaxSpeed) && obs.Self.MaxSpeed > 0f ? obs.Self.MaxSpeed : 10f;
                 float retreatDist = MathF.Max(30f, maxSpeed * 2f);
@@ -566,9 +609,11 @@ namespace GameCult.Einherjar.BuiltinBrains
             {
                 rel.Y = 0f;
             }
-            Vector3 away = rel.LengthSquared() > 1e-4f ? Vector3.Normalize(rel) : new Vector3(1f, 0f, 0f);
+            Vector3 away = TryNormalize(rel, out Vector3 awayDir) ? awayDir : new Vector3(1f, 0f, 0f);
             Vector3 perp = new Vector3(-away.Z * sideSign, 0f, away.X * sideSign);
-            Vector3 dodgeDir = Vector3.Normalize(away * 0.65f + perp * 0.75f);
+            Vector3 dodgeDir = TryNormalize(away * 0.65f + perp * 0.75f, out Vector3 dodgeNorm)
+                ? dodgeNorm
+                : away;
             float step = MathF.Max(20f, obs.Self.MaxSpeed * 1.5f);
             Vector3 goal = obs.Self.Position + dodgeDir * step;
             return EinherjarSpatialTactics.ClampGoalToZone(obs.Self.Position, goal, in obs.Zone, obs.Self.Is3D);

@@ -2382,13 +2382,20 @@ namespace GameCult.Einherjar.Policy
             private bool ParseRelational()
             {
                 if (!ParseAdditive()) return false;
-                while (Current.Kind == TokenKind.Lt || Current.Kind == TokenKind.Le ||
-                       Current.Kind == TokenKind.Gt || Current.Kind == TokenKind.Ge)
+                if (Current.Kind == TokenKind.Lt || Current.Kind == TokenKind.Le ||
+                    Current.Kind == TokenKind.Gt || Current.Kind == TokenKind.Ge)
                 {
                     TokenKind kind = Current.Kind;
                     int off = Current.Start;
                     _pos++;
                     if (!ParseAdditive()) return false;
+                    if (Current.Kind == TokenKind.Lt || Current.Kind == TokenKind.Le ||
+                        Current.Kind == TokenKind.Gt || Current.Kind == TokenKind.Ge)
+                    {
+                        return Fail(
+                            "Chained relational comparisons (e.g. 'a < b < c') are not supported; combine comparisons explicitly with 'and' / '&&'.",
+                            Current.Start);
+                    }
                     PolicyOpCode op = kind switch
                     {
                         TokenKind.Lt => PolicyOpCode.Lt,
