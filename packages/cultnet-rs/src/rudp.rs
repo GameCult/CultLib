@@ -1289,13 +1289,23 @@ impl CultNetRudpSession {
                 return Err(anyhow!("RUDP reliable send queue is full"));
             }
         }
-        // Refuse before allocation rather than at it. A session that runs out of
-        // reliable sequence space must report it, not abort the process.
-        let required = u32::try_from(packet_count)
-            .ok()
-            .filter(|required| self.next_sequence.checked_add(*required).is_some());
-        if required.is_none() {
+        // RFC 1982 modular sequence space allows up to 2^31 - 1 sequences ahead of
+        // the lowest unacknowledged sequence; wrapping past u32::MAX is valid.
+        const MAX_MODULAR_SPAN: usize = (1_u32 << 31) as usize - 1;
+        let Ok(required) = u32::try_from(packet_count) else {
             return Err(anyhow!("RUDP reliable sequence space is exhausted"));
+        };
+        if packet_count > MAX_MODULAR_SPAN {
+            return Err(anyhow!("RUDP reliable sequence space is exhausted"));
+        }
+        if let Some(lowest) = self.lowest_pending_sequence() {
+            let end_offset = self
+                .next_sequence
+                .wrapping_add(required)
+                .wrapping_sub(lowest);
+            if end_offset >= (1_u32 << 31) {
+                return Err(anyhow!("RUDP reliable sequence space is exhausted"));
+            }
         }
         Ok(())
     }
@@ -1436,12 +1446,6 @@ impl CultNetRudpSession {
         }
 
         let key = (packet.channel_id.clone(), packet.fragment_id);
-        if !self.fragment_buffers.contains_key(&key)
-            && self.fragment_buffers.len() >= self.max_pending_fragment_sets
-        {
-            self.evict_stalest_fragment_set(None);
-        }
-
         let (replaced_bytes, current_set_bytes) = if let Some(existing) = self.fragment_buffers.get(&key) {
             if existing.fragment_count != packet.fragment_count || existing.ordered != packet.ordered {
                 return Err(anyhow!(
@@ -1470,6 +1474,22 @@ impl CultNetRudpSession {
                     .saturating_sub(removed.buffered_bytes);
             }
             return Err(error);
+        }
+        if new_set_bytes > self.max_pending_fragment_bytes {
+            if let Some(removed) = self.fragment_buffers.remove(&key) {
+                self.total_pending_fragment_bytes = self
+                    .total_pending_fragment_bytes
+                    .saturating_sub(removed.buffered_bytes);
+            }
+            return Err(anyhow!(
+                "RUDP fragment set exceeds max_pending_fragment_bytes"
+            ));
+        }
+
+        if !self.fragment_buffers.contains_key(&key)
+            && self.fragment_buffers.len() >= self.max_pending_fragment_sets
+        {
+            self.evict_stalest_fragment_set(None);
         }
 
         if packet.payload.len() > replaced_bytes {

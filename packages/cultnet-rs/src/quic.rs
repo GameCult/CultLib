@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use cultnet_quic::{
     CultNetQuicError, DEFAULT_MAX_FRAME_BYTES, PeerId, QuicConfig, QuicConnection, QuicEndpoint,
-    RpkIdentity, TrustPolicy, read_framed, write_framed,
+    RpkIdentity, TrustPolicy, write_framed,
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, oneshot, watch};
 
@@ -18,8 +18,8 @@ const MAX_PEER_INBOUND_QUEUE: usize = 512;
 const BOUNDED_STREAM_FRAME_QUEUE: usize = 256;
 const MAX_CONCURRENT_STREAM_READERS_PER_PEER: usize = 64;
 const MAX_STREAM_READER_BUFFER_BYTES_PER_PEER: usize = 32 * 1024 * 1024;
-const OUTBOUND_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-const HUB_CMD_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const OUTBOUND_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const HUB_CMD_ACK_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_CONCURRENT_HANDSHAKES: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1132,6 +1132,71 @@ enum StreamWriterCmd {
     },
 }
 
+async fn read_framed_bounded(
+    recv: &mut cultnet_quic::quinn::RecvStream,
+    max_frame_bytes: usize,
+    byte_budget: &Arc<Semaphore>,
+    max_byte_budget: usize,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<Option<(Vec<u8>, OwnedSemaphorePermit)>, ()> {
+    let mut header = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < 4 {
+        let res = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Ok(None),
+            r = recv.read(&mut header[filled..]) => r,
+        };
+        match res {
+            Ok(Some(n)) => filled += n,
+            Ok(None) => {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                return Err(());
+            }
+            Err(_) => return Err(()),
+        }
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len > max_frame_bytes {
+        return Err(());
+    }
+    let needed = len.min(max_byte_budget).min(u32::MAX as usize) as u32;
+    let byte_permit = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => return Ok(None),
+        res = Arc::clone(byte_budget).acquire_many_owned(needed) => match res {
+            Ok(permit) => permit,
+            Err(_) => return Err(()),
+        }
+    };
+    if len == 0 {
+        return Ok(Some((Vec::new(), byte_permit)));
+    }
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut payload = Vec::new();
+    let mut remaining = len;
+    while remaining > 0 {
+        let step = remaining.min(CHUNK_BYTES);
+        let cur = payload.len();
+        payload.resize(cur + step, 0);
+        let res = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Ok(None),
+            r = recv.read(&mut payload[cur..cur + step]) => r,
+        };
+        match res {
+            Ok(Some(n)) => {
+                payload.truncate(cur + n);
+                remaining -= n;
+            }
+            Ok(None) | Err(_) => return Err(()),
+        }
+    }
+    Ok(Some((payload, byte_permit)))
+}
+
 fn try_spawn_stream_reader(
     mut recv: cultnet_quic::quinn::RecvStream,
     max_frame_bytes: usize,
@@ -1152,25 +1217,16 @@ fn try_spawn_stream_reader(
             if *cancel_rx.borrow() {
                 break;
             }
-            let frame_opt = tokio::select! {
-                biased;
-                _ = cancel_rx.changed() => break,
-                res = read_framed(&mut recv, max_frame_bytes) => match res {
-                    Ok(opt) => opt,
-                    Err(_) => break,
-                }
-            };
-            let Some(frame) = frame_opt else {
+            let Ok(Some((frame, byte_permit))) = read_framed_bounded(
+                &mut recv,
+                max_frame_bytes,
+                &byte_budget,
+                max_byte_budget,
+                &mut cancel_rx,
+            )
+            .await
+            else {
                 break;
-            };
-            let needed = frame.len().min(max_byte_budget).min(u32::MAX as usize) as u32;
-            let byte_permit = tokio::select! {
-                biased;
-                _ = cancel_rx.changed() => break,
-                res = Arc::clone(&byte_budget).acquire_many_owned(needed) => match res {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                }
             };
             let queued = QueuedStreamFrame {
                 payload: frame,
@@ -1204,7 +1260,6 @@ async fn run_stream_writer(
     stats: Arc<Mutex<CultNetTransportStats>>,
 ) {
     let mut schema_send: Option<cultnet_quic::quinn::SendStream> = None;
-    let mut opened_readers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     loop {
         if *writer_cancel_rx.borrow() {
             break;
@@ -1241,8 +1296,7 @@ async fn run_stream_writer(
                     match open_res {
                         Ok((send, recv)) => {
                             schema_send = Some(send);
-                            opened_readers.retain(|h| !h.is_finished());
-                            if let Some(h) = try_spawn_stream_reader(
+                            let _ = try_spawn_stream_reader(
                                 recv,
                                 max_frame_bytes,
                                 stream_frame_tx.clone(),
@@ -1250,9 +1304,7 @@ async fn run_stream_writer(
                                 &byte_budget,
                                 max_byte_budget,
                                 reader_cancel_rx.clone(),
-                            ) {
-                                opened_readers.push(h);
-                            }
+                            );
                         }
                         Err(error) => {
                             let _ = ack.send(Err(error.into()));
@@ -1265,6 +1317,7 @@ async fn run_stream_writer(
                 let write_res = tokio::select! {
                     biased;
                     _ = writer_cancel_rx.changed() => {
+                        let _ = send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
                         let _ = ack.send(Err(anyhow!("QUIC connection closed")));
                         break;
                     }
@@ -1279,30 +1332,43 @@ async fn run_stream_writer(
                         s.bytes_sent += payload_len as u64;
                     }
                 } else {
-                    schema_send = None;
+                    if let Some(mut failed_send) = schema_send.take() {
+                        let _ = failed_send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
+                    }
                 }
                 let _ = ack.send(write_res);
             }
             StreamWriterCmd::Flush { timeout, ack } => {
                 if let Some(mut send) = schema_send.take() {
+                    let flush_timeout = timeout.min(OUTBOUND_WRITE_TIMEOUT);
                     let res = match send.finish() {
                         Ok(()) => {
                             tokio::select! {
                                 biased;
-                                _ = writer_cancel_rx.changed() => Err(anyhow!("QUIC connection closed")),
-                                stopped = tokio::time::timeout(timeout, send.stopped()) => match stopped {
+                                _ = writer_cancel_rx.changed() => {
+                                    let _ = send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
+                                    Err(anyhow!("QUIC connection closed"))
+                                }
+                                stopped = tokio::time::timeout(flush_timeout, send.stopped()) => match stopped {
                                     Ok(Ok(None)) => Ok(()),
                                     Ok(Ok(Some(code))) => Err(anyhow!(
                                         "QUIC reliable stream stopped by peer with code {code}"
                                     )),
-                                    Ok(Err(error)) => Err(anyhow!(
-                                        "QUIC reliable stream flush failed: {error}"
-                                    )),
-                                    Err(_) => Err(anyhow!("QUIC reliable flush timed out")),
+                                    Ok(Err(error)) => {
+                                        let _ = send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
+                                        Err(anyhow!("QUIC reliable stream flush failed: {error}"))
+                                    }
+                                    Err(_) => {
+                                        let _ = send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
+                                        Err(anyhow!("QUIC reliable flush timed out"))
+                                    }
                                 }
                             }
                         }
-                        Err(error) => Err(anyhow!("QUIC reliable stream finish failed: {error}")),
+                        Err(error) => {
+                            let _ = send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
+                            Err(anyhow!("QUIC reliable stream finish failed: {error}"))
+                        }
                     };
                     let _ = ack.send(res);
                 } else {
@@ -1310,9 +1376,6 @@ async fn run_stream_writer(
                 }
             }
         }
-    }
-    for h in opened_readers {
-        let _ = tokio::time::timeout(Duration::from_millis(50), h).await;
     }
 }
 
@@ -1334,7 +1397,7 @@ async fn run_connection_driver(
     let max_byte_budget = MAX_STREAM_READER_BUFFER_BYTES_PER_PEER.max(max_frame_bytes);
     let byte_budget = Arc::new(Semaphore::new(max_byte_budget));
 
-    let writer_task = tokio::spawn(run_stream_writer(
+    let mut writer_task = tokio::spawn(run_stream_writer(
         conn.clone(),
         max_frame_bytes,
         writer_rx,
@@ -1527,11 +1590,21 @@ async fn run_connection_driver(
     };
 
     let _ = writer_cancel_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_millis(50), writer_task).await;
+    let draining = !*shutdown_rx.borrow() && !sink.is_closed();
+    if !draining {
+        let _ = reader_cancel_tx.send(true);
+    }
+    if tokio::time::timeout(Duration::from_millis(50), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
     drop(stream_frame_tx);
 
     // Drain all reliable frames cleanly before pushing Disconnected unless the whole hub/client
-    // is shutting down (or the queue was closed).
+    // is shutting down (or the queue was closed). Since `conn` is already closed, reader tasks
+    // will finish reading buffered stream bytes to EOF/ConnectionClosed and exit on their own.
     while !*shutdown_rx.borrow() && !sink.is_closed() {
         if pending_reliable.is_none() {
             tokio::select! {
@@ -1584,12 +1657,13 @@ async fn run_connection_driver(
     }
 
     let _ = reader_cancel_tx.send(true);
-    for handle in reader_tasks {
-        if tokio::time::timeout(Duration::from_millis(50), handle)
+    let reader_deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+    for mut handle in reader_tasks {
+        if tokio::time::timeout_at(reader_deadline, &mut handle)
             .await
             .is_err()
         {
-            // Timed out reader will finish once connection closes.
+            handle.abort();
         }
     }
     close_reason

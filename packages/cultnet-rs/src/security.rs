@@ -309,11 +309,11 @@ impl CultNetSecret {
         if user_id.is_empty() {
             return Ok(None);
         }
-        let Some(expires_at_seconds) = parse_strict_i64(parts[1]) else {
+        let Some(expires_at_seconds) = parse_strict_nonneg_i64(parts[1]) else {
             return Ok(None);
         };
         let session_version = if parts.len() == 3 {
-            let Some(v) = parse_strict_i64(parts[2]) else {
+            let Some(v) = parse_strict_nonneg_i64(parts[2]) else {
                 return Ok(None);
             };
             v
@@ -342,12 +342,8 @@ impl CultNetSecret {
     }
 }
 
-fn parse_strict_i64(raw: &str) -> Option<i64> {
-    if raw.is_empty() {
-        return None;
-    }
-    let digits = raw.strip_prefix('-').unwrap_or(raw);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+fn parse_strict_nonneg_i64(raw: &str) -> Option<i64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     raw.parse::<i64>().ok()
@@ -477,7 +473,9 @@ mod tests {
             "112233445566778899aabbccddeeff00|2000000000abc|1",
             "112233445566778899aabbccddeeff00|2000000000|1abc",
             "112233445566778899aabbccddeeff00|+2000000000|1",
+            "112233445566778899aabbccddeeff00|-2000000000|1",
             "112233445566778899aabbccddeeff00|2000000000|+1",
+            "112233445566778899aabbccddeeff00|2000000000|-1",
             "112233445566778899aabbccddeeff00|2000000000|1|extra",
             "|2000000000|1",
         ] {

@@ -650,6 +650,7 @@ enum SendOutcome {
     Finished,
     Stopped(u64),
     Error(u64),
+    TimedOut,
     Cancelled,
 }
 
@@ -685,8 +686,8 @@ async fn drive_stream_send(
             return SendOutcome::Cancelled;
         }
         if graceful_deadline.is_some_and(|dl| tokio::time::Instant::now() >= dl) {
-            let _ = send.reset(VarInt::from_u32(0));
-            return SendOutcome::Cancelled;
+            let _ = send.reset(VarInt::from_u32(1));
+            return SendOutcome::TimedOut;
         }
         tokio::select! {
             biased;
@@ -708,8 +709,8 @@ async fn drive_stream_send(
                 }
             }
             _ = async { tokio::time::sleep_until(graceful_deadline.unwrap()).await }, if graceful_deadline.is_some() => {
-                let _ = send.reset(VarInt::from_u32(0));
-                return SendOutcome::Cancelled;
+                let _ = send.reset(VarInt::from_u32(1));
+                return SendOutcome::TimedOut;
             }
             cmd = rx.recv() => {
                 match cmd {
@@ -719,58 +720,47 @@ async fn drive_stream_send(
                             let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
                             return SendOutcome::Cancelled;
                         }
-                        if !data.is_empty() {
-                            let write_res = if let Some(dl) = graceful_deadline {
-                                tokio::select! {
-                                    biased;
-                                    res = cancel_rx.changed() => {
-                                        let _ = res;
-                                        let code = entry.abort_code.load(Ordering::Acquire);
-                                        let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
-                                        return SendOutcome::Cancelled;
-                                    }
-                                    _ = tokio::time::sleep_until(dl) => {
-                                        let _ = send.reset(VarInt::from_u32(0));
-                                        return SendOutcome::Cancelled;
-                                    }
-                                    r = send.write_all(&data) => r,
+                        let mut offset = 0usize;
+                        while offset < data.len() {
+                            if *cancel_rx.borrow() {
+                                let code = entry.abort_code.load(Ordering::Acquire);
+                                let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                                return SendOutcome::Cancelled;
+                            }
+                            if let Some(dl) = graceful_deadline
+                                && tokio::time::Instant::now() >= dl
+                            {
+                                let _ = send.reset(VarInt::from_u32(1));
+                                return SendOutcome::TimedOut;
+                            }
+                            tokio::select! {
+                                biased;
+                                res = cancel_rx.changed() => {
+                                    let _ = res;
+                                    let code = entry.abort_code.load(Ordering::Acquire);
+                                    let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                                    return SendOutcome::Cancelled;
                                 }
-                            } else {
-                                tokio::select! {
-                                    biased;
-                                    res = cancel_rx.changed() => {
-                                        let _ = res;
-                                        let code = entry.abort_code.load(Ordering::Acquire);
-                                        let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
-                                        return SendOutcome::Cancelled;
-                                    }
-                                    res = local_close_rx.changed() => {
-                                        if res.is_ok() && *local_close_rx.borrow_and_update() {
-                                            let dl = tokio::time::Instant::now() + GRACEFUL_CLOSE_TIMEOUT;
-                                            graceful_deadline = Some(dl);
-                                            tokio::select! {
-                                                biased;
-                                                res2 = cancel_rx.changed() => {
-                                                    let _ = res2;
-                                                    let code = entry.abort_code.load(Ordering::Acquire);
-                                                    let _ = send.reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
-                                                    return SendOutcome::Cancelled;
-                                                }
-                                                _ = tokio::time::sleep_until(dl) => {
-                                                    let _ = send.reset(VarInt::from_u32(0));
-                                                    return SendOutcome::Cancelled;
-                                                }
-                                                r = send.write_all(&data) => r,
-                                            }
-                                        } else {
-                                            send.write_all(&data).await
-                                        }
-                                    }
-                                    r = send.write_all(&data) => r,
+                                res = peer_reset_rx.changed() => {
+                                    let _ = res;
+                                    return SendOutcome::Cancelled;
                                 }
-                            };
-                            if write_res.is_err() {
-                                return SendOutcome::Error(1);
+                                res = local_close_rx.changed(), if graceful_deadline.is_none() => {
+                                    if res.is_ok() && *local_close_rx.borrow_and_update() {
+                                        graceful_deadline = Some(tokio::time::Instant::now() + GRACEFUL_CLOSE_TIMEOUT);
+                                    }
+                                }
+                                _ = async { tokio::time::sleep_until(graceful_deadline.unwrap()).await }, if graceful_deadline.is_some() => {
+                                    let _ = send.reset(VarInt::from_u32(1));
+                                    return SendOutcome::TimedOut;
+                                }
+                                write_res = send.write(&data[offset..]) => {
+                                    match write_res {
+                                        Ok(0) => return SendOutcome::Error(1),
+                                        Ok(n) => offset += n,
+                                        Err(_) => return SendOutcome::Error(1),
+                                    }
+                                }
                             }
                         }
                         if *cancel_rx.borrow() {
@@ -999,6 +989,7 @@ async fn drive_stream(
         (SendOutcome::Stopped(c), _) => c,
         (_, RecvOutcome::Error(c)) => c,
         (SendOutcome::Error(c), _) => c,
+        (SendOutcome::TimedOut, _) => 1,
         _ => 0,
     };
     emit_stream_closed_once(&inner, &entry, close_code);
