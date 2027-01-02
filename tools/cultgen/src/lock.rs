@@ -663,6 +663,15 @@ fn check_slots_evolution(
                 ),
             });
         }
+        if !breaking_version && prev_slot.convenience_default != curr_slot.convenience_default {
+            out.push(Diagnostic {
+                path: slot_path.clone(),
+                message: format!(
+                    "slot {key} (`{}`) convenience_default changed from {:?} to {:?} without breaking_version = true",
+                    curr_slot.name, prev_slot.convenience_default, curr_slot.convenience_default
+                ),
+            });
+        }
         if prev_slot.catalog_type_name != curr_slot.catalog_type_name {
             out.push(Diagnostic {
                 path: slot_path.clone(),
@@ -771,6 +780,69 @@ pub fn check_and_update_lock(
                 message: format!(
                     "cs_type_name changed from {:?} to {:?} without breaking_version = true",
                     prev_family.cs_type_name, curr.cs_type_name
+                ),
+            });
+        }
+        if !breaking && prev_family.global != curr.global {
+            diagnostics.push(Diagnostic {
+                path: format!("{family_path}.global"),
+                message: format!(
+                    "global changed from {} to {} without breaking_version = true",
+                    prev_family.global, curr.global
+                ),
+            });
+        }
+        if !breaking && prev_family.constructor != curr.constructor {
+            diagnostics.push(Diagnostic {
+                path: format!("{family_path}.constructor"),
+                message: format!(
+                    "constructor changed from {:?} to {:?} without breaking_version = true",
+                    prev_family.constructor, curr.constructor
+                ),
+            });
+        }
+        if !breaking && prev_family.validate_fn != curr.validate_fn {
+            diagnostics.push(Diagnostic {
+                path: format!("{family_path}.validate_fn"),
+                message: format!(
+                    "validate_fn changed from {:?} to {:?} without breaking_version = true",
+                    prev_family.validate_fn, curr.validate_fn
+                ),
+            });
+        }
+        if !breaking && prev_family.union_tag != curr.union_tag {
+            diagnostics.push(Diagnostic {
+                path: format!("{family_path}.union_tag"),
+                message: format!(
+                    "union_tag changed from {:?} to {:?} without breaking_version = true",
+                    prev_family.union_tag, curr.union_tag
+                ),
+            });
+        }
+        if !breaking && prev_family.cs_namespace != curr.cs_namespace {
+            diagnostics.push(Diagnostic {
+                path: format!("{family_path}.cs_namespace"),
+                message: format!(
+                    "cs_namespace changed from {:?} to {:?} without breaking_version = true",
+                    prev_family.cs_namespace, curr.cs_namespace
+                ),
+            });
+        }
+        if !breaking && prev_family.domain_exception != curr.domain_exception {
+            diagnostics.push(Diagnostic {
+                path: format!("{family_path}.domain_exception"),
+                message: format!(
+                    "domain_exception changed from {:?} to {:?} without breaking_version = true",
+                    prev_family.domain_exception, curr.domain_exception
+                ),
+            });
+        }
+        if !breaking && prev_family.rust_error_type != curr.rust_error_type {
+            diagnostics.push(Diagnostic {
+                path: format!("{family_path}.rust_error_type"),
+                message: format!(
+                    "rust_error_type changed from {:?} to {:?} without breaking_version = true",
+                    prev_family.rust_error_type, curr.rust_error_type
                 ),
             });
         }

@@ -279,7 +279,7 @@ namespace GameCult.Caching
                 oCloExec = 0x80000; // 02000000
                 oNoFollow = RuntimeInformation.ProcessArchitecture switch
                 {
-                    Architecture.Arm64 or Architecture.Arm => 0x8000, // 0100000
+                    Architecture.Arm64 or Architecture.Arm or (Architecture)7 or (Architecture)8 => 0x8000, // 0100000 (arm64, arm, armv6, ppc64le)
                     _ => 0x20000, // 0400000 (x86_64, x86, riscv64, loongarch64, s390x)
                 };
                 return;

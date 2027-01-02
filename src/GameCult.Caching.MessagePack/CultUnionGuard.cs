@@ -40,10 +40,10 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
         object Inner { get; }
     }
 
-    // The one decision of whether a type is measured: any concrete non-primitive, non-collection [MessagePackObject] type using
-    // integer [Key(int)] slots (whether built by StandardResolver, StandardResolverAllowPrivate, GeneratedMessagePackResolver, or
-    // another resolver) is guarded, except when [MessagePackFormatter] (AttributeFormatterResolver) or DynamicGenericResolver owns it,
-    // or it is already wrapped by CultUnionGuard.
+    // The one decision of whether a type is measured: a concrete non-primitive, non-collection [MessagePackObject] type using
+    // integer [Key(int)] slots is guarded ONLY when formatted by StandardResolver, StandardResolverAllowPrivate, or a
+    // MessagePack.SourceGenerator-emitted resolver formatter (leaving hand-written custom IFormatterResolvers unguarded so
+    // non-standard array layouts such as [count, items...] are not measured against [Key] counts).
     private static bool TryGetKeyLayout<T>(IMessagePackFormatter<T> formatter, out bool allowPrivate)
     {
         allowPrivate = false;
@@ -59,25 +59,62 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
             return false;
         if (ReferenceEquals(formatter, Of<T>(AttributeFormatterResolver.Instance)) || ReferenceEquals(formatter, Of<T>(DynamicGenericResolver.Instance)))
             return false;
-        if (!UsesIntKeySlots(type))
-            return false;
+
+        var isStandardResolver = ReferenceEquals(formatter, Of<T>(StandardResolver.Instance));
         var isAllowPrivateResolver = ReferenceEquals(formatter, Of<T>(StandardResolverAllowPrivate.Instance));
+        var isSourceGenerated = !isStandardResolver && !isAllowPrivateResolver && IsSourceGeneratedFormatter(formatter.GetType());
+        if (!isStandardResolver && !isAllowPrivateResolver && !isSourceGenerated)
+            return false;
+
         allowPrivate = isAllowPrivateResolver || objectAttr.AllowPrivate;
-        return true;
+        return UsesIntKeySlots(type, allowPrivate);
     }
 
-    private static bool UsesIntKeySlots(Type rootType)
+    private static bool IsSourceGeneratedFormatter(Type formatterType)
     {
-        const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var assemblyAttrs = formatterType.Assembly.GetCustomAttributes<global::MessagePack.Internal.GeneratedAssemblyMessagePackResolverAttribute>();
+        foreach (var attr in assemblyAttrs)
+        {
+            for (var enclosing = formatterType.DeclaringType; enclosing != null; enclosing = enclosing.DeclaringType)
+            {
+                if (enclosing == attr.ResolverType)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool UsesIntKeySlots(Type rootType, bool allowPrivate)
+    {
+        var seenPropertySlots = new HashSet<MethodInfo>();
+        var seenPrivateNames = allowPrivate ? new HashSet<string>(StringComparer.Ordinal) : null;
+        var flags = BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public |
+                    (allowPrivate ? BindingFlags.NonPublic : BindingFlags.Default);
         for (var type = rootType; type != null && type != typeof(object); type = type.BaseType)
         {
             foreach (var property in type.GetProperties(flags))
             {
+                if (property.GetIndexParameters().Length != 0)
+                    continue;
+                if (!allowPrivate && property.GetMethod is not { IsPublic: true })
+                    continue;
+                var accessor = property.GetGetMethod(nonPublic: true) ?? property.GetSetMethod(nonPublic: true);
+                var baseDef = accessor?.GetBaseDefinition();
+                if (baseDef != null && !seenPropertySlots.Add(baseDef))
+                    continue;
+                if (seenPrivateNames != null && !seenPrivateNames.Add(property.Name))
+                    continue;
+                if (property.IsDefined(typeof(IgnoreMemberAttribute), inherit: true))
+                    continue;
                 if (property.GetCustomAttribute<KeyAttribute>(inherit: true) is { StringKey: not null })
                     return false;
             }
             foreach (var field in type.GetFields(flags))
             {
+                if (seenPrivateNames != null && !seenPrivateNames.Add(field.Name))
+                    continue;
+                if (field.IsDefined(typeof(IgnoreMemberAttribute), inherit: true) || field.IsLiteral)
+                    continue;
                 if (field.GetCustomAttribute<KeyAttribute>(inherit: true) is { StringKey: not null })
                     return false;
             }

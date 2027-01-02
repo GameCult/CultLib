@@ -2658,9 +2658,12 @@ fn r5_lock_drift_version_nested_cs_bytes_validation_and_ts_uint8array_clone() {
     );
 
     // Unrecorded drift (compatible change without --update) must fail both `cultgen lock` and `cultgen check`
-    let drifted = std::fs::read_to_string(&schema_ron)
-        .unwrap()
-        .replace("String(\"untitled\")", "String(\"draft\")");
+    let orig_schema = std::fs::read_to_string(&schema_ron).unwrap();
+    let drifted = orig_schema.replace(
+        "version: \"r5.note.v1\"",
+        "version: \"r5.note.v2\"",
+    );
+    assert_ne!(orig_schema, drifted);
     std::fs::write(&schema_ron, drifted).unwrap();
 
     let lock_drift = Command::new(exe)
@@ -2678,6 +2681,65 @@ fn r5_lock_drift_version_nested_cs_bytes_validation_and_ts_uint8array_clone() {
     assert!(!check_drift.status.success());
     let check_stderr = String::from_utf8_lossy(&check_drift.stderr);
     assert!(check_stderr.contains("--update"), "expected --update hint in: {check_stderr}");
+
+    // Changing any of the 8 locked metadata fields without breaking_version = true must be rejected by check_and_update_lock
+    let base_evol = normalize_schema(&base_schema()).unwrap();
+    let base_evol_lock = initial_lock(&base_evol);
+    let assert_evol_err = |mutated: Schema, needle: &str| {
+        let ir = normalize_schema(&mutated).unwrap();
+        let errs = check_and_update_lock(&ir, &base_evol_lock)
+            .expect_err("expected evolution failure without breaking_version = true");
+        let joined = errs.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains(needle), "expected `{needle}` in:\n{joined}");
+    };
+
+    let mut ch_global = base_schema();
+    ch_global.documents[1].global = true;
+    assert_evol_err(ch_global, "global changed");
+
+    let mut ch_ctor = base_schema();
+    ch_ctor.documents[0].constructor = ConstructorMode::Standard;
+    assert_evol_err(ch_ctor, "constructor changed");
+
+    let mut ch_vfn = base_schema();
+    ch_vfn.documents[1].validate_fn = Some("ValidateSurface".to_string());
+    assert_evol_err(ch_vfn, "validate_fn changed");
+
+    let mut ch_utag = base_schema();
+    ch_utag.union_tag = "type".to_string();
+    assert_evol_err(ch_utag, "union_tag changed");
+
+    let mut ch_ns = base_schema();
+    ch_ns.cs_namespace = "Other.Namespace".to_string();
+    assert_evol_err(ch_ns, "cs_namespace changed");
+
+    let mut ch_dex = base_schema();
+    ch_dex.domain_exception = "OtherDomainException".to_string();
+    assert_evol_err(ch_dex, "domain_exception changed");
+
+    let mut ch_rerr = base_schema();
+    ch_rerr.rust_error_type = "OtherError".to_string();
+    assert_evol_err(ch_rerr, "rust_error_type changed");
+
+    let mut ch_conv = base_schema();
+    ch_conv.documents[1].slots[0].convenience_default = Some(DefaultValue::String("x".to_string()));
+    assert_evol_err(ch_conv, "convenience_default changed");
+
+    // With breaking_version = true (and bumped version/schema on documents), metadata changes succeed.
+    let mut allowed_breaking = base_schema();
+    allowed_breaking.documents[0].constructor = ConstructorMode::Standard;
+    allowed_breaking.documents[0].breaking_version = true;
+    allowed_breaking.documents[0].version = format!("{}.breaking", allowed_breaking.documents[0].version);
+    allowed_breaking.documents[0].schema = format!("{}.breaking", allowed_breaking.documents[0].schema);
+    allowed_breaking.documents[1].global = true;
+    allowed_breaking.documents[1].validate_fn = Some("ValidateSurface".to_string());
+    allowed_breaking.documents[1].slots[0].convenience_default = Some(DefaultValue::String("x".to_string()));
+    allowed_breaking.documents[1].breaking_version = true;
+    allowed_breaking.documents[1].version = format!("{}.breaking", allowed_breaking.documents[1].version);
+    allowed_breaking.documents[1].schema = format!("{}.breaking", allowed_breaking.documents[1].schema);
+    let allowed_ir = normalize_schema(&allowed_breaking).unwrap();
+    check_and_update_lock(&allowed_ir, &base_evol_lock)
+        .expect("document metadata changes allowed with breaking_version = true");
 
     // Bad lock_version != 1 must be refused
     let bad_lock_path = dir.join("bad.lock");

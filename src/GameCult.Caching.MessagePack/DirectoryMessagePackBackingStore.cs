@@ -765,6 +765,10 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
                     return;
                 }
             }
+            catch (CultStoreLinkedException)
+            {
+                throw;
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 return;
@@ -778,6 +782,10 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
         try
         {
             files = _recordDirectory.EnumerateFiles("*.msgpack");
+        }
+        catch (CultStoreLinkedException)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -796,6 +804,10 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
                 {
                     File.Delete(file.FullName);
                 }
+                catch (CultStoreLinkedException)
+                {
+                    throw;
+                }
                 catch (IOException)
                 {
                     // An orphan is harmless: no committed manifest references it.
@@ -805,6 +817,10 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
                     // Cleanup is best effort and never changes the committed generation.
                 }
             }
+        }
+        catch (CultStoreLinkedException)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -904,7 +920,6 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             CultStoreLinks.Refuse(_manifestFile.FullName);
             CultStoreLinks.Refuse(_recordDirectory.FullName);
             Directory.CreateDirectory(_recordDirectory.FullName);
-            EnsureRecordDirectoryOwnership();
         }
         var lockPath = Path.Combine(_recordDirectory.FullName, ".commit.lock");
         CultStoreLinks.Refuse(lockPath);
@@ -961,7 +976,11 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             {
                 CultStoreLinks.Refuse(lockPath);
                 if (create)
+                {
                     CultStoreLinks.Refuse(_manifestFile.FullName);
+                    CultStoreLinks.Refuse(_recordDirectory.FullName);
+                    EnsureRecordDirectoryOwnership();
+                }
             }
             catch
             {

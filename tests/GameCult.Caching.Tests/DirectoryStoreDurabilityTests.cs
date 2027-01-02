@@ -352,6 +352,20 @@ namespace GameCult.Caching.Tests
         }
 
         [Test]
+        public void UnacquiredLeaseDoesNotCreateStoreOwnerMarkerBeforeLockIsHeld()
+        {
+            var sharedRecords = Path.Combine(_directory, "prelock.records");
+            Directory.CreateDirectory(Path.Combine(sharedRecords, ".commit.lock"));
+            using var cache = new CultCache(Registry);
+            cache.AddBackingStore(new DirectoryMessagePackBackingStore(_manifest, sharedRecords));
+            cache.UpsertAsync(typeof(Page), new Page { Name = "s", Text = "second" }).GetAwaiter().GetResult();
+
+            Assert.That(() => cache.FlushAllBackingStores(),
+                Throws.InstanceOf<UnauthorizedAccessException>().Or.InstanceOf<IOException>());
+            Assert.That(File.Exists(Path.Combine(sharedRecords, ".store-owner")), Is.False);
+        }
+
+        [Test]
         public void SymlinkedRecordsDirectoryIsRefusedOnWrite()
         {
             var realRecords = Path.Combine(_directory, "real.records");
@@ -369,6 +383,29 @@ namespace GameCult.Caching.Tests
             cache.UpsertAsync(typeof(Page), new Page { Name = "a", Text = "one" }).GetAwaiter().GetResult();
             var exThrown = Assert.Throws<CultStoreLinkedException>(() => cache.FlushAllBackingStores());
             Assert.That(exThrown!.Path, Is.EqualTo(_records));
+        }
+
+        [Test]
+        public void DeleteUnreferencedRecordPagesRefusesSymlinkedOrphanAndDoesNotSwallowLinkException()
+        {
+            var realTarget = Path.Combine(_directory, "real-page.msgpack");
+            File.WriteAllBytes(realTarget, new byte[] { 0x91, 0xA1, 0x78 });
+            Directory.CreateDirectory(_records);
+            var orphanLink = Path.Combine(_records, new string('c', 64) + ".msgpack");
+            try
+            {
+                File.CreateSymbolicLink(orphanLink, realTarget);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Assert.Ignore("File symlink requires privilege: " + ex.Message);
+            }
+
+            using var cache = Open(out _);
+            cache.UpsertAsync(typeof(Page), new Page { Name = "a", Text = "one" }).GetAwaiter().GetResult();
+            var exThrown = Assert.Throws<CultStoreLinkedException>(() => cache.FlushAllBackingStores());
+            Assert.That(exThrown!.Path, Is.EqualTo(orphanLink));
+            Assert.That(File.Exists(realTarget), Is.True);
         }
 
         [Test]
