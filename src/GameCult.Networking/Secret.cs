@@ -224,6 +224,9 @@ namespace GameCult.Networking
         /// </summary>
         public static string CreateSessionToken(Guid userId, DateTimeOffset expiresAtUtc, long sessionVersion, ServerSecurityOptions options)
         {
+            if (options == null) throw new ArgumentNullException(nameof(options));
+            if (sessionVersion < 0)
+                throw new ArgumentOutOfRangeException(nameof(sessionVersion), "Session version must be non-negative.");
             var payload = $"{userId:N}|{expiresAtUtc.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture)}|{sessionVersion.ToString(CultureInfo.InvariantCulture)}";
             var payloadBytes = Encoding.UTF8.GetBytes(payload);
             var signatureBytes = ComputeHmacSha256(options.GetSessionSigningKey(), payloadBytes);

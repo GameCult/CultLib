@@ -466,6 +466,12 @@ public sealed class QuicEndpoint : IDisposable
         byte[]? alpnUtf8 = null;
         if (trimmedAlpn != null)
         {
+            if (trimmedAlpn.IndexOf('\0') >= 0)
+            {
+                throw new ArgumentException(
+                    "ALPN identifier cannot contain null characters.",
+                    nameof(applicationProtocol));
+            }
             var alpnByteCount = Encoding.UTF8.GetByteCount(trimmedAlpn);
             if (alpnByteCount > 255)
             {

@@ -2228,3 +2228,140 @@ async fn accept_rechecks_trust_policy_after_handshake_and_rejects_revoked_peer()
     client.wait_idle().await;
     server.wait_idle().await;
 }
+
+#[test]
+fn ffi_stream_open_caps_at_512_and_stream_send_sets_last_error_on_backpressure() {
+    unsafe {
+        let mut rt = std::ptr::null_mut();
+        assert_eq!(cultnet_quic_runtime_open(&mut rt), CULTNET_QUIC_OK);
+
+        let mut server_seed = [0u8; 32];
+        let mut client_seed = [0u8; 32];
+        assert_eq!(cultnet_quic_generate_seed(server_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+        assert_eq!(cultnet_quic_generate_seed(client_seed.as_mut_ptr()), CULTNET_QUIC_OK);
+
+        let mut server_peer_id = [0u8; 32];
+        let mut spki = [0u8; 44];
+        assert_eq!(
+            cultnet_quic_peer_id_from_seed(
+                server_seed.as_ptr(),
+                server_peer_id.as_mut_ptr(),
+                spki.as_mut_ptr()
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let bind_addr = CString::new("127.0.0.1:0").unwrap();
+        let mut server_ep = 0u64;
+        let mut server_port = 0u16;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                server_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_ENABLE_SERVER,
+                1,
+                std::ptr::null(),
+                0,
+                &mut server_ep,
+                &mut server_port,
+                std::ptr::null(),
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let mut client_ep = 0u64;
+        let mut client_port = 0u16;
+        assert_eq!(
+            cultnet_quic_endpoint_open(
+                rt,
+                bind_addr.as_ptr(),
+                client_seed.as_ptr(),
+                CULTNET_QUIC_ENDPOINT_CLIENT_ONLY,
+                CULTNET_QUIC_TRUST_ALLOW_LIST,
+                server_peer_id.as_ptr(),
+                1,
+                &mut client_ep,
+                &mut client_port,
+                std::ptr::null(),
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let remote_addr = CString::new(format!("127.0.0.1:{server_port}")).unwrap();
+        let server_name = CString::new("localhost").unwrap();
+        let mut conn_id = 0u64;
+        assert_eq!(
+            cultnet_quic_connection_open(
+                rt,
+                client_ep,
+                remote_addr.as_ptr(),
+                server_name.as_ptr(),
+                server_peer_id.as_ptr(),
+                &mut conn_id,
+            ),
+            CULTNET_QUIC_OK
+        );
+
+        let mut evt = CultNetQuicEvent::default();
+        let mut buf = vec![0u8; 256];
+        let mut req = 0i32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut connected = false;
+        while Instant::now() < deadline && !connected {
+            let rc = cultnet_quic_next_event(rt, 25, &mut evt, buf.as_mut_ptr(), buf.len() as i32, &mut req);
+            if rc == CULTNET_QUIC_BUFFER_TOO_SMALL {
+                buf.resize(req as usize, 0);
+                continue;
+            }
+            if rc == CULTNET_QUIC_EVENT_DELIVERED
+                && evt.event_type == CULTNET_QUIC_EVENT_CONNECTION_CONNECTED
+                && evt.connection_id == conn_id
+            {
+                connected = true;
+            }
+        }
+        assert!(connected, "client connection must connect");
+
+        let mut opened = Vec::new();
+        for _ in 0..512 {
+            let mut sid = 0u64;
+            assert_eq!(cultnet_quic_stream_open(rt, conn_id, 1, &mut sid), CULTNET_QUIC_OK);
+            opened.push(sid);
+        }
+        let mut over_cap_sid = 0u64;
+        assert_eq!(
+            cultnet_quic_stream_open(rt, conn_id, 1, &mut over_cap_sid),
+            CULTNET_QUIC_ERR_BACKPRESSURE
+        );
+        let mut err_buf = vec![0u8; 256];
+        let err_len = cultnet_quic_last_error(rt, err_buf.as_mut_ptr() as *mut i8, err_buf.len() as i32);
+        assert!(err_len > 0, "stream_open backpressure must populate last_error");
+
+        // Trigger stream_send outbound queue backpressure (>256 queued writes on one stream).
+        let first_sid = opened[0];
+        let payload = [0x5Au8; 64];
+        let mut saw_backpressure = false;
+        for _ in 0..300 {
+            let rc = cultnet_quic_stream_send(rt, first_sid, payload.as_ptr(), payload.len() as i32, 0);
+            if rc == CULTNET_QUIC_ERR_BACKPRESSURE {
+                let len = cultnet_quic_last_error(rt, err_buf.as_mut_ptr() as *mut i8, err_buf.len() as i32);
+                assert!(len > 0, "stream_send backpressure must populate last_error");
+                let msg = std::str::from_utf8(&err_buf[..len as usize]).unwrap();
+                assert!(msg.contains("backpressured"), "unexpected last_error: {msg}");
+                saw_backpressure = true;
+                break;
+            }
+            assert_eq!(rc, CULTNET_QUIC_OK);
+        }
+        assert!(saw_backpressure, "expected stream_send to hit outbound queue backpressure");
+
+        for sid in opened {
+            cultnet_quic_stream_close(rt, sid, 0);
+        }
+        cultnet_quic_connection_close(rt, conn_id, 0, std::ptr::null());
+        cultnet_quic_endpoint_close(rt, client_ep);
+        cultnet_quic_endpoint_close(rt, server_ep);
+        cultnet_quic_runtime_close(rt);
+    }
+}

@@ -953,4 +953,18 @@ public class CultNetQuicTransportTests
             pumpErrors.Should().BeEmpty();
         }
     }
+
+    [Test]
+    public void BindClient_RejectsEmbeddedNullCharacterInApplicationProtocol()
+    {
+        using var runtime = new QuicRuntime();
+        using var clientId = QuicRpkIdentity.Generate();
+        Action act = () => QuicEndpoint.BindClient(
+            runtime,
+            LoopbackAny,
+            clientId,
+            QuicTrustPolicy.AllowAnyRpkInsecureOptIn(),
+            applicationProtocol: "cultnet\0bad");
+        act.Should().Throw<ArgumentException>();
+    }
 }

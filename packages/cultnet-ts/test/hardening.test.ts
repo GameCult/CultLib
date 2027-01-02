@@ -233,7 +233,7 @@ test("CultNetRudpSession enforces RFC 1982 antipode, duplicate Connect cap, frag
     reliable: false,
     fragmentId: 1,
     fragmentIndex: 0,
-    fragmentCount: 257,
+    fragmentCount: 4097,
     payload: Uint8Array.from([1]),
   }, 2), /maximum fragments per set/);
 
@@ -404,4 +404,51 @@ test("CultNetSecret.tryValidateSessionToken rejects non-digit expiry, NaN Date o
   }
   assert.throws(() => CultNetSecret.fromBase64Url("ab+c"));
   assert.throws(() => CultNetSecret.fromBase64Url("ab=="));
+  assert.throws(() => CultNetSecret.createSessionToken("112233445566778899aabbccddeeff00", new Date(Date.now() + 60_000), sec, -1));
+});
+
+test("CultNetRudpSession accepts 4 MiB ordered hold behind gap and rejects fragment reliable/sequenced mismatch", () => {
+  const sender = new CultNetRudpSession({ connectionId: 505, initialSequence: 1 });
+  const receiver = new CultNetRudpSession({ connectionId: 505, initialSequence: 10 });
+  sender.receive(receiver.acceptConnect(sender.createConnect(0), 0), 0);
+
+  const gap = sender.send("schema", Uint8Array.from([1]), { reliable: true, ordered: true, nowMs: 1 });
+  const chunk = new Uint8Array(512 * 1024);
+  for (let i = 0; i < 7; i += 1) {
+    for (const pkt of sender.sendMany("schema", chunk, { reliable: true, ordered: true, nowMs: 1, maxFragmentBytes: 256 * 1024 })) {
+      assert.equal(receiver.receive(pkt, 2).delivered.length, 0);
+    }
+  }
+  assert.equal(receiver.receive(gap, 3).delivered.length, 8);
+
+  receiver.receive({
+    packetType: "data",
+    connectionId: 505,
+    sequence: 100,
+    ack: 0,
+    ackMask: 0,
+    channelId: "schema",
+    reliable: true,
+    ordered: true,
+    sequenced: false,
+    fragmentId: 88,
+    fragmentIndex: 0,
+    fragmentCount: 2,
+    payload: Uint8Array.from([1]),
+  }, 4);
+  assert.throws(() => receiver.receive({
+    packetType: "data",
+    connectionId: 505,
+    sequence: 0,
+    ack: 0,
+    ackMask: 0,
+    channelId: "schema",
+    reliable: false,
+    ordered: true,
+    sequenced: false,
+    fragmentId: 88,
+    fragmentIndex: 1,
+    fragmentCount: 2,
+    payload: Uint8Array.from([2]),
+  }, 5), /fragment metadata changed/);
 });
