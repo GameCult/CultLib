@@ -117,12 +117,15 @@ class JsonLinesBackingStore:
                     ("key", key),
                     ("type", record_type),
                     ("stored_at", stored_at),
-                    ("payload", payload_text),
                 ):
                     if not isinstance(field_value, str) or not field_value:
                         raise ValueError(
                             f"Malformed CultCache JSONL envelope at {self.path}:{line_number}: {field_name!r} must be a non-empty str"
                         )
+                if not isinstance(payload_text, str):
+                    raise ValueError(
+                        f"Malformed CultCache JSONL envelope at {self.path}:{line_number}: 'payload' must be a str"
+                    )
                 schema_id = raw.get("schema_id", raw.get("schemaId"))
                 if schema_id is not None and not isinstance(schema_id, str):
                     raise ValueError(

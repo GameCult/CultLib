@@ -545,10 +545,10 @@ namespace GameCult.Valhalla.Caching
                             throw new InvalidOperationException(
                                 $"Incumbent '{existing.BotId}' provenance does not match referenced EvalRun '{existing.EvalRunId}'; refusing RefreshIncumbentRating.");
                         }
-                        if (Math.Abs(conservativeScore - row.ConservativeScore) > 1e-6 ||
-                            Math.Abs(elo - row.Elo) > 1e-6 ||
-                            Math.Abs(mu - row.Mu) > 1e-6 ||
-                            Math.Abs(sigma - row.Sigma) > 1e-6)
+                        if (!(Math.Abs(conservativeScore - row.ConservativeScore) <= 1e-6) ||
+                            !(Math.Abs(elo - row.Elo) <= 1e-6) ||
+                            !(Math.Abs(mu - row.Mu) <= 1e-6) ||
+                            !(Math.Abs(sigma - row.Sigma) <= 1e-6))
                         {
                             throw new InvalidOperationException(
                                 $"Incumbent '{existing.BotId}' ratings (ConservativeScore={conservativeScore}, Elo={elo}, Mu={mu}, Sigma={sigma}) " +
@@ -733,14 +733,13 @@ namespace GameCult.Valhalla.Caching
             var summaryKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey(m.VerseId, m.LeagueId, m.RunId));
             var telemetryKey = new CultRecordKey(ValhallaKeyEncoding.RunTelemetryKey(m.VerseId, m.LeagueId, m.RunId));
 
-            var inlineReplays = new List<(CultRecordKey Key, ValhallaReplayDocument Doc)>();
+            var inlineByIndex = new Dictionary<int, ValhallaReplayDocument>();
             for (int i = 0; i < result.Fixtures.Count; i++)
             {
                 MatchFixtureResult fx = result.Fixtures[i];
                 if (fx.Replay != null)
                 {
-                    var rKey = new CultRecordKey(ValhallaKeyEncoding.ReplayKey(m.VerseId, m.LeagueId, m.RunId, fx.Fixture.FixtureIndex));
-                    inlineReplays.Add((rKey, MapReplayToDoc(m.VerseId, m.LeagueId, m.RunId, fx.Fixture.FixtureIndex, fx.Replay)));
+                    inlineByIndex[fx.Fixture.FixtureIndex] = MapReplayToDoc(m.VerseId, m.LeagueId, m.RunId, fx.Fixture.FixtureIndex, fx.Replay);
                 }
             }
 
@@ -762,14 +761,41 @@ namespace GameCult.Valhalla.Caching
                             $"Run '{m.RunId}' already exists in ({m.VerseId}, {m.LeagueId}); refusing to overwrite.");
                     }
 
-                    var curReplays = new ValhallaReplayDocument?[inlineReplays.Count];
-                    for (int i = 0; i < inlineReplays.Count; i++)
+                    ValhallaReplayDocument[] existingRunReplays = _cache.GetAll<ValhallaReplayDocument>()
+                        .Where(d => string.Equals(d.VerseId, m.VerseId, StringComparison.Ordinal) &&
+                                    string.Equals(d.LeagueId, m.LeagueId, StringComparison.Ordinal) &&
+                                    string.Equals(d.RunId, m.RunId, StringComparison.Ordinal))
+                        .ToArray();
+                    for (int i = 0; i < existingRunReplays.Length; i++)
                     {
-                        curReplays[i] = _cache.Get<ValhallaReplayDocument>(inlineReplays[i].Key);
-                        if (curReplays[i] != null && !ReplayContentEquals(curReplays[i]!, inlineReplays[i].Doc))
+                        ValhallaReplayDocument existingReplay = existingRunReplays[i];
+                        if (existingReplay.FixtureIndex < 0 || existingReplay.FixtureIndex >= result.Fixtures.Count)
                         {
                             throw new InvalidOperationException(
-                                $"Replay conflict for key '{inlineReplays[i].Key.Value}'; rejecting entire SaveRun batch.");
+                                $"Pre-existing replay for run '{m.RunId}' has out-of-range FixtureIndex {existingReplay.FixtureIndex} (FixtureCount={result.Fixtures.Count}); rejecting SaveRun.");
+                        }
+                        ValhallaReplayEnvelope decodedExisting = ValhallaReplayEnvelope.Read(existingReplay.EnvelopeBytes);
+                        ValidateReplayAgainstStoredRun(summaryDoc, telemetryDoc, existingReplay.FixtureIndex, decodedExisting);
+                    }
+
+                    var fixtureReplayKeys = new CultRecordKey[result.Fixtures.Count];
+                    var curReplays = new ValhallaReplayDocument?[result.Fixtures.Count];
+                    for (int fxIdx = 0; fxIdx < result.Fixtures.Count; fxIdx++)
+                    {
+                        var rKey = new CultRecordKey(ValhallaKeyEncoding.ReplayKey(m.VerseId, m.LeagueId, m.RunId, fxIdx));
+                        fixtureReplayKeys[fxIdx] = rKey;
+                        ValhallaReplayDocument? curDoc = _cache.Get<ValhallaReplayDocument>(rKey);
+                        curReplays[fxIdx] = curDoc;
+                        if (curDoc != null)
+                        {
+                            ValhallaReplayEnvelope decodedCur = ValhallaReplayEnvelope.Read(curDoc.EnvelopeBytes);
+                            ValidateReplayAgainstStoredRun(summaryDoc, telemetryDoc, fxIdx, decodedCur);
+                            if (inlineByIndex.TryGetValue(fxIdx, out ValhallaReplayDocument? inlineDoc) &&
+                                !ReplayContentEquals(curDoc, inlineDoc))
+                            {
+                                throw new InvalidOperationException(
+                                    $"Replay conflict for key '{rKey.Value}'; rejecting entire SaveRun batch.");
+                            }
                         }
                     }
 
@@ -780,18 +806,19 @@ namespace GameCult.Valhalla.Caching
                         {
                             batch.Expect(summaryKey, curSummary);
                             batch.Expect(telemetryKey, curTelemetry);
-                            for (int i = 0; i < inlineReplays.Count; i++)
+                            for (int fxIdx = 0; fxIdx < result.Fixtures.Count; fxIdx++)
                             {
-                                batch.Expect(inlineReplays[i].Key, curReplays[i]);
+                                batch.Expect(fixtureReplayKeys[fxIdx], curReplays[fxIdx]);
                             }
 
                             batch.Upsert(summaryDoc, new CultRecordHandle<ValhallaRunSummaryDocument>(summaryKey));
                             batch.Upsert(telemetryDoc, new CultRecordHandle<ValhallaRunTelemetryDocument>(telemetryKey));
-                            for (int i = 0; i < inlineReplays.Count; i++)
+                            for (int fxIdx = 0; fxIdx < result.Fixtures.Count; fxIdx++)
                             {
-                                if (curReplays[i] == null)
+                                if (curReplays[fxIdx] == null &&
+                                    inlineByIndex.TryGetValue(fxIdx, out ValhallaReplayDocument? inlineDoc))
                                 {
-                                    batch.Upsert(inlineReplays[i].Doc, new CultRecordHandle<ValhallaReplayDocument>(inlineReplays[i].Key));
+                                    batch.Upsert(inlineDoc, new CultRecordHandle<ValhallaReplayDocument>(fixtureReplayKeys[fxIdx]));
                                 }
                             }
                         });
@@ -877,6 +904,11 @@ namespace GameCult.Valhalla.Caching
                 {
                     ValhallaRunSummaryDocument? curSummary = _cache.Get<ValhallaRunSummaryDocument>(summaryKey);
                     ValhallaRunTelemetryDocument? curTelemetry = _cache.Get<ValhallaRunTelemetryDocument>(telemetryKey);
+                    if ((curSummary == null) != (curTelemetry == null))
+                    {
+                        throw new InvalidDataException(
+                            $"Run '{runId}' in ({verseId}, {leagueId}) has partial persisted state (summary={curSummary != null}, telemetry={curTelemetry != null}); refusing SaveReplay.");
+                    }
                     if (curSummary != null && curTelemetry != null)
                     {
                         ValidateReplayAgainstStoredRun(curSummary, curTelemetry, fixtureIndex, replay);

@@ -258,6 +258,7 @@ const OPEN_ALWAYS = 4;
 const FILE_ATTRIBUTE_NORMAL = 0x80;
 const FILE_ATTRIBUTE_REPARSE_POINT = 0x0400;
 const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+const LOCKFILE_FAIL_IMMEDIATELY = 0x1;
 const LOCKFILE_EXCLUSIVE_FAIL_IMMEDIATELY = 0x3;
 const FILE_RENAME_INFO_EX = 22;
 const RENAME_REPLACE_POSIX = 0x3;
@@ -269,7 +270,7 @@ const EINTR = 4;
 type Kernel32 = {
   createFile(path: string, access: number, share: number, disposition: number, flags?: number): number;
   fileAttributes(handle: number): number | undefined;
-  lockFileEx(handle: number): boolean;
+  lockFileEx(handle: number, flags?: number): boolean;
   unlockFileEx(handle: number): void;
   closeHandle(handle: number): void;
   setRenameInfo(handle: number, buffer: Buffer): boolean;
@@ -319,7 +320,8 @@ function loadKernel32(): Kernel32 {
       const info = Buffer.alloc(52);
       return getFileInformationByHandle(handle, info) !== 0 ? info.readUInt32LE(0) : undefined;
     },
-    lockFileEx: (handle) => lockFileEx(handle, LOCKFILE_EXCLUSIVE_FAIL_IMMEDIATELY, 0, 0xffffffff, 0xffffffff, Buffer.alloc(32)) !== 0,
+    lockFileEx: (handle, flags = LOCKFILE_EXCLUSIVE_FAIL_IMMEDIATELY) =>
+      lockFileEx(handle, flags, 0, 0xffffffff, 0xffffffff, Buffer.alloc(32)) !== 0,
     unlockFileEx: (handle) => {
       unlockFileEx(handle, 0, 0xffffffff, 0xffffffff, Buffer.alloc(32));
     },
@@ -512,7 +514,7 @@ export function isLockHeld(storePath: string): boolean {
     throw new StoreLinkedError(lockPath);
   }
 
-  if (k.lockFileEx(handle)) {
+  if (k.lockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY)) {
     k.unlockFileEx(handle);
     k.closeHandle(handle);
     return false;

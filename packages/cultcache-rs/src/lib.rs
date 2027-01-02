@@ -2857,7 +2857,18 @@ impl RedbMessagePackBackingStore {
     }
 
     fn open_database(&self) -> Result<Database> {
-        Database::create(&self.path)
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).truncate(false).write(true);
+        apply_no_follow(&mut opts);
+        let database_file = opts
+            .open(&self.path)
+            .map_err(|error| map_lock_open_error(error, &self.path))
+            .with_context(|| format!("failed to open redb CultCache {}", self.path.display()))?;
+        #[cfg(windows)]
+        let database_file = verify_not_reparse_point(database_file, &self.path)
+            .with_context(|| format!("failed to open redb CultCache {}", self.path.display()))?;
+        Database::builder()
+            .create_file(database_file)
             .with_context(|| format!("failed to open redb CultCache {}", self.path.display()))
     }
 

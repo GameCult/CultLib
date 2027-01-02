@@ -1480,6 +1480,64 @@ namespace GameCult.Valhalla.Tests
                 },
                 warmupBase.SubmissionHashesByBotId,
                 Array.Empty<string>())));
+
+            // R6 Soul Blocking #1: SaveRun rejects pre-saved bogus replay even when fx.Replay == null, and rejects out-of-range pre-saved replay
+            store.SaveReplay("v1", "duelist", "r6-presave-bogus", 0, CreateSampleReplay("v1", "duelist", 999, "va", "vb"));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.SaveRun(CreateSampleRun("v1", "duelist", "r6-presave-bogus", ts, withReplay: false, botA: "va", botB: "vb")));
+            store.GetRun("v1", "duelist", "r6-presave-bogus").Should().BeNull();
+
+            store.SaveReplay("v1", "duelist", "r6-presave-oob", 99, CreateSampleReplay("v1", "duelist", 7, "va", "vb"));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.SaveRun(CreateSampleRun("v1", "duelist", "r6-presave-oob", ts, withReplay: false, botA: "va", botB: "vb")));
+            store.GetRun("v1", "duelist", "r6-presave-oob").Should().BeNull();
+
+            // Half-run (summary without telemetry) rejects SaveReplay with InvalidDataException
+            string halfSaveDir = NewStoreDir("r6-half-save-replay");
+            using (var sHalfInit = new CultCacheValhallaStore(halfSaveDir, readOnly: false, clock: () => ts))
+            {
+                sHalfInit.SaveRun(CreateSampleRun("v1", "duelist", "half-run-2", ts, withReplay: false, botA: "ha", botB: "hb"));
+            }
+            using (var raw = new CultCache(reg, CultCacheMessagePack.CreateCodec(reg)))
+            using (var backing = new DirectoryMessagePackBackingStore(Path.Combine(halfSaveDir, "valhalla.cc")))
+            {
+                raw.AddBackingStore(backing);
+                var srcSumKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey("v1", "duelist", "half-run-2"));
+                ValhallaRunSummaryDocument partialSum = raw.Get<ValhallaRunSummaryDocument>(srcSumKey)!;
+                partialSum.RunId = "half-run-only-sum";
+                var dstSumKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey("v1", "duelist", "half-run-only-sum"));
+                raw.Commit(batch => batch.Upsert(partialSum, new CultRecordHandle<ValhallaRunSummaryDocument>(dstSumKey)));
+            }
+            using (var sHalfReplay = new CultCacheValhallaStore(halfSaveDir, readOnly: false, clock: () => ts))
+            {
+                Assert.Throws<InvalidDataException>(() =>
+                    sHalfReplay.SaveReplay("v1", "duelist", "half-run-only-sum", 0, CreateSampleReplay("v1", "duelist", 7, "ha", "hb")));
+            }
+
+            // RefreshIncumbentRating rejects NaN rating on persisted EvalRun row
+            string nanRowDir = NewStoreDir("r6-nan-refresh");
+            using (var sNanInit = new CultCacheValhallaStore(nanRowDir, readOnly: false, clock: () => ts))
+            {
+                sNanInit.SaveCandidate(new BotCandidateSpec("seed_dsl", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, dslSha, ts, dsl, "dsl", ontologyDigest: Sha("ont")));
+                sNanInit.SaveRun(seedEvalRun);
+                sNanInit.SeedChampion(SlotFromRun(seedEvalRun, "seed_dsl", ts)).Should().BeTrue();
+            }
+            using (var raw = new CultCache(reg, CultCacheMessagePack.CreateCodec(reg)))
+            using (var backing = new DirectoryMessagePackBackingStore(Path.Combine(nanRowDir, "valhalla.cc")))
+            {
+                raw.AddBackingStore(backing);
+                var sumKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey("v1", "duelist", "seed-eval"));
+                ValhallaRunSummaryDocument sumDoc = raw.Get<ValhallaRunSummaryDocument>(sumKey)!;
+                sumDoc.Leaderboard.Single(r => r.BotId == "seed_dsl").Elo = double.NaN;
+                raw.Commit(batch => batch.Upsert(sumDoc, new CultRecordHandle<ValhallaRunSummaryDocument>(sumKey)));
+            }
+            using (var sNanCheck = new CultCacheValhallaStore(nanRowDir, readOnly: false, clock: () => ts))
+            {
+                Assert.Throws<InvalidOperationException>(() =>
+                    sNanCheck.RefreshIncumbentRating(
+                        "v1", "duelist", "arch", "strat", "seed_dsl",
+                        seedDslRow.ConservativeScore, seedDslRow.Elo, seedDslRow.Mu, seedDslRow.Sigma));
+            }
         }
 
         [CultDocument("valhalla.run_summary", "v1")]

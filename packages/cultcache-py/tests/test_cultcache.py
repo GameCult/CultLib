@@ -1873,6 +1873,21 @@ class CultCacheTests(unittest.TestCase):
             self.assertEqual(len(converted), 1)
             self.assertEqual(converted[0].schema_id, "schema.b")
 
+            # Empty bytes payload (b"") round-trips cleanly through base64 ""
+            empty_path = Path(tmp) / "empty-payload.jsonl"
+            empty_store = JsonLinesBackingStore(empty_path)
+            empty_store.push(
+                CultCacheEnvelope(
+                    key="empty",
+                    type="type.empty",
+                    payload=b"",
+                    stored_at="2026-01-01T00:00:00Z",
+                )
+            )
+            empty_pulled = empty_store.pull_all()
+            self.assertEqual(len(empty_pulled), 1)
+            self.assertEqual(empty_pulled[0].payload, b"")
+
             # Reject invalid base64, NaN/Infinity, non-dict, and empty/non-str fields
             bad_lines = [
                 '{"key":"k","type":"t","payload":"!!!not-base64!!!","stored_at":"2026-01-01T00:00:00Z"}\n',
@@ -1882,7 +1897,7 @@ class CultCacheTests(unittest.TestCase):
                 '{"key":"","type":"t","payload":"eA==","stored_at":"2026-01-01T00:00:00Z"}\n',
                 '{"key":"k","type":123,"payload":"eA==","stored_at":"2026-01-01T00:00:00Z"}\n',
                 '{"key":"k","type":"t","payload":"eA==","stored_at":""}\n',
-                '{"key":"k","type":"t","payload":"","stored_at":"2026-01-01T00:00:00Z"}\n',
+                '{"key":"k","type":"t","payload":123,"stored_at":"2026-01-01T00:00:00Z"}\n',
             ]
             for idx, bad_line in enumerate(bad_lines):
                 bad_path = Path(tmp) / f"bad-{idx}.jsonl"
