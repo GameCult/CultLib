@@ -885,6 +885,10 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             {
                 return null;
             }
+            catch (CultStoreLinkedException)
+            {
+                throw;
+            }
             catch (IOException) when (!wait)
             {
                 return null;

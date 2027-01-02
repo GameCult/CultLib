@@ -25,7 +25,8 @@ namespace GameCult.Caching
         // target is there.
         internal static bool IsLink(string path)
         {
-            var attributes = new FileInfo(path).Attributes;
+            var probePath = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? WindowsExtendedPath(path) : path;
+            var attributes = new FileInfo(probePath).Attributes;
             return (int)attributes != -1 && (attributes & FileAttributes.ReparsePoint) != 0;
         }
 

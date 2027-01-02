@@ -5882,12 +5882,33 @@ fn map_lock_open_error(error: std::io::Error, lock_path: &Path) -> std::io::Erro
     #[cfg(unix)]
     {
         let is_eloop = {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
+                any(target_arch = "mips", target_arch = "mips64", target_arch = "mips32r6", target_arch = "mips64r6")
+            ))]
+            { error.raw_os_error() == Some(90) }
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
+                any(target_arch = "sparc", target_arch = "sparc64")
+            ))]
+            { error.raw_os_error() == Some(62) }
+            #[cfg(all(
+                any(target_os = "linux", target_os = "android"),
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_arch = "mips32r6",
+                    target_arch = "mips64r6",
+                    target_arch = "sparc",
+                    target_arch = "sparc64"
+                ))
+            ))]
             { error.raw_os_error() == Some(40) }
+            #[cfg(target_os = "freebsd")]
+            { matches!(error.raw_os_error(), Some(62 | 31)) }
             #[cfg(any(
                 target_os = "macos",
                 target_os = "ios",
-                target_os = "freebsd",
                 target_os = "dragonfly",
                 target_os = "openbsd",
                 target_os = "netbsd"

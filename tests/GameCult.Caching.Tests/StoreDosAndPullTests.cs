@@ -458,6 +458,56 @@ namespace GameCult.Caching.Tests
                 Assert.That(rawHandle, Is.Not.EqualTo(new IntPtr(-1)));
                 using var safeHandle = new SafeFileHandle(rawHandle, ownsHandle: true);
                 Assert.That(() => CultStoreLinks.RefuseHandle(safeHandle, juncPath), Throws.TypeOf<CultStoreLinkedException>());
+
+                // Long-path (>=260 chars) junction must be caught by CultStoreLinks.Refuse / IsLink / OpenLockStream
+                // and CultStoreLinkedException must propagate out of IsLockHeld, AcquireLock, and AcquireCommitLease.
+                var longJuncPath = Path.Combine(deep, "junc.cc.lock");
+                CreateDanglingLink(longJuncPath, targetDir);
+                try
+                {
+                    Assert.That(CultStoreLinks.IsLink(longJuncPath), Is.True);
+                    Assert.That(() => CultStoreLinks.Refuse(longJuncPath), Throws.TypeOf<CultStoreLinkedException>());
+                    Assert.That(
+                        () => CultStoreLinks.OpenLockStream(longJuncPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1, FileOptions.None),
+                        Throws.TypeOf<CultStoreLinkedException>());
+                }
+                finally
+                {
+                    var extJunc = @"\\?\" + Path.GetFullPath(longJuncPath);
+                    if (Directory.Exists(extJunc))
+                        Directory.Delete(extJunc, false);
+                }
+
+                var isLockHeld = typeof(SingleFileMessagePackBackingStore).BaseType!.GetMethod("IsLockHeld", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+                var heldEx = Assert.Throws<System.Reflection.TargetInvocationException>(() => isLockHeld.Invoke(null, new object[] { juncPath }))!;
+                Assert.That(heldEx.InnerException, Is.TypeOf<CultStoreLinkedException>());
+
+                var singleStorePath = Path.Combine(_directory, "junc-caller.cc");
+                CreateDanglingLink(singleStorePath + ".lock", targetDir);
+                using (var sfStore = new SingleFileMessagePackBackingStore(singleStorePath))
+                {
+                    var acquireLock = typeof(SingleFileMessagePackBackingStore).BaseType!.GetMethod("AcquireLock", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                    var acqEx = Assert.Throws<System.Reflection.TargetInvocationException>(() => acquireLock.Invoke(sfStore, new object[] { false }))!;
+                    Assert.That(acqEx.InnerException, Is.TypeOf<CultStoreLinkedException>());
+                }
+
+                var dirManifest = Path.Combine(_directory, "junc-dir-caller.cc");
+                var recordsDir = DirectoryMessagePackBackingStore.DefaultRecordDirectoryPath(dirManifest);
+                Directory.CreateDirectory(recordsDir);
+                var commitLockPath = Path.Combine(recordsDir, ".commit.lock");
+                CreateDanglingLink(commitLockPath, targetDir);
+                try
+                {
+                    using var dirStore = new DirectoryMessagePackBackingStore(dirManifest, recordsDir);
+                    var acquireLease = typeof(DirectoryMessagePackBackingStore).GetMethod("AcquireCommitLease", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                    var leaseEx = Assert.Throws<System.Reflection.TargetInvocationException>(() => acquireLease.Invoke(dirStore, new object[] { false, false }))!;
+                    Assert.That(leaseEx.InnerException, Is.TypeOf<CultStoreLinkedException>());
+                }
+                finally
+                {
+                    if (Directory.Exists(commitLockPath))
+                        Directory.Delete(commitLockPath, false);
+                }
             }
             finally
             {

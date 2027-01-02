@@ -23,7 +23,9 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
     {
         var arms = typeof(T).GetCustomAttributes<UnionAttribute>(inherit: false).ToArray();
         if (arms.Length == 0)
-            return inner.GetFormatter<T>() is { } objectFormatter && KeyLayout(objectFormatter) ? new SlotFormatter<T>(objectFormatter) : null;
+            return inner.GetFormatter<T>() is { } objectFormatter && TryGetKeyLayout(objectFormatter, out var allowPrivate)
+                ? new SlotFormatter<T>(objectFormatter, allowPrivate)
+                : null;
         return inner.GetFormatter<T>() is not { } formatter ? null : new Formatter<T>(formatter, arms);
     }
 
@@ -40,14 +42,19 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
     // MessagePack's own [Key]-layout formatter, the very instance StandardResolver (or its AllowPrivate twin) builds for it. A formatter a
     // consumer resolver or a [MessagePackFormatter] attribute supplies owns its layout and its tolerance, and a [MessagePackObject]
     // collection is written as its items by the generic resolver: none of those is measured. Identity, as ResolverClaim asks it.
-    private static bool KeyLayout<T>(IMessagePackFormatter<T> formatter)
+    private static bool TryGetKeyLayout<T>(IMessagePackFormatter<T> formatter, out bool allowPrivate)
     {
-        if (typeof(T).IsAbstract || typeof(T).IsInterface ||
-            typeof(T).GetCustomAttribute<MessagePackObjectAttribute>(inherit: true) is not { KeyAsPropertyName: false })
+        allowPrivate = false;
+        var objectAttr = typeof(T).GetCustomAttribute<MessagePackObjectAttribute>(inherit: true);
+        if (typeof(T).IsAbstract || typeof(T).IsInterface || objectAttr is not { KeyAsPropertyName: false })
             return false;
         if (ReferenceEquals(formatter, Of<T>(AttributeFormatterResolver.Instance)) || ReferenceEquals(formatter, Of<T>(DynamicGenericResolver.Instance)))
             return false;
-        return ReferenceEquals(formatter, Of<T>(StandardResolver.Instance)) || ReferenceEquals(formatter, Of<T>(StandardResolverAllowPrivate.Instance));
+        var isAllowPrivateResolver = ReferenceEquals(formatter, Of<T>(StandardResolverAllowPrivate.Instance));
+        if (!isAllowPrivateResolver && !ReferenceEquals(formatter, Of<T>(StandardResolver.Instance)))
+            return false;
+        allowPrivate = isAllowPrivateResolver || objectAttr.AllowPrivate;
+        return true;
     }
 
     private static IMessagePackFormatter<T>? Of<T>(IFormatterResolver resolver)
@@ -66,7 +73,7 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
     // inner formatter read it unchanged: no byte scan, no second decode. With no scope open it is a depth-free pass-through.
     // Declared slots are what the type's own formatter writes: the array header of one instance written through it, measured on the
     // first read inside a scope (not in GetFormatter, so a self-referential type never recurses into its own resolver cache) and kept.
-    private sealed class SlotFormatter<T>(IMessagePackFormatter<T> inner) : IMessagePackFormatter<T>, IWrapper
+    private sealed class SlotFormatter<T>(IMessagePackFormatter<T> inner, bool allowPrivate) : IMessagePackFormatter<T>, IWrapper
     {
         object IWrapper.Inner => inner;
 
@@ -91,9 +98,16 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
                 var expectedSlots = Volatile.Read(ref declared);
                 if (expectedSlots == NotMeasured)
                 {
-                    var measured = Measure(options) ?? Unguarded;
-                    Interlocked.CompareExchange(ref declared, measured, NotMeasured);
-                    expectedSlots = Volatile.Read(ref declared);
+                    if (Measure(options) is { } measured)
+                    {
+                        Interlocked.CompareExchange(ref declared, measured, NotMeasured);
+                        expectedSlots = Volatile.Read(ref declared);
+                    }
+                    else
+                    {
+                        // A single construction failure must not disable slot guarding globally.
+                        expectedSlots = Unguarded;
+                    }
                 }
                 if (count > expectedSlots) scope.Note(typeof(T).Name, count, expectedSlots);
             }
@@ -109,22 +123,40 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
             }
         }
 
-        // Declared slots are max [Key(int)] + 1 across public/non-public properties and fields; falls back to writing
-        // an instance only when no [Key(int)] attributes exist.
+        // Declared slots are max [Key(int)] + 1 across properties and fields visible to the active resolver
+        // (deduplicating overridden virtual properties so a base [Key] overridden with [IgnoreMember] is excluded);
+        // falls back to writing an instance only when no [Key(int)] attributes exist.
         private int? Measure(MessagePackSerializerOptions options)
         {
             int? maxKey = null;
+            var seenPropertySlots = new HashSet<MethodInfo>();
+            var flags = BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public |
+                        (allowPrivate ? BindingFlags.NonPublic : BindingFlags.Default);
             for (var type = typeof(T); type != null && type != typeof(object); type = type.BaseType)
             {
-                const BindingFlags Flags = BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-                foreach (var property in type.GetProperties(Flags))
+                foreach (var property in type.GetProperties(flags))
                 {
-                    if (property.IsDefined(typeof(IgnoreMemberAttribute), inherit: true) || property.GetIndexParameters().Length != 0)
+                    if (property.GetIndexParameters().Length != 0)
                         continue;
-                    if (property.GetCustomAttribute<KeyAttribute>(inherit: true)?.IntKey is { } key && (maxKey == null || key > maxKey.Value))
-                        maxKey = key;
+                    var accessor = property.GetGetMethod(nonPublic: true) ?? property.GetSetMethod(nonPublic: true);
+                    var baseDef = accessor?.GetBaseDefinition();
+                    if (baseDef != null && seenPropertySlots.Contains(baseDef))
+                        continue;
+                    if (property.IsDefined(typeof(IgnoreMemberAttribute), inherit: true))
+                    {
+                        if (baseDef != null)
+                            seenPropertySlots.Add(baseDef);
+                        continue;
+                    }
+                    if (property.GetCustomAttribute<KeyAttribute>(inherit: true)?.IntKey is { } key)
+                    {
+                        if (baseDef != null)
+                            seenPropertySlots.Add(baseDef);
+                        if (maxKey == null || key > maxKey.Value)
+                            maxKey = key;
+                    }
                 }
-                foreach (var field in type.GetFields(Flags))
+                foreach (var field in type.GetFields(flags))
                 {
                     if (field.IsDefined(typeof(IgnoreMemberAttribute), inherit: true) || field.IsLiteral)
                         continue;
@@ -133,7 +165,7 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
                 }
             }
             if (maxKey is { } max && max >= 0)
-                return max + 1;
+                return checked(max + 1);
 
             if (Written(() => (T)RuntimeHelpers.GetUninitializedObject(typeof(T)), options) is { } slots) return slots;
             var constructor = typeof(T).GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);

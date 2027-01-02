@@ -35,9 +35,10 @@ export class StoreLinkedError extends Error {
 
 /** Refuses a link at the store path (file or directory link; libuv reports Windows junctions as links). Absent is not a link. */
 export async function refuseLinkedStore(storePath: string): Promise<void> {
+  const probePath = process.platform === "win32" ? windowsExtendedPath(storePath) : storePath;
   let linked = false;
   try {
-    linked = (await lstat(storePath)).isSymbolicLink();
+    linked = (await lstat(probePath)).isSymbolicLink();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw error;
@@ -390,8 +391,9 @@ export function windowsKernel(): ReplaceKernel {
 }
 
 function refuseLinkedSync(targetPath: string): void {
+  const probePath = process.platform === "win32" ? windowsExtendedPath(targetPath) : targetPath;
   try {
-    if (lstatSync(targetPath).isSymbolicLink()) {
+    if (lstatSync(probePath).isSymbolicLink()) {
       throw new StoreLinkedError(targetPath);
     }
   } catch (error) {

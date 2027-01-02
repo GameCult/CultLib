@@ -5445,6 +5445,10 @@ namespace GameCult.Caching
             {
                 return false;
             }
+            catch (CultStoreLinkedException)
+            {
+                throw;
+            }
             catch (IOException)
             {
                 return true;
@@ -5475,6 +5479,10 @@ namespace GameCult.Caching
                 try
                 {
                     held = CultStoreLinks.OpenLockStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1, FileOptions.None);
+                }
+                catch (CultStoreLinkedException)
+                {
+                    throw;
                 }
                 catch (IOException) when (!wait)
                 {

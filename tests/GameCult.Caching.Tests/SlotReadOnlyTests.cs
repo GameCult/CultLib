@@ -581,6 +581,57 @@ namespace GameCult.Caching.Tests
                 2);
         }
 
+        [MessagePackObject]
+        public class BaseSlotInner
+        {
+            [Key(0)] public virtual string Label { get; set; } = string.Empty;
+            [Key(1)] public virtual string? LegacySlot { get; set; }
+        }
+
+        [MessagePackObject]
+        public sealed class DerivedIgnoreOverrideInner : BaseSlotInner
+        {
+            [IgnoreMember] public override string? LegacySlot { get; set; }
+            private string SecretIgnoredByStandardResolver { get; set; } = string.Empty;
+            [Key(99)] private string HiddenKey99 => SecretIgnoredByStandardResolver;
+        }
+
+        [CultDocument("tests.ignore_override_doc", "tests.ignore_override_doc.v1")]
+        [MessagePackObject]
+        public sealed class IgnoreOverrideWrapperDoc
+        {
+            [Key(0)] [CultName] public string Name { get; set; } = string.Empty;
+            [Key(1)] public DerivedIgnoreOverrideInner? Inner { get; set; }
+        }
+
+        [Test]
+        public void MeasureExcludesIgnoredVirtualOverridesAndPrivateKeysUnderStandardResolver()
+        {
+            var registry = CultDocumentRegistry.ForTypes(new[] { typeof(IgnoreOverrideWrapperDoc) });
+            var twoSlotInnerPayload = Emit((ref MessagePackWriter w) =>
+            {
+                w.WriteArrayHeader(2);
+                w.Write("doc");
+                w.WriteArrayHeader(2);
+                w.Write("inner");
+                w.Write(Extra);
+            });
+            var path = Seed(
+                registry,
+                typeof(IgnoreOverrideWrapperDoc),
+                () => new IgnoreOverrideWrapperDoc { Name = "seed", Inner = new DerivedIgnoreOverrideInner { Label = "ok" } },
+                twoSlotInnerPayload,
+                "ignore-override.cc");
+            using var cache = Open(path, registry);
+            Assert.That(cache.IsWritable(Marked), Is.False);
+            AssertSlotRefusal(
+                () => cache.Commit(batch => batch.Remove(Marked)),
+                "base [Key(1)] overridden with [IgnoreMember] and private [Key(99)] under StandardResolver",
+                nameof(DerivedIgnoreOverrideInner),
+                2,
+                1);
+        }
+
         // ---- a flatten writes its base chain's decoded view: refused when a record on the chain is not owned ----
 
         private static readonly CultRecordKey Base = new("base");
