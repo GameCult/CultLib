@@ -125,7 +125,8 @@ namespace GameCult.Mesh
                 _owned.Add(new CultNetSimulationObservationServer(
                     Node.Server,
                     ObservationHub,
-                    AuthorizeNetworkObservation));
+                    AuthorizeNetworkObservation,
+                    peerAware: true));
             }
 
             if (options.ServeVerseDiscovery)
@@ -344,7 +345,7 @@ namespace GameCult.Mesh
             _commitGate.Dispose();
         }
 
-        private void AuthorizeNetworkObservation(CultNetSimulationObservationMessage message)
+        private void AuthorizeNetworkObservation(CultNetSimulationObservationMessage message, CultNetServerPeer? peer)
         {
             ThrowIfDisposed();
             if (message == null)
@@ -360,6 +361,21 @@ namespace GameCult.Mesh
             if (message.Observation.ShardEpoch < 0)
             {
                 throw new ArgumentOutOfRangeException(nameof(message), "Shard epoch must be non-negative.");
+            }
+
+            if (peer != null)
+            {
+                if (string.IsNullOrWhiteSpace(peer.AuthenticatedUsername))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"CultMesh game session denied '{nameof(CultNetSimulationObservationServer)}' because transport peer '{peer.RemoteEndPoint}' is not authenticated.");
+                }
+
+                if (!string.Equals(peer.AuthenticatedUsername, message.Observation.WitnessRuntimeId, StringComparison.Ordinal))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"CultMesh game session denied '{nameof(CultNetSimulationObservationServer)}' because authenticated peer '{peer.AuthenticatedUsername}' cannot impersonate witness '{message.Observation.WitnessRuntimeId}'.");
+                }
             }
 
             var witnessPeer = ResolveWitnessPeer(message.Observation.WitnessRuntimeId);

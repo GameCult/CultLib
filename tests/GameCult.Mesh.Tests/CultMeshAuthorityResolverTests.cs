@@ -156,6 +156,27 @@ public sealed class CultMeshAuthorityResolverTests
         resolved.Should().Throw<InvalidOperationException>().WithMessage("Peer peer:pilot does not advertise a RUDP endpoint.");
     }
 
+    [Test]
+    public void LeaseCatalog_UpsertRejectsEpochDowngradeAndRevokedLeaseReUpsert()
+    {
+        var catalog = new CultMeshAuthorityLeaseCatalog();
+        var lease7 = new CultMeshAuthorityLease(
+            "lease:guard", "verse:a", "peer:a", new[] { "pilot" }, new[] { "shard:a" }, "odin",
+            Now.AddMinutes(-1), Now.AddMinutes(5), "sig-7", authorityEpoch: 7);
+        catalog.Upsert(lease7);
+
+        var downgrade = new CultMeshAuthorityLease(
+            "lease:guard", "verse:a", "peer:a", new[] { "pilot" }, new[] { "shard:a" }, "odin",
+            Now.AddMinutes(-1), Now.AddMinutes(5), "sig-6", authorityEpoch: 6);
+        Action upsertDowngrade = () => catalog.Upsert(downgrade);
+        upsertDowngrade.Should().Throw<InvalidOperationException>().WithMessage("*downgrade*");
+
+        catalog.Revoke("lease:guard", 7);
+        catalog.IsRevoked("lease:guard", 7).Should().BeTrue();
+        Action reupsertRevoked = () => catalog.Upsert(lease7);
+        reupsertRevoked.Should().Throw<InvalidOperationException>().WithMessage("*revoked*");
+    }
+
     private static void AssertDenied(CultMeshAuthorityRequest request, CultMeshAuthorityResolver resolver, CultMeshAuthorityDenialReason reason) =>
         resolver.Resolve(request).DenialReason.Should().Be(reason);
 

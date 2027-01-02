@@ -120,6 +120,9 @@ namespace GameCult.Mesh
         public static string ComputeFactId(CultNetSimulationConsensusCandidate candidate)
         {
             if (candidate == null) throw new ArgumentNullException(nameof(candidate));
+            ValidateSlotComponent(candidate.ShardId, nameof(candidate.ShardId));
+            ValidateSlotComponent(candidate.SubjectId, nameof(candidate.SubjectId));
+            ValidateSlotComponent(candidate.ClaimKind, nameof(candidate.ClaimKind));
             var canonical = string.Join("\u001F",
                 candidate.ShardId,
                 candidate.ShardEpoch,
@@ -129,6 +132,19 @@ namespace GameCult.Mesh
             using var sha = SHA256.Create();
             var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(canonical));
             return string.Concat(bytes.Select(value => value.ToString("x2")));
+        }
+
+        private static void ValidateSlotComponent(string? value, string name)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                throw new ArgumentException($"Simulation fact slot component '{name}' must be non-empty.", name);
+            }
+
+            if (value!.IndexOf('\u001F') >= 0)
+            {
+                throw new ArgumentException($"Simulation fact slot component '{name}' must not contain U+001F.", name);
+            }
         }
 
         /// <summary>

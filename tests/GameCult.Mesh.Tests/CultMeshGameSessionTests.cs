@@ -297,14 +297,50 @@ public sealed class CultMeshGameSessionTests
             await Task.Delay(10);
         }
         client.Connected.Should().BeTrue();
-        client.Register("w2@example.test", "witness2", "StrongPass!2");
+        client.Register("w2@example.test", "authorized-witness", "StrongPass!2");
         while (!client.Verified && DateTime.UtcNow < deadline)
         {
             await Task.Delay(10);
         }
         client.Verified.Should().BeTrue();
 
-        // 1. Unauthorized witness over the wire must be rejected and NOT enter ObservationHub.
+        // 1. Authenticated peer trying to impersonate another witness is rejected (witness spoofing blocked).
+        using var spoofClient = new Client(ClientSecurityOptions.Development());
+        var spoofErrorTcs = new TaskCompletionSource<CultNetErrorMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        spoofClient.OnCultNet<CultNetErrorMessage>(err => spoofErrorTcs.TrySetResult(err));
+        spoofClient.Connect("127.0.0.1", node.Server.Port);
+        while (!spoofClient.Connected && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+        spoofClient.Connected.Should().BeTrue();
+        spoofClient.Register("spoof@example.test", "rogue-witness", "StrongPass!3");
+        while (!spoofClient.Verified && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+        spoofClient.Verified.Should().BeTrue();
+
+        spoofClient.SendCultNet(new CultNetSimulationObservationMessage
+        {
+            MessageId = "obs-spoof-1",
+            Observation = new CultNetSimulationObservation
+            {
+                WitnessRuntimeId = "authorized-witness",
+                ShardId = "arena",
+                ShardEpoch = 4,
+                Frame = 1,
+                SubjectId = "bob",
+                ClaimKind = "hit",
+                ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "1")
+            }
+        });
+        var spoofErr = await spoofErrorTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        spoofErr.Error.Should().Contain("impersonate");
+        session.ObservationHub.Observations.Should().BeEmpty();
+        spoofClient.Disconnect();
+
+        // 2. Unauthorized witness over the wire must be rejected and NOT enter ObservationHub.
         client.SendCultNet(new CultNetSimulationObservationMessage
         {
             MessageId = "obs-denied-1",
@@ -324,7 +360,7 @@ public sealed class CultMeshGameSessionTests
         err.Error.Should().Contain("denied");
         session.ObservationHub.Observations.Should().BeEmpty();
 
-        // 2. Authorized witness with valid lease IS admitted into ObservationHub.
+        // 3. Authorized witness with valid lease and matching transport peer identity IS admitted into ObservationHub.
         client.SendCultNet(new CultNetSimulationObservationMessage
         {
             MessageId = "obs-ok-1",
@@ -344,6 +380,18 @@ public sealed class CultMeshGameSessionTests
         cand.MessageId.Should().Be("obs-ok-1");
         cand.SubjectId.Should().Be("bob");
         session.ObservationHub.Observations.Should().HaveCount(1);
+    }
+
+    [Test]
+    public void SimulationFact_ComputeFactId_RejectsDelimiterInjectionInSlotComponents()
+    {
+        var candidate = new CultNetSimulationConsensusCandidate(
+            "arena\u001F1", 4, 1, "bob", "hit",
+            CultNetSimulationObservation.ComputeClaimHash("hit", "1"),
+            null, 1, 1d, 1d, hasQuorum: true);
+
+        Action compute = () => CultMeshSimulationFact.ComputeFactId(candidate);
+        compute.Should().Throw<ArgumentException>().WithMessage("*U+001F*");
     }
 
     private sealed class AllowValidSignatureVerifier : ICultMeshAuthoritySignatureVerifier

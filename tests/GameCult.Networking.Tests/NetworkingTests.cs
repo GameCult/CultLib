@@ -7218,6 +7218,100 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
+        public void CultNetSimulationConsensus_CapsForgedExtremeWeightAtMaxObservationWeight()
+        {
+            var honestHash = CultNetSimulationObservation.ComputeClaimHash("honest");
+            var forgedHash = CultNetSimulationObservation.ComputeClaimHash("forged");
+            var defaultConsensus = new CultNetSimulationConsensus(new CultNetSimulationConsensusOptions
+            {
+                MinimumWitnesses = 1,
+                MinimumWeight = 1d,
+                QuorumRatio = 0.5d
+            });
+
+            // Even with default MaxObservationWeight (100.0), 1e300 is capped at 100.0 so 101 1.0 witnesses outvote it.
+            var observations = Enumerable.Range(1, 101).Select(i => new CultNetSimulationObservation
+            {
+                WitnessRuntimeId = $"watcher-{i}",
+                ShardId = "arena",
+                ShardEpoch = 1,
+                Frame = 11,
+                SubjectId = "bob",
+                ClaimKind = "hit",
+                ClaimHash = honestHash,
+                Weight = 1d
+            }).Append(new CultNetSimulationObservation
+            {
+                WitnessRuntimeId = "watcher-forger",
+                ShardId = "arena",
+                ShardEpoch = 1,
+                Frame = 11,
+                SubjectId = "bob",
+                ClaimKind = "hit",
+                ClaimHash = forgedHash,
+                Weight = 1e300d
+            });
+
+            var defaultCandidates = defaultConsensus.BuildCandidates(observations);
+            Assert.That(defaultCandidates, Has.Count.EqualTo(1));
+            Assert.That(defaultCandidates[0].ClaimHash, Is.EqualTo(honestHash));
+            Assert.That(defaultCandidates[0].SupportWeight, Is.EqualTo(101d));
+            Assert.That(defaultCandidates[0].TotalWeight, Is.EqualTo(201d));
+            Assert.That(defaultCandidates[0].HasQuorum, Is.True);
+
+            // With MaxObservationWeight = 1.0, two 1.0 witnesses outvote a 1e300 claim.
+            var unitCapConsensus = new CultNetSimulationConsensus(new CultNetSimulationConsensusOptions
+            {
+                MinimumWitnesses = 1,
+                MinimumWeight = 1d,
+                QuorumRatio = 0.5d,
+                MaxObservationWeight = 1d
+            });
+            var unitCandidates = unitCapConsensus.BuildCandidates(
+            [
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-1",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 12,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = honestHash,
+                    Weight = 1d
+                },
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-2",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 12,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = honestHash,
+                    Weight = 1d
+                },
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-forger",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 12,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = forgedHash,
+                    Weight = 1e300d
+                }
+            ]);
+
+            Assert.That(unitCandidates, Has.Count.EqualTo(1));
+            Assert.That(unitCandidates[0].ClaimHash, Is.EqualTo(honestHash));
+            Assert.That(unitCandidates[0].SupportWeight, Is.EqualTo(2d));
+            Assert.That(unitCandidates[0].TotalWeight, Is.EqualTo(3d));
+            Assert.That(unitCandidates[0].HasQuorum, Is.True);
+        }
+
+        [Test]
         public void CultNetSimulationConsensus_EscapesDelimiterInjectionInKeys()
         {
             var claimA = CultNetSimulationObservation.ComputeClaimHash("a");

@@ -239,10 +239,13 @@ namespace GameCult.Mesh
         }
     }
 
-    public sealed class CultMeshAuthorityLeaseCatalog : ICultMeshAuthorityLeaseSource
+    public sealed class CultMeshAuthorityLeaseCatalog : ICultMeshAuthorityLeaseSource, ICultMeshAuthorityRevocationSource
     {
         private readonly object _gate = new();
         private readonly Dictionary<string, CultMeshAuthorityLease> _leases = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, long?> _revokedLeases = new(StringComparer.Ordinal);
+        private readonly Dictionary<(string VerseId, string PeerId), long> _maxEpochByScope = new();
+
         public IReadOnlyList<CultMeshAuthorityLease> Leases
         {
             get
@@ -253,11 +256,81 @@ namespace GameCult.Mesh
                 }
             }
         }
+
+        public void Revoke(string leaseId, long? authorityEpoch = null)
+        {
+            if (string.IsNullOrWhiteSpace(leaseId)) throw new ArgumentException("Value must be non-empty.", nameof(leaseId));
+            if (authorityEpoch < 0) throw new ArgumentOutOfRangeException(nameof(authorityEpoch));
+            lock (_gate)
+            {
+                var effectiveEpoch = authorityEpoch ?? (_leases.TryGetValue(leaseId, out var existing) ? existing.AuthorityEpoch : null);
+                if (_revokedLeases.TryGetValue(leaseId, out var prev))
+                {
+                    if (!prev.HasValue || !effectiveEpoch.HasValue)
+                    {
+                        _revokedLeases[leaseId] = null;
+                    }
+                    else if (effectiveEpoch.Value > prev.Value)
+                    {
+                        _revokedLeases[leaseId] = effectiveEpoch.Value;
+                    }
+                }
+                else
+                {
+                    _revokedLeases[leaseId] = effectiveEpoch;
+                }
+            }
+        }
+
+        public bool IsRevoked(string leaseId, long authorityEpoch)
+        {
+            if (string.IsNullOrWhiteSpace(leaseId)) return false;
+            lock (_gate)
+            {
+                return _revokedLeases.TryGetValue(leaseId, out var revokedEpoch) &&
+                       (!revokedEpoch.HasValue || authorityEpoch <= revokedEpoch.Value);
+            }
+        }
+
         public void Upsert(CultMeshAuthorityLease lease)
         {
             if (lease == null) throw new ArgumentNullException(nameof(lease));
+            if (string.IsNullOrWhiteSpace(lease.LeaseId)) throw new ArgumentException("LeaseId must be non-empty.", nameof(lease));
+            if (string.IsNullOrWhiteSpace(lease.PeerId)) throw new ArgumentException("PeerId must be non-empty.", nameof(lease));
+            if (string.IsNullOrWhiteSpace(lease.VerseId)) throw new ArgumentException("VerseId must be non-empty.", nameof(lease));
+
             lock (_gate)
             {
+                if (_revokedLeases.TryGetValue(lease.LeaseId, out var revokedEpoch))
+                {
+                    if (!revokedEpoch.HasValue || !lease.AuthorityEpoch.HasValue || lease.AuthorityEpoch.Value <= revokedEpoch.Value)
+                    {
+                        throw new InvalidOperationException(
+                            $"Authority lease '{lease.LeaseId}' was revoked and cannot be re-upserted.");
+                    }
+                }
+
+                if (_leases.TryGetValue(lease.LeaseId, out var existing) &&
+                    existing.AuthorityEpoch.HasValue &&
+                    (!lease.AuthorityEpoch.HasValue || lease.AuthorityEpoch.Value < existing.AuthorityEpoch.Value))
+                {
+                    throw new InvalidOperationException(
+                        $"Authority lease '{lease.LeaseId}' cannot downgrade authority epoch from {existing.AuthorityEpoch.Value}.");
+                }
+
+                if (lease.AuthorityEpoch.HasValue)
+                {
+                    var scope = (lease.VerseId, lease.PeerId);
+                    if (_maxEpochByScope.TryGetValue(scope, out var maxEpoch) &&
+                        lease.AuthorityEpoch.Value < maxEpoch)
+                    {
+                        throw new InvalidOperationException(
+                            $"Authority lease '{lease.LeaseId}' cannot downgrade authority epoch for peer '{lease.PeerId}' in verse '{lease.VerseId}' from {maxEpoch} to {lease.AuthorityEpoch.Value}.");
+                    }
+
+                    _maxEpochByScope[scope] = lease.AuthorityEpoch.Value;
+                }
+
                 _leases[lease.LeaseId] = lease;
             }
         }
