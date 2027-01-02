@@ -128,7 +128,11 @@ export interface CacheBackingStore {
   /** A store that re-stamps the write returns the storedAt it wrote; the cache then holds that stamp, not its own. */
   push(entry: CultCacheEnvelope): Promise<void | { storedAt: string }>;
   delete(entry: CultCacheEnvelope): Promise<void>;
-  pushAll?(entries: CultCacheEnvelope[], options?: PushAllOptions): Promise<void>;
+  /**
+   * Writes `entries` onto the store under its write lock. Returns the `storedAt` stamps written by key
+   * (empty when a soft flush skips an existing store), or `void` for stores that do not report stamps.
+   */
+  pushAll?(entries: CultCacheEnvelope[], options?: PushAllOptions): Promise<void | Readonly<Record<string, string>>>;
   /**
    * The record at the key as the store holds it now, with its content version, from one read; undefined when the store holds
    * none. The version is the store's own: the cache carries it from `read` to `commitIf` and never computes it.

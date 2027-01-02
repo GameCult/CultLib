@@ -53,7 +53,7 @@ type EntryLookups = {
 
 // What a conditional write requires of the record at its key: the content version its store reported (null: no record), or for a
 // cache with no store the entry it held. Every write installs a new entry object, so the identity catches an A-B-A.
-type WriteCondition = { readonly version: string | null } | { readonly held: HydratedEntry | undefined };
+type WriteCondition = { readonly version: string | null; readonly priorStoredAt?: string } | { readonly held: HydratedEntry | undefined };
 
 type HydratedEntry = CultCacheEnvelope & {
   catalogEntry: NonNullable<CultCacheEnvelope["catalogEntry"]>;
@@ -552,6 +552,11 @@ export class CultCache {
     return this.#serial(async () => (await this.#putNow(definition, key, value)).value);
   }
 
+  /**
+   * Ingests an envelope under its registered type.
+   * Store-backed writes stamp strictly later than any record they replace on disk and adopt the store's stamp;
+   * store-less caches preserve the incoming `storedAt` stamp (matching Python/Rust and `cultnet-ts` raw-put replication).
+   */
   putEnvelope<TDefinition extends AnyCultCacheDocumentDefinition>(
     definition: TDefinition,
     envelope: CultCacheEnvelope,
@@ -712,6 +717,23 @@ export class CultCache {
     return [...this.#hydrated.entries.values()].map((entry) => this.#hydrated.legacyGlobals.get(entry.type) ?? this.#toEnvelope(entry));
   }
 
+  /** Updates held `storedAt` stamps after an external `pushAll` flush so the in-memory cache matches disk. */
+  adoptStoredStamps(stamps: Readonly<Record<string, string>>): Promise<void> {
+    return this.#serial(() => {
+      for (const hydrated of this.#hydrated.entries.values()) {
+        const legacy = this.#hydrated.legacyGlobals.get(hydrated.type);
+        const storeKey = legacy?.key ?? hydrated.key;
+        const stamp = stamps[storeKey];
+        if (typeof stamp === "string" && !Number.isNaN(Date.parse(stamp))) {
+          hydrated.storedAt = stamp;
+          if (legacy !== undefined) {
+            legacy.storedAt = stamp;
+          }
+        }
+      }
+    });
+  }
+
   #registerNow(definition: AnyCultCacheDocumentDefinition): void {
     // Every registration refusal is a SchemaConflictError naming the new definition's schema id and both schema names.
     const refuse = (holder: RegisteredDefinition, claimed: CultCacheSchemaCatalogEntry, what: string) =>
@@ -821,7 +843,10 @@ export class CultCache {
     if (this.#resolveDefinitionForEnvelope(found.envelope) !== registered) {
       throw new Error(`Record ${key} is not a "${type}"; update cannot copy it.`);
     }
-    return { expected: { version: found.version }, copy: registered.formatter.decode(this.#cloneBytes(found.envelope.payload)).value };
+    return {
+      expected: { version: found.version, priorStoredAt: found.envelope.storedAt },
+      copy: registered.formatter.decode(this.#cloneBytes(found.envelope.payload)).value,
+    };
   }
 
   #putNow<TDefinition extends AnyCultCacheDocumentDefinition>(
@@ -887,11 +912,20 @@ export class CultCache {
       }
     }
     if (bumpStamp) {
-      const prior = retyped ?? this.#hydrated.entries.get(this.#entryId(entry.type, entry.key));
-      if (prior !== undefined) {
-        const bumped = laterStoredAt(entry.storedAt, prior.storedAt);
-        entry = { ...entry, storedAt: bumped };
-        hydrated.storedAt = bumped;
+      const priorStamps = [
+        retyped?.storedAt,
+        this.#hydrated.entries.get(this.#entryId(entry.type, entry.key))?.storedAt,
+        expected !== undefined && "priorStoredAt" in expected ? expected.priorStoredAt : undefined,
+      ];
+      let stamped = entry.storedAt;
+      for (const prior of priorStamps) {
+        if (prior !== undefined) {
+          stamped = laterStoredAt(stamped, prior);
+        }
+      }
+      if (stamped !== entry.storedAt) {
+        entry = { ...entry, storedAt: stamped };
+        hydrated.storedAt = stamped;
       }
     }
     const hasUniqueIndex = registered.indexAccessors.size > 0;

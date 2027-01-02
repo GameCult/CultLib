@@ -2232,6 +2232,86 @@ namespace GameCult.Einherjar.Tests
             }
         }
 
+        [Test]
+        public void BuiltinBrains_NonFiniteHealthRatio_OverridesGoapUnblockSubPlan_AndUtilityCommitmentHysteresis()
+        {
+            var selfPos = new Vector3(100f, 0f, 100f);
+            var enemy = new EinheriContact(
+                10UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                new Vector3(130f, 0f, 100f),
+                threatScore: 1f,
+                isLiveSensed: true);
+
+            // 1. UtilityEinherjarBrain: even with huge custom commitmentHysteresis committed to EngageEnemy,
+            //    non-finite HealthRatio must suppress commitment bonus on non-retreat actions and choose RetreatAndRepair.
+            var utility = new UtilityEinherjarBrain(commitmentHysteresis: 5.0f);
+            utility.Reset(1, 1, 1);
+            var healthySelf = new EinheriSelfState(
+                selfPos, Vector3.Zero, Vector3.UnitX,
+                healthRatio: 1.0f, heatOrResourceLoad: 0f,
+                maxSpeed: 20f, maxWeaponRange: 120f, preferredRange: 55f, is3D: false, canFire: true);
+            utility.Decide(new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), healthySelf, new[] { enemy }))
+                .Kind.Should().BeOneOf(TacticalIntentKind.EngageTarget, TacticalIntentKind.OrbitOrFlank);
+
+            var nanSelf = new EinheriSelfState(
+                selfPos, Vector3.Zero, Vector3.UnitX,
+                healthRatio: float.NaN, heatOrResourceLoad: 0f,
+                maxSpeed: 20f, maxWeaponRange: 120f, preferredRange: 55f, is3D: false, canFire: true);
+            utility.Decide(new EinheriObservation(new EinheriTickContext(2, 1f / 60f, 0.1f, 1, 1, 1), nanSelf, new[] { enemy }))
+                .Kind.Should().Be(TacticalIntentKind.RetreatAndRepair);
+
+            // 2. GoapEinherjarBrain: both Blocked feedback triggering a blocker-clear sub-plan AND an active _hasUnblockSubPlan
+            //    must be preempted/cleared when HealthRatio is non-finite.
+            var ontBuilder = new SmartObjectOntologyBuilder();
+            var gateArch = ontBuilder.DefineArchetype<PlanTestVerb>(interactionRange: 4f);
+            var gateVar = gateArch.AddStateVar<PlanTestState>();
+            gateArch.When(gateVar.Is(PlanTestState.A), SmartObjectWorldEffects.BlocksNavigation);
+            gateArch.AddAffordance(PlanTestVerb.DirectToC, when: gateVar.Is(PlanTestState.A), then: gateVar.Set(PlanTestState.Clear), cost: 1f);
+            SmartObjectOntology ont = ontBuilder.Build();
+            SmartObjectSnapshot gateSnap = gateArch.Snapshot(gateVar.Set(PlanTestState.A));
+
+            var blocker = new EinheriContact(
+                55UL,
+                EinheriContactKind.Objective,
+                EinheriContactFlags.Visible,
+                new Vector3(110f, 0f, 100f),
+                smartObject: gateSnap);
+            var blockedFeedback = EinheriExecutionFeedback.Blocked(
+                TacticalIntentKind.MoveTo,
+                targetHandle: 10UL,
+                failureReason: EinheriFailureReason.Obstructed,
+                blockerHandle: 55UL);
+
+            // Case 2a: fresh Blocked feedback with NaN HealthRatio must not enter blocker-interact sub-plan.
+            var goap = new GoapEinherjarBrain();
+            goap.Reset(1, 1, 1);
+            goap.Decide(new EinheriObservation(
+                    new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                    nanSelf,
+                    new[] { enemy, blocker },
+                    lastFeedback: blockedFeedback,
+                    ontology: ont))
+                .Kind.Should().Be(TacticalIntentKind.RetreatAndRepair);
+
+            // Case 2b: active _hasUnblockSubPlan started while healthy must clear when HealthRatio becomes NaN.
+            goap.Reset(1, 1, 1);
+            goap.Decide(new EinheriObservation(
+                    new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                    healthySelf,
+                    new[] { enemy, blocker },
+                    lastFeedback: blockedFeedback,
+                    ontology: ont))
+                .Kind.Should().Be(TacticalIntentKind.InteractObjective);
+            goap.Decide(new EinheriObservation(
+                    new EinheriTickContext(2, 1f / 60f, 0.1f, 1, 1, 1),
+                    nanSelf,
+                    new[] { enemy, blocker },
+                    ontology: ont))
+                .Kind.Should().Be(TacticalIntentKind.RetreatAndRepair);
+        }
+
         private enum PlanTestState { A, B, C, Clear }
         private enum PlanTestVerb { DirectToC, StepB, StepC, ClearFromC }
 

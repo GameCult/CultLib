@@ -157,16 +157,22 @@ namespace GameCult.Einherjar.BuiltinBrains
             _blocked.TickTimers(dt);
             _patrolAngle += dt * 0.35f * _sideSign;
 
+            bool nonFiniteHealth = !float.IsFinite(obs.Self.HealthRatio);
             bool urgentPreempt = IsZoneOrOrdnanceUrgent(in obs, in _blocked);
-            if (urgentPreempt)
+            if (urgentPreempt || nonFiniteHealth)
             {
                 _hasUnblockSubPlan = false;
                 _unblockBlockerHandle = 0;
                 _unblockEffect = SmartObjectWorldEffects.None;
-                if (obs.LastFeedback.Status == EinheriIntentStatus.InvalidHandle ||
+                if (nonFiniteHealth ||
+                    obs.LastFeedback.Status == EinheriIntentStatus.InvalidHandle ||
                     obs.LastFeedback.Status == EinheriIntentStatus.Unsupported)
                 {
-                    _blocked.RecordFeedback(in obs.LastFeedback);
+                    if (_blocked.RecordFeedback(in obs.LastFeedback))
+                    {
+                        _sideSign = -_sideSign;
+                        _replanTimer = 0f;
+                    }
                 }
             }
             else if (_hasUnblockSubPlan)

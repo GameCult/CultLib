@@ -12,7 +12,7 @@ import { CultCache } from "../src/cult-cache";
 import { defineDocumentRegistry, defineDocumentType, documentPayloadBytes, documentPayloadFromBytes } from "../src/document";
 import { SingleFileMessagePackBackingStore, readSingleFileStore } from "../src/single-file-messagepack-backing-store";
 import { SchemaConflictError, schemaIdForEnvelope } from "../src/store-format";
-import type { CacheBackingStore } from "../src/types";
+import type { CacheBackingStore, CultCacheEnvelope } from "../src/types";
 import { envelopeOf, memoryStore, read, surfaceDocument } from "./union-surface-fixture";
 
 // CultCache.update: read the record and its content version from the store, apply a function to a copy, commit only if the
@@ -632,4 +632,96 @@ test("same-bytes rewrite via put and update with a pinned clock mints a strictly
     await memoryOnly.put(counterDocument, KEY, { value: 1 });
     assert.equal(memoryOnly.getEnvelope(counterDocument, KEY)!.storedAt, "2026-03-04T05:06:07.001Z");
   });
+});
+
+test("same-bytes rewrite via putGlobal, pushAllUnchanged, and putEnvelope mints a strictly later storedAt", async () => {
+  await withDirectory(async (path) => {
+    const pinned = () => new Date("2026-03-04T05:06:07.000Z");
+    const indexedDoc = defineDocumentType({
+      type: "update.indexed_bump",
+      schemaId: "update.indexed_bump.v1",
+      schemaName: "update.indexed_bump",
+      schemaVersion: "update.indexed_bump.v1",
+      schema: z.object({ sku: z.string(), count: z.number().int() }),
+      indexes: { Sku: (v) => v.sku },
+    });
+    const store = new SingleFileMessagePackBackingStore(path);
+    const cache = new CultCache({ clock: pinned });
+    cache.registerDocumentType(settingsDocument);
+    cache.registerDocumentType(indexedDoc);
+    cache.registerDocumentType(counterDocument);
+    await cache.addGenericBackingStore(store);
+    await cache.pullAllBackingStores();
+
+    // 1. putGlobal same-bytes rewrite bumps storedAt.
+    await cache.putGlobal(settingsDocument, { theme: "dark" });
+    const g1 = cache.getGlobalEnvelope(settingsDocument)!.storedAt;
+    await cache.putGlobal(settingsDocument, { theme: "dark" });
+    const g2 = cache.getGlobalEnvelope(settingsDocument)!.storedAt;
+    assert.ok(Date.parse(g2) > Date.parse(g1), "putGlobal same-bytes rewrite bumps storedAt");
+    assert.equal(readSingleFileStore(path).envelopes.find((e) => e.key === CultCache.GLOBAL_KEY)!.storedAt, g2);
+
+    // 2. Indexed type routed through pushAllUnchanged bumps storedAt on same-bytes rewrite.
+    await cache.put(indexedDoc, "idx:1", { sku: "SKU-1", count: 1 });
+    const i1 = cache.getEnvelope(indexedDoc, "idx:1")!.storedAt;
+    await cache.put(indexedDoc, "idx:1", { sku: "SKU-1", count: 1 });
+    const i2 = cache.getEnvelope(indexedDoc, "idx:1")!.storedAt;
+    assert.ok(Date.parse(i2) > Date.parse(i1), "pushAllUnchanged same-bytes rewrite bumps storedAt");
+    const directPushUnchanged = await store.pushAllUnchanged([cache.getRequiredEnvelope(indexedDoc, "idx:1")]);
+    assert.equal(directPushUnchanged.outcome, "committed");
+    assert.ok(Date.parse(directPushUnchanged.stamps[0]!) > Date.parse(i2));
+
+    // 3. putEnvelope on a store-backed cache bumps storedAt and installs the store stamp.
+    await cache.put(counterDocument, KEY, { value: 5 });
+    const c1 = cache.getEnvelope(counterDocument, KEY)!.storedAt;
+    const staleEnvelope = { ...cache.getRequiredEnvelope(counterDocument, KEY) };
+    await cache.putEnvelope(counterDocument, staleEnvelope);
+    const c2 = cache.getEnvelope(counterDocument, KEY)!.storedAt;
+    assert.ok(Date.parse(c2) > Date.parse(c1), "store-backed putEnvelope same-bytes rewrite bumps storedAt");
+    assert.equal(readSingleFileStore(path).envelopes.find((e) => e.key === KEY)!.storedAt, c2);
+
+    // 4. Store-less putEnvelope preserves the incoming stamp (replication contract).
+    const storeless = new CultCache({ clock: pinned });
+    storeless.registerDocumentType(counterDocument);
+    await storeless.putEnvelope(counterDocument, { ...staleEnvelope, storedAt: "2026-01-01T00:00:00.000Z" });
+    await storeless.putEnvelope(counterDocument, { ...staleEnvelope, storedAt: "2025-01-01T00:00:00.000Z" });
+    assert.equal(storeless.getEnvelope(counterDocument, KEY)!.storedAt, "2025-01-01T00:00:00.000Z");
+  });
+});
+
+test("update bumps storedAt past max(found.envelope.storedAt, hydrated.storedAt) even on a custom store that echoes entry.storedAt", async () => {
+  const pinned = () => new Date("2026-03-04T05:06:07.000Z");
+  const seedEnvelope: CultCacheEnvelope = {
+    key: KEY,
+    type: counterDocument.type,
+    payload: documentPayloadFromBytes(encode({ value: 1 })),
+    storedAt: "2026-03-04T05:06:07.000Z",
+    schemaId: counterDocument.schemaId,
+  };
+  let storeRecord: CultCacheEnvelope = { ...seedEnvelope };
+  let storeVersion = "v1";
+  const customStore: CacheBackingStore = {
+    pullAll: async () => [{ ...storeRecord }],
+    push: async (entry) => { storeRecord = { ...entry }; return { storedAt: entry.storedAt }; },
+    delete: async () => {},
+    read: async (key) => key === KEY ? { envelope: { ...storeRecord }, version: storeVersion } : undefined,
+    commitIf: async (entry, expectedVersion) => {
+      if (expectedVersion !== storeVersion) return { outcome: "mismatch" };
+      storeRecord = { ...entry };
+      storeVersion = "v2";
+      return { outcome: "committed", storedAt: entry.storedAt };
+    },
+  };
+
+  const cache = new CultCache({ clock: pinned });
+  cache.registerDocumentType(counterDocument);
+  await cache.addGenericBackingStore(customStore);
+  await cache.pullAllBackingStores();
+
+  // Simulate another writer advancing the store's storedAt past hydrated without this cache pulling.
+  storeRecord = { ...storeRecord, storedAt: "2099-01-01T00:00:00.000Z" };
+  const result = await cache.update(counterDocument, KEY, (current) => ({ value: current!.value }));
+  assert.equal(result.outcome, "updated");
+  assert.equal(cache.getEnvelope(counterDocument, KEY)!.storedAt, "2099-01-01T00:00:00.001Z");
+  assert.equal(storeRecord.storedAt, "2099-01-01T00:00:00.001Z");
 });

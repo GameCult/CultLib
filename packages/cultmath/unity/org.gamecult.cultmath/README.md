@@ -21,14 +21,15 @@ not need `csc.rsp` language overrides or an asmdef propagation shim.
 
 ## Runtime & Licensing Model
 
-- **Pure managed C# / Burst-compatible (no native P/Invoke dependency):**
-  `org.gamecult.cultmath` on Unity and IL2CPP ships pure managed C# (`CultMath.dll`
-  for `netstandard2.1` plus the `CultMath.UnityBridge` managed conversion
-  assembly) and HLSL shader mirrors. It has no native plugin or P/Invoke
-  dependency; the `cultmath-core` native Rust library (`cultmath_core`) is
-  desktop/native only (`Voronoi.SampleTones` falls back to its managed parity
-  path whenever `cultmath_core` is absent, and Unity/IL2CPP builds never bundle
-  or require `cultmath_core`).
+- **Pure managed `netstandard2.1` C# (zero native P/Invoke dependency):**
+  `org.gamecult.cultmath` on Unity and IL2CPP ships pure managed `netstandard2.1`
+  C# (`CultMath.dll`, compiled with `CULTMATH_MANAGED_ONLY`, plus the
+  `CultMath.UnityBridge` managed conversion assembly) and HLSL shader mirrors.
+  The core scalar/struct math is Burst-friendly, while `org.gamecult.cultmath`
+  carries no `[BurstCompile]` integration and emits zero native plugin or
+  P/Invoke references (`cultmath_core`). The `cultmath-core` native Rust library
+  is desktop/native only; in Unity, `Voronoi.SampleTones` runs the pure managed
+  parity path (`Voronoi.NativeAvailable` is `false`).
 - **Single combined assembly + HLSL entry point (`MIT AND MPL-2.0 AND Apache-2.0`):**
   CultMath ships as a single combined assembly (`CultMath.dll`) alongside the
   `Shaders/CultMath.hlsl` entry point (and its included HLSL files) under the

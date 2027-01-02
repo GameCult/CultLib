@@ -119,8 +119,8 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
     });
   }
 
-  async pushAll(entries: CultCacheEnvelope[], options: PushAllOptions = {}): Promise<void> {
-    await this.#enqueue(async () => {
+  async pushAll(entries: CultCacheEnvelope[], options: PushAllOptions = {}): Promise<Record<string, string>> {
+    return this.#enqueue(async () => {
       // A flush writes `entries` onto the store as it is under the lock, the way a push does: a record under the same key
       // is replaced and no other is removed, so a cache whose image is stale (or empty, never pulled) cannot drop what
       // another writer added. The store is read by the same reader as `pullAll`, so one it would refuse (not exactly one
@@ -129,7 +129,7 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
       // The reader owns the verdict on what is at the path: a dangling link is refused here as it is for open and push.
       const disk = this.#readDisk();
       if (options.soft && !disk.absent) {
-        return;
+        return {};
       }
 
       this.#format = disk.format;
@@ -139,9 +139,12 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
       const supplied = [...new Map(entries.map((entry) => [entry.key, entry])).values()];
       requireOneTypePerKey(this.filePath, entries, held);
       const written = await this.#writeAll(supplied, held);
+      const stamps: Record<string, string> = {};
       for (const entry of written) {
         this.#lastRead.set(entry.key, recordVersion(entry));
+        stamps[entry.key] = entry.storedAt;
       }
+      return stamps;
     });
   }
 

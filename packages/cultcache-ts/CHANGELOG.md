@@ -11,7 +11,7 @@ All notable changes to `@gamecult/cultcache-ts` are recorded here, following
 
 ### Changed
 
-- Every replacing write (`put`, `putGlobal`, `update`, `push`, `pushAll`, `pushAllUnchanged`, `commitIf`) now bumps `storedAt` strictly later than the record it replaces, even when payload bytes and schema id are unchanged, matching C# (`CultCache`), Rust (`cultcache-rs`), and Python (`cultcache-py`).
+- Every replacing write (`put`, `putGlobal`, `update`, `push`, `pushAll`, `pushAllUnchanged`, `commitIf`, and store-backed `putEnvelope`) now bumps `storedAt` strictly later than the record it replaces, even when payload bytes and schema id are unchanged, matching C# (`CultCache`), Rust (`cultcache-rs`), and Python (`cultcache-py`). Store-less `putEnvelope` preserves the incoming `storedAt` for replication vectors. `update` bumps past `max(found.envelope.storedAt, hydrated.storedAt)`. `SingleFileMessagePackBackingStore.pushAll` returns the written `storedAt` map by key and `CultCache.adoptStoredStamps` syncs those stamps into memory after a flush.
 
 ## [0.16.0] - 2026-11-14
 

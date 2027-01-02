@@ -2054,6 +2054,8 @@ namespace GameCult.Networking
 
         private string CanonicalWireSchemaId(string schemaId)
         {
+            if (string.IsNullOrEmpty(schemaId))
+                return schemaId ?? string.Empty;
             try
             {
                 return _documents.WireSchemaId(_cache.Registry.GetRequiredBySchemaId(schemaId));

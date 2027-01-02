@@ -349,14 +349,18 @@ write-through and `Flush(flushToDisk: true)` before replacing the store file
   held). Where POSIX rename semantics are unsupported (e.g., FAT, exFAT, or
   pre-Windows 10 1607) or unresolved, it falls back to `MoveFileExW` with
   `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`, and finally `File.Replace`
-  if `MoveFileExW` itself does not resolve.
-- **Crash-durability posture:** On POSIX hosts, `StoreReplace` follows the
-  rename with `fsync` on the parent directory. On **Windows**, the staged file
-  is flushed to disk (`Flush(true)`), and the rename is atomic via NTFS,
-  **without a full `fsync`-directory barrier** on Windows after the rename.
-  On a sudden power loss or kernel crash, the file itself is never torn
-  mid-write, but the directory entry swap is not behind an explicit directory
-  flush barrier on Windows and could still resolve to the prior generation.
+  (or `File.Move` when the destination does not yet exist) if `MoveFileExW`
+  itself does not resolve.
+- **Crash-durability posture:** On POSIX hosts, `StoreReplace` uses
+  `File.Replace` (or `File.Move` when the destination does not yet exist) and
+  follows it with silent best-effort `fsync` on the parent directory
+  (`SyncParentDirectory`, ignoring missing libc entry points or directory
+  `open`/`fsync` failures). On **Windows**, the staged file is flushed to disk
+  (`Flush(true)`), and the rename is atomic via NTFS, **without a full
+  `fsync`-directory barrier** on Windows after the rename. On a sudden power
+  loss or kernel crash, the file itself is never torn mid-write, but the
+  directory entry swap is not behind an explicit directory flush barrier on
+  Windows and could still resolve to the prior generation.
 
 ## Schema migration diagnostics
 

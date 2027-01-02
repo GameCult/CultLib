@@ -93,9 +93,11 @@ namespace GameCult.Einherjar.BuiltinBrains
 
             SensedTargets sensed = BuiltinBrainHelpers.Sense(in obs, in _blocked);
 
+            bool hasFiniteHealth = float.IsFinite(obs.Self.HealthRatio);
+
             ActionKind bestAction = ActionKind.Patrol;
             ulong bestHandle = 0;
-            float bestScore = 0.08f + (_committedAction == ActionKind.Patrol ? _commitmentHysteresis * 0.5f : 0f);
+            float bestScore = 0.08f + (hasFiniteHealth && _committedAction == ActionKind.Patrol ? _commitmentHysteresis * 0.5f : 0f);
 
             // 1. Escape contracting zone.
             if (obs.Zone.HasActiveZone)
@@ -105,7 +107,10 @@ namespace GameCult.Einherjar.BuiltinBrains
                     : UtilityCurves.Inverse(obs.Zone.SignedDistanceToEdge / 25f);
                 float urgency = float.IsFinite(obs.Zone.Urgency) ? UtilityCurves.Clamp01(obs.Zone.Urgency) : 0f;
                 float score = UtilityCurves.Compensate(MathF.Max(urgency, edgeRisk), 2) * 1.15f;
-                score += CommitmentBonus(ActionKind.EscapeZone, 0);
+                if (hasFiniteHealth)
+                {
+                    score += CommitmentBonus(ActionKind.EscapeZone, 0);
+                }
                 if (score > bestScore)
                 {
                     bestScore = score;
@@ -119,7 +124,10 @@ namespace GameCult.Einherjar.BuiltinBrains
             {
                 float prox = UtilityCurves.Inverse(sensed.OrdnanceDist / 30f);
                 float score = UtilityCurves.Logistic(prox, steepness: 8f, midpoint: 0.45f) * 1.05f;
-                score += CommitmentBonus(ActionKind.EvadeOrdnance, sensed.Ordnance.HandleId);
+                if (hasFiniteHealth)
+                {
+                    score += CommitmentBonus(ActionKind.EvadeOrdnance, sensed.Ordnance.HandleId);
+                }
                 if (score > bestScore)
                 {
                     bestScore = score;
@@ -129,7 +137,6 @@ namespace GameCult.Einherjar.BuiltinBrains
             }
 
             // 3. Retreat & repair when hull is low or overheated (non-finite health fails closed as damaged).
-            bool hasFiniteHealth = float.IsFinite(obs.Self.HealthRatio);
             bool hasFiniteHeat = float.IsFinite(obs.Self.HeatOrResourceLoad);
             float lowHull = hasFiniteHealth ? UtilityCurves.Inverse(obs.Self.HealthRatio, slope: 1.5f) : 1f;
             float highHeat = hasFiniteHeat ? UtilityCurves.Quadratic(obs.Self.HeatOrResourceLoad, 2f) : 0f;
@@ -167,7 +174,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                 bool needFlank = !sensed.Enemy.HasLineOfSight || sensed.EnemyDist < obs.Self.PreferredRange * 0.65f;
                 ActionKind combatKind = needFlank ? ActionKind.OrbitFlank : ActionKind.EngageEnemy;
                 float combatScore = UtilityCurves.Compensate(raw, 3) * 0.95f * combatReadiness
-                    + CommitmentBonus(combatKind, sensed.Enemy.HandleId);
+                    + (hasFiniteHealth ? CommitmentBonus(combatKind, sensed.Enemy.HandleId) : 0f);
 
                 if (combatScore > bestScore)
                 {
@@ -183,7 +190,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                 float maxRange = MathF.Max(10f, obs.Self.MaxWeaponRange);
                 float rangeFit = 1f - UtilityCurves.Normalize(sensed.StructureDist, 0f, maxRange * 1.6f);
                 float structScore = UtilityCurves.Compensate(rangeFit * MathF.Max(0.4f, sensed.Structure.ValueScore), 2) * 0.72f * combatReadiness
-                    + CommitmentBonus(ActionKind.AttackStructure, sensed.Structure.HandleId);
+                    + (hasFiniteHealth ? CommitmentBonus(ActionKind.AttackStructure, sensed.Structure.HandleId) : 0f);
                 if (structScore > bestScore)
                 {
                     bestScore = structScore;
@@ -200,7 +207,7 @@ namespace GameCult.Einherjar.BuiltinBrains
                     ? 0.05f
                     : UtilityCurves.Clamp01(0.30f + sensed.Loot.ValueScore * 0.55f);
                 float lootScore = UtilityCurves.Compensate(distFactor * valFactor, 2) * 0.68f
-                    + CommitmentBonus(ActionKind.LootNearest, sensed.Loot.HandleId);
+                    + (hasFiniteHealth ? CommitmentBonus(ActionKind.LootNearest, sensed.Loot.HandleId) : 0f);
                 if (lootScore > bestScore)
                 {
                     bestScore = lootScore;
@@ -214,7 +221,7 @@ namespace GameCult.Einherjar.BuiltinBrains
             {
                 float distFactor = UtilityCurves.Inverse(sensed.ObjectiveDist / 160f);
                 float objScore = UtilityCurves.Compensate(distFactor * UtilityCurves.Clamp01(0.5f + sensed.Objective.ValueScore * 0.4f), 2) * 0.70f
-                    + CommitmentBonus(ActionKind.InteractObjective, sensed.Objective.HandleId);
+                    + (hasFiniteHealth ? CommitmentBonus(ActionKind.InteractObjective, sensed.Objective.HandleId) : 0f);
                 if (objScore > bestScore)
                 {
                     bestScore = objScore;

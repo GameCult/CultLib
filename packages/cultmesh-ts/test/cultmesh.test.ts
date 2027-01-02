@@ -143,6 +143,20 @@ test("CultMesh TS flush of a node that loaded a legacy-key global leaves the sto
   assert.deepEqual(reopened.cache.getRequiredGlobal(settings), { theme: "iron" });
 });
 
+test("CultMesh TS flush(false) syncs bumped storedAt stamps back into the cache", async () => {
+  const filePath = join(await mkdtemp(join(tmpdir(), "cultmesh-ts-flush-sync-")), "node.ccmp");
+  const node = await CultMesh.startNode(filePath, { documents: [noteDocument] });
+  await node.put(noteDocument, "note:sync", { noteId: "note:sync", body: "same" });
+  const before = node.cache.getRequiredEnvelope(noteDocument, "note:sync").storedAt;
+
+  await node.flush(false);
+  const inCacheAfterFlush = node.cache.getRequiredEnvelope(noteDocument, "note:sync").storedAt;
+  const onDiskAfterFlush = (await new SingleFileMessagePackBackingStore(filePath).read("note:sync"))!.envelope.storedAt;
+
+  assert.ok(Date.parse(inCacheAfterFlush) > Date.parse(before));
+  assert.equal(inCacheAfterFlush, onDiskAfterFlush);
+});
+
 test("CultMesh TS document handles hide local cache plumbing behind typed reactive reads", async () => {
   const filePath = join(await mkdtemp(join(tmpdir(), "cultmesh-ts-doc-")), "node.ccmp");
   const node = await CultMesh.startNode(filePath, {

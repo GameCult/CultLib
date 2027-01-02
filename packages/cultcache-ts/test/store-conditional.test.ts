@@ -14,8 +14,8 @@ import { schemaIdForEnvelope } from "../src/store-format";
 import type { CultCacheEnvelope } from "../src/types";
 
 // The store owns the content version and the conditional verdict (variants:ruling:write-set-content-version-declared-ownership):
-// read reports a record with its version, commitIf writes only while the version holds, and a write that replaces a record
-// is stamped later than it (variants:ruling:storedat-on-change).
+// read reports a record with its version, commitIf writes only while the version holds, and every write that replaces a record
+// is stamped later than it (cultlib-gaps:ruling:cultcache-ts-storedat-and-windows-posix-rename).
 
 function findVectors(from: string): string {
   for (let dir = from; ; dir = resolve(dir, "..")) {
