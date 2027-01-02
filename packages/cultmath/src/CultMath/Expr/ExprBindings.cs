@@ -22,6 +22,7 @@ public sealed class ExprBindings
     /// </summary>
     public static ExprBindings Bind(ExprGraph graph, IReadOnlyDictionary<string, float>? overrides = null)
     {
+        if (graph is null) throw new ArgumentNullException(nameof(graph));
         var values = new float[graph.ParamNames.Count];
         for (var i = 0; i < values.Length; i++) values[i] = BitConverter.Int32BitsToSingle(graph.ParamDefaultBits[i]);
         if (overrides is not null)

@@ -663,10 +663,13 @@ public sealed class MathTests
     }
 
     [Fact]
-    public void VoronoiProbesInternalLibraryAfterDllNotFoundException()
+    public void VoronoiProbesOnlyCultMathCoreAndOmitsInternalDllImport()
     {
         var asmPath = typeof(Voronoi).Assembly.Location;
-        var alc = new System.Runtime.Loader.AssemblyLoadContext("voronoi-internal-probe", isCollectible: true);
+        var dllBytes = System.IO.File.ReadAllBytes(asmPath);
+        Assert.Equal(-1, dllBytes.AsSpan().IndexOf(System.Text.Encoding.UTF8.GetBytes("__Internal")));
+
+        var alc = new System.Runtime.Loader.AssemblyLoadContext("voronoi-dllnotfound-probe", isCollectible: true);
         try
         {
             var probed = new List<string>();
@@ -689,12 +692,12 @@ public sealed class MathTests
             var b = (byte)colorType.GetProperty("b")!.GetValue(colorObj)!;
             var a = (byte)colorType.GetProperty("a")!.GetValue(colorObj)!;
 
-            Assert.Equal(new[] { "cultmath_core", "__Internal" }, probed);
+            Assert.Equal(new[] { "cultmath_core" }, probed);
             Assert.False((bool)nativeAvailableProp.GetValue(null)!);
 
-            // Subsequent calls must not re-probe once both failed.
+            // Subsequent calls must not re-probe once cultmath_core failed.
             _ = sampleTone.Invoke(null, new object[] { 10.0f, 20.0f, 1080.0f, 12, Enum.ToObject(toneType, (byte)CultMathTone.Header), 8.0f });
-            Assert.Equal(2, probed.Count);
+            Assert.Single(probed);
 
             var expected = Voronoi.SampleTone(10.0f, 20.0f, 1080.0f, 12, CultMathTone.Header, 8.0f);
             Assert.Equal((expected.r, expected.g, expected.b, expected.a), (r, g, b, a));

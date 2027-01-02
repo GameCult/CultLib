@@ -26,12 +26,15 @@ public static class BatchMath
         Span<float> accelerationY)
     {
         ValidateEqualLengths(positionX.Length, positionY.Length, accelerationX.Length, accelerationY.Length);
-        if (MemoryMarshal.AsBytes(accelerationX).Overlaps(MemoryMarshal.AsBytes(positionX)) ||
-            MemoryMarshal.AsBytes(accelerationX).Overlaps(MemoryMarshal.AsBytes(positionY)) ||
-            MemoryMarshal.AsBytes(accelerationY).Overlaps(MemoryMarshal.AsBytes(positionX)) ||
-            MemoryMarshal.AsBytes(accelerationY).Overlaps(MemoryMarshal.AsBytes(positionY)))
+        var accXBytes = MemoryMarshal.AsBytes(accelerationX);
+        var accYBytes = MemoryMarshal.AsBytes(accelerationY);
+        if (accXBytes.Overlaps(MemoryMarshal.AsBytes(positionX)) ||
+            accXBytes.Overlaps(MemoryMarshal.AsBytes(positionY)) ||
+            accYBytes.Overlaps(MemoryMarshal.AsBytes(positionX)) ||
+            accYBytes.Overlaps(MemoryMarshal.AsBytes(positionY)) ||
+            accXBytes.Overlaps(accYBytes))
         {
-            throw new ArgumentException("CultMath batch acceleration spans must not overlap position spans.");
+            throw new ArgumentException("CultMath batch acceleration spans must not overlap position spans or each other.");
         }
 
         if (!(radius > 0.0f) || !float.IsFinite(radius) || !float.IsFinite(strength) || strength == 0.0f || positionX.Length == 0)

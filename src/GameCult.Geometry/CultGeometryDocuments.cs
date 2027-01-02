@@ -1,5 +1,5 @@
 using System;
-using System.Buffers;
+using System.Buffers.Text;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -49,10 +49,19 @@ namespace GameCult.Geometry
         public static CultRecordKey CreateRecordKey(CultGeometryDomainDocument domain)
         {
             if (domain == null) throw new ArgumentNullException(nameof(domain));
-            return new CultRecordKey("geometry:domain:" + StableHash(
-                domain.RootKey ?? string.Empty,
-                domain.SourceRuntime ?? string.Empty,
-                domain.Root?.StableFingerprint() ?? string.Empty));
+
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            Span<byte> buffer = stackalloc byte[4096];
+            var encoder = Encoding.UTF8.GetEncoder();
+            ReadOnlySpan<byte> separator = stackalloc byte[] { 0x1f };
+
+            AppendUtf8(hash, domain.RootKey ?? string.Empty, buffer, encoder);
+            hash.AppendData(separator);
+            AppendUtf8(hash, domain.SourceRuntime ?? string.Empty, buffer, encoder);
+            hash.AppendData(separator);
+            domain.Root?.AppendStableFingerprint(hash, buffer, encoder);
+
+            return new CultRecordKey("geometry:domain:" + FormatSha256Hex(hash));
         }
     }
 
@@ -87,47 +96,189 @@ namespace GameCult.Geometry
         [Key(6)]
         public CultGeometryDomainNode[] Children { get; set; } = Array.Empty<CultGeometryDomainNode>();
 
+        private const int MaxUnfoldedFingerprintChars = 16 * 1024 * 1024;
+
         public string StableFingerprint()
         {
-            return StableFingerprint(new HashSet<CultGeometryDomainNode>(ReferenceComparer.Instance));
+            var (rootLength, memo) = MeasureAndValidateGraph();
+            var builder = new StringBuilder((int)rootLength);
+            var stack = new Stack<EmitFrame>();
+            stack.Push(EmitFrame.ForNode(this));
+
+            while (stack.Count > 0)
+            {
+                var frame = stack.Pop();
+                if (frame.IsSeparator)
+                {
+                    builder.Append('\u001e');
+                    continue;
+                }
+
+                var node = frame.Node!;
+                builder.Append(memo[node].Prefix);
+                var children = node.Children ?? Array.Empty<CultGeometryDomainNode>();
+                for (var i = children.Length - 1; i >= 0; i--)
+                {
+                    var child = children[i];
+                    if (child != null)
+                    {
+                        stack.Push(EmitFrame.ForNode(child));
+                    }
+
+                    stack.Push(EmitFrame.Separator);
+                }
+            }
+
+            return builder.ToString();
         }
 
-        private string StableFingerprint(HashSet<CultGeometryDomainNode> ancestors)
+        internal void AppendStableFingerprint(IncrementalHash hash, Span<byte> utf8Buffer, Encoder encoder)
         {
-            if (!ancestors.Add(this))
-            {
-                throw new InvalidOperationException("Cycle detected in CultGeometryDomainNode graph.");
-            }
+            var (_, memo) = MeasureAndValidateGraph();
+            ReadOnlySpan<byte> fieldSeparator = stackalloc byte[] { 0x1e };
+            var stack = new Stack<EmitFrame>();
+            stack.Push(EmitFrame.ForNode(this));
 
-            try
+            while (stack.Count > 0)
             {
-                var claims = Claims ?? Array.Empty<CultGeometryFeatureClaim>();
-                var children = Children ?? Array.Empty<CultGeometryDomainNode>();
-                var parts = new string[5 + claims.Length + children.Length];
-                parts[0] = Name ?? string.Empty;
-                parts[1] = Kind ?? string.Empty;
-                parts[2] = StableVector(Translation);
-                parts[3] = StableVector(RotationXyzw);
-                parts[4] = Seed.ToString(CultureInfo.InvariantCulture);
-
-                var offset = 5;
-                for (var i = 0; i < claims.Length; i++)
+                var frame = stack.Pop();
+                if (frame.IsSeparator)
                 {
-                    parts[offset + i] = claims[i]?.StableFingerprint() ?? string.Empty;
+                    hash.AppendData(fieldSeparator);
+                    continue;
                 }
 
-                offset += claims.Length;
-                for (var i = 0; i < children.Length; i++)
+                var node = frame.Node!;
+                AppendUtf8(hash, memo[node].Prefix, utf8Buffer, encoder);
+                var children = node.Children ?? Array.Empty<CultGeometryDomainNode>();
+                for (var i = children.Length - 1; i >= 0; i--)
                 {
-                    parts[offset + i] = children[i]?.StableFingerprint(ancestors) ?? string.Empty;
-                }
+                    var child = children[i];
+                    if (child != null)
+                    {
+                        stack.Push(EmitFrame.ForNode(child));
+                    }
 
-                return StableArray(parts);
+                    stack.Push(EmitFrame.Separator);
+                }
             }
-            finally
+        }
+
+        private (long RootLength, Dictionary<CultGeometryDomainNode, NodeFingerprintData> Memo) MeasureAndValidateGraph()
+        {
+            var memo = new Dictionary<CultGeometryDomainNode, NodeFingerprintData>(ReferenceComparer.Instance);
+            var ancestors = new HashSet<CultGeometryDomainNode>(ReferenceComparer.Instance);
+            var stack = new Stack<(CultGeometryDomainNode Node, bool Expanded)>();
+            stack.Push((this, false));
+
+            while (stack.Count > 0)
             {
-                ancestors.Remove(this);
+                var (node, expanded) = stack.Pop();
+                if (!expanded)
+                {
+                    if (memo.ContainsKey(node))
+                    {
+                        continue;
+                    }
+
+                    if (!ancestors.Add(node))
+                    {
+                        throw new InvalidOperationException("Cycle detected in CultGeometryDomainNode graph.");
+                    }
+
+                    stack.Push((node, true));
+                    var children = node.Children ?? Array.Empty<CultGeometryDomainNode>();
+                    for (var i = children.Length - 1; i >= 0; i--)
+                    {
+                        var child = children[i];
+                        if (child != null && !memo.ContainsKey(child))
+                        {
+                            if (ancestors.Contains(child))
+                            {
+                                throw new InvalidOperationException("Cycle detected in CultGeometryDomainNode graph.");
+                            }
+
+                            stack.Push((child, false));
+                        }
+                    }
+                }
+                else
+                {
+                    ancestors.Remove(node);
+                    if (memo.ContainsKey(node))
+                    {
+                        continue;
+                    }
+
+                    var claims = node.Claims ?? Array.Empty<CultGeometryFeatureClaim>();
+                    var children = node.Children ?? Array.Empty<CultGeometryDomainNode>();
+                    var prefixParts = new string[5 + claims.Length];
+                    prefixParts[0] = node.Name ?? string.Empty;
+                    prefixParts[1] = node.Kind ?? string.Empty;
+                    prefixParts[2] = StableVector(node.Translation);
+                    prefixParts[3] = StableVector(node.RotationXyzw);
+                    prefixParts[4] = node.Seed.ToString(CultureInfo.InvariantCulture);
+
+                    for (var i = 0; i < claims.Length; i++)
+                    {
+                        prefixParts[5 + i] = claims[i]?.StableFingerprint() ?? string.Empty;
+                    }
+
+                    var prefix = StableArray(prefixParts);
+                    long totalLength = prefix.Length;
+                    if (totalLength > MaxUnfoldedFingerprintChars)
+                    {
+                        throw new InvalidOperationException(
+                            $"CultGeometryDomainNode unfolded fingerprint exceeds maximum length of {MaxUnfoldedFingerprintChars} characters.");
+                    }
+
+                    for (var i = 0; i < children.Length; i++)
+                    {
+                        var child = children[i];
+                        var childLength = child != null ? memo[child].UnfoldedLength : 0L;
+                        totalLength += 1L + childLength;
+                        if (totalLength > MaxUnfoldedFingerprintChars)
+                        {
+                            throw new InvalidOperationException(
+                                $"CultGeometryDomainNode unfolded fingerprint exceeds maximum length of {MaxUnfoldedFingerprintChars} characters.");
+                        }
+                    }
+
+                    memo[node] = new NodeFingerprintData(totalLength, prefix);
+                }
             }
+
+            return (memo[this].UnfoldedLength, memo);
+        }
+
+        private readonly struct NodeFingerprintData
+        {
+            public NodeFingerprintData(long unfoldedLength, string prefix)
+            {
+                UnfoldedLength = unfoldedLength;
+                Prefix = prefix;
+            }
+
+            public long UnfoldedLength { get; }
+
+            public string Prefix { get; }
+        }
+
+        private readonly struct EmitFrame
+        {
+            public static readonly EmitFrame Separator = new(null, true);
+
+            private EmitFrame(CultGeometryDomainNode? node, bool isSeparator)
+            {
+                Node = node;
+                IsSeparator = isSeparator;
+            }
+
+            public CultGeometryDomainNode? Node { get; }
+
+            public bool IsSeparator { get; }
+
+            public static EmitFrame ForNode(CultGeometryDomainNode node) => new(node, false);
         }
 
         private sealed class ReferenceComparer : IEqualityComparer<CultGeometryDomainNode>
@@ -437,12 +588,24 @@ namespace GameCult.Geometry
         [IgnoreMember]
         public int TriangleCount => (Indices?.Length ?? 0) / 3;
 
-        public string StableFingerprint() => StableHash(
-            StableVector(Positions),
-            StableVector(Normals),
-            StableVector(Uvs),
-            StableUIntVector(Indices),
-            StableUIntVector(TriangleMaterials));
+        public string StableFingerprint()
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            Span<byte> buffer = stackalloc byte[4096];
+            ReadOnlySpan<byte> separator = stackalloc byte[] { 0x1f };
+
+            AppendStableVector(hash, Positions, buffer);
+            hash.AppendData(separator);
+            AppendStableVector(hash, Normals, buffer);
+            hash.AppendData(separator);
+            AppendStableVector(hash, Uvs, buffer);
+            hash.AppendData(separator);
+            AppendStableUIntVector(hash, Indices, buffer);
+            hash.AppendData(separator);
+            AppendStableUIntVector(hash, TriangleMaterials, buffer);
+
+            return FormatSha256Hex(hash);
+        }
     }
 
     internal static class CultGeometryDocuments
@@ -463,6 +626,11 @@ namespace GameCult.Geometry
                 AppendUtf8(hash, parts[i] ?? string.Empty);
             }
 
+            return FormatSha256Hex(hash);
+        }
+
+        public static string FormatSha256Hex(IncrementalHash hash)
+        {
             Span<byte> digest = stackalloc byte[32];
             hash.TryGetHashAndReset(digest, out _);
             Span<char> hex = stackalloc char[64];
@@ -528,32 +696,80 @@ namespace GameCult.Geometry
             return builder.ToString();
         }
 
-        public static string StableUIntVector(uint[]? values)
+        public static void AppendStableVector(IncrementalHash hash, float[]? values, Span<byte> buffer)
         {
             if (values == null || values.Length == 0)
             {
-                return string.Empty;
+                return;
             }
 
-            var builder = new StringBuilder();
+            var pos = 0;
             for (var i = 0; i < values.Length; i++)
             {
-                if (i > 0)
+                if (pos + 9 > buffer.Length)
                 {
-                    builder.Append(',');
+                    hash.AppendData(buffer.Slice(0, pos));
+                    pos = 0;
                 }
 
-                builder.Append(values[i].ToString(CultureInfo.InvariantCulture));
+                if (i > 0)
+                {
+                    buffer[pos++] = (byte)',';
+                }
+
+                WriteStableFloatBytes(buffer.Slice(pos, 8), values[i]);
+                pos += 8;
             }
 
-            return builder.ToString();
+            if (pos > 0)
+            {
+                hash.AppendData(buffer.Slice(0, pos));
+            }
         }
+
+        public static void AppendStableUIntVector(IncrementalHash hash, uint[]? values, Span<byte> buffer)
+        {
+            if (values == null || values.Length == 0)
+            {
+                return;
+            }
+
+            var pos = 0;
+            for (var i = 0; i < values.Length; i++)
+            {
+                if (pos + 11 > buffer.Length)
+                {
+                    hash.AppendData(buffer.Slice(0, pos));
+                    pos = 0;
+                }
+
+                if (i > 0)
+                {
+                    buffer[pos++] = (byte)',';
+                }
+
+                if (!Utf8Formatter.TryFormat(values[i], buffer.Slice(pos), out var written))
+                {
+                    throw new InvalidOperationException("Failed to format uint into UTF-8 buffer.");
+                }
+
+                pos += written;
+            }
+
+            if (pos > 0)
+            {
+                hash.AppendData(buffer.Slice(0, pos));
+            }
+        }
+
+        private static uint StableFloatBits(float value) =>
+            float.IsNaN(value)
+                ? 0x7fc00000u
+                : unchecked((uint)BitConverter.SingleToInt32Bits(value == 0f ? 0f : value));
 
         private static void WriteStableFloat(Span<char> destination, float value)
         {
-            var bits = float.IsNaN(value)
-                ? 0x7fc00000u
-                : unchecked((uint)BitConverter.SingleToInt32Bits(value == 0f ? 0f : value));
+            var bits = StableFloatBits(value);
             for (var i = 7; i >= 0; i--)
             {
                 destination[i] = HexDigits[(int)(bits & 0xfu)];
@@ -561,31 +777,51 @@ namespace GameCult.Geometry
             }
         }
 
-        private static void AppendUtf8(IncrementalHash hash, string value)
+        private static void WriteStableFloatBytes(Span<byte> destination, float value)
+        {
+            var bits = StableFloatBits(value);
+            for (var i = 7; i >= 0; i--)
+            {
+                destination[i] = (byte)HexDigits[(int)(bits & 0xfu)];
+                bits >>= 4;
+            }
+        }
+
+        public static void AppendUtf8(IncrementalHash hash, string value)
         {
             if (value.Length == 0)
             {
                 return;
             }
 
-            var maxBytes = Encoding.UTF8.GetMaxByteCount(value.Length);
-            if (maxBytes <= 512)
+            Span<byte> buffer = stackalloc byte[4096];
+            AppendUtf8(hash, value, buffer, Encoding.UTF8.GetEncoder());
+        }
+
+        public static void AppendUtf8(IncrementalHash hash, string value, Span<byte> buffer, Encoder encoder)
+        {
+            if (value.Length == 0)
             {
-                Span<byte> stackBuffer = stackalloc byte[512];
-                var written = Encoding.UTF8.GetBytes(value.AsSpan(), stackBuffer);
-                hash.AppendData(stackBuffer.Slice(0, written));
                 return;
             }
 
-            var rented = ArrayPool<byte>.Shared.Rent(maxBytes);
-            try
+            encoder.Reset();
+            var chars = value.AsSpan();
+            while (!chars.IsEmpty)
             {
-                var written = Encoding.UTF8.GetBytes(value.AsSpan(), rented);
-                hash.AppendData(rented.AsSpan(0, written));
+                encoder.Convert(chars, buffer, flush: false, out var charsUsed, out var bytesUsed, out _);
+                if (bytesUsed > 0)
+                {
+                    hash.AppendData(buffer.Slice(0, bytesUsed));
+                }
+
+                chars = chars.Slice(charsUsed);
             }
-            finally
+
+            encoder.Convert(ReadOnlySpan<char>.Empty, buffer, flush: true, out _, out var finalBytes, out _);
+            if (finalBytes > 0)
             {
-                ArrayPool<byte>.Shared.Return(rented);
+                hash.AppendData(buffer.Slice(0, finalBytes));
             }
         }
     }

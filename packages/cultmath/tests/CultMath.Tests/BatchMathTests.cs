@@ -614,6 +614,9 @@ public sealed class BatchMathTests
         Assert.Throws<ArgumentException>(() => BatchMath.AddRadialFalloffAcceleration2D(shared, other, 0f, 0f, 1f, 1f, other, shared));
         Assert.Throws<ArgumentException>(() => BatchMath.AddRadialFalloffAcceleration2D(other, shared, 0f, 0f, 1f, 1f, shared, other));
         Assert.Throws<ArgumentException>(() => BatchMath.AddRadialFalloffAcceleration2D(other, shared, 0f, 0f, 1f, 1f, other, shared));
+        Assert.Throws<ArgumentException>(() => BatchMath.AddRadialFalloffAcceleration2D(other, new float[8], 0f, 0f, 1f, 1f, shared, shared));
+        Assert.Throws<ArgumentException>(() => BatchMath.AddRadialFalloffAcceleration2D(
+            other.AsSpan(0, 6), new float[6], 0f, 0f, 1f, 1f, shared.AsSpan(0, 6), shared.AsSpan(1, 6)));
 
         var f2Shared = new float2[4];
         Assert.Throws<ArgumentException>(() => BatchMath.AddRadialFalloffAcceleration2D(f2Shared, float2.zero, 1f, 1f, f2Shared));

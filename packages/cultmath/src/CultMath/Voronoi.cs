@@ -5,10 +5,13 @@ namespace CultMath;
 
 public static class Voronoi
 {
-    // 0 = unprobed (try cultmath_core then __Internal), 1 = cultmath_core, 2 = __Internal, 3 = unavailable.
-    private static volatile int nativeLibraryState;
+    private static volatile bool nativeAvailable = true;
 
-    public static bool NativeAvailable => nativeLibraryState != 3;
+    /// <summary>
+    /// Returns <see langword="true"/> until native <c>cultmath_core</c> probing has failed
+    /// (probed lazily on the first aligned <see cref="SampleTones"/> or <see cref="SampleTone"/> call).
+    /// </summary>
+    public static bool NativeAvailable => nativeAvailable;
 
     public static Color32 SampleTone(float x, float y, float resolutionY, int frameIndex, CultMathTone tone, float span)
     {
@@ -68,8 +71,7 @@ public static class Voronoi
         int frameIndex,
         Span<Color32> colors)
     {
-        var state = nativeLibraryState;
-        if (state == 3)
+        if (!nativeAvailable)
         {
             return false;
         }
@@ -86,11 +88,6 @@ public static class Voronoi
                 return false;
             }
 
-            if (state == 2)
-            {
-                return TryInvokeNativeInternal(xPtr, yPtr, (byte*)tonePtr, spanPtr, (nuint)xs.Length, resolutionY, frameIndex, colorPtr);
-            }
-
             try
             {
                 var result = Native.cultmath_apollonian_voronoi_tones(
@@ -102,11 +99,6 @@ public static class Voronoi
                     resolutionY,
                     frameIndex,
                     colorPtr);
-                if (state == 0)
-                {
-                    nativeLibraryState = 1;
-                }
-
                 if (result == 0)
                 {
                     return true;
@@ -116,66 +108,16 @@ public static class Voronoi
             }
             catch (DllNotFoundException)
             {
-                if (state == 0)
-                {
-                    return TryInvokeNativeInternal(xPtr, yPtr, (byte*)tonePtr, spanPtr, (nuint)xs.Length, resolutionY, frameIndex, colorPtr);
-                }
-
-                nativeLibraryState = 3;
+                nativeAvailable = false;
             }
             catch (EntryPointNotFoundException)
             {
-                nativeLibraryState = 3;
+                nativeAvailable = false;
             }
             catch (BadImageFormatException)
             {
-                nativeLibraryState = 3;
+                nativeAvailable = false;
             }
-        }
-
-        return false;
-    }
-
-    private static unsafe bool TryInvokeNativeInternal(
-        float* xPtr,
-        float* yPtr,
-        byte* tonePtr,
-        float* spanPtr,
-        nuint count,
-        float resolutionY,
-        int frameIndex,
-        Color32* colorPtr)
-    {
-        try
-        {
-            var result = Native.cultmath_apollonian_voronoi_tones_internal(
-                xPtr,
-                yPtr,
-                tonePtr,
-                spanPtr,
-                count,
-                resolutionY,
-                frameIndex,
-                colorPtr);
-            nativeLibraryState = 2;
-            if (result == 0)
-            {
-                return true;
-            }
-
-            throw new ArgumentException("CultMath native Voronoi rejected invalid, misaligned, or overlapping buffers.");
-        }
-        catch (DllNotFoundException)
-        {
-            nativeLibraryState = 3;
-        }
-        catch (EntryPointNotFoundException)
-        {
-            nativeLibraryState = 3;
-        }
-        catch (BadImageFormatException)
-        {
-            nativeLibraryState = 3;
         }
 
         return false;
@@ -309,17 +251,6 @@ public static class Voronoi
     {
         [DllImport("cultmath_core", EntryPoint = "cultmath_apollonian_voronoi_tones", CallingConvention = CallingConvention.Cdecl)]
         public static extern int cultmath_apollonian_voronoi_tones(
-            float* xs,
-            float* ys,
-            byte* tones,
-            float* spans,
-            nuint count,
-            float resolutionY,
-            int frameIndex,
-            Color32* outColors);
-
-        [DllImport("__Internal", EntryPoint = "cultmath_apollonian_voronoi_tones", CallingConvention = CallingConvention.Cdecl)]
-        public static extern int cultmath_apollonian_voronoi_tones_internal(
             float* xs,
             float* ys,
             byte* tones,

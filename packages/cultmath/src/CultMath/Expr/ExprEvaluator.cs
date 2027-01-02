@@ -12,12 +12,32 @@ public static class ExprEvaluator
     /// </summary>
     public static void Evaluate(ExprGraph graph, ExprBindings bindings, ReadOnlySpan<float> inputs, Span<float> outputs)
     {
+        if (graph is null) throw new ArgumentNullException(nameof(graph));
+        if (bindings is null) throw new ArgumentNullException(nameof(bindings));
         if (bindings.Graph != graph) throw new ExprGraphException("foreign-bindings");
+        if (inputs.Overlaps(outputs)) throw new ArgumentException("CultMath ExprEvaluator input and output spans must not overlap.");
+
         var outputCount = graph.OutputNames.Count;
-        if (outputCount == 0) return;
+        var inputCount = graph.InputNames.Count;
+        if (outputCount == 0)
+        {
+            if (outputs.Length != 0) throw new ExprGraphException("column-shape");
+            if (inputCount == 0)
+            {
+                if (inputs.Length != 0) throw new ExprGraphException("column-shape");
+            }
+            else if (inputs.Length % inputCount != 0)
+            {
+                throw new ExprGraphException("column-shape");
+            }
+
+            return;
+        }
+
         if (outputs.Length % outputCount != 0) throw new ExprGraphException("column-shape");
         var points = outputs.Length / outputCount;
-        if (inputs.Length != points * graph.InputNames.Count) throw new ExprGraphException("column-shape");
+        if (inputs.Length != (long)points * inputCount) throw new ExprGraphException("column-shape");
+        if (points == 0) return;
 
         var nodes = graph.NodeArray;
         var outputNodes = graph.OutputNodeArray;
