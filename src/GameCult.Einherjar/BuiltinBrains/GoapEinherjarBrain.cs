@@ -157,16 +157,22 @@ namespace GameCult.Einherjar.BuiltinBrains
             _blocked.TickTimers(dt);
             _patrolAngle += dt * 0.35f * _sideSign;
 
+            bool nonFiniteHealth = !float.IsFinite(obs.Self.HealthRatio);
             bool urgentPreempt = IsZoneOrOrdnanceUrgent(in obs, in _blocked);
-            if (urgentPreempt)
+            if (urgentPreempt || nonFiniteHealth)
             {
                 _hasUnblockSubPlan = false;
                 _unblockBlockerHandle = 0;
                 _unblockEffect = SmartObjectWorldEffects.None;
-                if (obs.LastFeedback.Status == EinheriIntentStatus.InvalidHandle ||
+                if (nonFiniteHealth ||
+                    obs.LastFeedback.Status == EinheriIntentStatus.InvalidHandle ||
                     obs.LastFeedback.Status == EinheriIntentStatus.Unsupported)
                 {
-                    _blocked.RecordFeedback(in obs.LastFeedback);
+                    if (_blocked.RecordFeedback(in obs.LastFeedback))
+                    {
+                        _sideSign = -_sideSign;
+                        _replanTimer = 0f;
+                    }
                 }
             }
             else if (_hasUnblockSubPlan)
@@ -385,7 +391,7 @@ namespace GameCult.Einherjar.BuiltinBrains
             uint state = 0u;
             bool insideZone = !obs.Zone.HasActiveZone || (obs.Zone.SignedDistanceToEdge > 4f && obs.Zone.Urgency < 0.7f);
             if (insideZone) state |= FactInsideSafeZone;
-            if (obs.Self.HealthRatio >= 0.32f) state |= FactHealthyHull;
+            if (float.IsFinite(obs.Self.HealthRatio) && obs.Self.HealthRatio >= 0.32f) state |= FactHealthyHull;
             if (obs.Self.HeatOrResourceLoad < 0.85f) state |= FactThermalReady;
             if (!sensed.HasOrdnance || sensed.OrdnanceDist > 25f) state |= FactOrdnanceSafe;
             if (sensed.HasEnemy)

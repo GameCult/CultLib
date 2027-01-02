@@ -3955,7 +3955,10 @@ export class CultMeshNode {
   }
 
   public async flush(soft = false): Promise<void> {
-    await this.store.pushAll?.(this.cache.storedSnapshot(), { soft });
+    const stamps = await this.store.pushAll?.(this.cache.storedSnapshot(), { soft });
+    if (stamps && typeof stamps === "object") {
+      await this.cache.adoptStoredStamps(stamps);
+    }
   }
 }
 

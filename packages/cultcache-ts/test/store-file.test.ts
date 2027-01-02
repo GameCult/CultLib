@@ -426,7 +426,7 @@ test("a link put while a writer waits on the store lock is refused once it holds
     const before = await readFile(target);
     const writes: Array<[string, (store: SingleFileMessagePackBackingStore) => Promise<void>]> = [
       ["push", async (store) => void (await store.push(noteEnvelope("b")))],
-      ["pushAll", (store) => store.pushAll([noteEnvelope("b")])],
+      ["pushAll", async (store) => void (await store.pushAll([noteEnvelope("b")]))],
       ["delete", (store) => store.delete(noteEnvelope("a"))],
     ];
     const missing = join(directory, "missing.cc");

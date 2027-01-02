@@ -1945,7 +1945,7 @@ namespace GameCult.Networking
                     Delete = new CultNetDocumentDeleteMessage
                     {
                         MessageId = Guid.NewGuid().ToString("N"),
-                        SchemaId = entry.SchemaId,
+                        SchemaId = CanonicalWireSchemaId(entry.SchemaId),
                         RecordKey = entry.Key.Value,
                         ShardId = entry.ShardId,
                         ShardEpoch = entry.ShardEpoch
@@ -2034,14 +2034,7 @@ namespace GameCult.Networking
             CultNetShardMutationLogEntry entry,
             CultNetShardLogEntryMessage wireEntry)
         {
-            var canonicalSchemaId = entry.SchemaId;
-            try
-            {
-                canonicalSchemaId = _documents.WireSchemaId(_cache.Registry.GetRequiredBySchemaId(entry.SchemaId));
-            }
-            catch (InvalidOperationException)
-            {
-            }
+            var canonicalSchemaId = CanonicalWireSchemaId(entry.SchemaId);
 
             return new CultNetShardLogEntryMessage
             {
@@ -2057,6 +2050,20 @@ namespace GameCult.Networking
                     ? null
                     : CanonicalizeDeleteMessage(wireEntry.Delete, canonicalSchemaId, entry.ShardId, entry.ShardEpoch)
             };
+        }
+
+        private string CanonicalWireSchemaId(string schemaId)
+        {
+            if (string.IsNullOrEmpty(schemaId))
+                return schemaId ?? string.Empty;
+            try
+            {
+                return _documents.WireSchemaId(_cache.Registry.GetRequiredBySchemaId(schemaId));
+            }
+            catch (InvalidOperationException)
+            {
+                return schemaId;
+            }
         }
 
         private CultNetRawDocumentRecord CreateRawDocumentRecord(CultRecordKey key, object document)

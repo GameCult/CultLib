@@ -116,8 +116,26 @@ shader semantics.
 The canonical hot-path body lives in `native/cultmath-core`. It exports a C ABI
 for batch kernels such as `cultmath_apollonian_voronoi_tones`.
 
+`cultmath-core` native Rust is **desktop/native only**. On Unity and IL2CPP,
+`org.gamecult.cultmath` ships pure managed `netstandard2.1` C# (compiled with
+`CULTMATH_MANAGED_ONLY`, emitting zero native P/Invoke dependency for
+`cultmath_core`, with Burst-friendly scalar/struct math; `Voronoi.SampleTones`
+runs the pure managed parity path and `Voronoi.NativeAvailable` is `false`).
+
 Runtime wrappers own syntax and integration. Rust owns optimized primitive
 kernel behavior and parity fixtures.
+
+## Licensing
+
+CultMath (`GameCult.Math` and `org.gamecult.cultmath`) ships as a single
+combined assembly (`CultMath.dll`) and canonical HLSL shader entry point
+(`shaders/CultMath.hlsl`, plus its included HLSL files) under the combined
+license expression `MIT AND MPL-2.0 AND Apache-2.0` (see `LICENSE.md`):
+`MPL-2.0` applies at file level to Phacelle (`src/CultMath/math.Phacelle.cs`,
+`src/CultMath/CultPhasor.cs`, `shaders/CultMath.Phacelle.hlsl`,
+`shaders/CultMath.Phacelle.glsl`), `Apache-2.0` applies at file level to Cycles
+(`src/CultMath/math.Cycles.cs`, `shaders/CultMath.Cycles.hlsl`,
+`shaders/CultMath.Cycles.glsl`), and `MIT` applies to the rest of CultMath.
 
 ## Example
 

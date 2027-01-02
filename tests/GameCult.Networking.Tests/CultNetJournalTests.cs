@@ -510,6 +510,38 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
+        public async Task ALocalCacheDeleteCanonicalizesWireSchemaIdInLogEntryMessage()
+        {
+            const string wireOverride = "tests.networking_note.wire_override.v1";
+            var store = new FlakyLogStore();
+            var cache = new CultCache();
+            var clrSchemaId = SchemaId(cache);
+            var documents = new CultNetDocumentRegistry(cache.Registry)
+                .Register(CultNetDocumentBinding.ForDocument<NetworkSchemaNote>(cache.Registry, wireOverride));
+            var shard = new CultNetShardDescriptor(ShardId, "primary", epoch: 1, isPrimary: true, schemaIds: [clrSchemaId, wireOverride]);
+            var database = new CultNetDatabase(cache, new CultNetDatabaseOptions
+            {
+                Shards = [shard],
+                DocumentRegistry = documents,
+                MutationLogStore = store
+            });
+
+            var handle = new CultRecordHandle<NetworkSchemaNote>(One);
+            await cache.UpsertAsync(Note("one"), handle);
+            cache.Remove(handle);
+
+            var storeEntries = store.Read(ShardId);
+            Assert.That(storeEntries.Select(entry => entry.ChangeKind), Is.EqualTo(new[] { "added", "removed" }));
+            Assert.That(storeEntries[0].Put!.Document.SchemaId, Is.EqualTo(wireOverride));
+            Assert.That(storeEntries[1].Delete!.SchemaId, Is.EqualTo(wireOverride));
+
+            var logMessages = database.GetMutationLogMessages(ShardId);
+            Assert.That(logMessages.Select(entry => entry.ChangeKind), Is.EqualTo(new[] { "added", "removed" }));
+            Assert.That(logMessages[0].Put!.Document.SchemaId, Is.EqualTo(wireOverride));
+            Assert.That(logMessages[1].Delete!.SchemaId, Is.EqualTo(wireOverride));
+        }
+
+        [Test]
         public async Task AReconciledPutIsLoggedAsTheUpdateItIs()
         {
             var cache = new CultCache();

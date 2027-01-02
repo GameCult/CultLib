@@ -10,6 +10,7 @@ import { documentPayloadBytes, documentPayloadFromBytes } from "./document";
 import { checkPayloadIsOneValue, safeMsgpackDecodeOptions } from "./payload-depth";
 import { StoreLinkedError, commitStoreFile, isLockHeld, windowsExtendedPath, withStoreWriteLock } from "./store-file";
 import { STORE_FORMAT_VERSION, SchemaConflictError, type StoreFormat, StoreUnreadableError, isStoreSnapshot, refuseUnreadStoreBytes, requireStoreSlots, requireUniqueKeys, requireV1RecordSlots, schemaIdForEnvelope, writtenOwns } from "./store-format";
+import { laterStoredAt } from "./stored-at";
 import type {
   CacheBackingStore,
   CultCacheEnvelope,
@@ -118,8 +119,8 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
     });
   }
 
-  async pushAll(entries: CultCacheEnvelope[], options: PushAllOptions = {}): Promise<void> {
-    await this.#enqueue(async () => {
+  async pushAll(entries: CultCacheEnvelope[], options: PushAllOptions = {}): Promise<Record<string, string>> {
+    return this.#enqueue(async () => {
       // A flush writes `entries` onto the store as it is under the lock, the way a push does: a record under the same key
       // is replaced and no other is removed, so a cache whose image is stale (or empty, never pulled) cannot drop what
       // another writer added. The store is read by the same reader as `pullAll`, so one it would refuse (not exactly one
@@ -128,7 +129,7 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
       // The reader owns the verdict on what is at the path: a dangling link is refused here as it is for open and push.
       const disk = this.#readDisk();
       if (options.soft && !disk.absent) {
-        return;
+        return {};
       }
 
       this.#format = disk.format;
@@ -138,9 +139,12 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
       const supplied = [...new Map(entries.map((entry) => [entry.key, entry])).values()];
       requireOneTypePerKey(this.filePath, entries, held);
       const written = await this.#writeAll(supplied, held);
+      const stamps: Record<string, string> = {};
       for (const entry of written) {
         this.#lastRead.set(entry.key, recordVersion(entry));
+        stamps[entry.key] = entry.storedAt;
       }
+      return stamps;
     });
   }
 
@@ -230,21 +234,16 @@ export class SingleFileMessagePackBackingStore implements CacheBackingStore {
     return result;
   }
 
-  // Writes the supplied records onto the arrived ones and returns the supplied records as written. A supplied record whose
-  // schema id and payload bytes differ from the arrived one it replaces is never stamped earlier than the record it replaces, so a content version that includes storedAt
-  // cannot repeat across writes (variants:ruling:storedat-on-change): one not later than the arrived stamp is written one
-  // millisecond after it.
+  // Writes the supplied records onto the arrived ones and returns the supplied records as written. Every supplied record
+  // replacing an arrived one is stamped strictly later than the record it replaces, even when payload bytes and schema id
+  // are unchanged, so a content version that includes storedAt never repeats across writes: one not later than the arrived
+  // stamp is written one millisecond after it.
   async #writeAll(supplied: CultCacheEnvelope[], arrived: CultCacheEnvelope[]): Promise<CultCacheEnvelope[]> {
     const arrivedByKey = new Map(arrived.map((entry) => [entry.key, entry]));
     const written = supplied.map((entry) => {
       const prior = arrivedByKey.get(entry.key);
       if (prior === undefined) {
         return entry;
-      }
-      // A rewrite of the identical record (same schema id and payload bytes) keeps the stamp and so the version it has; the
-      // writer's type and catalog entry still go down with it.
-      if (sameContent(entry, prior)) {
-        return { ...entry, storedAt: prior.storedAt };
       }
       return { ...entry, storedAt: laterStoredAt(entry.storedAt, prior.storedAt) };
     });
@@ -262,33 +261,6 @@ export function recordVersion(entry: CultCacheEnvelope): string {
   return createHash("sha256")
     .update(encode([entry.key, schemaIdForEnvelope(entry), entry.storedAt, documentPayloadBytes(entry.payload)]))
     .digest("hex");
-}
-
-function sameContent(a: CultCacheEnvelope, b: CultCacheEnvelope): boolean {
-  if (schemaIdForEnvelope(a) !== schemaIdForEnvelope(b)) {
-    return false;
-  }
-  const x = documentPayloadBytes(a.payload);
-  const y = documentPayloadBytes(b.payload);
-  return x.length === y.length && x.every((byte, i) => byte === y[i]);
-}
-
-// `storedAt` if it is later than `prior`, else `prior` plus one millisecond. A stamp that does not parse is not later; a prior
-// that does not parse leaves nothing to be later than.
-function laterStoredAt(storedAt: string, prior: string): string {
-  const priorMs = Date.parse(prior);
-  if (Number.isNaN(priorMs)) {
-    return storedAt;
-  }
-  const storedMs = Date.parse(storedAt);
-  if (!(Number.isNaN(storedMs) || storedMs <= priorMs)) {
-    return storedAt;
-  }
-  // The stamp is ISO-8601 with a four-digit year; one past 9999-12-31T23:59:59.999Z would print as an extended year.
-  if (priorMs + 1 > Date.UTC(9999, 11, 31, 23, 59, 59, 999)) {
-    throw new RangeError(`CultCache cannot stamp a write later than the record it replaces (${prior}): the stamp would leave the four-digit years.`);
-  }
-  return new Date(priorMs + 1).toISOString();
 }
 
 // A store holds a key once, and the reader refuses a file that holds it twice, so a write that would put a second type under a

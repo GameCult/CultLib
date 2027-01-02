@@ -29,8 +29,9 @@ if (Test-Path -LiteralPath $outputRoot) {
 
 # The tracked DLL and pdb are committed beside their source, so neither may name a commit: Source Link
 # writes the commit SHA into the pdb, and the DLL carries that pdb's content id.
+# CULTMATH_MANAGED_ONLY removes native P/Invoke references (cultmath_core) so Unity/IL2CPP remains pure managed C#.
 dotnet build $projectPath -c $Configuration -f netstandard2.1 -o $buildRoot --no-incremental `
-  --disable-build-servers -p:UseSharedCompilation=false -p:ContinuousIntegrationBuild=true -p:EnableSourceLink=false -m:1
+  --disable-build-servers -p:UseSharedCompilation=false -p:ContinuousIntegrationBuild=true -p:EnableSourceLink=false -p:DefineConstants=CULTMATH_MANAGED_ONLY -m:1
 if ($LASTEXITCODE -ne 0) {
   throw "CultMath Unity assembly build failed with exit code $LASTEXITCODE"
 }
@@ -39,6 +40,18 @@ foreach ($path in @($freshAssembly, $freshSymbols)) {
   if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
     throw "CultMath Unity build is missing $path"
   }
+}
+
+$rawAssemblyBytes = [System.IO.File]::ReadAllBytes($freshAssembly)
+$asciiAssemblyText = [System.Text.Encoding]::ASCII.GetString($rawAssemblyBytes)
+$utf16AssemblyText = [System.Text.Encoding]::Unicode.GetString($rawAssemblyBytes)
+if (
+  $asciiAssemblyText.Contains("cultmath_core") -or
+  $asciiAssemblyText.Contains("cultmath_apollonian_voronoi_tones") -or
+  $utf16AssemblyText.Contains("cultmath_core") -or
+  $utf16AssemblyText.Contains("cultmath_apollonian_voronoi_tones")
+) {
+  throw "CultMath Unity build ($freshAssembly) must not contain native P/Invoke metadata for cultmath_core"
 }
 
 # docs/semver-policy.md (CultLib root, two levels up from this script): refuse a release whose version

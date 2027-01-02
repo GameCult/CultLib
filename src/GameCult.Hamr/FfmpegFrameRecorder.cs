@@ -14,8 +14,9 @@ namespace GameCult.Hamr
     public sealed class FfmpegFrameRecorder
     {
         private readonly int _timeoutMs;
-        private bool _probed;
-        private bool _isAvailable;
+        private readonly object _probeLock = new object();
+        private volatile bool _probed;
+        private volatile bool _isAvailable;
 
         /// <summary>True if <c>ffmpeg -version</c> succeeded when probed.</summary>
         public bool IsAvailable => _isAvailable;
@@ -32,8 +33,7 @@ namespace GameCult.Hamr
             _timeoutMs = Math.Max(1000, timeoutMs);
             if (probeOnInit)
             {
-                _probed = true;
-                _isAvailable = ProbeAvailable();
+                EnsureProbed();
             }
         }
 
@@ -44,8 +44,14 @@ namespace GameCult.Hamr
         {
             if (!_probed)
             {
-                _probed = true;
-                _isAvailable = ProbeAvailable();
+                lock (_probeLock)
+                {
+                    if (!_probed)
+                    {
+                        _isAvailable = ProbeAvailable();
+                        _probed = true;
+                    }
+                }
             }
             return _isAvailable;
         }

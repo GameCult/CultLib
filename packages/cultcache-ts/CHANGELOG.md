@@ -9,6 +9,10 @@ All notable changes to `@gamecult/cultcache-ts` are recorded here, following
 
 - `new CultCache({ clock })` and a settable `cache.clock` (`() => Date`; `new Date()` by default): the one clock that stamps every fresh write, as the C# `Clock` and the Rust `set_clock` do. `CultCacheOptions` is exported. A store's restamp of a replacing write already read no clock (`laterStoredAt`), so a pinned clock still stamps a replacing write one millisecond later. A pinned clock alone is not byte-identity where a writer mints random values of its own (the C# writer's unset element ids); this writer mints none.
 
+### Changed
+
+- Every replacing write (`put`, `putGlobal`, `update`, `push`, `pushAll`, `pushAllUnchanged`, `commitIf`, and store-backed `putEnvelope`) now bumps `storedAt` strictly later than the record it replaces, even when payload bytes and schema id are unchanged, matching C# (`CultCache`), Rust (`cultcache-rs`), and Python (`cultcache-py`). Store-less `putEnvelope` preserves the incoming `storedAt` for replication vectors. `update` bumps past `max(found.envelope.storedAt, hydrated.storedAt)`. `SingleFileMessagePackBackingStore.pushAll` returns the written `storedAt` map by key and `CultCache.adoptStoredStamps` syncs those stamps into memory after a flush.
+
 ## [0.16.0] - 2026-11-14
 
 ### Added

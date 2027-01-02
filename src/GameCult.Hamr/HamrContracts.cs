@@ -2190,9 +2190,13 @@ namespace GameCult.Hamr
         [JsonPropertyName("frame_path")]
         public string? FramePath { get; set; }
 
-        /// <summary>True if <c>ffmpeg</c> is available on PATH.</summary>
+        /// <summary>True if <c>ffmpeg</c> was probed and is available on PATH.</summary>
         [JsonPropertyName("ffmpeg_available")]
         public bool FfmpegAvailable { get; set; }
+
+        /// <summary>True if <c>ffmpeg</c> availability was actually probed before emitting <c>ready.json</c>; false when lazy probing was deferred.</summary>
+        [JsonPropertyName("ffmpeg_probed")]
+        public bool FfmpegProbed { get; set; }
 
         /// <summary>Nominal capture width in pixels.</summary>
         [JsonPropertyName("capture_width")]

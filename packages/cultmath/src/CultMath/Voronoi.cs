@@ -5,6 +5,7 @@ namespace CultMath;
 
 public static class Voronoi
 {
+#if !CULTMATH_MANAGED_ONLY
     private static volatile bool nativeAvailable = true;
 
     /// <summary>
@@ -12,6 +13,12 @@ public static class Voronoi
     /// (probed lazily on the first aligned <see cref="SampleTones"/> or <see cref="SampleTone"/> call).
     /// </summary>
     public static bool NativeAvailable => nativeAvailable;
+#else
+    /// <summary>
+    /// Always <see langword="false"/> when built with <c>CULTMATH_MANAGED_ONLY</c> (for example Unity/IL2CPP).
+    /// </summary>
+    public static bool NativeAvailable => false;
+#endif
 
     public static Color32 SampleTone(float x, float y, float resolutionY, int frameIndex, CultMathTone tone, float span)
     {
@@ -51,10 +58,12 @@ public static class Voronoi
             throw new ArgumentException("CultMath Voronoi output buffer must not overlap input buffers.");
         }
 
+#if !CULTMATH_MANAGED_ONLY
         if (NativeAvailable && TrySampleNative(xs, ys, tones, spans, resolutionY, frameIndex, colors))
         {
             return;
         }
+#endif
 
         for (var index = 0; index < xs.Length; index++)
         {
@@ -62,6 +71,7 @@ public static class Voronoi
         }
     }
 
+#if !CULTMATH_MANAGED_ONLY
     private static unsafe bool TrySampleNative(
         ReadOnlySpan<float> xs,
         ReadOnlySpan<float> ys,
@@ -122,6 +132,7 @@ public static class Voronoi
 
         return false;
     }
+#endif
 
     private static Color32 SampleManaged(float x, float y, float resolutionY, int frameIndex, CultMathTone tone, float span)
     {
@@ -247,6 +258,7 @@ public static class Voronoi
         return math.frac(new float2(math.sin(p.x) * 43758.5453f, math.sin(p.y) * 43758.5453f));
     }
 
+#if !CULTMATH_MANAGED_ONLY
     private static unsafe partial class Native
     {
         [DllImport("cultmath_core", EntryPoint = "cultmath_apollonian_voronoi_tones", CallingConvention = CallingConvention.Cdecl)]
@@ -260,4 +272,5 @@ public static class Voronoi
             int frameIndex,
             Color32* outColors);
     }
+#endif
 }
