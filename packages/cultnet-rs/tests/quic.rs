@@ -437,14 +437,16 @@ fn quic_transport_profile_and_authorized_peer_facade_parity() -> Result<()> {
     let endpoint = server.endpoint_uri().to_string();
 
     let mut peers = CultMesh::create_peer_catalog();
-    let mut leases = CultMesh::create_authority_lease_catalog();
+    let verifier =
+        CultMeshHmacAuthorityLeaseVerifier::new([("local", "test-quic-lease-key")])?;
+    let mut leases = CultMesh::create_verified_authority_lease_catalog(verifier.clone());
     let now = Utc::now();
     peers.upsert(
         CultMeshPeerCard::new("peer-1", "verse-a", [endpoint])
             .with_roles(["catalog"])
             .with_authority_lease_id("lease-a"),
     )?;
-    leases.upsert(CultMeshAuthorityLease {
+    leases.upsert(verifier.issue(CultMeshAuthorityLease {
         lease_id: "lease-a".into(),
         verse_id: "verse-a".into(),
         peer_id: "peer-1".into(),
@@ -453,7 +455,10 @@ fn quic_transport_profile_and_authorized_peer_facade_parity() -> Result<()> {
         issuer_runtime_id: None,
         valid_from: now - chrono::TimeDelta::minutes(1),
         expires_at: now + chrono::TimeDelta::minutes(5),
-    })?;
+        authority_epoch: Some(1),
+        signature: None,
+        revoked: false,
+    })?)?;
 
     let mut client_opts = CultNetQuicClientOptions::default();
     client_opts.socket_options.identity = Some(client_rpk);
@@ -465,10 +470,25 @@ fn quic_transport_profile_and_authorized_peer_facade_parity() -> Result<()> {
         "catalog",
         None,
         now,
-        client_opts,
+        client_opts.clone(),
     )?;
     let session = wait_for_hub_connected(&mut server)?;
     assert_ne!(session.remote_peer_id, PeerId::from_bytes([0; 32]));
+
+    assert!(leases.revoke("lease-a")?);
+    assert!(
+        CultMesh::connect_quic_client_for_authorized_peer(
+            "auth-client-revoked",
+            &peers,
+            &leases,
+            "verse-a",
+            "catalog",
+            None,
+            now,
+            client_opts,
+        )
+        .is_err()
+    );
     Ok(())
 }
 
