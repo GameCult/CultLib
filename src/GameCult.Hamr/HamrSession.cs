@@ -156,6 +156,12 @@ namespace GameCult.Hamr
         private const double DurationEpsilon = 1e-6;
         private const double CmdIoErrorTimeoutSec = 2.0;
         private const int MaxCommandFileBytes = 2 * 1024 * 1024;
+        private const int MaxMalformedCommandRetries = 15;
+
+        /// <summary>
+        /// Maximum consecutive policy/command compile failures before a seat in multi-seat mode is forfeited.
+        /// </summary>
+        public const int MaxConsecutivePolicyCompileErrors = 15;
 
         private double _windowDurationSimSec;
         private double _windowSimElapsedSec;
@@ -223,6 +229,7 @@ namespace GameCult.Hamr
             public bool NeedsTerminalSnapshot;
             public int NextStepIndex = 1;
             public int CmdReadErrorCount;
+            public int ConsecutivePolicyCompileErrors;
             public long CmdIoErrorStartTicks;
 
             public HamrStepCommand? PendingCommand;
@@ -836,9 +843,18 @@ namespace GameCult.Hamr
                             {
                                 CaptureExtraCameraSequenceFrame(seat);
                             }
-                            while (seat.WindowNextCaptureSimSec <= seat.WindowSimElapsedSec)
+                            double interval = seat.WindowCaptureIntervalSec;
+                            if (interval > 0.0 && double.IsFinite(interval))
                             {
-                                seat.WindowNextCaptureSimSec += seat.WindowCaptureIntervalSec;
+                                double steps = Math.Floor((seat.WindowSimElapsedSec - seat.WindowNextCaptureSimSec) / interval) + 1.0;
+                                double next = seat.WindowNextCaptureSimSec + steps * interval;
+                                seat.WindowNextCaptureSimSec = (!double.IsFinite(next) || next <= seat.WindowNextCaptureSimSec || next <= seat.WindowSimElapsedSec)
+                                    ? double.PositiveInfinity
+                                    : next;
+                            }
+                            else
+                            {
+                                seat.WindowNextCaptureSimSec = double.PositiveInfinity;
                             }
                         }
                     }
@@ -1476,7 +1492,7 @@ namespace GameCult.Hamr
             {
                 seat.CmdIoErrorStartTicks = 0L;
                 seat.CmdReadErrorCount++;
-                if (seat.CmdReadErrorCount >= 15)
+                if (seat.CmdReadErrorCount >= MaxMalformedCommandRetries)
                 {
                     loadError = $"Failed reading '{cmdPath}': {ex.Message}";
                     cmd = null;
@@ -1523,9 +1539,6 @@ namespace GameCult.Hamr
 
         private void BeginSynchronizedCommands()
         {
-            _idleElapsedSec = 0.0;
-            _barrierWaitElapsedSec = 0.0;
-
             int seatCount = _seats.Count;
 
             for (int i = 0; i < seatCount; i++)
@@ -1677,6 +1690,11 @@ namespace GameCult.Hamr
                 {
                     compileErrors[i] = compileError;
                     anyCompileError = true;
+                    seat.ConsecutivePolicyCompileErrors++;
+                }
+                else
+                {
+                    seat.ConsecutivePolicyCompileErrors = 0;
                 }
             }
 
@@ -1802,6 +1820,32 @@ namespace GameCult.Hamr
 
                 // Non-terminating compile error: in multi-seat mode, reject ONLY the offending seat(s)
                 // without consuming healthy peer seats' step indices or clearing their staged barrier commands.
+                // Also forfeit any multi-seat offender that hits MaxConsecutivePolicyCompileErrors so it
+                // cannot starve peers, bypass timeouts, or flood disk with state_NNNN.json snapshots.
+                bool anyRemainingSeat = false;
+                for (int i = 0; i < seatCount; i++)
+                {
+                    SeatRuntime seat = _seats[i];
+                    if (compileErrors[i] != null &&
+                        _isMultiSeat &&
+                        seat.Status == HamrSeatStatus.Active &&
+                        seat.ConsecutivePolicyCompileErrors >= MaxConsecutivePolicyCompileErrors)
+                    {
+                        seat.Status = HamrSeatStatus.Forfeited;
+                        seat.NeedsTerminalSnapshot = true;
+                        _host.OnSeatStatusChanged(seat.SeatId, HamrSeatStatus.Forfeited);
+                    }
+                    if (seat.Status == HamrSeatStatus.Active || seat.Status == HamrSeatStatus.TimedOutHold)
+                    {
+                        anyRemainingSeat = true;
+                    }
+                }
+
+                if (!anyRemainingSeat)
+                {
+                    _sessionQuitAfterWindow = true;
+                }
+
                 for (int i = 0; i < seatCount; i++)
                 {
                     SeatRuntime seat = _seats[i];
@@ -1824,6 +1868,11 @@ namespace GameCult.Hamr
                     if (err != null)
                     {
                         seat.WindowEvents.Add($"Policy compile error: {err}");
+                        if (seat.Status == HamrSeatStatus.Forfeited)
+                        {
+                            seat.WindowEvents.Add(
+                                $"Seat '{seat.SeatId}' exceeded {MaxConsecutivePolicyCompileErrors} consecutive policy compile errors; forfeited.");
+                        }
                         seat.WindowEndReason = HamrWindowEndReason.PolicyCompileError;
                         seat.BreakRuleTriggered = null;
                         seat.InterruptBranch = null;
@@ -1855,12 +1904,24 @@ namespace GameCult.Hamr
                     // Healthy multi-seat peers keep SubmittedThisStep, PendingCommand, and NextStepIndex intact!
                 }
 
+                if (!anyRemainingSeat)
+                {
+                    _nextStepIndex++;
+                    Phase = HamrSessionPhase.Done;
+                    _host.RequestQuit(0);
+                    return;
+                }
+
                 if (!_isMultiSeat)
                 {
                     _nextStepIndex++;
                 }
                 return;
             }
+
+            // Reset timeout accumulators strictly AFTER all submitted commands compile cleanly.
+            _idleElapsedSec = 0.0;
+            _barrierWaitElapsedSec = 0.0;
 
             var wasHoldingBeforeReset = new bool[seatCount];
             for (int i = 0; i < seatCount; i++)
@@ -2572,15 +2633,17 @@ namespace GameCult.Hamr
                     if (_recorder.TryMuxFramesToMp4(seat.WindowFramesDir, seat.WindowCaptureFps, candidateClip, out string? error))
                     {
                         clipPath = candidateClip;
-                        if (!_options.KeepFramePngs && Directory.Exists(seat.WindowFramesDir))
-                        {
-                            TryDeleteDirectory(seat.WindowFramesDir);
-                        }
                     }
                     else if (!string.IsNullOrEmpty(error))
                     {
                         seat.WindowEvents.Add(error!);
                     }
+                }
+                if (!_options.KeepFramePngs &&
+                    !string.IsNullOrEmpty(seat.WindowFramesDir) &&
+                    Directory.Exists(seat.WindowFramesDir))
+                {
+                    TryDeleteDirectory(seat.WindowFramesDir);
                 }
                 else if (seat.WindowFrameIndex == 0 &&
                          !string.IsNullOrEmpty(seat.WindowFramesDir) &&
@@ -2602,7 +2665,7 @@ namespace GameCult.Hamr
                 seat.HostSeat.DrainEvents(seat.WindowEvents);
             }
 
-            if (seat.RequestedQuitThisStep)
+            if (seat.RequestedQuitThisStep && seat.Status != HamrSeatStatus.Forfeited)
             {
                 seat.Status = HamrSeatStatus.Quit;
                 _host.OnSeatStatusChanged(seat.SeatId, HamrSeatStatus.Quit);
@@ -2640,7 +2703,7 @@ namespace GameCult.Hamr
             {
                 seat.Status = HamrSeatStatus.Active;
             }
-            seat.ClearCompletedWindowState();
+            seat.ClearCompletedWindowState(cleanupFrameDir: !_options.KeepFramePngs);
             seat.ClearBarrierSubmissionState();
         }
 
@@ -2905,15 +2968,15 @@ namespace GameCult.Hamr
                     if (_recorder.TryMuxFramesToMp4(cam.FramesDir, seat.WindowCaptureFps, candidateClip, out string? error))
                     {
                         clipPath = candidateClip;
-                        if (!_options.KeepFramePngs && Directory.Exists(cam.FramesDir))
-                        {
-                            TryDeleteDirectory(cam.FramesDir);
-                        }
                     }
                     else if (!string.IsNullOrEmpty(error))
                     {
                         seat.WindowEvents.Add($"Extra camera '{cam.Name}': {error}");
                     }
+                }
+                if (!_options.KeepFramePngs && Directory.Exists(cam.FramesDir))
+                {
+                    TryDeleteDirectory(cam.FramesDir);
                 }
                 else if (cam.FrameCount == 0 && Directory.Exists(cam.FramesDir))
                 {
@@ -3003,6 +3066,11 @@ namespace GameCult.Hamr
             }
 
             string pathWithoutDrive = hasDrivePrefix ? raw.Substring(2) : raw;
+            if (pathWithoutDrive.IndexOf(':') >= 0)
+            {
+                error = $"scenario_path '{raw}' must not contain ':' (alternate data streams are not allowed).";
+                return false;
+            }
             string[] segments = pathWithoutDrive.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries);
             for (int i = 0; i < segments.Length; i++)
             {
@@ -3035,6 +3103,39 @@ namespace GameCult.Hamr
                     error = $"scenario_path '{raw}' escapes ScenarioBaseDir.";
                     return false;
                 }
+
+                string relativeResolved = fullTarget.Substring(baseWithSep.Length);
+                string[] targetSegments = relativeResolved.Split(
+                    new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                    StringSplitOptions.RemoveEmptyEntries);
+                string probe = baseWithSep;
+                for (int i = 0; i < targetSegments.Length; i++)
+                {
+                    probe = Path.Combine(probe, targetSegments[i]);
+                    try
+                    {
+                        FileAttributes attrs = File.GetAttributes(probe);
+                        if ((attrs & FileAttributes.ReparsePoint) != 0)
+                        {
+                            error = $"scenario_path '{raw}' traverses a reparse point inside ScenarioBaseDir.";
+                            return false;
+                        }
+                    }
+                    catch (FileNotFoundException)
+                    {
+                        break;
+                    }
+                    catch (DirectoryNotFoundException)
+                    {
+                        break;
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        error = $"scenario_path '{raw}' failed path attribute check inside ScenarioBaseDir: {ex.Message}";
+                        return false;
+                    }
+                }
+
                 resolvedPath = fullTarget;
             }
             else

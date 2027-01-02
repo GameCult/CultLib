@@ -112,7 +112,7 @@ def _wait_json(path: Path, timeout_s: float) -> dict:
 
 def _write_json_atomic(path: Path, payload: dict) -> None:
     text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
-    tmp = path.with_suffix(".json.tmp")
+    tmp = path.parent / f"{path.name}.{os.getpid()}.{id(payload)}.tmp"
     max_attempts = 6
     try:
         for attempt in range(max_attempts):
@@ -295,11 +295,20 @@ def main() -> int:
     if args.schema:
         schema_path_raw = ready.get("schema_path")
         local_schema = target_dir / "schema.json"
-        if schema_path_raw:
-            candidate = Path(schema_path_raw)
-            schema_path = candidate if candidate.exists() else local_schema
-        else:
-            schema_path = local_schema
+        schema_path = local_schema
+        if isinstance(schema_path_raw, str) and schema_path_raw:
+            resolved_root = target_dir.resolve()
+            raw_candidate = Path(schema_path_raw)
+            if not raw_candidate.is_absolute():
+                raw_candidate = target_dir / raw_candidate
+            try:
+                candidate = raw_candidate.resolve()
+                candidate.relative_to(resolved_root)
+                is_contained = candidate != resolved_root
+            except (OSError, ValueError):
+                is_contained = False
+            if is_contained and candidate.exists():
+                schema_path = candidate
         schema = _wait_json(schema_path, args.timeout)
         print(json.dumps(schema, indent=2))
         return 0
