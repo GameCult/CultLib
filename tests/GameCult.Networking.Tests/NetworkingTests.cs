@@ -7391,7 +7391,9 @@ namespace GameCult.Networking.Tests
             Assert.That(CultNetSimulationConsensus.ValidateWeight(double.NegativeInfinity), Is.Not.Null);
             Assert.That(CultNetSimulationConsensus.ValidateWeight(0d), Is.Not.Null);
             Assert.That(CultNetSimulationConsensus.ValidateWeight(-1d), Is.Not.Null);
-            Assert.That(CultNetSimulationConsensus.ValidateWeight(100.1d), Is.Not.Null);
+            var overMsg = CultNetSimulationConsensus.ValidateWeight(100.1d);
+            Assert.That(overMsg, Is.Not.Null);
+            Assert.That(overMsg, Does.Not.Contain("100"));
 
             var cache = new CultCache();
             using var server = new Server(cache, DevelopmentServerSecurity);
@@ -7403,6 +7405,24 @@ namespace GameCult.Networking.Tests
                 peerAware: true,
                 resolveObservationWeight: (msg, _) =>
                     msg.Observation?.WitnessRuntimeId == "arbiter" ? 3d : 1d);
+
+            var blankShard = new CultNetSimulationObservationMessage
+            {
+                MessageId = "blank-shard",
+                Observation = new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-1",
+                    ShardId = "",
+                    ShardEpoch = 1,
+                    Frame = 1,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "1"),
+                    Weight = 1d
+                }
+            };
+            var fieldEx = Assert.Throws<ArgumentException>(() => observationServer.CreateCandidateMessages(blankShard));
+            Assert.That(fieldEx!.ParamName, Is.Not.EqualTo("weight"));
 
             var forged = new CultNetSimulationObservationMessage
             {
@@ -7442,6 +7462,10 @@ namespace GameCult.Networking.Tests
             Assert.That(candidates, Has.Length.EqualTo(1));
             Assert.That(candidates[0].SupportWeight, Is.EqualTo(3d));
             Assert.That(hub.Observations, Has.Count.EqualTo(1));
+
+            // Post-submit mutation of caller observation cannot alter hub state.
+            arbiter.Observation.Weight = 99d;
+            Assert.That(hub.Observations[0].Weight, Is.EqualTo(3d));
         }
 
         private sealed class TestAllowSignatureVerifier : ICultMeshAuthoritySignatureVerifier

@@ -153,7 +153,11 @@ from .simulation import (
     CultNetSimulationConsensusOptions,
     CultNetSimulationObservation,
     CultNetSimulationObservationHub,
+    ObservationFieldError,
+    ObservationWeightError,
+    enforce_observation_weight,
     validate_observation_dict,
+    validate_observation_fields,
     validate_observation_weight,
 )
 
@@ -230,7 +234,11 @@ __all__ = [
     "CultNetSimulationConsensusOptions",
     "CultNetSimulationObservation",
     "CultNetSimulationObservationHub",
+    "ObservationFieldError",
+    "ObservationWeightError",
+    "enforce_observation_weight",
     "validate_observation_dict",
+    "validate_observation_fields",
     "validate_observation_weight",
     "CultNetRudpDeliveredFrame",
     "CultNetRudpPacket",

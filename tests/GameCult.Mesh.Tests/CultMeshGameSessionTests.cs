@@ -867,6 +867,251 @@ public sealed class CultMeshGameSessionTests
         session.ObservationHub.Observations.Should().HaveCount(1);
     }
 
+    [Test]
+    public async Task LocalSubmitObservation_EnforcesWeightResolver_SeparatesFieldErrors_AndPreventsPostSubmitMutation()
+    {
+        var rootPath = Path.Combine(TestContext.CurrentContext.WorkDirectory, "game-session-local-resolver", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(rootPath);
+        var cachePath = Path.Combine(rootPath, "world.ccmp");
+
+        using var node = await CultMesh.CreateNodeAsync(cachePath, new CultMeshNodeOptions
+        {
+            StartServer = true,
+            Security = ServerSecurityOptions.Development(),
+            ConfigureServer = server => server.Port = 0,
+            DatabaseOptions = new CultNetDatabaseOptions
+            {
+                RuntimeId = "runtime-a",
+                Shards = new[]
+                {
+                    new CultNetShardDescriptor("arena", "runtime-a", epoch: 4, isPrimary: true)
+                }
+            }
+        });
+
+        var now = DateTimeOffset.UtcNow;
+        var leases = new CultMeshAuthorityLeaseCatalog();
+        var peers = new CultMeshPeerCatalog();
+        foreach (var witnessId in new[] { "watcher-1", "arbiter" })
+        {
+            var lease = new CultMeshAuthorityLease(
+                $"lease:{witnessId}",
+                "default",
+                witnessId,
+                new[] { CultMeshPeerRoles.SimulationObserver },
+                new[] { "arena" },
+                "odin",
+                now.AddMinutes(-1),
+                now.AddMinutes(10),
+                signature: $"sig-{witnessId}",
+                authorityEpoch: 4);
+            leases.Upsert(lease);
+            peers.Upsert(new CultMeshPeerCard(
+                witnessId,
+                "default",
+                Array.Empty<string>(),
+                new[] { CultMeshPeerRoles.SimulationObserver },
+                new[] { "arena" },
+                authorityLeaseId: lease.LeaseId));
+        }
+
+        // 1. Default session enforces unit weight (1.0) on local SubmitObservation too.
+        using var defaultSession = CultMesh.CreateGameSession(node, new CultMeshGameSessionOptions
+        {
+            VerseId = "default",
+            ServeSimulationObservations = false,
+            ServeVerseDiscovery = false,
+            ServePeerExchange = false,
+            AuthorityLeases = leases,
+            PeerCatalog = peers,
+            AuthorityResolver = new CultMeshAuthorityResolver(
+                leases,
+                new AllowValidSignatureVerifier(),
+                new NoRevocations(),
+                CultMeshSystemClock.Instance)
+        });
+
+        var overLocal = new CultNetSimulationObservation
+        {
+            WitnessRuntimeId = "watcher-1",
+            ShardId = "arena",
+            ShardEpoch = 4,
+            Frame = 1,
+            SubjectId = "bob",
+            ClaimKind = "hit",
+            ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "1"),
+            Weight = 2d
+        };
+        Action submitOver = () => defaultSession.SubmitObservation(overLocal);
+        submitOver.Should().Throw<ArgumentOutOfRangeException>().Where(ex => ex.ParamName == "weight");
+        defaultSession.ObservationHub.Observations.Should().BeEmpty();
+
+        // Blank ShardId throws ArgumentException with ParamName != "weight" (not misclassified as weight).
+        var blankShard = new CultNetSimulationObservation
+        {
+            WitnessRuntimeId = "watcher-1",
+            ShardId = "",
+            ShardEpoch = 4,
+            Frame = 1,
+            SubjectId = "bob",
+            ClaimKind = "hit",
+            ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "1"),
+            Weight = 1d
+        };
+        Action submitBlankShard = () => defaultSession.SubmitObservation(blankShard);
+        submitBlankShard.Should().Throw<ArgumentException>().Where(ex => ex.ParamName != "weight");
+
+        // Post-submit mutation of caller observation does not alter stored hub weight.
+        var mutableObs = new CultNetSimulationObservation
+        {
+            WitnessRuntimeId = "watcher-1",
+            ShardId = "arena",
+            ShardEpoch = 4,
+            Frame = 2,
+            SubjectId = "bob",
+            ClaimKind = "hit",
+            ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "2"),
+            Weight = 1d
+        };
+        var initialCands = defaultSession.SubmitObservation(mutableObs);
+        initialCands.Should().ContainSingle().Which.SupportWeight.Should().Be(1d);
+        mutableObs.Weight = 99d;
+        defaultSession.ObservationHub.Observations.Should().ContainSingle().Which.Weight.Should().Be(1d);
+
+        // 2. Custom resolver applies to local SubmitObservation as well.
+        using var customSession = CultMesh.CreateGameSession(node, new CultMeshGameSessionOptions
+        {
+            VerseId = "default",
+            ServeSimulationObservations = false,
+            ServeVerseDiscovery = false,
+            ServePeerExchange = false,
+            AuthorityLeases = leases,
+            PeerCatalog = peers,
+            AuthorityResolver = new CultMeshAuthorityResolver(
+                leases,
+                new AllowValidSignatureVerifier(),
+                new NoRevocations(),
+                CultMeshSystemClock.Instance),
+            ResolveObservationWeight = (msg, _) =>
+                string.Equals(msg.Observation?.WitnessRuntimeId, "arbiter", StringComparison.Ordinal) ? 3d : 1d
+        });
+
+        var arbiterObs = new CultNetSimulationObservation
+        {
+            WitnessRuntimeId = "arbiter",
+            ShardId = "arena",
+            ShardEpoch = 4,
+            Frame = 3,
+            SubjectId = "bob",
+            ClaimKind = "hit",
+            ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "3"),
+            Weight = 3d
+        };
+        customSession.SubmitObservation(arbiterObs).Should().ContainSingle().Which.SupportWeight.Should().Be(3d);
+
+        var arbiterOver = new CultNetSimulationObservation
+        {
+            WitnessRuntimeId = "arbiter",
+            ShardId = "arena",
+            ShardEpoch = 4,
+            Frame = 4,
+            SubjectId = "bob",
+            ClaimKind = "hit",
+            ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "4"),
+            Weight = 3.1d
+        };
+        Action submitArbiterOver = () => customSession.SubmitObservation(arbiterOver);
+        submitArbiterOver.Should().Throw<ArgumentOutOfRangeException>().Where(ex => ex.ParamName == "weight");
+    }
+
+    [Test]
+    public async Task RemoteObservationServer_UnexpectedResolverException_DoesNotEchoInternalExceptionMessage()
+    {
+        var rootPath = Path.Combine(TestContext.CurrentContext.WorkDirectory, "game-session-safe-err", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(rootPath);
+        var cachePath = Path.Combine(rootPath, "world.ccmp");
+
+        using var node = await CultMesh.CreateNodeAsync(cachePath, new CultMeshNodeOptions
+        {
+            StartServer = true,
+            Security = ServerSecurityOptions.Development(),
+            ConfigureServer = server => server.Port = 0,
+            DatabaseOptions = new CultNetDatabaseOptions
+            {
+                RuntimeId = "runtime-a",
+                Shards = new[]
+                {
+                    new CultNetShardDescriptor("arena", "runtime-a", epoch: 4, isPrimary: true)
+                }
+            }
+        });
+
+        var now = DateTimeOffset.UtcNow;
+        var leases = new CultMeshAuthorityLeaseCatalog();
+        var lease = new CultMeshAuthorityLease(
+            "lease:witness-1",
+            "default",
+            "witness-1",
+            new[] { CultMeshPeerRoles.SimulationObserver },
+            new[] { "arena" },
+            "odin",
+            now.AddMinutes(-1),
+            now.AddMinutes(10),
+            signature: "sig-witness",
+            authorityEpoch: 4);
+        leases.Upsert(lease);
+        var peers = new CultMeshPeerCatalog();
+        peers.Upsert(new CultMeshPeerCard(
+            "witness-1",
+            "default",
+            Array.Empty<string>(),
+            new[] { CultMeshPeerRoles.SimulationObserver },
+            new[] { "arena" },
+            authorityLeaseId: lease.LeaseId));
+
+        using var session = CultMesh.CreateGameSession(node, new CultMeshGameSessionOptions
+        {
+            VerseId = "default",
+            ServeSimulationObservations = true,
+            ServeVerseDiscovery = false,
+            ServePeerExchange = false,
+            AuthorityLeases = leases,
+            PeerCatalog = peers,
+            AuthorityResolver = new CultMeshAuthorityResolver(
+                leases,
+                new AllowValidSignatureVerifier(),
+                new NoRevocations(),
+                CultMeshSystemClock.Instance),
+            ResolveObservationWeight = (_, _) => throw new InvalidOperationException("internal-db-password-leak")
+        });
+
+        using var client = new RudpSessionAuthClient(node.Server.Port, ServerSecurityOptions.Development(), node.Server.ConnectionId);
+        var errTcs = new TaskCompletionSource<CultNetErrorMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnCultNet<CultNetErrorMessage>(e => errTcs.TrySetResult(e));
+        await client.RegisterAndAwaitVerifiedAsync("w@example.test", "witness-1", "StrongPass!1");
+
+        client.SendCultNet(new CultNetSimulationObservationMessage
+        {
+            MessageId = "obs-boom",
+            Observation = new CultNetSimulationObservation
+            {
+                WitnessRuntimeId = "witness-1",
+                ShardId = "arena",
+                ShardEpoch = 4,
+                Frame = 1,
+                SubjectId = "bob",
+                ClaimKind = "hit",
+                ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "1"),
+                Weight = 1d
+            }
+        });
+
+        var err = await errTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        err.Error.Should().NotContain("internal-db-password-leak");
+        err.Error.Should().Be("Simulation observation could not be processed.");
+        session.ObservationHub.Observations.Should().BeEmpty();
+    }
+
     private sealed class RudpSessionAuthClient : IDisposable
     {
         private static readonly MessagePackSerializerOptions LegacyOptions =

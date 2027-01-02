@@ -610,7 +610,7 @@ def simulation_candidate_responses(state: PeerState, message: dict[str, Any]) ->
     if not all(group) or not witness_id:
         return []
     try:
-        observation_weight(observation)
+        observation_weight(observation, max_weight=1.0)
     except ValueError as error:
         return [_message_invalid_error("weight", str(error)).to_wire()]
     with state.observations_lock:

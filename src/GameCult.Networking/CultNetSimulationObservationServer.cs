@@ -80,15 +80,18 @@ namespace GameCult.Networking
 
             _authorizeObservation?.Invoke(message, peer);
 
-            var validationError = _hub.ValidateObservation(message.Observation);
-            if (validationError != null)
+            var fieldError = CultNetSimulationConsensus.ValidateObservationFields(message.Observation);
+            if (fieldError != null)
             {
-                if (CultNetSimulationConsensus.ValidateWeight(message.Observation.Weight, _hub.MaxObservationWeight) != null)
-                {
-                    throw new ArgumentOutOfRangeException("weight", validationError);
-                }
+                throw new ArgumentException(fieldError, nameof(message));
+            }
 
-                throw new ArgumentException(validationError, nameof(message));
+            var weightError = CultNetSimulationConsensus.ValidateWeight(
+                message.Observation.Weight,
+                _hub.MaxObservationWeight);
+            if (weightError != null)
+            {
+                throw new ArgumentOutOfRangeException("weight", weightError);
             }
 
             var resolvedWeight = _resolveObservationWeight?.Invoke(message, peer) ?? 1d;
@@ -97,7 +100,7 @@ namespace GameCult.Networking
             {
                 throw new ArgumentOutOfRangeException(
                     "weight",
-                    $"Server-resolved observation weight is invalid: {resolvedWeightError}");
+                    "Observation weight is rejected by server policy.");
             }
 
             if (message.Observation.Weight > resolvedWeight)
@@ -135,16 +138,31 @@ namespace GameCult.Networking
                     peer.SendCultNet(candidate);
                 }
             }
+            catch (UnauthorizedAccessException ex)
+            {
+                peer.SendCultNet(new CultNetErrorMessage
+                {
+                    Error = string.IsNullOrWhiteSpace(ex.Message)
+                        ? "Simulation observation denied."
+                        : ex.Message
+                });
+            }
             catch (ArgumentException ex)
             {
                 var field = string.Equals(ex.ParamName, "weight", StringComparison.Ordinal)
                     ? "weight"
                     : "observation";
-                peer.SendCultNet(CultNetErrorMessage.ForMessageInvalid(field, ex.Message));
+                var reason = string.IsNullOrWhiteSpace(ex.Message)
+                    ? "Simulation observation is invalid."
+                    : ex.Message;
+                peer.SendCultNet(CultNetErrorMessage.ForMessageInvalid(field, reason));
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                peer.SendCultNet(new CultNetErrorMessage { Error = ex.Message });
+                peer.SendCultNet(new CultNetErrorMessage
+                {
+                    Error = "Simulation observation could not be processed."
+                });
             }
 
             return Task.CompletedTask;

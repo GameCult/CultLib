@@ -867,6 +867,8 @@ class Wave2PythonHardeningTests(unittest.TestCase):
         )
         server = session.serve(display_name="Weight Enforced Server")
         try:
+            from cultnet_py import parse_message
+
             client = CultMesh.create_client("127.0.0.1", server.port, timeout_seconds=2.0)
 
             for bad_weight in (50.0, True, False, None, float("nan"), float("inf"), 0.0, -1.0, 100.1):
@@ -886,13 +888,37 @@ class Wave2PythonHardeningTests(unittest.TestCase):
                         forged_msg,
                         expected_schema_version="cultnet.simulation_consensus_candidate.v0",
                     )
-                self.assertEqual(raised.exception.response["code"], "invalid_observation")
+                resp = raised.exception.response
+                self.assertEqual(resp["code"], "message_invalid")
+                self.assertEqual(resp["details"]["field"], "weight")
+                parsed = parse_message(msgpack.packb(resp, use_bin_type=True))
+                self.assertEqual(parsed.body["code"], "message_invalid")
                 self.assertEqual(len(session.observation_hub.observations), 0)
 
                 # Local session.submit_observation rejects invalid / over-resolved weights too.
                 with self.assertRaises(ValueError):
                     session.submit_observation(forged_msg)
                 self.assertEqual(len(session.observation_hub.observations), 0)
+
+            # Arbitrary-precision integer overflow (10**400) raises ValueError cleanly (never OverflowError).
+            huge_msg = simulation_observation(
+                message_id="obs-huge",
+                witness_runtime_id="forged-peer",
+                shard_id="arena",
+                shard_epoch=1,
+                frame=11,
+                subject_id="bob",
+                claim_kind="hit",
+                claim_hash=forged_hash,
+            ).to_wire()
+            huge_msg["observation"]["weight"] = 10**400
+            with self.assertRaises(ValueError):
+                session.submit_observation(huge_msg)
+            huge_resp = server._candidate_responses(huge_msg)
+            self.assertEqual(huge_resp[0]["code"], "message_invalid")
+            self.assertEqual(huge_resp[0]["details"]["field"], "weight")
+            self.assertEqual(parse_message(msgpack.packb(huge_resp[0], use_bin_type=True)).body["code"], "message_invalid")
+            self.assertEqual(len(session.observation_hub.observations), 0)
 
             for witness_id in ("honest-1", "honest-2"):
                 cand = client.request(
@@ -916,22 +942,36 @@ class Wave2PythonHardeningTests(unittest.TestCase):
         finally:
             server.stop()
 
-        # 2. Custom server-side resolver grants trusted-arbiter weight 3.0 and rejects 3.1.
+        # 2. Custom server-side resolver grants trusted-arbiter weight 3.0, rejects 3.1,
+        #    and resists TOCTOU mutation inside the resolver.
+        resolver_calls = 0
+
+        def _toctou_and_arbiter_resolver(msg_or_obs: object, _peer: object) -> float:
+            nonlocal resolver_calls
+            resolver_calls += 1
+            if isinstance(msg_or_obs, dict):
+                inner = msg_or_obs.get("observation", msg_or_obs)
+                if isinstance(inner, dict):
+                    # Attempt to mutate the message during resolution; server must ignore it.
+                    inner["weight"] = 99.0
+                    if inner.get("witnessRuntimeId") == "trusted-arbiter":
+                        return 3.0
+            elif getattr(msg_or_obs, "witness_runtime_id", None) == "trusted-arbiter":
+                return 3.0
+            return 1.0
+
         arbiter_session = CultMesh.create_game_session(
             CultMesh.create_node(runtime_id="obs-arbiter-host"),
             CultMeshGameSessionOptions(
                 peer_catalog=peers,
                 authority_leases=leases,
-                observation_weight_resolver=lambda msg, _peer: (
-                    3.0
-                    if (msg.get("observation", msg) if isinstance(msg, dict) else {}).get("witnessRuntimeId")
-                    == "trusted-arbiter"
-                    else 1.0
-                ),
+                observation_weight_resolver=_toctou_and_arbiter_resolver,
             ),
         )
         arbiter_server = arbiter_session.serve(display_name="Arbiter Weight Server")
         try:
+            from cultnet_py import create_rudp_schema_transport, parse_message
+
             client = CultMesh.create_client("127.0.0.1", arbiter_server.port, timeout_seconds=2.0)
             ok_cand = client.request(
                 simulation_observation(
@@ -948,7 +988,30 @@ class Wave2PythonHardeningTests(unittest.TestCase):
                 expected_schema_version="cultnet.simulation_consensus_candidate.v0",
             )
             self.assertEqual(ok_cand["supportWeight"], 3.0)
+            self.assertEqual(arbiter_session.observation_hub.observations[-1]["weight"], 3.0)
             self.assertEqual(len(arbiter_session.observation_hub.observations), 1)
+
+            # Missing non-weight field fails BEFORE invoking resolver and reports field="observation".
+            calls_before_blank = resolver_calls
+            blank_msg = simulation_observation(
+                message_id="obs-blank-hash",
+                witness_runtime_id="trusted-arbiter",
+                shard_id="arena",
+                shard_epoch=1,
+                frame=20,
+                subject_id="bob",
+                claim_kind="hit",
+                claim_hash="",
+                weight=1.0,
+            ).to_wire()
+            with self.assertRaises(CultNetPeerError) as blank_err:
+                client.request(
+                    blank_msg,
+                    expected_schema_version="cultnet.simulation_consensus_candidate.v0",
+                )
+            self.assertEqual(blank_err.exception.response["code"], "message_invalid")
+            self.assertEqual(blank_err.exception.response["details"]["field"], "observation")
+            self.assertEqual(resolver_calls, calls_before_blank)
 
             with self.assertRaises(CultNetPeerError) as over_err:
                 client.request(
@@ -965,10 +1028,68 @@ class Wave2PythonHardeningTests(unittest.TestCase):
                     ),
                     expected_schema_version="cultnet.simulation_consensus_candidate.v0",
                 )
-            self.assertEqual(over_err.exception.response["code"], "invalid_observation")
+            self.assertEqual(over_err.exception.response["code"], "message_invalid")
+            self.assertEqual(over_err.exception.response["details"]["field"], "weight")
+            self.assertEqual(
+                parse_message(msgpack.packb(over_err.exception.response, use_bin_type=True)).body["code"],
+                "message_invalid",
+            )
             self.assertEqual(len(arbiter_session.observation_hub.observations), 1)
         finally:
             arbiter_server.stop()
+
+        # 3. Unexpected non-ValueError exception inside resolver returns conformant message_invalid
+        #    over both TCP and RUDP without leaking internal error details.
+        boom_session = CultMesh.create_game_session(
+            CultMesh.create_node(runtime_id="obs-boom-host"),
+            CultMeshGameSessionOptions(
+                peer_catalog=peers,
+                authority_leases=leases,
+                observation_weight_resolver=lambda _m, _p: (_ for _ in ()).throw(RuntimeError("secret-resolver-crash")),
+            ),
+        )
+        boom_server = boom_session.serve(display_name="Boom Resolver Server")
+        try:
+            from cultnet_py import create_rudp_schema_transport, parse_message
+
+            tcp_client = CultMesh.create_client("127.0.0.1", boom_server.port, timeout_seconds=2.0)
+            msg = simulation_observation(
+                message_id="obs-boom-tcp",
+                witness_runtime_id="honest-1",
+                shard_id="arena",
+                shard_epoch=1,
+                frame=30,
+                subject_id="bob",
+                claim_kind="hit",
+                claim_hash=honest_hash,
+            ).to_wire()
+            with self.assertRaises(CultNetPeerError) as tcp_err:
+                tcp_client.request(msg, expected_schema_version="cultnet.simulation_consensus_candidate.v0")
+            self.assertEqual(tcp_err.exception.response["code"], "message_invalid")
+            self.assertNotIn("secret-resolver-crash", tcp_err.exception.response["error"])
+            self.assertEqual(
+                parse_message(msgpack.packb(tcp_err.exception.response, use_bin_type=True)).body["code"],
+                "message_invalid",
+            )
+
+            with create_rudp_schema_transport(
+                host="127.0.0.1",
+                port=boom_server.port,
+                connection_id=boom_server.rudp_connection_id,
+                timeout_seconds=2.0,
+                runtime_id="honest-1",
+            ) as rudp_transport:
+                rudp_transport.send("schema", msgpack.packb(msg, use_bin_type=True))
+                rudp_reply = msgpack.unpackb(rudp_transport.receive(timeout_seconds=2.0).payload, raw=False)
+                self.assertEqual(rudp_reply["code"], "message_invalid")
+                self.assertNotIn("secret-resolver-crash", rudp_reply["error"])
+                self.assertEqual(
+                    parse_message(msgpack.packb(rudp_reply, use_bin_type=True)).body["code"],
+                    "message_invalid",
+                )
+            self.assertEqual(len(boom_session.observation_hub.observations), 0)
+        finally:
+            boom_server.stop()
 
 
 if __name__ == "__main__":

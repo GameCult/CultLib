@@ -24,13 +24,15 @@ from cultnet_py import (
     CultNetRudpSendOptions,
     CultNetRudpSession,
     CultNetRudpSessionOptions,
+    ObservationFieldError,
+    ObservationWeightError,
     TcpFramedTransportConnection,
     create_rudp_transport_profile,
     create_tcp_framed_transport_profile,
     decode_rudp_packet,
     encode_rudp_packet,
+    enforce_observation_weight,
     is_permanent_send_error,
-    validate_observation_weight,
     wire_message_schema_descriptors,
 )
 
@@ -1348,35 +1350,23 @@ class CultMeshLocalServer:
                     code="observation_not_authorized",
                 )]
             except ValueError as error:
-                return [self._error_response(
-                    f"Invalid simulation observation: {error}",
-                    message_id=message_id,
-                    code="invalid_observation",
-                )]
+                return [message_invalid_error("observation", str(error)).to_wire()]
+            except Exception:
+                return [message_invalid_error("observation", "Simulation observation could not be authorized.").to_wire()]
         try:
-            raw_obs = message.get("observation", message)
-            if not isinstance(raw_obs, dict):
-                raise ValueError("Simulation observation must be a map")
-            max_weight = self.observation_hub.options.max_observation_weight
-            raw_weight = raw_obs["weight"] if "weight" in raw_obs else 1.0
-            client_weight = validate_observation_weight(raw_weight, max_weight=max_weight)
-            resolved_weight = (
-                self.observation_weight_resolver(message, peer)
-                if self.observation_weight_resolver is not None
-                else 1.0
+            validated_observation = enforce_observation_weight(
+                message,
+                max_weight=self.observation_hub.options.max_observation_weight,
+                weight_resolver=self.observation_weight_resolver,
+                peer=peer,
             )
-            resolved_weight = validate_observation_weight(resolved_weight, max_weight=max_weight)
-            if client_weight > resolved_weight:
-                raise ValueError(
-                    f"Observation weight {client_weight} exceeds server-resolved weight {resolved_weight}"
-                )
-            candidates = self.observation_hub.submit_candidate_objects(message)
-        except ValueError as error:
-            return [self._error_response(
-                f"Invalid simulation observation: {error}",
-                message_id=message_id,
-                code="invalid_observation",
-            )]
+            candidates = self.observation_hub.submit_candidate_objects(validated_observation)
+        except ObservationFieldError as error:
+            return [message_invalid_error("observation", str(error)).to_wire()]
+        except (ObservationWeightError, ValueError) as error:
+            return [message_invalid_error("weight", str(error)).to_wire()]
+        except Exception:
+            return [message_invalid_error("weight", "Observation weight could not be resolved.").to_wire()]
         return [
             {
                 **candidate.to_wire(),

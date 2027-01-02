@@ -333,17 +333,17 @@ namespace GameCult.Networking
 
             if (weight > maxObservationWeight)
             {
-                return $"Observation weight {weight} exceeds MaxObservationWeight ({maxObservationWeight}).";
+                return "Observation weight exceeds the maximum allowed weight.";
             }
 
             return null;
         }
 
         /// <summary>
-        /// Validates observation fields and weight against this consensus instance's configured options.
-        /// Returns <c>null</c> when admissible, or a clear refusal reason otherwise.
+        /// Validates non-weight observation fields and slot delimiters.
+        /// Returns <c>null</c> when valid, or a clear refusal reason otherwise.
         /// </summary>
-        public string? ValidateObservation(CultNetSimulationObservation? observation)
+        public static string? ValidateObservationFields(CultNetSimulationObservation? observation)
         {
             if (observation == null)
             {
@@ -382,7 +382,17 @@ namespace GameCult.Networking
                 return "Observation slot identifiers cannot contain U+001F.";
             }
 
-            return ValidateWeight(observation.Weight, _options.MaxObservationWeight);
+            return null;
+        }
+
+        /// <summary>
+        /// Validates observation fields and weight against this consensus instance's configured options.
+        /// Returns <c>null</c> when admissible, or a clear refusal reason otherwise.
+        /// </summary>
+        public string? ValidateObservation(CultNetSimulationObservation? observation)
+        {
+            return ValidateObservationFields(observation)
+                ?? ValidateWeight(observation!.Weight, _options.MaxObservationWeight);
         }
 
         internal static bool IsValid(CultNetSimulationObservation observation)
@@ -499,7 +509,7 @@ namespace GameCult.Networking
             {
                 lock (_gate)
                 {
-                    return _observations.ToArray();
+                    return _observations.Select(CloneObservation).ToArray();
                 }
             }
         }
@@ -534,6 +544,7 @@ namespace GameCult.Networking
                 return Array.Empty<CultNetSimulationConsensusCandidate>();
             }
 
+            var stored = CloneObservation(observation);
             CultNetSimulationObservation[] snapshot;
             lock (_gate)
             {
@@ -543,13 +554,13 @@ namespace GameCult.Networking
                     _observations.Dequeue();
                 }
 
-                _observations.Enqueue(observation);
-                snapshot = _observations.ToArray();
+                _observations.Enqueue(stored);
+                snapshot = _observations.Select(CloneObservation).ToArray();
             }
 
             try
             {
-                _observationStream.OnNext(observation);
+                _observationStream.OnNext(CloneObservation(stored));
             }
             catch (ObjectDisposedException)
             {
@@ -557,7 +568,7 @@ namespace GameCult.Networking
             }
 
             var candidates = _consensus.BuildCandidates(snapshot)
-                .Where(candidate => MatchesSubject(candidate, observation))
+                .Where(candidate => MatchesSubject(candidate, stored))
                 .ToArray();
             foreach (var candidate in candidates)
             {
@@ -573,6 +584,21 @@ namespace GameCult.Networking
 
             return candidates;
         }
+
+        private static CultNetSimulationObservation CloneObservation(CultNetSimulationObservation observation) =>
+            new()
+            {
+                WitnessRuntimeId = observation.WitnessRuntimeId,
+                ShardId = observation.ShardId,
+                ShardEpoch = observation.ShardEpoch,
+                Frame = observation.Frame,
+                SubjectId = observation.SubjectId,
+                ClaimKind = observation.ClaimKind,
+                ClaimHash = observation.ClaimHash,
+                ClaimSummary = observation.ClaimSummary,
+                Weight = observation.Weight,
+                ObservedAt = observation.ObservedAt
+            };
 
         /// <summary>
         /// Adds an observation message and returns current candidates for the same observed subject.

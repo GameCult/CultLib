@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 import math
+import threading
 from typing import Any, Callable
 
 DEFAULT_MAX_OBSERVATION_WEIGHT = 100.0
 DEFAULT_MAX_OBSERVATIONS = 16_384
+
+
+class ObservationFieldError(ValueError):
+    """Raised when non-weight simulation observation fields are missing or malformed."""
+
+
+class ObservationWeightError(ValueError):
+    """Raised when an observation weight or resolved weight policy is invalid."""
 
 
 def validate_observation_weight(
@@ -13,23 +23,53 @@ def validate_observation_weight(
     *,
     max_weight: float | None = DEFAULT_MAX_OBSERVATION_WEIGHT,
 ) -> float:
-    """Validate an observation weight strictly, rejecting bool, None, non-numeric, non-finite, <= 0, and > max_weight."""
+    """Validate an observation weight strictly, rejecting bool, None, non-numeric, overflow, non-finite, <= 0, and > max_weight."""
     if max_weight is not None:
-        if (
-            isinstance(max_weight, bool)
-            or not isinstance(max_weight, (int, float))
-            or not math.isfinite(float(max_weight))
-            or float(max_weight) <= 0.0
-        ):
-            raise ValueError("max_weight must be finite and positive")
+        if isinstance(max_weight, bool) or not isinstance(max_weight, (int, float)):
+            raise ObservationWeightError("max_weight must be finite and positive")
+        try:
+            max_value = float(max_weight)
+        except OverflowError as exc:
+            raise ObservationWeightError("max_weight must be finite and positive") from exc
+        if not math.isfinite(max_value) or max_value <= 0.0:
+            raise ObservationWeightError("max_weight must be finite and positive")
+    else:
+        max_value = None
+
     if isinstance(raw_weight, bool) or raw_weight is None or not isinstance(raw_weight, (int, float)):
-        raise ValueError("Observation weight must be a finite positive number (not bool or None)")
-    value = float(raw_weight)
+        raise ObservationWeightError("Observation weight must be a finite positive number (not bool or None)")
+    try:
+        value = float(raw_weight)
+    except OverflowError as exc:
+        raise ObservationWeightError("Observation weight exceeds finite float range") from exc
     if not math.isfinite(value) or value <= 0.0:
-        raise ValueError("Observation weight must be finite and positive")
-    if max_weight is not None and value > float(max_weight):
-        raise ValueError(f"Observation weight {value} exceeds max_observation_weight ({float(max_weight)})")
+        raise ObservationWeightError("Observation weight must be finite and positive")
+    if max_value is not None and value > max_value:
+        raise ObservationWeightError("Observation weight exceeds maximum allowed weight")
     return value
+
+
+def validate_observation_fields(observation: dict[str, Any]) -> None:
+    """Validate non-weight fields and slot delimiters on a simulation observation map."""
+    if not isinstance(observation, dict):
+        raise ObservationFieldError("Simulation observation must be a map")
+    witness_id = str(observation.get("witnessRuntimeId") or "")
+    shard_id = str(observation.get("shardId") or "")
+    subject_id = str(observation.get("subjectId") or "")
+    claim_kind = str(observation.get("claimKind") or "")
+    claim_hash = str(observation.get("claimHash") or "")
+    if not witness_id.strip():
+        raise ObservationFieldError("Observation witnessRuntimeId must be non-empty")
+    if not shard_id.strip():
+        raise ObservationFieldError("Observation shardId must be non-empty")
+    if not subject_id.strip():
+        raise ObservationFieldError("Observation subjectId must be non-empty")
+    if not claim_kind.strip():
+        raise ObservationFieldError("Observation claimKind must be non-empty")
+    if not claim_hash.strip():
+        raise ObservationFieldError("Observation claimHash must be non-empty")
+    if "\x1f" in shard_id or "\x1f" in subject_id or "\x1f" in claim_kind:
+        raise ObservationFieldError("Observation slot identifiers cannot contain U+001F")
 
 
 def validate_observation_dict(
@@ -38,27 +78,54 @@ def validate_observation_dict(
     max_weight: float | None = DEFAULT_MAX_OBSERVATION_WEIGHT,
 ) -> float:
     """Validate an observation mapping's required fields, slot delimiters, and weight admissibility."""
-    if not isinstance(observation, dict):
-        raise ValueError("Simulation observation must be a map")
-    witness_id = str(observation.get("witnessRuntimeId") or "")
-    shard_id = str(observation.get("shardId") or "")
-    subject_id = str(observation.get("subjectId") or "")
-    claim_kind = str(observation.get("claimKind") or "")
-    claim_hash = str(observation.get("claimHash") or "")
-    if not witness_id.strip():
-        raise ValueError("Observation witnessRuntimeId must be non-empty")
-    if not shard_id.strip():
-        raise ValueError("Observation shardId must be non-empty")
-    if not subject_id.strip():
-        raise ValueError("Observation subjectId must be non-empty")
-    if not claim_kind.strip():
-        raise ValueError("Observation claimKind must be non-empty")
-    if not claim_hash.strip():
-        raise ValueError("Observation claimHash must be non-empty")
-    if "\x1f" in shard_id or "\x1f" in subject_id or "\x1f" in claim_kind:
-        raise ValueError("Observation slot identifiers cannot contain U+001F")
+    validate_observation_fields(observation)
     raw_weight = observation["weight"] if "weight" in observation else 1.0
     return validate_observation_weight(raw_weight, max_weight=max_weight)
+
+
+def enforce_observation_weight(
+    observation_or_message: dict[str, Any] | "CultNetSimulationObservation",
+    *,
+    max_weight: float = DEFAULT_MAX_OBSERVATION_WEIGHT,
+    weight_resolver: Callable[[dict[str, Any] | "CultNetSimulationObservation", Any | None], float] | None = None,
+    peer: Any | None = None,
+) -> dict[str, Any]:
+    """Validate fields/weight, snapshot an isolated wire dict, and enforce server-resolved weight (anti-TOCTOU)."""
+    if isinstance(observation_or_message, CultNetSimulationObservation):
+        snapshot = observation_or_message.to_wire()
+        validate_observation_dict(snapshot, max_weight=max_weight)
+        resolver_input: dict[str, Any] | CultNetSimulationObservation = CultNetSimulationObservation.from_wire(
+            snapshot,
+            max_weight=max_weight,
+        )
+    elif isinstance(observation_or_message, dict):
+        raw_obs = observation_or_message.get("observation", observation_or_message)
+        if not isinstance(raw_obs, dict):
+            raise ObservationFieldError("Simulation observation must be a map")
+        obs_copy = dict(raw_obs)
+        validate_observation_dict(obs_copy, max_weight=max_weight)
+        snapshot = CultNetSimulationObservation.from_wire(obs_copy, max_weight=max_weight).to_wire()
+        if "observation" in observation_or_message:
+            resolver_input = {
+                **{k: v for k, v in observation_or_message.items() if k != "observation"},
+                "observation": dict(snapshot),
+            }
+        else:
+            resolver_input = dict(snapshot)
+    else:
+        raise ObservationFieldError("Simulation observation must be a map or CultNetSimulationObservation")
+
+    client_weight = float(snapshot["weight"])
+    if weight_resolver is not None:
+        resolved_raw = weight_resolver(resolver_input, peer)
+        resolved_weight = validate_observation_weight(resolved_raw, max_weight=max_weight)
+    else:
+        resolved_weight = validate_observation_weight(1.0, max_weight=max_weight)
+    if client_weight > resolved_weight:
+        raise ObservationWeightError(
+            f"Observation weight {client_weight} exceeds server-resolved weight {resolved_weight}"
+        )
+    return dict(snapshot)
 
 
 @dataclass(frozen=True)
@@ -283,10 +350,11 @@ class CultNetSimulationConsensus:
 @dataclass
 class CultNetSimulationObservationHub:
     options: CultNetSimulationConsensusOptions = field(default_factory=CultNetSimulationConsensusOptions)
-    observations: list[dict[str, Any]] = field(default_factory=list)
+    observations: deque[dict[str, Any]] = field(default_factory=deque)
     max_observations: int | None = None
 
     def __post_init__(self) -> None:
+        self._lock = threading.Lock()
         self._consensus = CultNetSimulationConsensus(self.options)
         resolved_max = self.options.max_observations if self.max_observations is None else self.max_observations
         if (
@@ -296,17 +364,23 @@ class CultNetSimulationObservationHub:
         ):
             raise ValueError("max_observations must be a positive integer")
         self.max_observations = resolved_max
+        if not isinstance(self.observations, deque):
+            self.observations = deque(self.observations)
+        while len(self.observations) > resolved_max:
+            self.observations.popleft()
         self._candidate_subscribers: list[Callable[[CultNetSimulationConsensusCandidate], None]] = []
 
     def watch_candidates(
         self,
         callback: Callable[[CultNetSimulationConsensusCandidate], None],
     ) -> Callable[[], None]:
-        self._candidate_subscribers.append(callback)
+        with self._lock:
+            self._candidate_subscribers.append(callback)
 
         def unsubscribe() -> None:
-            if callback in self._candidate_subscribers:
-                self._candidate_subscribers.remove(callback)
+            with self._lock:
+                if callback in self._candidate_subscribers:
+                    self._candidate_subscribers.remove(callback)
 
         return unsubscribe
 
@@ -322,17 +396,27 @@ class CultNetSimulationObservationHub:
             observation,
             max_weight=self.options.max_observation_weight,
         )
-        max_retained = self.max_observations if self.max_observations is not None else DEFAULT_MAX_OBSERVATIONS
-        while len(self.observations) >= max_retained:
-            self.observations.pop(0)
-        self.observations.append(observation)
+        stored = dict(observation)
+        with self._lock:
+            max_retained = self.max_observations if self.max_observations is not None else DEFAULT_MAX_OBSERVATIONS
+            if (
+                isinstance(max_retained, bool)
+                or not isinstance(max_retained, int)
+                or max_retained <= 0
+            ):
+                raise ValueError("max_observations must be a positive integer")
+            while len(self.observations) >= max_retained:
+                self.observations.popleft()
+            self.observations.append(stored)
+            snapshot = [dict(item) for item in self.observations]
+            subscribers = list(self._candidate_subscribers)
         candidates = [
             candidate
-            for candidate in self._consensus.build_candidate_objects(self.observations)
-            if _candidate_matches_observation(candidate.to_wire(), observation)
+            for candidate in self._consensus.build_candidate_objects(snapshot)
+            if _candidate_matches_observation(candidate.to_wire(), stored)
         ]
         for candidate in candidates:
-            for callback in list(self._candidate_subscribers):
+            for callback in subscribers:
                 callback(candidate)
         return candidates
 

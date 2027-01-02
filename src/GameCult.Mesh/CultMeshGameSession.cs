@@ -90,6 +90,7 @@ namespace GameCult.Mesh
         private readonly string _verseId;
         private readonly CultMeshPeerCard? _localPeer;
         private readonly long? _authorityEpoch;
+        private readonly Func<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?, double>? _resolveObservationWeight;
         private volatile bool _disposed;
 
         /// <summary>
@@ -112,6 +113,7 @@ namespace GameCult.Mesh
             FactCommitter = new CultMeshSimulationFactCommitter(Node.Database);
             _localPeer = options.LocalPeer;
             _authorityEpoch = options.AuthorityEpoch;
+            _resolveObservationWeight = options.ResolveObservationWeight;
             _verseId = !string.IsNullOrWhiteSpace(options.VerseId)
                 ? options.VerseId.Trim()
                 : _localPeer?.VerseId ?? "default";
@@ -224,15 +226,18 @@ namespace GameCult.Mesh
                 throw new ArgumentOutOfRangeException(nameof(observation), "Shard epoch must be non-negative.");
             }
 
-            var validationError = ObservationHub.ValidateObservation(observation);
-            if (validationError != null)
+            var fieldError = CultNetSimulationConsensus.ValidateObservationFields(observation);
+            if (fieldError != null)
             {
-                if (CultNetSimulationConsensus.ValidateWeight(observation.Weight, ObservationHub.MaxObservationWeight) != null)
-                {
-                    throw new ArgumentOutOfRangeException("weight", validationError);
-                }
+                throw new ArgumentException(fieldError, nameof(observation));
+            }
 
-                throw new ArgumentException(validationError, nameof(observation));
+            var weightError = CultNetSimulationConsensus.ValidateWeight(
+                observation.Weight,
+                ObservationHub.MaxObservationWeight);
+            if (weightError != null)
+            {
+                throw new ArgumentOutOfRangeException("weight", weightError);
             }
 
             var witnessPeer = ResolveWitnessPeer(observation.WitnessRuntimeId);
@@ -242,6 +247,27 @@ namespace GameCult.Mesh
                 observation.ShardId,
                 observation.ShardEpoch,
                 nameof(SubmitObservation));
+
+            var resolvedWeight = _resolveObservationWeight?.Invoke(
+                new CultNetSimulationObservationMessage { Observation = observation },
+                null) ?? 1d;
+            var resolvedWeightError = CultNetSimulationConsensus.ValidateWeight(
+                resolvedWeight,
+                ObservationHub.MaxObservationWeight);
+            if (resolvedWeightError != null)
+            {
+                throw new ArgumentOutOfRangeException(
+                    "weight",
+                    "Observation weight is rejected by server policy.");
+            }
+
+            if (observation.Weight > resolvedWeight)
+            {
+                throw new ArgumentOutOfRangeException(
+                    "weight",
+                    $"Observation weight {observation.Weight} exceeds server-resolved weight {resolvedWeight} for witness '{observation.WitnessRuntimeId}'.");
+            }
+
             return ObservationHub.Submit(observation);
         }
 
