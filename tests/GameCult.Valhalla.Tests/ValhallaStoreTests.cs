@@ -8,6 +8,7 @@ using FluentAssertions;
 using GameCult.Caching;
 using GameCult.Caching.MessagePack;
 using GameCult.Valhalla.Caching;
+using MessagePack;
 using NUnit.Framework;
 
 namespace GameCult.Valhalla.Tests
@@ -682,6 +683,7 @@ namespace GameCult.Valhalla.Tests
             {
                 rawCache.AddBackingStore(backing);
                 var runKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey("v1", "duelist", "eval-dup-bot"));
+                var telKey = new CultRecordKey(ValhallaKeyEncoding.RunTelemetryKey("v1", "duelist", "eval-dup-bot"));
                 rawCache.Commit(batch =>
                 {
                     batch.Upsert(new ValhallaRunSummaryDocument
@@ -707,6 +709,16 @@ namespace GameCult.Valhalla.Tests
                             new ValhallaLeaderboardEntryDto { ElementId = "c1#2", ElementKey = "c1#2", BotId = "c1", ArchitectureId = "arch", StrategyId = "strat", SourceKind = (int)SubmissionKind.BuiltIn, SourceSha256 = Sha("c1"), Status = (int)CompetitorStatus.Ok }
                         }
                     }, new CultRecordHandle<ValhallaRunSummaryDocument>(runKey));
+                    batch.Upsert(new ValhallaRunTelemetryDocument
+                    {
+                        VerseId = "v1",
+                        LeagueId = "duelist",
+                        RunId = "eval-dup-bot",
+                        Fixtures = new List<ValhallaFixtureDto>
+                        {
+                            new ValhallaFixtureDto { ElementId = "000000", ElementKey = "000000", FixtureIndex = 0, ScenarioId = "scen", Seed = 1, EndReason = (int)MatchEndReason.Completed, TickCount = 2 }
+                        }
+                    }, new CultRecordHandle<ValhallaRunTelemetryDocument>(telKey));
                 });
             }
             using (var dupStore = new CultCacheValhallaStore(dupDir, readOnly: false, clock: () => ts))
@@ -884,6 +896,200 @@ namespace GameCult.Valhalla.Tests
             BenchmarkRunResult? loadedCustomOs = store.GetRun("v1", "duelist", "eval-custom-os");
             loadedCustomOs.Should().NotBeNull();
             loadedCustomOs!.Metadata.OpenSkillConfig.Should().Be(customOs);
+
+            // 12. Incumbent impersonation (wrong SourceSha256 / lineage / Status / ratings) & cross-provenance checks
+            // Current champion in (v1, duelist, arch, strat) is "cand" with SourceSha256 = Sha("cand"), hc, VerseRev=1, CodeRev="c1", CatalogRev="k1", OntologyDigest=Sha("ont"), EvalRunId="eval-ok".
+            BenchmarkRunResult baseImpersonate = CreateSampleRun("v1", "duelist", "eval-impersonate-sha", ts, withReplay: false, botA: "challenger3", botB: "cand");
+            LeaderboardEntry[] impersonateLb = baseImpersonate.Leaderboard.Select(e => e.BotId == "cand"
+                ? new LeaderboardEntry("cand", e.ArchitectureId, e.StrategyId, e.SourceKind, Sha("forged-incumbent-sha"),
+                    e.Status, e.Matches, e.Wins, e.Losses, e.Draws, e.Disqualified, e.Faulted, e.DecisionCalls,
+                    e.AvgCpuMs, e.MaxCpuMs, e.ConservativeScore, e.Elo, e.Mu, e.Sigma, e.RoleCounts, e.Metrics)
+                : e).ToArray();
+            store.SaveRun(new BenchmarkRunResult(baseImpersonate.Metadata, impersonateLb, baseImpersonate.Fixtures,
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["challenger3"] = Sha("challenger3"), ["cand"] = Sha("forged-incumbent-sha") },
+                baseImpersonate.Warnings));
+            var chal3Ex = Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "challenger3", hc, 1, "c1", "k1", Sha("ont"), Sha("challenger3"), ts.AddMinutes(1), "eval-impersonate-sha", 3.5, 1250.0, 26.0, 7.5),
+                    "cand", new HypothesisRecord("h-imp-sha", "v1", "duelist", ts, "t", "s", "challenger3", "cand", "eval-impersonate-sha", true, "ok")));
+            chal3Ex!.Message.Should().Contain("SourceSha256");
+
+            // Cross-provenance: HostClass mismatch & VerseRev mismatch against currentChamp
+            var otherHc = HostDeterminismClass.Parse("net10-linux-x64");
+            store.SaveRun(CreateSampleRun("v1", "duelist", "eval-other-hc", ts, withReplay: false, botA: "challenger3", botB: "cand", hostClass: otherHc));
+            var hcEx = Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "challenger3", otherHc, 1, "c1", "k1", Sha("ont"), Sha("challenger3"), ts.AddMinutes(1), "eval-other-hc", 3.5, 1250.0, 26.0, 7.5),
+                    "cand", new HypothesisRecord("h-cross-hc", "v1", "duelist", ts, "t", "s", "challenger3", "cand", "eval-other-hc", true, "ok")));
+            hcEx!.Message.Should().Contain("HostClass");
+
+            BenchmarkRunResult baseRev2 = CreateSampleRun("v1", "duelist", "eval-rev2", ts, withReplay: false, botA: "challenger3", botB: "cand");
+            store.SaveRun(new BenchmarkRunResult(
+                new BenchmarkRunMetadata("eval-rev2", ts, BenchmarkTrack.Eval, "v1", "duelist", 2, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, baseRev2.Metadata.Roster, null, 1, 1, 1),
+                baseRev2.Leaderboard, baseRev2.Fixtures, baseRev2.SubmissionHashesByBotId, baseRev2.Warnings));
+            var vrevEx = Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "challenger3", hc, 2, "c1", "k1", Sha("ont"), Sha("challenger3"), ts.AddMinutes(1), "eval-rev2", 3.5, 1250.0, 26.0, 7.5),
+                    "cand", new HypothesisRecord("h-cross-vrev", "v1", "duelist", ts, "t", "s", "challenger3", "cand", "eval-rev2", true, "ok")));
+            vrevEx!.Message.Should().Contain("VerseRev");
+
+            // 13. Empty eval (FixtureCount == 0), zero-match, and Disqualified > 0 summary rejection
+            BenchmarkRunResult emptyMetaTemplate = CreateSampleRun("v1", "duelist", "eval-zero-fx", ts, withReplay: false, botA: "zero_fx_cand", botB: "cand");
+            store.SaveRun(new BenchmarkRunResult(
+                new BenchmarkRunMetadata("eval-zero-fx", ts, BenchmarkTrack.Eval, "v1", "duelist", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, emptyMetaTemplate.Metadata.Roster, null, 0, 0, 1),
+                emptyMetaTemplate.Leaderboard, Array.Empty<MatchFixtureResult>(), emptyMetaTemplate.SubmissionHashesByBotId, Array.Empty<string>()));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "zero_fx_cand", hc, 1, "c1", "k1", Sha("ont"), Sha("zero_fx_cand"), ts.AddMinutes(1), "eval-zero-fx", 3.5, 1250.0, 26.0, 7.5),
+                    "cand", new HypothesisRecord("h-zero-fx", "v1", "duelist", ts, "t", "s", "zero_fx_cand", "cand", "eval-zero-fx", true, "ok")));
+
+            BenchmarkRunResult zeroMatchTemplate = CreateSampleRun("v1", "duelist", "eval-zero-matches", ts, withReplay: false, botA: "zm_cand", botB: "cand");
+            LeaderboardEntry[] zmLb = zeroMatchTemplate.Leaderboard.Select(e => e.BotId == "zm_cand"
+                ? new LeaderboardEntry("zm_cand", e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256,
+                    CompetitorStatus.Ok, 0, 0, 0, 0, 0, 0, 2, e.AvgCpuMs, e.MaxCpuMs, e.ConservativeScore, e.Elo, e.Mu, e.Sigma, e.RoleCounts, e.Metrics)
+                : e).ToArray();
+            store.SaveRun(new BenchmarkRunResult(zeroMatchTemplate.Metadata, zmLb, zeroMatchTemplate.Fixtures, zeroMatchTemplate.SubmissionHashesByBotId, zeroMatchTemplate.Warnings));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "zm_cand", hc, 1, "c1", "k1", Sha("ont"), Sha("zm_cand"), ts.AddMinutes(1), "eval-zero-matches", 3.5, 1250.0, 26.0, 7.5),
+                    "cand", new HypothesisRecord("h-zero-m", "v1", "duelist", ts, "t", "s", "zm_cand", "cand", "eval-zero-matches", true, "ok")));
+
+            BenchmarkRunResult dqTemplate = CreateSampleRun("v1", "duelist", "eval-dq-cand", ts, withReplay: false, botA: "dq_cand", botB: "cand");
+            LeaderboardEntry[] dqLb = dqTemplate.Leaderboard.Select(e => e.BotId == "dq_cand"
+                ? new LeaderboardEntry("dq_cand", e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256,
+                    CompetitorStatus.Ok, 1, 1, 0, 0, disqualified: 1, 0, 2, e.AvgCpuMs, e.MaxCpuMs, e.ConservativeScore, e.Elo, e.Mu, e.Sigma, e.RoleCounts, e.Metrics)
+                : e).ToArray();
+            store.SaveRun(new BenchmarkRunResult(dqTemplate.Metadata, dqLb, dqTemplate.Fixtures, dqTemplate.SubmissionHashesByBotId, dqTemplate.Warnings));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "dq_cand", hc, 1, "c1", "k1", Sha("ont"), Sha("dq_cand"), ts.AddMinutes(1), "eval-dq-cand", 3.5, 1250.0, 26.0, 7.5),
+                    "cand", new HypothesisRecord("h-dq-cand", "v1", "duelist", ts, "t", "s", "dq_cand", "cand", "eval-dq-cand", true, "ok")));
+        }
+
+        [Test]
+        public void R4_Legacy23SlotRunSummary_LoadsSoftMigratedAndPromotesCleanly()
+        {
+            string legacyDir = NewStoreDir("legacy-23-slot-summary");
+            var ts = new DateTimeOffset(2027, 1, 2, 3, 0, 0, TimeSpan.Zero);
+            var hc = HostDeterminismClass.Parse("net10-win-x64");
+
+            var legacyTypes = ValhallaDocuments.AllTypes
+                .Where(t => t != typeof(ValhallaRunSummaryDocument))
+                .Append(typeof(Legacy23SlotRunSummaryDocument))
+                .ToArray();
+            var legacyRegistry = CultDocumentRegistry.ForTypes(legacyTypes);
+            using (var rawCache = new CultCache(legacyRegistry, CultCacheMessagePack.CreateCodec(legacyRegistry)))
+            using (var backing = new DirectoryMessagePackBackingStore(Path.Combine(legacyDir, "valhalla.cc")))
+            {
+                rawCache.AddBackingStore(backing);
+                var runKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey("v1", "duelist", "legacy-run-23"));
+                var telKey = new CultRecordKey(ValhallaKeyEncoding.RunTelemetryKey("v1", "duelist", "legacy-run-23"));
+                rawCache.Commit(batch =>
+                {
+                    batch.Upsert(new Legacy23SlotRunSummaryDocument
+                    {
+                        RunId = "legacy-run-23",
+                        TimestampUtcTicks = ts.UtcTicks,
+                        TimestampOffsetMinutes = 0,
+                        Track = (int)BenchmarkTrack.Eval,
+                        VerseId = "v1",
+                        LeagueId = "duelist",
+                        VerseRev = 1,
+                        CodeRev = "c1",
+                        CatalogRev = "k1",
+                        OntologyDigest = Sha("ont"),
+                        HostClass = hc.ToString(),
+                        CpuBudgetMs = 10.0,
+                        CpuPolicy = (int)CpuBudgetPolicy.ForfeitSide,
+                        RosterSides = new List<ValhallaSideSpecDto>
+                        {
+                            new ValhallaSideSpecDto { ElementId = "0000", ElementKey = "0000", SideIndex = 0, RoleId = "contender", UnitCount = 1 },
+                            new ValhallaSideSpecDto { ElementId = "0001", ElementKey = "0001", SideIndex = 1, RoleId = "contender", UnitCount = 1 }
+                        },
+                        FixtureCount = 1,
+                        SeedCount = 1,
+                        Mirrors = 1,
+                        Leaderboard = new List<ValhallaLeaderboardEntryDto>
+                        {
+                            new ValhallaLeaderboardEntryDto
+                            {
+                                ElementId = "legacy_cand", ElementKey = "legacy_cand", BotId = "legacy_cand",
+                                ArchitectureId = "arch", StrategyId = "strat", SourceKind = (int)SubmissionKind.BuiltIn,
+                                SourceSha256 = Sha("legacy_cand"), Status = (int)CompetitorStatus.Ok,
+                                Matches = 1, Wins = 1, DecisionCalls = 2,
+                                ConservativeScore = 3.5, Elo = 1250.0, Mu = 26.0, Sigma = 7.5,
+                                RoleCounts = new List<ValhallaRoleCountDto> { new ValhallaRoleCountDto { ElementId = "contender", ElementKey = "contender", RoleId = "contender", Count = 1 } }
+                            }
+                        },
+                        SubmissionHashes = new List<ValhallaStringHashEntryDto>
+                        {
+                            new ValhallaStringHashEntryDto { ElementId = "legacy_cand", ElementKey = "legacy_cand", BotId = "legacy_cand", Sha256 = Sha("legacy_cand") }
+                        },
+                        CpuWarmupCalls = 0,
+                        CpuConsecutiveViolationsToForfeit = 1
+                    }, new CultRecordHandle<Legacy23SlotRunSummaryDocument>(runKey));
+
+                    batch.Upsert(new ValhallaRunTelemetryDocument
+                    {
+                        VerseId = "v1",
+                        LeagueId = "duelist",
+                        RunId = "legacy-run-23",
+                        Fixtures = new List<ValhallaFixtureDto>
+                        {
+                            new ValhallaFixtureDto
+                            {
+                                ElementId = "000000", ElementKey = "000000", FixtureIndex = 0, ScenarioId = "scen", Seed = 7,
+                                EndReason = (int)MatchEndReason.Completed, SimTime = 0.2, TickCount = 2, FinalDigest = 99UL,
+                                SideResults = new List<ValhallaFixtureSlotDto>
+                                {
+                                    new ValhallaFixtureSlotDto { ElementId = "0000", ElementKey = "0000", SideId = 0, RoleId = "contender", UnitCount = 1, BotId = "legacy_cand", Rank = 1, DecisionCalls = 2 }
+                                }
+                            }
+                        }
+                    }, new CultRecordHandle<ValhallaRunTelemetryDocument>(telKey));
+                });
+            }
+
+            using var migratedStore = new CultCacheValhallaStore(legacyDir, readOnly: false, clock: () => ts);
+            BenchmarkRunResult? loaded = migratedStore.GetRun("v1", "duelist", "legacy-run-23");
+            loaded.Should().NotBeNull();
+            loaded!.Metadata.OpenSkillConfig.Should().BeNull();
+            migratedStore.ListRunSummaries("v1", "duelist").Should().ContainSingle(m => m.RunId == "legacy-run-23");
+            migratedStore.TryPromoteChampion(
+                "v1", "duelist", "arch", "strat",
+                new ChampionSlot("v1", "duelist", "arch", "strat", "legacy_cand", hc, 1, "c1", "k1", Sha("ont"), Sha("legacy_cand"), ts, "legacy-run-23", 3.5, 1250.0, 26.0, 7.5),
+                expectedIncumbentBotId: null,
+                new HypothesisRecord("h-legacy-23", "v1", "duelist", ts, "promote legacy", "sum", "legacy_cand", null, "legacy-run-23", true, "ok"))
+                .Should().BeTrue();
+        }
+
+        [CultDocument("valhalla.run_summary", "v1")]
+        [MessagePackObject]
+        public sealed class Legacy23SlotRunSummaryDocument
+        {
+            [Key(0), CultRole] public string RunId { get; set; } = string.Empty;
+            [Key(1)] public long TimestampUtcTicks { get; set; }
+            [Key(2)] public int TimestampOffsetMinutes { get; set; }
+            [Key(3)] public int Track { get; set; }
+            [Key(4), CultRole] public string VerseId { get; set; } = string.Empty;
+            [Key(5), CultRole] public string LeagueId { get; set; } = string.Empty;
+            [Key(6)] public int VerseRev { get; set; }
+            [Key(7)] public string CodeRev { get; set; } = string.Empty;
+            [Key(8)] public string CatalogRev { get; set; } = string.Empty;
+            [Key(9)] public string OntologyDigest { get; set; } = string.Empty;
+            [Key(10)] public string HostClass { get; set; } = string.Empty;
+            [Key(11)] public double CpuBudgetMs { get; set; }
+            [Key(12)] public int CpuPolicy { get; set; }
+            [Key(13)] public List<ValhallaSideSpecDto> RosterSides { get; set; } = new List<ValhallaSideSpecDto>();
+            [Key(14)] public string? AnchorBotId { get; set; }
+            [Key(15)] public int FixtureCount { get; set; }
+            [Key(16)] public int SeedCount { get; set; }
+            [Key(17)] public int Mirrors { get; set; }
+            [Key(18)] public List<ValhallaLeaderboardEntryDto> Leaderboard { get; set; } = new List<ValhallaLeaderboardEntryDto>();
+            [Key(19)] public List<ValhallaStringHashEntryDto> SubmissionHashes { get; set; } = new List<ValhallaStringHashEntryDto>();
+            [Key(20)] public List<ValhallaWarningDto> Warnings { get; set; } = new List<ValhallaWarningDto>();
+            [Key(21)] public int CpuWarmupCalls { get; set; }
+            [Key(22)] public int? CpuConsecutiveViolationsToForfeit { get; set; }
         }
     }
 }

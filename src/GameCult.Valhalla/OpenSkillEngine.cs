@@ -8,6 +8,9 @@ namespace GameCult.Valhalla
     /// </summary>
     public sealed class OpenSkillConfig : IEquatable<OpenSkillConfig>
     {
+        /// <summary>Default Weng &amp; Lin OpenSkill configuration.</summary>
+        public static OpenSkillConfig Default { get; } = new OpenSkillConfig();
+
         /// <summary>Initial prior skill mean <c>mu</c>.</summary>
         public double InitialMu { get; }
 

@@ -1509,7 +1509,7 @@ namespace GameCult.Valhalla.Tests
             PromotionGate.Evaluate(baseRun, "cand", incumbent: null, minLift: 0.0).Accepted.Should().BeTrue();
             PromotionGate.Evaluate(baseRun, "cand", incumbent: null, minLift: 100.0).Accepted.Should().BeFalse();
 
-            // 9. Custom OpenSkillConfig propagates into BenchmarkRunMetadata and passes PromotionGate.Evaluate
+            // 9. Custom OpenSkillConfig propagates into BenchmarkRunMetadata; PromotionGate rejects smuggled OpenSkillConfig unless expectedOpenSkillConfig matches
             var customOsCfg = new OpenSkillConfig(initialMu: 50.0, initialSigma: 10.0, beta: 5.0, tau: 0.05, kappa: 0.01);
             BenchmarkRunResult customOsRun = ValhallaTournamentRunner.Run(
                 "r4-custom-os", BenchmarkTrack.Eval, cfg, seeds, bots, meta,
@@ -1517,7 +1517,29 @@ namespace GameCult.Valhalla.Tests
                 id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
                 ts, mirrors: 2, openSkillConfig: customOsCfg);
             customOsRun.Metadata.OpenSkillConfig.Should().Be(customOsCfg);
-            PromotionGate.Evaluate(customOsRun, "cand", incumbent).Accepted.Should().BeTrue();
+            PromotionGate.Evaluate(customOsRun, "cand", incumbent).Accepted.Should().BeFalse();
+            PromotionGate.Evaluate(customOsRun, "cand", incumbent, expectedOpenSkillConfig: customOsCfg).Accepted.Should().BeTrue();
+
+            var smuggledOsCfg = new OpenSkillConfig(initialMu: 1000.0, initialSigma: 1000.0);
+            BenchmarkRunResult smuggledOsRun = ValhallaTournamentRunner.Run(
+                "r4-smuggled-os", BenchmarkTrack.Eval, cfg, seeds, bots, meta,
+                () => new PipelineTestHost(cfg, 3, winnerBotId: "cand"),
+                id => new TestBrain(id, 0, (t, s) => new[] { (byte)t }),
+                ts, mirrors: 2, openSkillConfig: smuggledOsCfg);
+            PromotionGate.Evaluate(smuggledOsRun, "cand", incumbent: null, minLift: 10.0).Accepted.Should().BeFalse();
+
+            // 10. Forged Elo (NaN or 999999) rejected by PromotionGate.Evaluate
+            foreach (double badElo in new[] { double.NaN, 999999.0 })
+            {
+                LeaderboardEntry[] forgedEloLb = baseRun.Leaderboard.Select(e => e.BotId == "cand"
+                    ? new LeaderboardEntry(e.BotId, e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256,
+                        e.Status, e.Matches, e.Wins, e.Losses, e.Draws, e.Disqualified, e.Faulted, e.DecisionCalls,
+                        e.AvgCpuMs, e.MaxCpuMs, e.ConservativeScore, badElo, e.Mu, e.Sigma, e.RoleCounts, e.Metrics, e.OntologyDigest)
+                    : e).ToArray();
+                PromotionGate.Evaluate(
+                    new BenchmarkRunResult(baseRun.Metadata, forgedEloLb, baseRun.Fixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings),
+                    "cand", incumbent).Accepted.Should().BeFalse();
+            }
         }
 
         private enum HostFaultMode

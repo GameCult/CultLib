@@ -24,7 +24,8 @@ namespace GameCult.Valhalla
             IReadOnlyList<string>? requiredScenarioIds = null,
             bool allowBaselineBootstrap = false,
             int maxCpuWarmupCalls = 0,
-            int maxCpuConsecutiveViolationsToForfeit = 1)
+            int maxCpuConsecutiveViolationsToForfeit = 1,
+            OpenSkillConfig? expectedOpenSkillConfig = null)
         {
             if (runResult == null) throw new ArgumentNullException(nameof(runResult));
             if (string.IsNullOrWhiteSpace(candidateBotId))
@@ -55,9 +56,18 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentOutOfRangeException(nameof(maxCpuConsecutiveViolationsToForfeit), "MaxCpuConsecutiveViolationsToForfeit must be >= 1.");
             }
+            if (expectedOpenSkillConfig != null)
+            {
+                OpenSkillEngine.ValidateConfig(expectedOpenSkillConfig, nameof(expectedOpenSkillConfig));
+            }
 
             var reasons = new List<string>();
             BenchmarkRunMetadata meta = runResult.Metadata;
+            OpenSkillConfig expectedOs = expectedOpenSkillConfig ?? OpenSkillConfig.Default;
+            if (meta.OpenSkillConfig != null && !meta.OpenSkillConfig.Equals(expectedOs))
+            {
+                reasons.Add("Metadata.OpenSkillConfig does not match expectedOpenSkillConfig.");
+            }
 
             if (meta.Track != BenchmarkTrack.Eval)
             {
@@ -338,7 +348,7 @@ namespace GameCult.Valhalla
 
             for (int i = 0; i < runResult.Leaderboard.Count; i++)
             {
-                ValidateLeaderboardEntrySummary(runResult.Leaderboard[i], derived, openSkill, reasons);
+                ValidateLeaderboardEntrySummary(runResult.Leaderboard[i], derived, openSkill, meta.AnchorBotId, reasons);
             }
 
             if (candEntry != null)
@@ -501,6 +511,7 @@ namespace GameCult.Valhalla
             LeaderboardEntry entry,
             IReadOnlyDictionary<string, DerivedBotStats> derivedByBot,
             OpenSkillEngine openSkill,
+            string? anchorBotId,
             List<string> reasons)
         {
             if (derivedByBot.TryGetValue(entry.BotId, out DerivedBotStats? derived))
@@ -523,9 +534,10 @@ namespace GameCult.Valhalla
                 reasons.Add($"Leaderboard '{entry.BotId}' reports non-zero telemetry with zero fixture appearances.");
             }
 
-            if (!double.IsFinite(entry.Mu) || !double.IsFinite(entry.Sigma) || entry.Sigma <= 0.0 || !double.IsFinite(entry.ConservativeScore))
+            if (!double.IsFinite(entry.Mu) || !double.IsFinite(entry.Sigma) || entry.Sigma <= 0.0 ||
+                !double.IsFinite(entry.ConservativeScore) || !double.IsFinite(entry.Elo))
             {
-                reasons.Add($"Leaderboard '{entry.BotId}' OpenSkill ratings must be finite with Sigma > 0 (Mu={entry.Mu}, Sigma={entry.Sigma}, Conservative={entry.ConservativeScore}).");
+                reasons.Add($"Leaderboard '{entry.BotId}' OpenSkill/Elo ratings must be finite with Sigma > 0 (Mu={entry.Mu}, Sigma={entry.Sigma}, Conservative={entry.ConservativeScore}, Elo={entry.Elo}).");
                 return;
             }
 
@@ -533,13 +545,15 @@ namespace GameCult.Valhalla
             {
                 SkillRating expected = openSkill.GetRating(entry.BotId);
                 double expectedConservative = openSkill.GetConservativeMu(entry.BotId);
+                double expectedElo = openSkill.GetElo(entry.BotId, anchorBotId);
                 if (Math.Abs(entry.Mu - expected.Mu) > 1e-4 ||
                     Math.Abs(entry.Sigma - expected.Sigma) > 1e-4 ||
-                    Math.Abs(entry.ConservativeScore - expectedConservative) > 1e-4)
+                    Math.Abs(entry.ConservativeScore - expectedConservative) > 1e-4 ||
+                    Math.Abs(entry.Elo - expectedElo) > 1e-3)
                 {
                     reasons.Add(
-                        $"Leaderboard '{entry.BotId}' OpenSkill ratings (Mu={entry.Mu:F6}, Sigma={entry.Sigma:F6}, Conservative={entry.ConservativeScore:F6}) " +
-                        $"do not match recomputed fixture ratings (Mu={expected.Mu:F6}, Sigma={expected.Sigma:F6}, Conservative={expectedConservative:F6}).");
+                        $"Leaderboard '{entry.BotId}' OpenSkill/Elo ratings (Mu={entry.Mu:F6}, Sigma={entry.Sigma:F6}, Conservative={entry.ConservativeScore:F6}, Elo={entry.Elo:F3}) " +
+                        $"do not match recomputed fixture ratings (Mu={expected.Mu:F6}, Sigma={expected.Sigma:F6}, Conservative={expectedConservative:F6}, Elo={expectedElo:F3}).");
                 }
             }
         }

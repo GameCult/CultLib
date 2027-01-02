@@ -110,6 +110,26 @@ policy ""multiline_pos"":
             0x{packedFromOnt1:X16},
             reason_code=3
         )
+",
+                $@"
+policy ""ws_around_eq"":
+    rule go(when=nearest_objective.exists):
+        interact_objective(nearest_objective, affordance = 0x{packedFromOnt1:X16}, reason_code=1)
+",
+                @"
+policy ""unary_plus"":
+    rule go(when=nearest_objective.exists):
+        interact_objective(nearest_objective, affordance=+123, reason_code=1)
+",
+                $@"
+policy ""upper_0x_kw"":
+    rule go(when=nearest_objective.exists):
+        interact_objective(nearest_objective, affordance=0X{packedFromOnt1:X16}, reason_code=1)
+",
+                $@"
+policy ""upper_0x_pos"":
+    rule go(when=nearest_objective.exists):
+        interact_objective(nearest_objective, 0X{packedFromOnt1:X16})
 "
             };
 

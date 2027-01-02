@@ -215,6 +215,7 @@ namespace GameCult.Valhalla.Caching
             var hypKey = new CultRecordKey(ValhallaKeyEncoding.HypothesisKey(verseId, leagueId, hypothesis.HypothesisId));
             var candKey = new CultRecordKey(ValhallaKeyEncoding.CandidateKey(verseId, leagueId, nextChampion.BotId));
             var runKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey(verseId, leagueId, nextChampion.EvalRunId));
+            var telemetryKey = new CultRecordKey(ValhallaKeyEncoding.RunTelemetryKey(verseId, leagueId, nextChampion.EvalRunId));
 
             lock (_commitLock)
             {
@@ -226,6 +227,7 @@ namespace GameCult.Valhalla.Caching
                     ValhallaHypothesisDocument? currentHyp = _cache.Get<ValhallaHypothesisDocument>(hypKey);
                     ValhallaCandidateDocument? currentCand = _cache.Get<ValhallaCandidateDocument>(candKey);
                     ValhallaRunSummaryDocument? evalRun = _cache.Get<ValhallaRunSummaryDocument>(runKey);
+                    ValhallaRunTelemetryDocument? evalTelemetry = _cache.Get<ValhallaRunTelemetryDocument>(telemetryKey);
 
                     if (string.IsNullOrWhiteSpace(expectedIncumbentBotId))
                     {
@@ -343,6 +345,47 @@ namespace GameCult.Valhalla.Caching
                         throw new InvalidOperationException(
                             $"EvalRun '{nextChampion.EvalRunId}' CatalogRev '{evalRun.CatalogRev}' != nextChampion CatalogRev '{nextChampion.CatalogRev}'.");
                     }
+                    if (evalRun.FixtureCount <= 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' has FixtureCount={evalRun.FixtureCount} (must be > 0); refusing promotion.");
+                    }
+                    if (evalTelemetry == null || evalTelemetry.Fixtures.Count == 0 || evalTelemetry.Fixtures.Count != evalRun.FixtureCount)
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' is missing matching run telemetry ({evalTelemetry?.Fixtures.Count ?? 0} fixtures vs FixtureCount={evalRun.FixtureCount}); refusing promotion.");
+                    }
+                    if (currentChamp != null)
+                    {
+                        if (!string.Equals(evalRun.HostClass, currentChamp.HostClass, StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException(
+                                $"EvalRun '{nextChampion.EvalRunId}' HostClass '{evalRun.HostClass}' != currentChamp HostClass '{currentChamp.HostClass}'.");
+                        }
+                        if (!string.IsNullOrEmpty(currentChamp.EvalRunId))
+                        {
+                            if (evalRun.VerseRev != currentChamp.VerseRev)
+                            {
+                                throw new InvalidOperationException(
+                                    $"EvalRun '{nextChampion.EvalRunId}' VerseRev {evalRun.VerseRev} != currentChamp VerseRev {currentChamp.VerseRev}.");
+                            }
+                            if (!string.Equals(evalRun.CodeRev, currentChamp.CodeRev, StringComparison.Ordinal))
+                            {
+                                throw new InvalidOperationException(
+                                    $"EvalRun '{nextChampion.EvalRunId}' CodeRev '{evalRun.CodeRev}' != currentChamp CodeRev '{currentChamp.CodeRev}'.");
+                            }
+                            if (!string.Equals(evalRun.CatalogRev, currentChamp.CatalogRev, StringComparison.Ordinal))
+                            {
+                                throw new InvalidOperationException(
+                                    $"EvalRun '{nextChampion.EvalRunId}' CatalogRev '{evalRun.CatalogRev}' != currentChamp CatalogRev '{currentChamp.CatalogRev}'.");
+                            }
+                            if (!string.Equals(evalRun.OntologyDigest, currentChamp.OntologyDigest, StringComparison.Ordinal))
+                            {
+                                throw new InvalidOperationException(
+                                    $"EvalRun '{nextChampion.EvalRunId}' OntologyDigest '{evalRun.OntologyDigest}' != currentChamp OntologyDigest '{currentChamp.OntologyDigest}'.");
+                            }
+                        }
+                    }
 
                     ValhallaLeaderboardEntryDto? evalEntry = null;
                     int evalMatchCount = 0;
@@ -403,6 +446,11 @@ namespace GameCult.Valhalla.Caching
                         throw new InvalidOperationException(
                             $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' has status {(CompetitorStatus)evalEntry.Status} (expected Ok); refusing promotion.");
                     }
+                    if (evalEntry.Matches <= 0 || evalEntry.Disqualified != 0 || evalEntry.Faulted != 0 || evalEntry.DecisionCalls <= 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}' has invalid match telemetry (Matches={evalEntry.Matches}, Disqualified={evalEntry.Disqualified}, Faulted={evalEntry.Faulted}, DecisionCalls={evalEntry.DecisionCalls}); refusing promotion.");
+                    }
                     SubmissionKind evalKind = ValidatePersistedSubmissionKind(evalEntry.SourceKind, $"EvalRun '{nextChampion.EvalRunId}' entry '{nextChampion.BotId}'");
                     if (currentCand != null && currentCand.SourceKind != (int)evalKind)
                     {
@@ -426,6 +474,50 @@ namespace GameCult.Valhalla.Caching
                     }
                     if (incumbentEvalEntry != null)
                     {
+                        if (currentChamp != null)
+                        {
+                            if (!string.Equals(incumbentEvalEntry.SourceSha256, currentChamp.SourceSha256, StringComparison.Ordinal))
+                            {
+                                throw new InvalidOperationException(
+                                    $"EvalRun '{nextChampion.EvalRunId}' incumbent '{currentChamp.BotId}' SourceSha256 '{incumbentEvalEntry.SourceSha256}' != currentChamp SourceSha256 '{currentChamp.SourceSha256}'.");
+                            }
+                            if (!string.Equals(incumbentEvalEntry.ArchitectureId, currentChamp.ArchitectureId, StringComparison.Ordinal) ||
+                                !string.Equals(incumbentEvalEntry.StrategyId, currentChamp.StrategyId, StringComparison.Ordinal))
+                            {
+                                throw new InvalidOperationException(
+                                    $"EvalRun '{nextChampion.EvalRunId}' incumbent '{currentChamp.BotId}' lineage ({incumbentEvalEntry.ArchitectureId}, {incumbentEvalEntry.StrategyId}) != currentChamp ({currentChamp.ArchitectureId}, {currentChamp.StrategyId}).");
+                            }
+                            if (!Enum.IsDefined(typeof(CompetitorStatus), incumbentEvalEntry.Status) ||
+                                (CompetitorStatus)incumbentEvalEntry.Status != CompetitorStatus.Ok)
+                            {
+                                throw new InvalidOperationException(
+                                    $"EvalRun '{nextChampion.EvalRunId}' incumbent '{currentChamp.BotId}' has status {(CompetitorStatus)incumbentEvalEntry.Status} (expected Ok); refusing promotion.");
+                            }
+                            SubmissionKind incKind = ValidatePersistedSubmissionKind(incumbentEvalEntry.SourceKind, $"EvalRun '{nextChampion.EvalRunId}' incumbent '{currentChamp.BotId}'");
+                            if (incKind == SubmissionKind.PolicyDsl && string.IsNullOrWhiteSpace(incumbentEvalEntry.OntologyDigest))
+                            {
+                                throw new InvalidOperationException(
+                                    $"EvalRun '{nextChampion.EvalRunId}' incumbent '{currentChamp.BotId}' (PolicyDsl) has empty OntologyDigest.");
+                            }
+                            if (!string.IsNullOrWhiteSpace(incumbentEvalEntry.OntologyDigest) &&
+                                !string.Equals(incumbentEvalEntry.OntologyDigest, evalRun.OntologyDigest, StringComparison.Ordinal))
+                            {
+                                throw new InvalidOperationException(
+                                    $"EvalRun '{nextChampion.EvalRunId}' incumbent '{currentChamp.BotId}' OntologyDigest '{incumbentEvalEntry.OntologyDigest}' != run OntologyDigest '{evalRun.OntologyDigest}'.");
+                            }
+                            if (incumbentEvalEntry.Matches <= 0 || incumbentEvalEntry.Disqualified != 0 || incumbentEvalEntry.Faulted != 0)
+                            {
+                                throw new InvalidOperationException(
+                                    $"EvalRun '{nextChampion.EvalRunId}' incumbent '{currentChamp.BotId}' has invalid match telemetry (Matches={incumbentEvalEntry.Matches}, Disqualified={incumbentEvalEntry.Disqualified}, Faulted={incumbentEvalEntry.Faulted}); refusing promotion.");
+                            }
+                            if (!double.IsFinite(incumbentEvalEntry.ConservativeScore) || !double.IsFinite(incumbentEvalEntry.Elo) ||
+                                !double.IsFinite(incumbentEvalEntry.Mu) || !double.IsFinite(incumbentEvalEntry.Sigma) || incumbentEvalEntry.Sigma <= 0.0 ||
+                                Math.Abs(incumbentEvalEntry.ConservativeScore - (incumbentEvalEntry.Mu - 3.0 * incumbentEvalEntry.Sigma)) > 1e-6)
+                            {
+                                throw new InvalidOperationException(
+                                    $"EvalRun '{nextChampion.EvalRunId}' incumbent '{currentChamp.BotId}' has invalid OpenSkill/Elo ratings; refusing promotion.");
+                            }
+                        }
                         if (!double.IsFinite(incumbentEvalEntry.ConservativeScore))
                         {
                             throw new InvalidOperationException(
@@ -487,6 +579,7 @@ namespace GameCult.Valhalla.Caching
                             batch.Expect(hypKey, currentHyp);
                             batch.Expect(candKey, currentCand);
                             batch.Expect(runKey, evalRun);
+                            batch.Expect(telemetryKey, evalTelemetry);
                             batch.Upsert(nextDoc, new CultRecordHandle<ValhallaChampionDocument>(champKey));
                             batch.Upsert(hypDoc, new CultRecordHandle<ValhallaHypothesisDocument>(hypKey));
                         });
