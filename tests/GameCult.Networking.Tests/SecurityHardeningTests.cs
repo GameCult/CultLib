@@ -435,7 +435,7 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
-        public void Server_RateLimiter_AllBannedTable_FailsClosedAndPrunesByMonotonicClock()
+        public void Server_RateLimiter_AllBannedTable_EvictsOldestEntryAndPrunesByMonotonicClock()
         {
             using var server = new Server(new CultCache(), ServerSecurityOptions.Development());
             for (var i = 0; i < 16_384; i++)
@@ -448,8 +448,10 @@ namespace GameCult.Networking.Tests
             }
 
             Assert.That(server.AuthRateLimitBucketCount, Is.EqualTo(16_384));
-            Assert.That(server.CheckAuthRateLimitAt("203.0.113.99", 1_000), Is.False);
-            Assert.That(server.CheckAuthRateLimitAt("172.16.0.0", 1_000), Is.False);
+            // Saturated table evicts the oldest entry (172.16.0.0) so legitimate new IPs are not globally locked out,
+            // while remaining active bans (e.g. 172.16.0.1) remain enforced.
+            Assert.That(server.CheckAuthRateLimitAt("203.0.113.99", 1_000), Is.True);
+            Assert.That(server.CheckAuthRateLimitAt("172.16.0.1", 1_000), Is.False);
             Assert.That(server.AuthRateLimitBucketCount, Is.EqualTo(16_384));
 
             // Even if wall clock appears rolled back, advancing monotonic clock beyond 60s prunes expired buckets.
@@ -1060,6 +1062,350 @@ namespace GameCult.Networking.Tests
             Assert.That(Secret.TryValidateSessionToken(valid, sec, out var parsedId, out _, out var parsedVersion), Is.True);
             Assert.That(parsedId, Is.EqualTo(userId));
             Assert.That(parsedVersion, Is.EqualTo(1));
+
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                Secret.CreateSessionToken(userId, DateTimeOffset.UtcNow.AddMinutes(10), -1, sec));
+        }
+
+        [Test]
+        public async Task CultNetDatabaseSubscriptionServer_HopSnapshot_FiltersUnauthorizedEdges()
+        {
+            var cache = new CultCache();
+            var registry = new CultNetDocumentRegistry(cache.Registry)
+                .Register(CultNetDocumentBinding.ForDocument<CultNetSelectionPageTests.PageFixtureLeaf>(cache.Registry))
+                .Register(CultNetDocumentBinding.ForDocument<CultNetSelectionPageTests.PageFixtureCiter>(cache.Registry));
+            var database = new CultNetDatabase(cache, new CultNetDatabaseOptions { DocumentRegistry = registry });
+
+            await database.PutAsync(new CultRecordKey("leaf:public"), new CultNetSelectionPageTests.PageFixtureLeaf
+            {
+                Name = "public",
+                Kind = "weapon"
+            });
+            await database.PutAsync(new CultRecordKey("citer:public"), new CultNetSelectionPageTests.PageFixtureCiter
+            {
+                Name = "citer-public",
+                Components = new System.Collections.Generic.Dictionary<CultRecordRef<CultNetSelectionPageTests.PageFixtureLeaf>, float>
+                {
+                    [new CultRecordRef<CultNetSelectionPageTests.PageFixtureLeaf>(new CultRecordKey("leaf:public"))] = 1.0f
+                }
+            });
+            await database.PutAsync(new CultRecordKey("citer:secret"), new CultNetSelectionPageTests.PageFixtureCiter
+            {
+                Name = "citer-secret",
+                Components = new System.Collections.Generic.Dictionary<CultRecordRef<CultNetSelectionPageTests.PageFixtureLeaf>, float>
+                {
+                    [new CultRecordRef<CultNetSelectionPageTests.PageFixtureLeaf>(new CultRecordKey("leaf:public"))] = 2.0f
+                }
+            });
+
+            using var server = new RudpCultNetSchemaServer(new RudpCultNetSchemaServerOptions
+            {
+                RuntimeId = "hop-auth-server",
+                Socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
+            });
+            ((Socket)typeof(RudpCultNetSchemaServer).GetField("_socket", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(server)!)
+                .Bind(new IPEndPoint(IPAddress.Loopback, 0));
+
+            using var subServer = new CultNetDatabaseSubscriptionServer(
+                server,
+                database,
+                authorizeRequest: (_, _) => true,
+                authorizeRecord: (_, _, recordKey, _) => !string.Equals(recordKey, "citer:secret", StringComparison.Ordinal));
+
+            using var cts = new CancellationTokenSource();
+            var serverThread = new Thread(() =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    _ = server.PollOnceAsync().GetAwaiter().GetResult();
+                    Thread.Sleep(1);
+                }
+            }) { IsBackground = true };
+            serverThread.Start();
+            try
+            {
+                using var client = CultNetSchemaClients.CreateRudp("hop-auth-client");
+                var tcs = new TaskCompletionSource<CultNetSnapshotResponseRawV1Message>(TaskCreationOptions.RunContinuationsAsynchronously);
+                client.OnCultNet<CultNetSnapshotResponseRawV1Message>(m => tcs.TrySetResult(m));
+                client.Connect("127.0.0.1", server.LocalEndPoint.Port);
+                await WaitUntilAsync(() => client.Connected);
+
+                client.SendCultNet(new CultNetDatabaseSubscribeV1Message
+                {
+                    MessageId = "sub-hop",
+                    SubscriptionId = "sub-hop",
+                    IncludeSnapshot = true,
+                    Selection = new CultNetSelection
+                    {
+                        Schemas = new[] { "selection.page-fixture.leaf" },
+                        Cited = new CultNetIncoming { Role = "Components", Exists = true },
+                        Projection = CultNetSelectionProjections.Document
+                    }
+                });
+
+                var snap = await tcs.Task.WaitAsync(WaitCap);
+                Assert.That(snap.Documents, Is.Not.Null.And.Length.EqualTo(1));
+                Assert.That(snap.Edges, Is.Not.Null.And.Length.EqualTo(1));
+                Assert.That(snap.Edges![0].From.RecordKey, Is.EqualTo("citer:public"));
+            }
+            finally
+            {
+                cts.Cancel();
+                serverThread.Join();
+            }
+        }
+
+        [Test]
+        public async Task CultNetDatabaseServer_ShardLog_AuthorizesBeforeRevealingShardMetadata_AndIsolatesThrowingSubscriber()
+        {
+            var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"cultnet-log-atomic-{Guid.NewGuid():N}");
+            try
+            {
+                var store = new CultNetFileShardMutationLogStore(dir);
+                var cache = new CultCache();
+                var database = new CultNetDatabase(cache, new CultNetDatabaseOptions { MutationLogStore = store });
+                database.Documents.Register(CultNetDocumentBinding.ForDocument<NetworkingTests.NetworkSchemaNote>(cache.Registry));
+                await database.PutAsync(new CultRecordKey("note:1"), new NetworkingTests.NetworkSchemaNote
+                {
+                    Schema = "tests.networking_note.v1",
+                    Text = "one",
+                    Revision = 1
+                });
+                await database.PutAsync(new CultRecordKey("note:2"), new NetworkingTests.NetworkSchemaNote
+                {
+                    Schema = "tests.networking_note.v1",
+                    Text = "two",
+                    Revision = 2
+                });
+                store.CompactThrough(database.Shards[0].ShardId, 1);
+
+                using var server = new Server(cache, ServerSecurityOptions.Development()) { Port = 0 };
+                using var dbServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+                {
+                    RemoteReadAuthority = new DenyAllReadAuthority()
+                });
+
+                var method = typeof(CultNetDatabaseServer).GetMethod(
+                    "CreateShardLogResponse",
+                    BindingFlags.Instance | BindingFlags.NonPublic,
+                    null,
+                    new[] { typeof(CultNetShardLogRequestMessage), typeof(CultNetServerPeer) },
+                    null)!;
+
+                var shardId = database.Shards[0].ShardId;
+                var unknownResp = (CultNetShardLogResponseMessage)method.Invoke(dbServer, new object?[]
+                {
+                    new CultNetShardLogRequestMessage { MessageId = "u", ShardId = "no-such-shard" },
+                    null
+                })!;
+                var staleResp = (CultNetShardLogResponseMessage)method.Invoke(dbServer, new object?[]
+                {
+                    new CultNetShardLogRequestMessage { MessageId = "s", ShardId = shardId, ShardEpoch = database.Shards[0].Epoch + 99 },
+                    null
+                })!;
+                var compactedResp = (CultNetShardLogResponseMessage)method.Invoke(dbServer, new object?[]
+                {
+                    new CultNetShardLogRequestMessage { MessageId = "c", ShardId = shardId, AfterSequence = 0 },
+                    null
+                })!;
+
+                foreach (var resp in new[] { unknownResp, staleResp, compactedResp })
+                {
+                    Assert.That(resp.ResyncRequired, Is.False);
+                    Assert.That(resp.Reason, Is.Null);
+                    Assert.That(resp.CompactedThrough, Is.Null);
+                    Assert.That(resp.ShardEpoch, Is.EqualTo(0));
+                    Assert.That(resp.Entries, Is.Empty);
+                }
+
+                // Atomic shard mutation log store round-trips without leaving .tmp files.
+                Assert.That(store.GetCompactedThrough(shardId), Is.EqualTo(1));
+                Assert.That(store.Read(shardId), Has.Count.EqualTo(1));
+                Assert.That(System.IO.Directory.GetFiles(dir, "*.tmp"), Is.Empty);
+
+                // Throwing subscriber in WatchCommits must not abort commit delivery to remaining subscribers.
+                using var broadcastServer = new Server(cache, ServerSecurityOptions.Development())
+                {
+                    Port = 0,
+                    AllowUnauthenticatedDatabaseMessages = true
+                };
+                using var broadcastDbServer = new CultNetDatabaseServer(broadcastServer, database);
+                broadcastServer.Start();
+                var rawA = StartRawClient(broadcastServer.Port, ServerSecurityOptions.Development().ConnectionKey, out var peerA, out _);
+                var rawB = StartRawClient(broadcastServer.Port, ServerSecurityOptions.Development().ConnectionKey, out var peerB, out var receivedB);
+                try
+                {
+                    var subscriptionsField = typeof(CultNetDatabaseServer).GetField("_subscriptions", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    var subscriptions = (ConcurrentDictionary<string, IDisposable>)subscriptionsField.GetValue(broadcastDbServer)!;
+
+                    peerA.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                    {
+                        MessageId = "sub-a",
+                        SubscriptionId = "sub-a",
+                        IncludeSnapshot = false
+                    }), DeliveryMethod.ReliableOrdered);
+                    peerB.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                    {
+                        MessageId = "sub-b",
+                        SubscriptionId = "sub-b",
+                        IncludeSnapshot = false
+                    }), DeliveryMethod.ReliableOrdered);
+                    await WaitUntilAsync(() => subscriptions.Count == 2);
+
+                    var usersField = typeof(Server).GetField("_users", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    var users = (ConcurrentDictionary<long, User>)usersField.GetValue(broadcastServer)!;
+                    var serverUserA = users.Values.Single(u => u.Peer.Port == rawA.LocalPort);
+                    var deliverField = typeof(LiteNetLibTransportConnection).GetField("_deliver", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    deliverField.SetValue(serverUserA.Transport!, new Action<byte[]>(_ => throw new InvalidOperationException("simulated broken peer")));
+
+                    await database.PutAsync(new CultRecordKey("note:broadcast"), new NetworkingTests.NetworkSchemaNote
+                    {
+                        Schema = "tests.networking_note.v1",
+                        Text = "broadcast-ok",
+                        Revision = 3
+                    });
+
+                    CultNetDatabaseChangeRawMessage? changeB = null;
+                    await WaitUntilAsync(() =>
+                    {
+                        while (receivedB.TryTake(out var msg))
+                        {
+                            if (msg is CultNetDatabaseChangeRawMessage change && change.Document?.RecordKey == "note:broadcast")
+                            {
+                                changeB = change;
+                                return true;
+                            }
+                        }
+                        return false;
+                    });
+                    Assert.That(changeB, Is.Not.Null);
+                }
+                finally
+                {
+                    rawA.Stop();
+                    rawB.Stop();
+                }
+            }
+            finally
+            {
+                if (System.IO.Directory.Exists(dir)) System.IO.Directory.Delete(dir, recursive: true);
+            }
+        }
+
+        [Test]
+        public void RudpSession_Accepts4MiBOrderedHoldBehindDrop_AndRejectsFragmentFlagMismatch()
+        {
+            var sender = new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = 404, InitialSequence = 1 });
+            var receiver = new CultNetRudpSession(new CultNetRudpSessionOptions { ConnectionId = 404, InitialSequence = 10 });
+            var accept = receiver.AcceptConnect(sender.CreateConnect(0), 0);
+            sender.Receive(accept, 0);
+
+            // Drop sequence 2, then hold ~3.5 MiB ordered behind the gap (must succeed without EndRefused!).
+            var gap = sender.Send("schema", new byte[] { 1 }, new CultNetRudpSendOptions { Reliable = true, Ordered = true, NowMs = 1 });
+            var chunk = new byte[512 * 1024];
+            for (var i = 0; i < 7; i++)
+            {
+                var packets = sender.SendMany(
+                    "schema",
+                    chunk,
+                    new CultNetRudpSendOptions { Reliable = true, Ordered = true, NowMs = 1 },
+                    maxFragmentBytes: 256 * 1024);
+                foreach (var pkt in packets)
+                {
+                    var res = receiver.Receive(pkt, 2);
+                    Assert.That(res.Delivered, Is.Empty);
+                }
+            }
+            var released = receiver.Receive(gap, 3);
+            Assert.That(released.Delivered, Has.Count.EqualTo(8));
+
+            // Fragment metadata mismatch on Reliable/Sequenced must throw.
+            receiver.Receive(new CultNetRudpPacket
+            {
+                PacketType = CultNetRudpPacketType.Data,
+                ConnectionId = 404,
+                Sequence = 100,
+                ChannelId = "schema",
+                Reliable = true,
+                Ordered = true,
+                Sequenced = false,
+                FragmentId = 99,
+                FragmentIndex = 0,
+                FragmentCount = 2,
+                Payload = new byte[] { 1 }
+            }, 4);
+            Assert.Throws<InvalidOperationException>(() => receiver.Receive(new CultNetRudpPacket
+            {
+                PacketType = CultNetRudpPacketType.Data,
+                ConnectionId = 404,
+                Sequence = 0,
+                ChannelId = "schema",
+                Reliable = false,
+                Ordered = true,
+                Sequenced = false,
+                FragmentId = 99,
+                FragmentIndex = 1,
+                FragmentCount = 2,
+                Payload = new byte[] { 2 }
+            }, 5));
+        }
+
+        [Test]
+        public async Task ServerAndClient_TokenRefreshTracksTokenExpiry_AndClientClearsDeadSessionTokens()
+        {
+            var sec = ServerSecurityOptions.Development();
+            var cache = new CultCache();
+            using var server = new Server(cache, sec) { Port = 0 };
+            server.Start();
+
+            using var client = new Client(sec.ToClientOptions());
+            var loginTcs = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var errors = new ConcurrentQueue<string>();
+            client.On<LoginSuccessMessage>(m => loginTcs.TrySetResult(m));
+            client.OnError += e => errors.Enqueue(e);
+
+            client.Connect("127.0.0.1", server.Port);
+            await WaitUntilAsync(() => client.Connected);
+            client.Register("refresh@example.test", "refresh_user", "StrongPass123!");
+            await loginTcs.Task.WaitAsync(WaitCap);
+            Assert.That(client.Verified, Is.True);
+
+            // Force TokenExpiresAt near expiry even while SessionExpiresAt is far in the future (sliding idle window).
+            var usersField = typeof(Server).GetField("_users", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var users = (ConcurrentDictionary<long, User>)usersField.GetValue(server)!;
+            var serverUser = users.Values.Single();
+            var initialVersion = serverUser.SessionVersion;
+            serverUser.SessionExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30);
+            serverUser.TokenExpiresAt = DateTimeOffset.UtcNow.AddSeconds(30);
+
+            var refreshMethod = typeof(Server).GetMethod("RefreshSessionIfNeededAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
+                (Task)refreshMethod.Invoke(server, new object[] { serverUser.Peer, serverUser })!));
+            Assert.That(serverUser.SessionVersion, Is.EqualTo(initialVersion + 1));
+            await Task.Delay(50);
+            Assert.That(errors.ToArray(), Does.Not.Contain("Session Superseded"));
+            Assert.That(client.Verified, Is.True);
+
+            // Simulate receiving "Session Superseded" on the client -> Verified must reset to false.
+            var sessionTokenField = typeof(Client).GetField("_sessionToken", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.That(client.Verified, Is.True);
+            var onErrorMsg = new ErrorMessage { Error = "Session Superseded" };
+            var sendToClient = typeof(Server).GetMethod("SendLegacy", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            sendToClient.Invoke(server, new object?[] { serverUser.Peer, onErrorMsg });
+            await WaitUntilAsync(() => !client.Verified);
+            Assert.That(sessionTokenField.GetValue(client), Is.Null);
+
+            // Re-establish verified state, then send empty LoginSuccessMessage -> must reject and clear Verified.
+            sessionTokenField.SetValue(client, "non-empty-token");
+            Assert.That(client.Verified, Is.True);
+            var nonce = Secret.NewNonce;
+            sendToClient.Invoke(server, new object?[] { serverUser.Peer, new LoginSuccessMessage { Nonce = nonce, Session = Array.Empty<byte>() } });
+            await WaitUntilAsync(() => !client.Verified);
+        }
+
+        private sealed class DenyAllReadAuthority : ICultNetDatabaseReadAuthority
+        {
+            public bool CanRead(CultNetDatabaseReadRequest request) => false;
         }
 
         private sealed class DenyNote2ReadAuthority : ICultNetDatabaseReadAuthority

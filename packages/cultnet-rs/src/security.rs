@@ -22,10 +22,19 @@ const TAG_LENGTH: usize = 16;
 const FIELD_NONCE_SALT: &[u8] = b"cultnet.field-nonce.v1";
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CultNetClientSecurityOptions {
     pub connection_key: String,
     encryption_key: [u8; 32],
+}
+
+impl std::fmt::Debug for CultNetClientSecurityOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CultNetClientSecurityOptions")
+            .field("connection_key", &"[REDACTED]")
+            .field("encryption_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl CultNetClientSecurityOptions {
@@ -50,12 +59,23 @@ impl CultNetClientSecurityOptions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CultNetServerSecurityOptions {
     client: CultNetClientSecurityOptions,
     pub session_signing_secret: String,
     session_signing_key: [u8; 32],
     pub is_development: bool,
+}
+
+impl std::fmt::Debug for CultNetServerSecurityOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CultNetServerSecurityOptions")
+            .field("connection_key", &"[REDACTED]")
+            .field("session_signing_secret", &"[REDACTED]")
+            .field("session_signing_key", &"[REDACTED]")
+            .field("is_development", &self.is_development)
+            .finish()
+    }
 }
 
 impl CultNetServerSecurityOptions {
@@ -241,6 +261,9 @@ impl CultNetSecret {
         session_version: i64,
         options: &CultNetServerSecurityOptions,
     ) -> Result<String> {
+        if session_version < 0 {
+            return Err(anyhow!("Session version must be non-negative"));
+        }
         let trimmed = user_id.trim();
         if trimmed.is_empty() || trimmed.contains('|') {
             return Err(anyhow!("Session token user_id must be non-empty and cannot contain '|'"));

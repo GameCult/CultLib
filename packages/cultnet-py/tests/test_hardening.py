@@ -231,7 +231,7 @@ class HardeningTests(unittest.TestCase):
                     channel_id="realtime",
                     fragment_id=1,
                     fragment_index=0,
-                    fragment_count=257,
+                    fragment_count=4097,
                     payload=b"\x01",
                 ),
                 2,
@@ -314,6 +314,64 @@ class HardeningTests(unittest.TestCase):
             CultNetSecret.from_base64url("ab+c")
         with self.assertRaises(ValueError):
             CultNetSecret.from_base64url("ab==")
+        for bad_version in (-1, -0.5, 1.9, True, False):
+            with self.assertRaises(ValueError):
+                CultNetSecret.create_session_token(uid, future, sec, session_version=bad_version)  # type: ignore[arg-type]
+
+    def test_rudp_ordered_hold_4mib_and_fragment_flag_mismatch(self) -> None:
+        sender = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=606, initial_sequence=1))
+        receiver = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=606, initial_sequence=10))
+        sender.receive(receiver.accept_connect(sender.create_connect(0), 0), 0)
+
+        gap = sender.send("schema", b"\x01", CultNetRudpSendOptions(reliable=True, ordered=True, now_ms=1))
+        chunk = b"\x2a" * (512 * 1024)
+        for _ in range(7):
+            for pkt in sender.send_many(
+                "schema",
+                chunk,
+                CultNetRudpSendOptions(reliable=True, ordered=True, now_ms=1),
+                max_fragment_bytes=256 * 1024,
+            ):
+                self.assertEqual(receiver.receive(pkt, 2).delivered, ())
+        self.assertEqual(len(receiver.receive(gap, 3).delivered), 8)
+
+        receiver.receive(
+            CultNetRudpPacket(
+                packet_type=CultNetRudpPacketType.DATA,
+                connection_id=606,
+                sequence=100,
+                ack=0,
+                ack_mask=0,
+                channel_id="schema",
+                reliable=True,
+                ordered=True,
+                sequenced=False,
+                fragment_id=77,
+                fragment_index=0,
+                fragment_count=2,
+                payload=b"\x01",
+            ),
+            4,
+        )
+        with self.assertRaisesRegex(ValueError, "fragment metadata changed"):
+            receiver.receive(
+                CultNetRudpPacket(
+                    packet_type=CultNetRudpPacketType.DATA,
+                    connection_id=606,
+                    sequence=0,
+                    ack=0,
+                    ack_mask=0,
+                    channel_id="schema",
+                    reliable=False,
+                    ordered=True,
+                    sequenced=False,
+                    fragment_id=77,
+                    fragment_index=1,
+                    fragment_count=2,
+                    payload=b"\x02",
+                ),
+                5,
+            )
 
 
 if __name__ == "__main__":

@@ -481,9 +481,24 @@ namespace GameCult.Networking
                     switch (message)
                     {
                         case LoginSuccessMessage loginSuccess:
-                            _sessionToken = Secret.DecryptString(loginSuccess.Session, loginSuccess.Nonce, _security);
+                            var decryptedToken = loginSuccess.Session is { Length: > 0 }
+                                ? Secret.DecryptString(loginSuccess.Session, loginSuccess.Nonce, _security)
+                                : null;
+                            if (string.IsNullOrWhiteSpace(decryptedToken))
+                            {
+                                _sessionToken = null;
+                                Logger.LogWarning("Rejected empty session token in LoginSuccessMessage.");
+                                OnError?.Invoke("Session Invalid");
+                                return;
+                            }
+                            _sessionToken = decryptedToken;
                             break;
                         case ErrorMessage error:
+                            if (string.Equals(error.Error, "Session Invalid", StringComparison.Ordinal) ||
+                                string.Equals(error.Error, "Session Superseded", StringComparison.Ordinal))
+                            {
+                                _sessionToken = null;
+                            }
                             OnError?.Invoke(error.Error);
                             break;
                     }

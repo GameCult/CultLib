@@ -527,6 +527,7 @@ namespace GameCult.Networking
                 Cited = request.Selection.Cited,
                 Projection = CultNetSelectionProjections.Document
             };
+            var authorizedEndpoints = new HashSet<(string SchemaId, string RecordKey)>();
             var page = _database.Documents.SelectAll(
                 _database.Cache,
                 documentSelection,
@@ -534,8 +535,22 @@ namespace GameCult.Networking
                 asOf: _database.CurrentAsOf(),
                 options: null,
                 rowFilter: (descriptor, key) =>
-                    _database.Owns(descriptor, key) &&
-                    (_allowRemotePlayerDataReads || !IsPlayerDataDescriptor(descriptor)),
+                {
+                    if (!_database.Owns(descriptor, key) ||
+                        (!_allowRemotePlayerDataReads && IsPlayerDataDescriptor(descriptor)))
+                    {
+                        return false;
+                    }
+
+                    var wireSchemaId = _database.Documents.WireSchemaId(descriptor);
+                    if (_authorizeRecord?.Invoke(legacyRequest, peer, key.Value, wireSchemaId) == false)
+                    {
+                        return false;
+                    }
+
+                    authorizedEndpoints.Add((wireSchemaId, key.Value));
+                    return true;
+                },
                 out var cacheSequence);
             // The snapshot is one row per record key by construction, so the duplicate-key throw this
             // used to guard can no longer fire (docs/cultnet-selection-cut.md, S2-2); deleted rather
@@ -543,12 +558,14 @@ namespace GameCult.Networking
             var bySourceRecordKey = new Dictionary<string, CultNetRawDocumentRecord>(StringComparer.Ordinal);
             foreach (var source in page.Documents ?? Array.Empty<CultNetRawDocumentRecord>())
             {
-                var sourceRecordKey = source.RecordKey;
-                if (_authorizeRecord?.Invoke(legacyRequest, peer, sourceRecordKey, source.SchemaId) == false)
-                    continue;
-                bySourceRecordKey[sourceRecordKey] = source;
+                bySourceRecordKey[source.RecordKey] = source;
             }
-            return new ProjectedSnapshot(bySourceRecordKey, page.Edges ?? Array.Empty<CultNetEdge>(), cacheSequence);
+            var authorizedEdges = (page.Edges ?? Array.Empty<CultNetEdge>())
+                .Where(edge =>
+                    authorizedEndpoints.Contains((edge.From.SchemaId, edge.From.RecordKey)) &&
+                    authorizedEndpoints.Contains((edge.To.SchemaId, edge.To.RecordKey)))
+                .ToArray();
+            return new ProjectedSnapshot(bySourceRecordKey, authorizedEdges, cacheSequence);
         }
 
         private void ApplyProjectedChange(

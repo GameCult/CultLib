@@ -260,12 +260,35 @@ namespace GameCult.Networking
                 string.Equals(candidate.ShardId, request.ShardId, StringComparison.Ordinal));
             if (shard == null)
             {
+                if (!CanRead(peer, CultNetDatabaseReadOperation.ShardLog, string.Empty, default, request.ShardId, request.ShardEpoch))
+                {
+                    return new CultNetShardLogResponseMessage
+                    {
+                        MessageId = RequestMessageId(request.MessageId),
+                        ShardId = request.ShardId,
+                        Entries = Array.Empty<CultNetShardLogEntryMessage>()
+                    };
+                }
+
                 return new CultNetShardLogResponseMessage
                 {
                     MessageId = RequestMessageId(request.MessageId),
                     ShardId = request.ShardId,
                     ResyncRequired = true,
                     Reason = "unknown_shard"
+                };
+            }
+
+            var shardAuthorized = shard.SchemaIds.Count == 0
+                ? CanRead(peer, CultNetDatabaseReadOperation.ShardLog, string.Empty, default, shard.ShardId, shard.Epoch)
+                : shard.SchemaIds.Any(schemaId => CanRead(peer, CultNetDatabaseReadOperation.ShardLog, schemaId, default, shard.ShardId, shard.Epoch));
+            if (!shardAuthorized)
+            {
+                return new CultNetShardLogResponseMessage
+                {
+                    MessageId = RequestMessageId(request.MessageId),
+                    ShardId = request.ShardId,
+                    Entries = Array.Empty<CultNetShardLogEntryMessage>()
                 };
             }
 
@@ -299,9 +322,7 @@ namespace GameCult.Networking
                 request.Limit ?? _options.MaxShardLogEntriesPerResponse,
                 0,
                 _options.MaxShardLogEntriesPerResponse);
-            if (effectiveLimit == 0 ||
-                (shard.SchemaIds.Count > 0 &&
-                 shard.SchemaIds.All(schemaId => !CanRead(peer, CultNetDatabaseReadOperation.ShardLog, schemaId, default, shard.ShardId, shard.Epoch))))
+            if (effectiveLimit == 0)
             {
                 return new CultNetShardLogResponseMessage
                 {
@@ -1021,8 +1042,27 @@ namespace GameCult.Networking
             var refused = new HashSet<string>(StringComparer.Ordinal);
             return _database.WatchCommits().Subscribe(commit =>
             {
-                foreach (var message in DeliverCommitCore(commit, subscriptionId, selection, refused, error => peer.SendCultNet(error), peer))
-                    peer.SendCultNet(message);
+                if (peer.Peer.ConnectionState != LiteNetLib.ConnectionState.Connected)
+                {
+                    return;
+                }
+
+                try
+                {
+                    foreach (var message in DeliverCommitCore(commit, subscriptionId, selection, refused, error => peer.SendCultNet(error), peer))
+                    {
+                        if (peer.Peer.ConnectionState != LiteNetLib.ConnectionState.Connected)
+                        {
+                            return;
+                        }
+
+                        peer.SendCultNet(message);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _server.Logger.LogWarning($"CultNet commit delivery failed for subscription '{subscriptionId}': {ex.Message}");
+                }
             });
         }
 

@@ -359,9 +359,9 @@ class CultNetRudpSessionOptions:
     initial_sequence: int | None = None
     resend_delay_ms: int = 250
     max_pending_reliable_packets: int | None = 256
-    max_ordered_buffered_frames: int = 256
-    max_ordered_buffered_bytes: int = 1024 * 1024
-    max_fragments_per_set: int = 256
+    max_ordered_buffered_frames: int = 1_024
+    max_ordered_buffered_bytes: int = 4 * 1024 * 1024
+    max_fragments_per_set: int = 4_096
     max_pending_fragment_bytes: int = 4 * 1024 * 1024
 
 
@@ -508,9 +508,9 @@ class CultNetRudpSession:
     MAX_TRACKED_CHANNELS = 64
     RECEIVE_AHEAD_WINDOW = 1_024
     DEFAULT_MAX_PENDING_RELIABLE_PACKETS = 256
-    MAX_ORDERED_BUFFERED_FRAMES = 256
-    MAX_ORDERED_BUFFERED_BYTES = 1024 * 1024
-    MAX_FRAGMENTS_PER_SET = 256
+    MAX_ORDERED_BUFFERED_FRAMES = 1_024
+    MAX_ORDERED_BUFFERED_BYTES = 4 * 1024 * 1024
+    MAX_FRAGMENTS_PER_SET = 4_096
     MAX_PENDING_FRAGMENT_BYTES = 4 * 1024 * 1024
     MAX_ACCEPT_RESENDS = 8
     # Flow window: a reliable packet is admitted only while its sequence is at most FLOW_WINDOW_SEQUENCES above the
@@ -1244,7 +1244,9 @@ class CultNetRudpSession:
                     break
             buffer = {
                 "fragment_count": packet.fragment_count,
+                "reliable": packet.reliable,
                 "ordered": packet.ordered,
+                "sequenced": packet.sequenced,
                 "payloads": {},
                 "sequences": {},
                 "total_bytes": 0,
@@ -1255,7 +1257,12 @@ class CultNetRudpSession:
             buffer = self._fragment_buffers.pop(key)
             self._fragment_buffers[key] = buffer
 
-        if buffer["fragment_count"] != packet.fragment_count or buffer["ordered"] != packet.ordered:
+        if (
+            buffer["fragment_count"] != packet.fragment_count
+            or buffer["reliable"] != packet.reliable
+            or buffer["ordered"] != packet.ordered
+            or buffer["sequenced"] != packet.sequenced
+        ):
             raise ValueError("RUDP fragment metadata changed within a fragment set")
 
         prev_chunk = buffer["payloads"].get(packet.fragment_index)

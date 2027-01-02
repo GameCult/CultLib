@@ -91,7 +91,7 @@ namespace GameCult.Networking
                     .OrderBy(existing => existing.Sequence)
                     .ToArray();
                 var payload = MessagePackSerializer.Serialize(entries, CultNetSchemaMessageSerialization.Options);
-                File.WriteAllBytes(GetShardPath(shardId), payload);
+                WriteFileAtomically(GetShardPath(shardId), payload);
             }
         }
 
@@ -124,7 +124,7 @@ namespace GameCult.Networking
                     .Where(entry => entry.Sequence > sequence)
                     .OrderBy(entry => entry.Sequence)
                     .ToArray();
-                File.WriteAllBytes(
+                WriteFileAtomically(
                     GetShardPath(shardId),
                     MessagePackSerializer.Serialize(retained, CultNetSchemaMessageSerialization.Options));
                 metadata.CompactedThrough = sequence;
@@ -173,7 +173,45 @@ namespace GameCult.Networking
         private void WriteMetadata(string shardId, CultNetShardMutationLogMetadata metadata)
         {
             var payload = MessagePackSerializer.Serialize(metadata, CultNetSchemaMessageSerialization.Options);
-            File.WriteAllBytes(GetMetadataPath(shardId), payload);
+            WriteFileAtomically(GetMetadataPath(shardId), payload);
+        }
+
+        private static void WriteFileAtomically(string path, byte[] payload)
+        {
+            var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                {
+                    stream.Write(payload, 0, payload.Length);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                if (File.Exists(path))
+                {
+                    File.Replace(tempPath, path, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                }
+                else
+                {
+                    File.Move(tempPath, path);
+                }
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
+                }
+                catch
+                {
+                    // Best-effort cleanup of abandoned temp file.
+                }
+
+                throw;
+            }
         }
 
         private static string HashShardId(string shardId)

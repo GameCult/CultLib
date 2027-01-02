@@ -52,6 +52,7 @@ const MAX_CONN_DATA_QUEUE_EVENTS: usize = 512;
 const MAX_LIFECYCLE_NEW_WORK_THRESHOLD: usize = 3584;
 const MAX_STREAM_OUTBOUND_QUEUE: usize = 256;
 const MAX_STREAM_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STREAMS_PER_CONNECTION: usize = 512;
 const MAX_CONCURRENT_HANDSHAKES: usize = 128;
 const MAX_ENDPOINT_CONNECTIONS: usize = 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2020,6 +2021,10 @@ pub unsafe extern "C" fn cultnet_quic_stream_open(
                 set_last_error("connection is closed");
                 return CULTNET_QUIC_ERR_BAD_CALL;
             }
+            if conn_state.streams.len() >= MAX_STREAMS_PER_CONNECTION {
+                set_last_error("connection max open streams limit reached");
+                return CULTNET_QUIC_ERR_BACKPRESSURE;
+            }
             let stream_id = guard.inner.next_id();
             let (tx, rx) = mpsc::channel::<StreamOutboundWrite>(MAX_STREAM_OUTBOUND_QUEUE);
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -2140,6 +2145,7 @@ pub unsafe extern "C" fn cultnet_quic_stream_send(
                 })
                 .is_err()
         {
+            set_last_error("stream outbound queue backpressured");
             return CULTNET_QUIC_ERR_BACKPRESSURE;
         }
         let reservation = OutboundBytesReservation {
@@ -2163,7 +2169,10 @@ pub unsafe extern "C" fn cultnet_quic_stream_send(
                 }
                 CULTNET_QUIC_OK
             }
-            Err(mpsc::error::TrySendError::Full(_)) => CULTNET_QUIC_ERR_BACKPRESSURE,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                set_last_error("stream outbound queue backpressured");
+                CULTNET_QUIC_ERR_BACKPRESSURE
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 *tx_guard = None;
                 set_last_error("stream send channel closed");

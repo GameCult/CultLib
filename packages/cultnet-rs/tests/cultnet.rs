@@ -3432,3 +3432,21 @@ fn rudp_fragment_ids_wrap_instead_of_saturating() -> Result<()> {
     assert_eq!(ids[u16::MAX as usize], 1);
     Ok(())
 }
+
+#[test]
+fn security_options_debug_redacts_secrets_and_rejects_negative_session_version() {
+    let sec = CultNetServerSecurityOptions::new("super-secret-conn-key", "super-secret-signing-key", false).unwrap();
+    let client_dbg = format!("{:?}", sec.to_client_options());
+    let server_dbg = format!("{sec:?}");
+    assert!(!client_dbg.contains("super-secret-conn-key"));
+    assert!(!server_dbg.contains("super-secret-conn-key"));
+    assert!(!server_dbg.contains("super-secret-signing-key"));
+    assert!(server_dbg.contains("[REDACTED]"));
+
+    assert!(CultNetSecret::create_session_token_with_version(
+        "11223344-5566-7788-99aa-bbccddeeff00",
+        chrono::Utc::now() + chrono::Duration::minutes(5),
+        -1,
+        &sec,
+    ).is_err());
+}

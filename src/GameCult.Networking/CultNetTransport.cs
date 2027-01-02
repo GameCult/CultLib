@@ -814,14 +814,14 @@ namespace GameCult.Networking
         public int? MaxPendingReliablePackets { get; set; } = 256;
 
         /// <summary>
-        /// Gets or sets the maximum number of out-of-order reliable frames held pending a missing sequence. Defaults to 256.
+        /// Gets or sets the maximum number of out-of-order reliable frames held pending a missing sequence. Defaults to 1024.
         /// </summary>
-        public int MaxOrderedBufferedFrames { get; set; } = 256;
+        public int MaxOrderedBufferedFrames { get; set; } = 1024;
 
         /// <summary>
-        /// Gets or sets the maximum payload bytes held in the out-of-order reliable buffer. Defaults to 1 MiB.
+        /// Gets or sets the maximum payload bytes held in the out-of-order reliable buffer. Defaults to 4 MiB.
         /// </summary>
-        public int MaxOrderedBufferedBytes { get; set; } = 1024 * 1024;
+        public int MaxOrderedBufferedBytes { get; set; } = 4 * 1024 * 1024;
 
         /// <summary>
         /// Gets or sets the maximum number of fragments allowed in a single incomplete fragment set. Defaults to 4096.
@@ -951,8 +951,8 @@ namespace GameCult.Networking
         private const int DefaultMaxPendingFragmentBytes = 4 * 1024 * 1024;
         private const int MaxTrackedChannels = 64;
         private const int ReceiveAheadWindow = 1024;
-        private const int DefaultMaxOrderedBufferedFrames = 256;
-        private const int DefaultMaxOrderedBufferedBytes = 1024 * 1024;
+        private const int DefaultMaxOrderedBufferedFrames = 1024;
+        private const int DefaultMaxOrderedBufferedBytes = 4 * 1024 * 1024;
         private const int MaxAcceptResends = 8;
         // How long a client keeps retransmitting a Connect nobody answered before it abandons that
         // attempt for a fresh one. A Connect the server answers with an Ack, never an Accept, is one
@@ -969,7 +969,9 @@ namespace GameCult.Networking
         private sealed class FragmentBuffer
         {
             public string ChannelId { get; set; } = string.Empty;
+            public bool Reliable { get; set; }
             public bool Ordered { get; set; }
+            public bool Sequenced { get; set; }
             public ushort FragmentCount { get; set; }
             public Dictionary<ushort, byte[]> Payloads { get; } = new Dictionary<ushort, byte[]>();
             public Dictionary<ushort, uint> Sequences { get; } = new Dictionary<ushort, uint>();
@@ -2071,12 +2073,17 @@ namespace GameCult.Networking
                 buffer = new FragmentBuffer
                 {
                     ChannelId = packet.ChannelId,
+                    Reliable = packet.Reliable,
                     Ordered = packet.Ordered,
+                    Sequenced = packet.Sequenced,
                     FragmentCount = packet.FragmentCount
                 };
                 _fragmentBuffers[key] = buffer;
             }
-            if (buffer.FragmentCount != packet.FragmentCount || buffer.Ordered != packet.Ordered)
+            if (buffer.FragmentCount != packet.FragmentCount ||
+                buffer.Reliable != packet.Reliable ||
+                buffer.Ordered != packet.Ordered ||
+                buffer.Sequenced != packet.Sequenced)
             {
                 throw new InvalidOperationException("RUDP fragment metadata changed within a fragment set.");
             }

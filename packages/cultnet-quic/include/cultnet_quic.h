@@ -150,6 +150,11 @@ CULTNET_QUIC_API void cultnet_quic_endpoint_close(
     void* runtime,
     uint64_t endpoint_id);
 
+/* Opens a connection to remote_addr_utf8 from endpoint_id.
+ * If expected_peer_id_32 is non-NULL, it pins the peer's exact 32-byte Ed25519 PeerId
+ * for this connection (overriding the endpoint's allow-list for this dial); if NULL,
+ * the endpoint's TrustPolicy governs whether the remote peer is accepted.
+ */
 CULTNET_QUIC_API int32_t cultnet_quic_connection_open(
     void* runtime,
     uint64_t endpoint_id,
@@ -175,6 +180,10 @@ CULTNET_QUIC_API int32_t cultnet_quic_connection_send_datagram(
     const uint8_t* payload,
     int32_t length);
 
+/* Opens a new outbound stream on connection_id (bidirectional != 0 for bidi, 0 for uni).
+ * Concurrent open streams per connection are capped at MAX_STREAMS_PER_CONNECTION (512);
+ * exceeding the cap returns CULTNET_QUIC_ERR_BACKPRESSURE.
+ */
 CULTNET_QUIC_API int32_t cultnet_quic_stream_open(
     void* runtime,
     uint64_t connection_id,
@@ -182,9 +191,10 @@ CULTNET_QUIC_API int32_t cultnet_quic_stream_open(
     uint64_t* out_stream_id);
 
 /* Enqueues up to length bytes on stream_id (and optional FIN when fin != 0).
- * Maximum single send length and per-stream queued outbound byte budget are capped at
+ * Per-stream outbound write queue depth is capped at MAX_STREAM_OUTBOUND_QUEUE (256) writes
+ * and maximum single send length / per-stream queued outbound byte budget are capped at
  * MAX_STREAM_OUTBOUND_BYTES (4 MiB = 4 * 1024 * 1024 bytes): larger payloads return
- * CULTNET_QUIC_ERR_BAD_ARGUMENT, and exceeding the per-stream budget returns
+ * CULTNET_QUIC_ERR_BAD_ARGUMENT, and exceeding the queue depth or byte budget returns
  * CULTNET_QUIC_ERR_BACKPRESSURE.
  */
 CULTNET_QUIC_API int32_t cultnet_quic_stream_send(
@@ -195,7 +205,8 @@ CULTNET_QUIC_API int32_t cultnet_quic_stream_send(
     int32_t fin);
 
 /* Closes stream_id. error_code == 0 performs a bounded graceful close (draining queued
- * outbound writes + FIN before timing out); non-zero resets/stops immediately with error_code.
+ * outbound writes + FIN up to GRACEFUL_CLOSE_TIMEOUT = 5 seconds; on timeout the stream is
+ * reset with application error code 1); non-zero resets/stops immediately with error_code.
  */
 CULTNET_QUIC_API void cultnet_quic_stream_close(
     void* runtime,
