@@ -166,9 +166,12 @@ class KeyIdentityTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "store.jsonl"
-            for document in (ga, gb):  # one cache per type that never pulled: how a file got two globals
-                writer = CultCache.builder().register_document_type(document).add_generic_store(JsonLinesBackingStore(path)).build()
+            lines = []
+            for document in (ga, gb):  # a legacy or hand-edited file can still carry two globals at __global__
+                writer = CultCache.builder().register_document_type(document).build()
                 writer.put_global(document, {"text": document.type})
+                lines.append(JsonLinesBackingStore._file_bytes([writer.get_envelope(document, "__global__")]).decode("utf-8"))
+            path.write_text("".join(lines), encoding="utf-8")
             both = CultCache.builder().register_document_type(ga).register_document_type(gb).add_generic_store(JsonLinesBackingStore(path)).build()
             with self.assertRaises(CultCacheError) as caught:
                 both.pull_all_backing_stores()

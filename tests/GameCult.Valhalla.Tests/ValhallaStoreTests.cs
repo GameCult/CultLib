@@ -1436,8 +1436,50 @@ namespace GameCult.Valhalla.Tests
                 Assert.Throws<InvalidDataException>(() => verifyHalf.GetRun("v1", "duelist", "half-run"));
             }
 
-            // RefreshIncumbentRating on rated champion verifies EvalRun provenance & succeeds on valid run, rejects tampered run
-            store.RefreshIncumbentRating("v1", "duelist", "arch", "strat", "seed_dsl", 5.0, 1230.0, 26.0, 7.0).Should().BeTrue();
+            // RefreshIncumbentRating on rated champion verifies EvalRun provenance & ratings, rejects mismatched ratings, succeeds on valid run
+            Assert.Throws<InvalidOperationException>(() =>
+                store.RefreshIncumbentRating("v1", "duelist", "arch", "strat", "seed_dsl", 5.0, 1230.0, 26.0, 7.0));
+            LeaderboardEntry seedDslRow = seedEvalRun.Leaderboard.Single(e => e.BotId == "seed_dsl");
+            store.RefreshIncumbentRating(
+                "v1", "duelist", "arch", "strat", "seed_dsl",
+                seedDslRow.ConservativeScore, seedDslRow.Elo, seedDslRow.Mu, seedDslRow.Sigma).Should().BeTrue();
+
+            // R6: SaveReplay validates against stored run summary/telemetry & SaveRun accepts byte-identical pre-saved replay
+            BenchmarkRunResult r6Run = CreateSampleRun("v1", "duelist", "r6-replay-val", ts, withReplay: false, botA: "va", botB: "vb");
+            store.SaveRun(r6Run);
+            Assert.Throws<InvalidOperationException>(() =>
+                store.SaveReplay("v1", "duelist", "r6-replay-val", 1, CreateSampleReplay("v1", "duelist", 7, "va", "vb")));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.SaveReplay("v1", "duelist", "r6-replay-val", 0, CreateSampleReplay("v1", "duelist", 99, "va", "vb")));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.SaveReplay("v1", "duelist", "r6-replay-val", 0, CreateSampleReplay("v1", "duelist", 7, "va", "other")));
+            store.SaveReplay("v1", "duelist", "r6-replay-val", 0, CreateSampleReplay("v1", "duelist", 7, "va", "vb"));
+
+            BenchmarkRunResult r6IdemRun = CreateSampleRun("v1", "duelist", "r6-idem-replay", ts, withReplay: true, botA: "va", botB: "vb");
+            store.SaveReplay("v1", "duelist", "r6-idem-replay", 0, r6IdemRun.Fixtures[0].Replay!);
+            store.SaveRun(r6IdemRun);
+            store.GetRun("v1", "duelist", "r6-idem-replay", includeReplays: true)!.Fixtures[0].Replay!.Seed.Should().Be(7);
+
+            // R6: SaveRun rejects under-reported PostWarmupDecisionCalls when CpuWarmupCalls > 0
+            BenchmarkRunResult warmupBase = CreateSampleRun("v1", "duelist", "r6-under-pw", ts, withReplay: false, botA: "va", botB: "vb");
+            var warmupMeta = new BenchmarkRunMetadata(
+                "r6-under-pw", ts, BenchmarkTrack.Eval, "v1", "duelist", 1, "c1", "k1", Sha("ont"), hc,
+                10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1, cpuWarmupCalls: 1);
+            Assert.Throws<ArgumentException>(() => store.SaveRun(new BenchmarkRunResult(
+                warmupMeta,
+                warmupBase.Leaderboard,
+                new[]
+                {
+                    new MatchFixtureResult(warmupBase.Fixtures[0].Fixture, MatchEndReason.Completed, 0.2, 2, 99UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "va", 1, false, false, null, 10, 2, 0.2, emptyM,
+                            postWarmupDecisionStopwatchTicks: 5, postWarmupDecisionCalls: 0),
+                        new SideMatchResult(1, "contender", 1, "vb", 2, false, false, null, 10, 2, 0.2, emptyM,
+                            postWarmupDecisionStopwatchTicks: 5, postWarmupDecisionCalls: 1)
+                    }, null)
+                },
+                warmupBase.SubmissionHashesByBotId,
+                Array.Empty<string>())));
         }
 
         [CultDocument("valhalla.run_summary", "v1")]

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import fsp = require("node:fs/promises");
@@ -1015,6 +1015,7 @@ test("windowsKernel.renamePosix succeeds on long (>260 char) paths and readStore
     const code = windowsKernel().renamePosix(staged, dest);
     assert.equal(code, 0);
     assert.deepEqual([...(await readFile(`\\\\?\\${resolve(dest)}`))], [7, 8]);
+    assert.deepEqual([...(readStoreBytes(dest) ?? Uint8Array.of())], [7, 8]);
 
     // Extended-path lock acquisition (>=260 chars) succeeds cleanly via \\?\ CreateFileW
     let lockedLongPath = false;
@@ -1023,19 +1024,50 @@ test("windowsKernel.renamePosix succeeds on long (>260 char) paths and readStore
     });
     assert.equal(lockedLongPath, true);
 
-    // Transient ENOENT while .lock exists: restore store asynchronously from a worker thread
+    // Unheld .lock on absent store returns undefined immediately without 500ms stall
     const transientStore = join(directory, "transient.cc");
     await writeFile(`${transientStore}.lock`, "");
-    const { Worker } = require("node:worker_threads");
-    const worker = new Worker(
-      `const fs = require("node:fs"); setTimeout(() => fs.writeFileSync(${JSON.stringify(transientStore)}, Buffer.from([1, 2, 3])), 80);`,
-      { eval: true },
+    const startedAbsent = Date.now();
+    assert.equal(readStoreBytes(transientStore), undefined);
+    assert.ok(Date.now() - startedAbsent < 200, `unheld lock stalled ${Date.now() - startedAbsent}ms`);
+
+    // Transient ENOENT while .lock is actively held: restore store asynchronously from a child process
+    const storeFileJs = resolve(__dirname, "../src/store-file.js");
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `const fs = require("node:fs");
+         const { withStoreWriteLock } = require(${JSON.stringify(storeFileJs)});
+         withStoreWriteLock(${JSON.stringify(transientStore)}, async () => {
+           process.send("locked");
+           await new Promise((r) => setTimeout(r, 80));
+           fs.writeFileSync(${JSON.stringify(transientStore)}, Buffer.from([1, 2, 3]));
+         }).catch((err) => { console.error(err); process.exit(1); });`,
+      ],
+      { stdio: ["ignore", "pipe", "pipe", "ipc"] },
     );
     try {
+      await new Promise<void>((resolveReady, rejectReady) => {
+        const onExit = (code: number | null) => rejectReady(new Error(`lock holder exited early with ${code}`));
+        child.once("message", () => {
+          child.off("exit", onExit);
+          resolveReady();
+        });
+        child.once("error", rejectReady);
+        child.once("exit", onExit);
+      });
       const read = readStoreBytes(transientStore);
       assert.deepEqual([...(read ?? Uint8Array.of())], [1, 2, 3]);
     } finally {
-      await worker.terminate();
+      child.kill();
+      await new Promise<void>((resolveExit) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolveExit();
+        } else {
+          child.once("exit", () => resolveExit());
+        }
+      });
     }
   } finally {
     await rm(`\\\\?\\${resolve(directory)}`, { recursive: true, force: true });

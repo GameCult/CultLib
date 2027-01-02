@@ -545,6 +545,15 @@ namespace GameCult.Valhalla.Caching
                             throw new InvalidOperationException(
                                 $"Incumbent '{existing.BotId}' provenance does not match referenced EvalRun '{existing.EvalRunId}'; refusing RefreshIncumbentRating.");
                         }
+                        if (Math.Abs(conservativeScore - row.ConservativeScore) > 1e-6 ||
+                            Math.Abs(elo - row.Elo) > 1e-6 ||
+                            Math.Abs(mu - row.Mu) > 1e-6 ||
+                            Math.Abs(sigma - row.Sigma) > 1e-6)
+                        {
+                            throw new InvalidOperationException(
+                                $"Incumbent '{existing.BotId}' ratings (ConservativeScore={conservativeScore}, Elo={elo}, Mu={mu}, Sigma={sigma}) " +
+                                $"do not match referenced EvalRun '{existing.EvalRunId}' entry ratings (ConservativeScore={row.ConservativeScore}, Elo={row.Elo}, Mu={row.Mu}, Sigma={row.Sigma}); refusing RefreshIncumbentRating.");
+                        }
                     }
 
                     var nextDoc = new ValhallaChampionDocument
@@ -757,7 +766,7 @@ namespace GameCult.Valhalla.Caching
                     for (int i = 0; i < inlineReplays.Count; i++)
                     {
                         curReplays[i] = _cache.Get<ValhallaReplayDocument>(inlineReplays[i].Key);
-                        if (curReplays[i] != null)
+                        if (curReplays[i] != null && !ReplayContentEquals(curReplays[i]!, inlineReplays[i].Doc))
                         {
                             throw new InvalidOperationException(
                                 $"Replay conflict for key '{inlineReplays[i].Key.Value}'; rejecting entire SaveRun batch.");
@@ -780,7 +789,10 @@ namespace GameCult.Valhalla.Caching
                             batch.Upsert(telemetryDoc, new CultRecordHandle<ValhallaRunTelemetryDocument>(telemetryKey));
                             for (int i = 0; i < inlineReplays.Count; i++)
                             {
-                                batch.Upsert(inlineReplays[i].Doc, new CultRecordHandle<ValhallaReplayDocument>(inlineReplays[i].Key));
+                                if (curReplays[i] == null)
+                                {
+                                    batch.Upsert(inlineReplays[i].Doc, new CultRecordHandle<ValhallaReplayDocument>(inlineReplays[i].Key));
+                                }
                             }
                         });
                     }
@@ -854,29 +866,128 @@ namespace GameCult.Valhalla.Caching
             ThrowIfReadOnly();
 
             var key = new CultRecordKey(ValhallaKeyEncoding.ReplayKey(verseId, leagueId, runId, fixtureIndex));
+            var summaryKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey(verseId, leagueId, runId));
+            var telemetryKey = new CultRecordKey(ValhallaKeyEncoding.RunTelemetryKey(verseId, leagueId, runId));
             ValhallaReplayDocument nextDoc = MapReplayToDoc(verseId, leagueId, runId, fixtureIndex, replay);
             lock (_commitLock)
             {
-                CultUpdateResult<ValhallaReplayDocument> result = _cache.Update<ValhallaReplayDocument>(
-                    key,
-                    existing =>
-                    {
-                        if (existing != null)
-                        {
-                            if (ReplayContentEquals(existing, nextDoc))
-                            {
-                                return null;
-                            }
-                            throw new InvalidOperationException(
-                                $"Replay for run '{runId}' fixture {fixtureIndex} already exists in ({verseId}, {leagueId}) with different content; refusing to overwrite.");
-                        }
-                        return nextDoc;
-                    },
-                    maxAttempts: MaxCommitAttempts);
+                _cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
 
-                if (result.Outcome == CultUpdateOutcome.LostRace)
+                for (int attempt = 1; attempt <= MaxCommitAttempts; attempt++)
                 {
-                    throw new InvalidOperationException($"SaveReplay lost race on '{key.Value}' after {MaxCommitAttempts} attempts.");
+                    ValhallaRunSummaryDocument? curSummary = _cache.Get<ValhallaRunSummaryDocument>(summaryKey);
+                    ValhallaRunTelemetryDocument? curTelemetry = _cache.Get<ValhallaRunTelemetryDocument>(telemetryKey);
+                    if (curSummary != null && curTelemetry != null)
+                    {
+                        ValidateReplayAgainstStoredRun(curSummary, curTelemetry, fixtureIndex, replay);
+                    }
+
+                    ValhallaReplayDocument? existing = _cache.Get<ValhallaReplayDocument>(key);
+                    if (existing != null)
+                    {
+                        if (ReplayContentEquals(existing, nextDoc))
+                        {
+                            return;
+                        }
+                        throw new InvalidOperationException(
+                            $"Replay for run '{runId}' fixture {fixtureIndex} already exists in ({verseId}, {leagueId}) with different content; refusing to overwrite.");
+                    }
+
+                    bool committed;
+                    try
+                    {
+                        committed = _cache.Commit(batch =>
+                        {
+                            batch.Expect(key, existing);
+                            batch.Expect(summaryKey, curSummary);
+                            batch.Expect(telemetryKey, curTelemetry);
+                            batch.Upsert(nextDoc, new CultRecordHandle<ValhallaReplayDocument>(key));
+                        });
+                    }
+                    catch (CultWriteConflictException conflict) when (conflict.InnerException == null)
+                    {
+                        committed = false;
+                    }
+
+                    if (committed)
+                    {
+                        return;
+                    }
+
+                    _cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
+                }
+
+                throw new InvalidOperationException($"SaveReplay lost race on '{key.Value}' after {MaxCommitAttempts} attempts.");
+            }
+        }
+
+        private static void ValidateReplayAgainstStoredRun(
+            ValhallaRunSummaryDocument summary,
+            ValhallaRunTelemetryDocument telemetry,
+            int fixtureIndex,
+            ValhallaReplayEnvelope replay)
+        {
+            if (fixtureIndex >= summary.FixtureCount)
+            {
+                throw new InvalidOperationException(
+                    $"Replay fixtureIndex {fixtureIndex} is out of range for run '{summary.RunId}' (FixtureCount={summary.FixtureCount}).");
+            }
+
+            ValhallaFixtureDto fx = telemetry.Fixtures.FirstOrDefault(f => f.FixtureIndex == fixtureIndex)
+                ?? throw new InvalidOperationException(
+                    $"Run '{summary.RunId}' telemetry does not contain fixture {fixtureIndex}.");
+
+            if (!string.Equals(replay.VerseId, summary.VerseId, StringComparison.Ordinal) ||
+                !string.Equals(replay.LeagueId, summary.LeagueId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"Replay scope ({replay.VerseId}, {replay.LeagueId}) does not match stored run '{summary.RunId}' ({summary.VerseId}, {summary.LeagueId}).");
+            }
+            if (replay.Seed != fx.Seed)
+            {
+                throw new InvalidOperationException(
+                    $"Replay Seed ({replay.Seed}) does not match stored fixture {fixtureIndex} Seed ({fx.Seed}).");
+            }
+            if (!string.Equals(replay.ScenarioId, fx.ScenarioId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"Replay ScenarioId '{replay.ScenarioId}' does not match stored fixture {fixtureIndex} ScenarioId '{fx.ScenarioId}'.");
+            }
+            if ((int)replay.EndReason != fx.EndReason)
+            {
+                throw new InvalidOperationException(
+                    $"Replay EndReason ({replay.EndReason}) does not match stored fixture {fixtureIndex} EndReason ({(MatchEndReason)fx.EndReason}).");
+            }
+            if (replay.TickCount != fx.TickCount)
+            {
+                throw new InvalidOperationException(
+                    $"Replay TickCount ({replay.TickCount}) does not match stored fixture {fixtureIndex} TickCount ({fx.TickCount}).");
+            }
+            if (replay.FinalDigest != fx.FinalDigest)
+            {
+                throw new InvalidOperationException(
+                    $"Replay FinalDigest ({replay.FinalDigest}) does not match stored fixture {fixtureIndex} FinalDigest ({fx.FinalDigest}).");
+            }
+            if (!string.Equals(replay.HostClass.ToString(), summary.HostClass, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"Replay HostClass '{replay.HostClass}' does not match stored run '{summary.RunId}' HostClass '{summary.HostClass}'.");
+            }
+
+            IReadOnlyList<string> expectedBotIds = fx.SideBotIds != null
+                ? fx.SideBotIds
+                : fx.SideResults.OrderBy(sr => sr.SideId).Select(sr => sr.BotId).ToArray();
+            if (replay.SideBotIds.Count != expectedBotIds.Count)
+            {
+                throw new InvalidOperationException(
+                    $"Replay SideBotIds count ({replay.SideBotIds.Count}) does not match stored fixture {fixtureIndex} SideBotIds count ({expectedBotIds.Count}).");
+            }
+            for (int s = 0; s < expectedBotIds.Count; s++)
+            {
+                if (!string.Equals(replay.SideBotIds[s], expectedBotIds[s], StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        $"Replay SideBotIds[{s}] '{replay.SideBotIds[s]}' does not match stored fixture {fixtureIndex} SideBotIds[{s}] '{expectedBotIds[s]}'.");
                 }
             }
         }
@@ -2294,10 +2405,10 @@ namespace GameCult.Valhalla.Caching
                             nameof(result));
                     }
                     if (m.CpuWarmupCalls > 0 &&
-                        sr.PostWarmupDecisionCalls > Math.Max(0L, sr.DecisionCalls - m.CpuWarmupCalls))
+                        sr.PostWarmupDecisionCalls != Math.Max(0L, sr.DecisionCalls - m.CpuWarmupCalls))
                     {
                         throw new ArgumentException(
-                            $"Fixture {fxIdx} SideResults[{s}] PostWarmupDecisionCalls ({sr.PostWarmupDecisionCalls}) exceeds DecisionCalls - CpuWarmupCalls ({Math.Max(0L, sr.DecisionCalls - m.CpuWarmupCalls)}).",
+                            $"Fixture {fxIdx} SideResults[{s}] PostWarmupDecisionCalls ({sr.PostWarmupDecisionCalls}) does not match DecisionCalls - CpuWarmupCalls ({Math.Max(0L, sr.DecisionCalls - m.CpuWarmupCalls)}).",
                             nameof(result));
                     }
                     if (sr.Faulted)
