@@ -84,8 +84,11 @@ impl P256PublicKey {
             y: require(y, "y")?,
         };
         for (name, value) in [("x", &key.x), ("y", &key.y)] {
-            if base64_decode(value).is_none() {
+            let Some(decoded) = base64_decode(value) else {
                 return Err(format!("Coordinate must be base64. (Parameter '{name}')"));
+            };
+            if decoded.len() != 32 {
+                return Err(format!("Coordinate must be 32 bytes. (Parameter '{name}')"));
             }
         }
         Ok(key)
@@ -317,11 +320,16 @@ pub fn is_loopback_endpoint(endpoint: &str) -> bool {
     let Some((_, host)) = split_endpoint(endpoint) else {
         return false;
     };
-    let octets: Vec<&str> = host.split('.').collect();
-    matches!(host.as_str(), "localhost" | "loopback" | "::1" | "::ffff:127.0.0.1")
-        || (octets.len() == 4
-            && octets[0] == "127"
-            && octets[1..].iter().all(|o| (1..=3).contains(&o.len()) && o.bytes().all(|b| b.is_ascii_digit())))
+    if host == "localhost" {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
 }
 
 pub fn is_protected_endpoint(endpoint: &str) -> bool {

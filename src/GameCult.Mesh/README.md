@@ -177,8 +177,8 @@ using var exchange = CultMesh.ServePeerExchange(node, peers);
 ```
 
 Peer cards are contact candidates, not authority by themselves. Public Verses
-should validate authority leases or signatures before trusting a peer for
-committed state.
+should validate signed v1 authority leases through `CultMeshAuthorityResolver`
+(fail-closed by default) before trusting a peer for committed state.
 
 ```csharp
 var leases = CultMesh.CreateAuthorityLeaseCatalog();
@@ -191,11 +191,18 @@ leases.Upsert(new CultMeshAuthorityLease(
     "gamecult-operator",
     DateTimeOffset.UtcNow.AddMinutes(-1),
     DateTimeOffset.UtcNow.AddMinutes(10),
-    signature: "operator-signature"));
+    signature: "operator-signature",
+    authorityEpoch: 1));
+
+var resolver = new CultMeshAuthorityResolver(
+    leases,
+    signatureVerifier,
+    leases,
+    CultMeshSystemClock.Instance);
 ```
 
 `CultMeshPeerCatalog.FindAuthorized(...)` and `FirstAuthorized(...)` compose
-peer lookup with the lease catalog, so contact gossip stays separate from
+peer lookup with `CultMeshAuthorityResolver`, so contact gossip stays separate from
 trust. The branded RUDP helpers use the same boundary:
 
 ```csharp
@@ -203,7 +210,8 @@ using var rudpClient = CultMesh.ConnectRudpClientForAuthorizedPeer(
     "aetheria-client",
     connectionId: 0x10203040,
     peers,
-    leases,
+    resolver,
+    authorityEpoch: 1,
     "aetheria-main",
     CultMeshPeerRoles.ShardPrimary,
     shardId: "players-us-east");
@@ -291,11 +299,19 @@ var localHealth = await node
 
 `CultMeshGameSession` wires the common gameplay loop: local catalogs,
 observation hub, observation server, peer exchange, Verse discovery, prediction,
-and quorum fact commits.
+and quorum fact commits. Authority defaults to deny-by-default unless an
+`AuthorityResolver` with a signature verifier and matching `LocalPeer` lease is
+configured.
 
 ```csharp
 using var session = CultMesh.CreateGameSession(node, new CultMeshGameSessionOptions
 {
+    VerseId = "aetheria-main",
+    AuthorityLeases = leases,
+    PeerCatalog = peers,
+    LocalPeer = localPeer,
+    AuthorityEpoch = 1,
+    AuthorityResolver = resolver,
     ConsensusOptions = new CultNetSimulationConsensusOptions
     {
         MinimumWitnesses = 2,

@@ -221,17 +221,24 @@ class CultMeshRealtimeInbox<T> {
   private readonly ready: InboxToken<T>[] = [];
   private readonly waiters: { resolve(value: T): void; reject(error: Error): void }[] = [];
   private readonly reliableCapacityWaiters: (() => void)[] = [];
+  private readonly reliableByPeer = new Map<object, number>();
+  private readonly reliableTokenPeers = new WeakMap<object, object>();
   private readonly maxUnkeyedFrames: number;
+  private readonly maxKeyedEntries: number;
   private unreliableCount = 0;
   private reliableCount = 0;
   private completed = false;
   private terminalError: Error | undefined;
 
-  constructor(maxUnkeyedFrames = 1024) {
+  constructor(maxUnkeyedFrames = 1024, maxKeyedEntries = 8192) {
     if (!Number.isInteger(maxUnkeyedFrames) || maxUnkeyedFrames <= 0) {
       throw new RangeError(`maxUnkeyedFrames must be a positive integer, got ${maxUnkeyedFrames}.`);
     }
+    if (!Number.isInteger(maxKeyedEntries) || maxKeyedEntries <= 0) {
+      throw new RangeError(`maxKeyedEntries must be a positive integer, got ${maxKeyedEntries}.`);
+    }
     this.maxUnkeyedFrames = maxUnkeyedFrames;
+    this.maxKeyedEntries = maxKeyedEntries;
   }
 
   /** Entries queued but not yet delivered: one per ready key, or one per unkeyed entry. Test-visible. */
@@ -244,13 +251,24 @@ class CultMeshRealtimeInbox<T> {
     return this.unreliableCount + this.reliableCount;
   }
 
+  /** Configured reliable-ordered queue capacity. */
+  get reliableCapacity(): number {
+    return this.maxUnkeyedFrames;
+  }
+
   /**
    * Publishes `value`, coalescing on `key` when given.
    * Unkeyed entries enforce `maxUnkeyedFrames` separately per delivery class:
    * - `"drop-oldest"` (`"unreliable"`) evicts only the oldest `"unreliable"` entry.
-   * - `"reject"` (`"reliable-ordered"`) returns `false` when the `"reliable-ordered"` queue is at capacity.
+   * - `"reject"` (`"reliable-ordered"`) returns `false` when the `"reliable-ordered"` queue or per-peer share is at capacity.
    */
-  publish(value: T, key?: string, overflowPolicy: "drop-oldest" | "reject" = "drop-oldest"): boolean {
+  publish(
+    value: T,
+    key?: string,
+    overflowPolicy: "drop-oldest" | "reject" = "drop-oldest",
+    peerKey?: object,
+    maxReliablePerPeer = 0,
+  ): boolean {
     if (this.completed) return false;
     if (key === undefined) {
       const deliveryClass: UnkeyedDeliveryClass =
@@ -263,7 +281,18 @@ class CultMeshRealtimeInbox<T> {
         if (this.reliableCount >= this.maxUnkeyedFrames) {
           return false;
         }
-        this.ready.push({ value, deliveryClass });
+        if (peerKey !== undefined && maxReliablePerPeer > 0) {
+          const peerCount = this.reliableByPeer.get(peerKey) ?? 0;
+          if (peerCount >= maxReliablePerPeer) {
+            return false;
+          }
+          this.reliableByPeer.set(peerKey, peerCount + 1);
+        }
+        const token: InboxToken<T> = { value, deliveryClass };
+        if (peerKey !== undefined) {
+          this.reliableTokenPeers.set(token, peerKey);
+        }
+        this.ready.push(token);
         this.reliableCount += 1;
         return true;
       }
@@ -281,6 +310,22 @@ class CultMeshRealtimeInbox<T> {
       return true;
     }
     const alreadyPending = this.pending.has(key);
+    if (alreadyPending) {
+      this.pending.delete(key);
+    } else if (this.waiters.length > 0) {
+      const waiter = this.waiters.shift()!;
+      waiter.resolve(value);
+      return true;
+    } else if (this.pending.size >= this.maxKeyedEntries) {
+      const oldestKey = this.pending.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.pending.delete(oldestKey);
+        const readyIndex = this.ready.findIndex((token) => "key" in token && token.key === oldestKey);
+        if (readyIndex >= 0) {
+          this.ready.splice(readyIndex, 1);
+        }
+      }
+    }
     this.pending.set(key, value);
     if (!alreadyPending) this.deliver({ key });
     return true;
@@ -352,6 +397,16 @@ class CultMeshRealtimeInbox<T> {
   private take(token: InboxToken<T>): T {
     if ("value" in token) {
       if (token.deliveryClass === "reliable-ordered") {
+        const peerKey = this.reliableTokenPeers.get(token);
+        if (peerKey !== undefined) {
+          this.reliableTokenPeers.delete(token);
+          const peerCount = this.reliableByPeer.get(peerKey) ?? 0;
+          if (peerCount <= 1) {
+            this.reliableByPeer.delete(peerKey);
+          } else {
+            this.reliableByPeer.set(peerKey, peerCount - 1);
+          }
+        }
         this.reliableCount = Math.max(0, this.reliableCount - 1);
         if (this.reliableCount < this.maxUnkeyedFrames && this.reliableCapacityWaiters.length > 0) {
           for (const wake of this.reliableCapacityWaiters.splice(0, this.reliableCapacityWaiters.length)) {
@@ -810,6 +865,7 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
   /** Peer-opened stream id to its framing parser state, pruned on `STREAM_CLOSED`. */
   private readonly streams = new Map<bigint, InboundStreamState>();
   private static readonly MAX_TRACKED_GENERATIONS = 8192;
+  private static readonly BACKPRESSURE_TIMEOUT_MS = 5000;
   /** Generation staleness filter: the newest `(channel, body)` generation delivered so far (LRU-bounded). */
   private readonly latestGenerations = new Map<string, LatestGeneration>();
   /** Inbound frame queue: bounded to one pending latest-only frame per key. */
@@ -941,6 +997,7 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
   }
 
   private async sendOnStream(streamId: bigint, packet: Uint8Array, fin: boolean): Promise<void> {
+    const deadline = Date.now() + CultMeshQuicRealtimeTransport.BACKPRESSURE_TIMEOUT_MS;
     for (;;) {
       if (this.disposed || this.runtime.isClosed) {
         throw this.terminalError ?? new Error("CultMesh QUIC realtime transport is disposed.");
@@ -948,6 +1005,11 @@ export class CultMeshQuicRealtimeTransport implements CultMeshRealtimeTransport 
       const status = this.runtime.streamSend(streamId, packet, fin);
       if (status === CULTNET_QUIC_OK) return;
       if (status === CULTNET_QUIC_ERR_BACKPRESSURE) {
+        if (Date.now() >= deadline) {
+          const error = new Error("CultMesh QUIC stream send timed out under peer backpressure.");
+          this.fault(error);
+          throw error;
+        }
         await new Promise((resolve) => setTimeout(resolve, 2));
         continue;
       }
@@ -1180,6 +1242,7 @@ interface OutboxEntry {
 
 class CultMeshQuicRealtimeProviderOutbox {
   private readonly inbox = new CultMeshRealtimeInbox<OutboxEntry>();
+  private readonly latestGenerations = new Map<string, LatestGeneration>();
   private readonly transport: CultMeshQuicRealtimeTransport;
   private readonly onSendFailure: (error: Error) => void;
   private pumping = false;
@@ -1192,7 +1255,19 @@ class CultMeshQuicRealtimeProviderOutbox {
 
   publish(frame: CultMeshRealtimeFrame, encoded: Uint8Array): void {
     if (this.disposed) return;
-    const key = frame.channelId + "\u001f" + frame.bodyId;
+    const key = frameRetentionKey(frame.channelId, frame.bodyId);
+    const candidate: LatestGeneration = { producerEpoch: frame.producerEpoch, sequence: frame.sequence };
+    const current = this.latestGenerations.get(key);
+    if (current && compareGeneration(candidate, current) <= 0) {
+      return;
+    }
+    if (this.latestGenerations.has(key)) {
+      this.latestGenerations.delete(key);
+    } else if (this.latestGenerations.size >= 8192) {
+      const oldestKey = this.latestGenerations.keys().next().value;
+      if (oldestKey !== undefined) this.latestGenerations.delete(oldestKey);
+    }
+    this.latestGenerations.set(key, candidate);
     this.inbox.publish({ frame, encoded }, key);
     if (!this.pumping) void this.pump();
   }
@@ -1415,15 +1490,20 @@ export class CultMeshQuicRealtimeProvider {
     }
 
     if (frame.delivery === "unreliable") {
+      let sizeError: RangeError | undefined;
       const sends = [...this.peers].map(async (transport) => {
         try {
           await transport.sendEncodedFrame("unreliable", encoded);
         } catch (error) {
-          if (error instanceof RangeError) throw error;
+          if (error instanceof RangeError) {
+            sizeError ??= error;
+            return;
+          }
           transport.dispose();
         }
       });
-      if (sends.length > 0) await Promise.all(sends);
+      if (sends.length > 0) await Promise.allSettled(sends);
+      if (sizeError) throw sizeError;
       return;
     }
 
@@ -1434,7 +1514,7 @@ export class CultMeshQuicRealtimeProvider {
         transport.dispose();
       }
     });
-    if (sends.length > 0) await Promise.all(sends);
+    if (sends.length > 0) await Promise.allSettled(sends);
   }
 
   /** The next client-originated frame, fanned in from every accepted peer. */
@@ -1473,9 +1553,14 @@ export class CultMeshQuicRealtimeProvider {
       } else if (frame.delivery === "unreliable") {
         this.received.publish(frame, undefined, "drop-oldest");
       } else {
-        while (!this.received.publish(frame, undefined, "reject")) {
-          if (this.disposed) return;
-          await this.received.waitForUnkeyedCapacity();
+        const cap = this.received.reliableCapacity;
+        const perPeerCap =
+          this.peers.size <= 1
+            ? Math.max(16, cap - Math.min(256, Math.max(64, Math.floor(cap / 4))))
+            : Math.min(256, Math.max(16, Math.floor(cap / this.peers.size)));
+        if (!this.received.publish(frame, undefined, "reject", transport, perPeerCap)) {
+          transport.fault(new Error("CultMesh reliable-ordered peer receive share exceeded."));
+          return;
         }
       }
     }

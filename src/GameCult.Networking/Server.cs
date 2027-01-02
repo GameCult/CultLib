@@ -450,7 +450,11 @@ namespace GameCult.Networking
                 peer.Id,
                 _ => new User { Peer = peer, Transport = new LiteNetLibTransportConnection(peer) });
             user.Transport ??= new LiteNetLibTransportConnection(peer);
-            return new CultNetServerPeer(peer, user.Transport);
+            var authenticatedUsername = SessionData(user)?.Username;
+            var authenticatedPlayerId = string.IsNullOrWhiteSpace(authenticatedUsername)
+                ? Guid.Empty
+                : user.PlayerId;
+            return new CultNetServerPeer(peer, user.Transport, authenticatedPlayerId, authenticatedUsername);
         }
 
         /// <summary>
@@ -1419,10 +1423,16 @@ namespace GameCult.Networking
     /// </summary>
     public sealed class CultNetServerPeer : ICultNetSchemaServerPeer, ICultNetSchemaServerPeerLocation
     {
-        internal CultNetServerPeer(NetPeer peer, LiteNetLibTransportConnection transport)
+        internal CultNetServerPeer(
+            NetPeer peer,
+            LiteNetLibTransportConnection transport,
+            Guid authenticatedPlayerId = default,
+            string? authenticatedUsername = null)
         {
             Peer = peer ?? throw new ArgumentNullException(nameof(peer));
             Transport = transport ?? throw new ArgumentNullException(nameof(transport));
+            AuthenticatedPlayerId = authenticatedPlayerId;
+            AuthenticatedUsername = authenticatedUsername;
         }
 
         /// <summary>
@@ -1437,6 +1447,21 @@ namespace GameCult.Networking
         /// Gets the channel-aware LiteNetLib transport adapter for this peer.
         /// </summary>
         public LiteNetLibTransportConnection Transport { get; }
+
+        /// <summary>
+        /// Gets the authenticated player identifier bound to this server peer, or <see cref="Guid.Empty"/> if unauthenticated.
+        /// </summary>
+        public Guid AuthenticatedPlayerId { get; }
+
+        /// <summary>
+        /// Gets the authenticated username bound to this server peer, or <c>null</c> if unauthenticated.
+        /// </summary>
+        public string? AuthenticatedUsername { get; }
+
+        /// <summary>
+        /// Gets whether this server peer has a verified authenticated session identity.
+        /// </summary>
+        public bool IsAuthenticated => AuthenticatedPlayerId != Guid.Empty && !string.IsNullOrWhiteSpace(AuthenticatedUsername);
 
         /// <summary>
         /// Gets a snapshot of transport counters for this peer.

@@ -1082,6 +1082,7 @@ test("browser client uses exponential backoff, enforces maxReconnectAttempts, an
   currentSocket?.close(1006, "drop");
   await new Promise(resolve => setTimeout(resolve, 180));
   assert.equal(openAttempts - attemptsBeforeClose, 2);
+  assert.equal(client.state, "closed");
   await client.dispose();
 });
 
@@ -1258,6 +1259,107 @@ test("repeated subscribe failures after reconnect keep incrementing reconnectAtt
   await new Promise(resolve => setTimeout(resolve, 180));
   // Only 2 reconnect attempts should fire even though the WebSocket handshake itself succeeded each time.
   assert.equal(openAttempts - attemptsBeforeClose, 2);
+
+  lease.dispose();
+  await client.dispose();
+});
+
+test("invoke rejects synchronous send errors without leaving poisoned pending requests, and Blob decodes stay ordered", async () => {
+  let socket!: FakeSocket;
+  let sentInvokeCount = 0;
+  const baseRoute: CultMeshBrowserRoute = {
+    verseId: "sample.counter",
+    authorityRuntimeId: "sample.counter-daemon",
+    endpoint: "ws://127.0.0.1:4996/mesh",
+    protocolId: "cultmesh.documents.v1",
+    protocolIds: ["cultmesh.documents.v1"],
+    priority: 0,
+    generation: "gen-1",
+  };
+  const client = await CultMeshBrowserClient.connect({
+    ...baseRoute,
+    runtimeId: "browser-send-error-order-test",
+    rendezvous: { resolve: async () => baseRoute },
+    trust: localTrust,
+    maxFrameBytes: 512,
+    socketFactory: () => {
+      socket = new FakeSocket(wire => {
+        const message = parseCultNetMessage(decodeWireValue(wire));
+        if (message.schemaVersion === "cultmesh.session_open.v2") {
+          queueMicrotask(() => socket.deliver({
+            schemaVersion: "cultmesh.session_accepted.v2",
+            messageId: message.messageId,
+            accepted: true,
+            verseId: message.verseId,
+            authorityRuntimeId: message.authorityRuntimeId,
+            protocolId: message.protocolId,
+            routeGeneration: message.routeGeneration,
+            clientNonce: message.clientNonce,
+            providerKeyId: "",
+            providerSignature: "",
+          }));
+          return;
+        }
+        if (message.schemaVersion === "cultnet.database_subscribe.v0") {
+          queueMicrotask(() => socket.deliver({
+            schemaVersion: "cultnet.snapshot_response_raw.v0",
+            messageId: message.messageId,
+            documents: [],
+          }));
+          return;
+        }
+        if (message.schemaVersion === "cultnet.operation_request.v0") {
+          sentInvokeCount += 1;
+        }
+      }, () => undefined);
+      return socket;
+    },
+  });
+
+  // Oversize invoke fails synchronously in send() -> rejects immediately instead of waiting for requestTimeoutMs or replaying on reconnect.
+  await assert.rejects(
+    client.invoke({
+      serviceId: "sample.counter",
+      operation: "big",
+      payloadSchema: "sample.big.v1",
+      payload: { blob: "x".repeat(1024) },
+      idempotencyKey: "op-oversize",
+    }),
+    /exceeds the 512-byte limit/i,
+  );
+  assert.equal(sentInvokeCount, 0);
+
+  // Async Blob frame followed immediately by sync ArrayBuffer frame must apply strictly in arrival order.
+  const lease = await client.leaseRawDocument({
+    schemaId: "sample.counter.v1",
+    recordKey: "counter:main",
+    subscriptionId: "sub-order",
+  });
+  const seenCounts: number[] = [];
+  lease.watch(record => {
+    if (!record) return;
+    seenCounts.push(decodeCultNetPayload(record, counterDocument).count);
+  });
+
+  const makeChange = (count: number): Uint8Array => encodeWireValue(encodeCultNetMessageForWire({
+    schemaVersion: "cultnet.database_change_raw.v0",
+    messageId: `chg-${count}`,
+    subscriptionId: "sub-order",
+    changeKind: "updated",
+    document: {
+      schemaId: "sample.counter.v1",
+      recordKey: "counter:main",
+      storedAt: `2026-06-13T00:00:0${count}Z`,
+      payloadEncoding: "messagepack",
+      payload: documentPayloadFromBytes(encodeWireValue({ count })),
+    },
+  }));
+  const firstBlob = new Blob([makeChange(1).slice().buffer]);
+  const secondArrayBuffer = makeChange(2).slice().buffer;
+  socket.onmessage?.({ data: firstBlob } as MessageEvent);
+  socket.onmessage?.({ data: secondArrayBuffer } as MessageEvent);
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.deepEqual(seenCounts, [1, 2]);
 
   lease.dispose();
   await client.dispose();

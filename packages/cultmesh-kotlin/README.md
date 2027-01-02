@@ -12,7 +12,8 @@ The branded entrypoint mirrors C#/TypeScript/Python:
 val node = CultMesh.startNode()
 val verses = CultMesh.createVerseCatalog()
 val peers = CultMesh.createPeerCatalog()
-val leases = CultMesh.createAuthorityLeaseCatalog()
+val leaseVerifier = CultMeshHmacAuthorityLeaseVerifier(mapOf("odin" to "shared-lease-key".toByteArray()))
+val leases = CultMesh.createAuthorityLeaseCatalog(signatureVerifier = leaseVerifier)
 val streams = CultMesh.createStreamCatalog()
 val schemas = CultMesh.createSchemaCatalog()
 val builtIns = CultMesh.createBuiltInSchemaCatalog(kinds = listOf("shared_contract"))
@@ -268,8 +269,9 @@ When peer discovery and authority leases are already local, callers can ask the
 branded entrypoint to select an authorized RUDP peer for a Verse role:
 
 ```kotlin
+val leaseVerifier = CultMeshHmacAuthorityLeaseVerifier(mapOf("odin" to "shared-lease-key".toByteArray()))
 val peers = CultMesh.createPeerCatalog()
-val leases = CultMesh.createAuthorityLeaseCatalog()
+val leases = CultMesh.createAuthorityLeaseCatalog(signatureVerifier = leaseVerifier)
 
 val client = CultMesh.connectRudpClientForAuthorizedPeer(
     runtimeId = "kotlin-client",
@@ -388,20 +390,24 @@ val peer = CultMeshPeerCard(
     authorityLeaseId = "lease:kotlin-peer",
 )
 
-val leases = CultMesh.createAuthorityLeaseCatalog()
+val leaseVerifier = CultMeshHmacAuthorityLeaseVerifier(mapOf("odin" to "shared-lease-key".toByteArray()))
+val leases = CultMesh.createAuthorityLeaseCatalog(signatureVerifier = leaseVerifier)
 val unsubscribeLeaseWatch = leases.watch { lease ->
     println("authority lease changed: ${lease.leaseId}")
 }
 leases.upsert(
-    CultMeshAuthorityLease(
-        leaseId = "lease:kotlin-peer",
-        verseId = "public",
-        peerId = "kotlin-peer",
-        roles = listOf("shard-primary"),
-        shardIds = listOf("players"),
-        issuerRuntimeId = "odin",
-        validFrom = Instant.parse("2026-06-15T00:00:00Z"),
-        expiresAt = Instant.parse("2026-06-15T01:00:00Z"),
+    leaseVerifier.issue(
+        CultMeshAuthorityLease(
+            leaseId = "lease:kotlin-peer",
+            verseId = "public",
+            peerId = "kotlin-peer",
+            roles = listOf("shard-primary"),
+            shardIds = listOf("players"),
+            issuerRuntimeId = "odin",
+            validFrom = Instant.parse("2026-06-15T00:00:00Z"),
+            expiresAt = Instant.parse("2026-06-15T01:00:00Z"),
+            authorityEpoch = 1L,
+        ),
     ),
 )
 

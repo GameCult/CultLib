@@ -793,10 +793,7 @@ namespace GameCult.Mesh
 
                 if (deadClients != null)
                 {
-                    foreach (var dead in deadClients)
-                    {
-                        dead.Dispose();
-                    }
+                    DisposeDeadClientsAsync(deadClients);
                 }
 
                 return Task.CompletedTask;
@@ -805,6 +802,7 @@ namespace GameCult.Mesh
             if (frame.Delivery == CultMeshRealtimeDelivery.Unreliable)
             {
                 ArgumentOutOfRangeException? sizeError = null;
+                List<CultMeshQuicRealtimeTransport>? deadClients = null;
                 foreach (var client in _clients.Keys)
                 {
                     try
@@ -818,8 +816,15 @@ namespace GameCult.Mesh
                     catch
                     {
                         if (_clients.TryRemove(client, out _))
-                            client.Dispose();
+                        {
+                            (deadClients ??= new List<CultMeshQuicRealtimeTransport>()).Add(client);
+                        }
                     }
+                }
+
+                if (deadClients != null)
+                {
+                    DisposeDeadClientsAsync(deadClients);
                 }
 
                 if (sizeError != null)
@@ -830,14 +835,39 @@ namespace GameCult.Mesh
                 return Task.CompletedTask;
             }
 
+            List<CultMeshQuicRealtimeTransport>? deadReliableClients = null;
             foreach (var client in _clients.Keys)
             {
                 if (client.TryPublishReliable(encoded)) continue;
                 if (_clients.TryRemove(client, out _))
-                    client.Dispose();
+                {
+                    (deadReliableClients ??= new List<CultMeshQuicRealtimeTransport>()).Add(client);
+                }
+            }
+
+            if (deadReliableClients != null)
+            {
+                DisposeDeadClientsAsync(deadReliableClients);
             }
 
             return Task.CompletedTask;
+        }
+
+        private static void DisposeDeadClientsAsync(List<CultMeshQuicRealtimeTransport> deadClients)
+        {
+            _ = Task.Run(() =>
+            {
+                foreach (var dead in deadClients)
+                {
+                    try
+                    {
+                        dead.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                }
+            });
         }
 
         internal static string BuildChannelBodyKey(string channelId, string bodyId) =>
@@ -893,12 +923,18 @@ namespace GameCult.Mesh
                     var connection = await _endpoint.AcceptAsync(cancellationToken).ConfigureAwait(false);
                     if (connection == null) break;
 
-                    var transport = new CultMeshQuicRealtimeTransport(
+                    CultMeshQuicRealtimeTransport? transport = null;
+                    transport = new CultMeshQuicRealtimeTransport(
                         $"cultmesh-state+quic://{connection.RemotePeerId.ToHex()}",
                         connection,
                         ownedEndpoint: null,
                         runtimeLease: null,
-                        observer: frame => _received.Publish(frame),
+                        observer: frame =>
+                        {
+                            var activeClients = Math.Max(2, _clients.Count);
+                            var perPeerCap = Math.Min(256, Math.Max(16, _received.ReliableCapacity / activeClients));
+                            return _received.Publish(frame, peerKey: transport, maxReliablePerPeer: perPeerCap);
+                        },
                         maxTrackedGenerations: _maxTrackedGenerations,
                         outboundReliableCapacity: _outboundReliableCapacity);
                     var registered = false;
@@ -945,6 +981,7 @@ namespace GameCult.Mesh
 
     internal sealed class CultMeshQuicRealtimeTransport : ICultMeshRealtimeTransport, ICultMeshVerifiedTransport
     {
+        private const int DefaultMaxConcurrentStreamReaders = 64;
         private readonly QuicConnection _connection;
         private readonly QuicEndpoint? _ownedEndpoint;
         private readonly IDisposable? _runtimeLease;
@@ -955,6 +992,7 @@ namespace GameCult.Mesh
         private readonly Dictionary<string, LinkedListNode<GenerationEntry>> _latestGenerations = new(StringComparer.Ordinal);
         private readonly LinkedList<GenerationEntry> _latestGenerationOrder = new();
         private readonly int _maxTrackedGenerations;
+        private readonly int _maxConcurrentStreamReaders;
         private readonly ConcurrentDictionary<int, Task> _streamReaders = new();
         private readonly SemaphoreSlim _reliableSendGate = new(1, 1);
         private readonly CultMeshRealtimeInbox _outbound;
@@ -983,12 +1021,15 @@ namespace GameCult.Mesh
             CultMeshSessionTarget? target = null,
             string routeGeneration = "",
             int maxTrackedGenerations = 8192,
-            int outboundReliableCapacity = 1024)
+            int outboundReliableCapacity = 1024,
+            int maxConcurrentStreamReaders = DefaultMaxConcurrentStreamReaders)
         {
             if (maxTrackedGenerations <= 0)
                 throw new ArgumentOutOfRangeException(nameof(maxTrackedGenerations));
             if (outboundReliableCapacity <= 0)
                 throw new ArgumentOutOfRangeException(nameof(outboundReliableCapacity));
+            if (maxConcurrentStreamReaders <= 0)
+                throw new ArgumentOutOfRangeException(nameof(maxConcurrentStreamReaders));
 
             Endpoint = endpoint;
             _connection = connection;
@@ -998,6 +1039,7 @@ namespace GameCult.Mesh
             _target = target;
             _routeGeneration = routeGeneration ?? string.Empty;
             _maxTrackedGenerations = maxTrackedGenerations;
+            _maxConcurrentStreamReaders = maxConcurrentStreamReaders;
             _received = new CultMeshRealtimeInbox(latestCapacity: maxTrackedGenerations);
             _outbound = new CultMeshRealtimeInbox(latestCapacity: maxTrackedGenerations);
             _reliableOutboundQueue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(outboundReliableCapacity)
@@ -1316,6 +1358,14 @@ namespace GameCult.Mesh
                 {
                     var stream = await _connection.AcceptStreamAsync(cancellationToken).ConfigureAwait(false);
                     if (stream == null) break;
+                    if (_streamReaders.Count >= _maxConcurrentStreamReaders)
+                    {
+                        stream.Dispose();
+                        acceptError = new IOException(
+                            $"QUIC peer exceeded maximum concurrent stream readers ({_maxConcurrentStreamReaders}).");
+                        break;
+                    }
+
                     var readerId = Interlocked.Increment(ref _nextReaderId);
                     _streamReaders[readerId] = Task.CompletedTask;
                     var reader = ReadStreamOwnedAsync(readerId, stream, cancellationToken);
@@ -1608,7 +1658,8 @@ namespace GameCult.Mesh
                 SingleWriter = false,
                 FullMode = BoundedChannelFullMode.DropOldest
             });
-        private readonly Queue<CultMeshRealtimeFrame> _reliable = new();
+        private readonly Queue<(CultMeshRealtimeFrame Frame, object? PeerKey)> _reliable = new();
+        private readonly Dictionary<object, int> _reliableByPeer = new();
         private readonly Queue<CultMeshRealtimeFrame> _unreliable = new();
         private readonly Dictionary<string, LinkedListNode<LatestEntry>> _latestMap = new(StringComparer.Ordinal);
         private readonly LinkedList<LatestEntry> _latestOrder = new();
@@ -1630,6 +1681,7 @@ namespace GameCult.Mesh
             _latestCapacity = latestCapacity > 0 ? latestCapacity : throw new ArgumentOutOfRangeException(nameof(latestCapacity));
         }
 
+        public int ReliableCapacity => _reliableCapacity;
         public long DroppedReliableCount => Interlocked.Read(ref _droppedReliableCount);
         public long DroppedUnreliableCount => Interlocked.Read(ref _droppedUnreliableCount);
         public int BufferedCount { get { lock (_gate) return _reliable.Count + _unreliable.Count + _latestMap.Count; } }
@@ -1643,7 +1695,11 @@ namespace GameCult.Mesh
             }
         }
 
-        public bool Publish(CultMeshRealtimeFrame frame, byte[]? preEncoded = null)
+        public bool Publish(
+            CultMeshRealtimeFrame frame,
+            byte[]? preEncoded = null,
+            object? peerKey = null,
+            int maxReliablePerPeer = 0)
         {
             if (frame.Delivery == CultMeshRealtimeDelivery.ReliableOrdered)
             {
@@ -1656,7 +1712,19 @@ namespace GameCult.Mesh
                         return false;
                     }
 
-                    _reliable.Enqueue(frame);
+                    if (peerKey != null && maxReliablePerPeer > 0)
+                    {
+                        _reliableByPeer.TryGetValue(peerKey, out var peerCount);
+                        if (peerCount >= maxReliablePerPeer)
+                        {
+                            Interlocked.Increment(ref _droppedReliableCount);
+                            return false;
+                        }
+
+                        _reliableByPeer[peerKey] = peerCount + 1;
+                    }
+
+                    _reliable.Enqueue((frame, peerKey));
                 }
 
                 _wakeup.Writer.TryWrite(1);
@@ -1788,7 +1856,20 @@ namespace GameCult.Mesh
         {
             if (_reliable.Count > 0)
             {
-                item = (_reliable.Dequeue(), null);
+                var (frame, peerKey) = _reliable.Dequeue();
+                if (peerKey != null && _reliableByPeer.TryGetValue(peerKey, out var peerCount))
+                {
+                    if (peerCount <= 1)
+                    {
+                        _reliableByPeer.Remove(peerKey);
+                    }
+                    else
+                    {
+                        _reliableByPeer[peerKey] = peerCount - 1;
+                    }
+                }
+
+                item = (frame, null);
                 return true;
             }
 

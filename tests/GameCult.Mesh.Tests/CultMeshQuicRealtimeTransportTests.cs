@@ -877,9 +877,9 @@ public sealed class CultMeshQuicRealtimeTransportTests
         for (long seq = 1; seq <= burstCount; seq++)
         {
             await server.BroadcastAsync(Frame(seq, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
-            if (seq % 32 == 0)
+            if (seq % 64 == 0)
             {
-                await Task.Yield();
+                await Task.Delay(1, timeout.Token);
             }
         }
 
@@ -942,6 +942,98 @@ public sealed class CultMeshQuicRealtimeTransportTests
         inbox.Publish(Frame(2, CultMeshRealtimeDelivery.ReliableOrdered)).Should().BeTrue();
         inbox.Publish(Frame(3, CultMeshRealtimeDelivery.ReliableOrdered)).Should().BeFalse();
         inbox.DroppedReliableCount.Should().Be(1);
+    }
+
+    [Test]
+    public void RealtimeInbox_EnforcesPerPeerReliableCapWithoutBlockingInnocentPeers()
+    {
+        var inbox = new CultMeshRealtimeInbox(
+            reliableCapacity: 10,
+            unreliableCapacity: 10,
+            latestCapacity: 10);
+        var floodingPeer = new object();
+        var honestPeer = new object();
+
+        for (var i = 1; i <= 4; i++)
+        {
+            inbox.Publish(Frame(i, CultMeshRealtimeDelivery.ReliableOrdered), peerKey: floodingPeer, maxReliablePerPeer: 4)
+                .Should().BeTrue();
+        }
+        inbox.Publish(Frame(5, CultMeshRealtimeDelivery.ReliableOrdered), peerKey: floodingPeer, maxReliablePerPeer: 4)
+            .Should().BeFalse("flooding peer should be rejected once it reaches its per-peer cap");
+
+        inbox.Publish(Frame(100, CultMeshRealtimeDelivery.ReliableOrdered), peerKey: honestPeer, maxReliablePerPeer: 4)
+            .Should().BeTrue("innocent peer must still be able to publish into remaining inbox capacity");
+    }
+
+    [Test]
+    public async Task Server_PerPeerFlood_FaultsFloodingPeerWithoutBlockingInnocentPeer()
+    {
+        using var serverIdentity = QuicRpkIdentity.Generate();
+        using var floodIdentity = QuicRpkIdentity.Generate();
+        using var honestIdentity = QuicRpkIdentity.Generate();
+        await using var server = await CultMeshQuicRealtimeServer.ListenAsync(new CultMeshQuicRealtimeServerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ServerIdentity = serverIdentity,
+            ClientTrust = QuicTrustPolicy.AllowList(new[] { floodIdentity.PeerId, honestIdentity.PeerId })
+        });
+
+        var endpoint = $"{CultMeshQuicRealtimeTransportConnector.Scheme}://127.0.0.1:{server.LocalEndPoint.Port}?peer-id={serverIdentity.PeerId.ToHex()}";
+        var target = new CultMeshSessionTarget("aetheria", "service:aetheria.daemon");
+        var floodConnector = new CultMeshQuicRealtimeTransportConnector(new CultMeshQuicRealtimeConnectorOptions
+        {
+            ClientIdentity = floodIdentity
+        });
+        var honestConnector = new CultMeshQuicRealtimeTransportConnector(new CultMeshQuicRealtimeConnectorOptions
+        {
+            ClientIdentity = honestIdentity
+        });
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var floodClient = await floodConnector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target, timeout.Token);
+        using var honestClient = await honestConnector.ConnectAsync(new CultMeshTransportCandidate(endpoint), target, timeout.Token);
+        await WaitUntilAsync(() => server.ConnectionCount == 2);
+
+        // Flood reliable frames without draining server.ReceiveAsync: flooding peer exceeds per-peer cap (256) and faults itself.
+        for (long seq = 1; seq <= 320; seq++)
+        {
+            try
+            {
+                await floodClient.SendAsync(Frame(seq, CultMeshRealtimeDelivery.ReliableOrdered), timeout.Token);
+            }
+            catch
+            {
+                break;
+            }
+        }
+
+        // Wait for flooding peer to be evicted/faulted while honest client remains connected and able to deliver frames.
+        await WaitUntilAsync(() => server.ConnectionCount == 1);
+        server.ConnectionCount.Should().Be(1);
+
+        var honestFrame = new CultMeshRealtimeFrame
+        {
+            ChannelId = "honest.channel",
+            SchemaId = "eve.entity_soa.v1",
+            BodyId = "body:honest",
+            ProducerEpoch = 1,
+            Sequence = 777,
+            Delivery = CultMeshRealtimeDelivery.ReliableOrdered,
+            Payload = new byte[] { 9, 8, 7 }
+        };
+        await honestClient.SendAsync(honestFrame, timeout.Token);
+
+        CultMeshRealtimeFrame? observedHonest = null;
+        while (observedHonest == null)
+        {
+            var next = await server.ReceiveAsync(timeout.Token);
+            if (next.ChannelId == "honest.channel")
+            {
+                observedHonest = next;
+            }
+        }
+        observedHonest.Sequence.Should().Be(777);
     }
 
     private static async Task RunReliableDnsCycleAsync()

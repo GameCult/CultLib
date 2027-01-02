@@ -1334,3 +1334,60 @@ test("stale latest-only frames do not refresh latestGenerations LRU recency or e
     provider.dispose();
   }
 });
+
+test("inbox bounds keyed latest-only entries at 8192 and outbox rejects stale generations with collision-free keys", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await startProvider();
+  try {
+    const sender = await dialProvider(provider);
+    try {
+      const internal = sender as unknown as {
+        inbox: { publish(value: CultMeshRealtimeFrame, key?: string): boolean; pending: Map<string, CultMeshRealtimeFrame>; size: number };
+      };
+      for (let i = 0; i < 8200; i += 1) {
+        internal.inbox.publish(testFrame({ bodyId: `k:${i}`, sequence: 1n }), `k:${i}`);
+      }
+      assert.equal(internal.inbox.pending.size, 8192);
+      assert.equal(internal.inbox.size, 8192);
+      assert.equal(internal.inbox.pending.has("k:0"), false);
+      assert.equal(internal.inbox.pending.has("k:8199"), true);
+    } finally {
+      sender.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});
+
+test("single flooding peer hits per-peer reliable share cap without starving peer 2", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await startProvider();
+  try {
+    const flooder = await dialProvider(provider);
+    try {
+      await waitUntil(() => provider.connectionCount === 1);
+      for (let seq = 1n; seq <= 850n; seq += 1n) {
+        try {
+          await flooder.sendFrame(testFrame({ delivery: "reliable-ordered", sequence: seq }));
+        } catch {
+          break;
+        }
+      }
+      await waitUntil(() => provider.connectionCount === 0, 3_000);
+      assert.equal(provider.receiveQueueSize, 768);
+
+      const healthy = await dialProvider(provider);
+      try {
+        await waitUntil(() => provider.connectionCount === 1);
+        await healthy.sendFrame(testFrame({ delivery: "reliable-ordered", bodyId: "body:healthy", sequence: 1n }));
+        await waitUntil(() => provider.receiveQueueSize === 769, 3_000);
+      } finally {
+        healthy.dispose();
+      }
+    } finally {
+      flooder.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});

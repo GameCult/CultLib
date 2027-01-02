@@ -280,7 +280,7 @@ class CultMeshTests(unittest.TestCase):
             authority_lease_id="lease:python-cultmesh-rudp-server",
         )
         peers = CultMesh.create_peer_catalog()
-        leases = CultMesh.create_authority_lease_catalog()
+        leases = CultMesh.create_authority_lease_catalog(allow_unsigned_local_leases=True)
         peers.upsert(peer)
         with self.assertRaisesRegex(ValueError, "No authorized RUDP peer"):
             CultMesh.create_rudp_client_for_authorized_peer(
@@ -2142,11 +2142,35 @@ class CultMeshTests(unittest.TestCase):
             roles=("simulation-observer", "read-replica"),
             shard_ids=("arena",),
         ))
+        verifier = CultMeshHmacAuthorityLeaseVerifier({"odin": b"session-secret"})
+        leases = CultMeshAuthorityLeaseCatalog(signature_verifier=verifier.verify)
+        now = datetime.now(UTC)
+        for watcher_id in ("watcher-1", "watcher-2"):
+            leases.upsert(verifier.issue(CultMeshAuthorityLease(
+                lease_id=f"lease:{watcher_id}",
+                verse_id="session-verse",
+                peer_id=watcher_id,
+                roles=("simulation-observer",),
+                valid_from=now - timedelta(seconds=5),
+                expires_at=now + timedelta(minutes=5),
+                shard_ids=("arena",),
+                issuer_runtime_id="odin",
+                authority_epoch=4,
+            )))
+            peer_catalog.upsert(CultMeshPeerCard(
+                peer_id=watcher_id,
+                verse_id="session-verse",
+                endpoints=("cultnet://127.0.0.1:0",),
+                roles=("simulation-observer",),
+                shard_ids=("arena",),
+                authority_lease_id=f"lease:{watcher_id}",
+            ))
         session = CultMesh.create_game_session(
             CultMesh.create_node(runtime_id="session-peer"),
             CultMeshGameSessionOptions(
                 verse_catalog=verse_catalog,
                 peer_catalog=peer_catalog,
+                authority_leases=leases,
                 consensus_options=CultNetSimulationConsensusOptions(minimum_witnesses=2, quorum_ratio=1.0),
             ),
         )
@@ -2161,6 +2185,21 @@ class CultMeshTests(unittest.TestCase):
             verses = discovery_client.fetch_verses(transport_version="cultmesh.v0")
             peers = discovery_client.fetch_peers(verse_id="session-verse", roles=["simulation-observer"])
             claim_hash = compute_simulation_claim_hash("hit", "alice", "bob", "frame:100")
+            with self.assertRaisesRegex(CultNetPeerError, "Simulation observation denied") as unauth_err:
+                raw_client.request(
+                    simulation_observation(
+                        message_id="session-wire-denied",
+                        witness_runtime_id="rogue-watcher",
+                        shard_id="arena",
+                        shard_epoch=4,
+                        frame=100,
+                        subject_id="bob",
+                        claim_kind="hit",
+                        claim_hash=claim_hash,
+                    ),
+                    expected_schema_version="cultnet.simulation_consensus_candidate.v0",
+                )
+            self.assertEqual(unauth_err.exception.response["code"], "observation_not_authorized")
             first = raw_client.request(
                 simulation_observation(
                     message_id="session-wire-1",
@@ -5336,7 +5375,7 @@ class CultMeshTests(unittest.TestCase):
             roles=("shard-primary",),
             authority_lease_id="lease:voidbot-local",
         )
-        leases = CultMeshAuthorityLeaseCatalog()
+        leases = CultMeshAuthorityLeaseCatalog(allow_unsigned_local_leases=True)
         peers = CultMeshPeerCatalog()
         peers.upsert(peer)
         now = datetime.now(UTC)

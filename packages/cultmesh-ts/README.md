@@ -236,19 +236,26 @@ peers.upsert({
 
 const readReplicas = peers.find("public", "read-replica");
 
-const leases = CultMesh.createAuthorityLeaseCatalog();
+const leaseVerifier = new CultMeshHmacAuthorityLeaseVerifier({
+  odin: "shared-lease-key",
+});
+const leases = CultMesh.createAuthorityLeaseCatalog({
+  signatureVerifier: lease => leaseVerifier.verify(lease),
+});
 const stopWatchingLeases = leases.watch((lease) => {
   console.log("lease changed", lease.leaseId);
 });
 
-leases.upsert({
+leases.upsert(leaseVerifier.issue({
   leaseId: "lease:ts-peer",
   verseId: "public",
   peerId: "ts-peer",
   roles: ["read-replica"],
+  issuerRuntimeId: "odin",
+  authorityEpoch: 1,
   validFrom: new Date(Date.now() - 1000),
   expiresAt: new Date(Date.now() + 60_000),
-});
+}));
 const authorizedReplicas = peers.findAuthorized(
   "public",
   "read-replica",
@@ -365,17 +372,24 @@ const peer = {
   authorityLeaseId: "lease:ts-server",
 };
 
+const leaseVerifier = new CultMeshHmacAuthorityLeaseVerifier({
+  odin: "shared-lease-key",
+});
 const peers = CultMesh.createPeerCatalog();
-const leases = CultMesh.createAuthorityLeaseCatalog();
+const leases = CultMesh.createAuthorityLeaseCatalog({
+  signatureVerifier: lease => leaseVerifier.verify(lease),
+});
 peers.upsert(peer);
-leases.upsert({
+leases.upsert(leaseVerifier.issue({
   leaseId: "lease:ts-server",
   verseId: "local",
   peerId: "ts-server",
   roles: ["schema"],
+  issuerRuntimeId: "odin",
+  authorityEpoch: 1,
   validFrom: new Date(Date.now() - 1_000),
   expiresAt: new Date(Date.now() + 60_000),
-});
+}));
 
 const client = await CultMesh.createRudpPeerForAuthorizedPeer(
   "ts-client",
@@ -566,7 +580,7 @@ createServer({ key: readFileSync("key.pem"), cert: readFileSync("cert.pem") }, t
 `@gamecult/cultmesh-ts` transports realtime state frames over the unified Rust `cultnet_quic` runtime (`quinn` + TLS 1.3 RFC 7250 Ed25519 Raw Public Keys + RFC 9221 unreliable datagrams) using ALPN `cultmesh-state-v1`.
 
 - **Endpoints**: `cultmesh-state+quic://<host>:<port>?peer-id=<64-hex>` (`?cert-sha256=` is refused).
-- **Identities & Trust**: `generateQuicRpkIdentity()` / `quicRpkIdentityFromSeed(seed)` derive a `CultMeshQuicRpkIdentity` (32-byte Ed25519 seed, 32-byte SHA-256 SPKI peer id, 44-byte SPKI DER). Connectors default to `"require-peer-id"` unless `?peer-id=`, `trustPolicy`, or `validateRemotePeer` is configured; providers generate an ephemeral RPK identity when `serverIdentity` is omitted and default `clientTrust` to `"allow-any-rpk"` (with `"allow-list"` + `allowedClientPeerIds` opt-in).
+- **Identities & Trust**: `generateQuicRpkIdentity()` / `quicRpkIdentityFromSeed(seed)` derive a `CultMeshQuicRpkIdentity` (32-byte Ed25519 seed, 32-byte SHA-256 SPKI peer id, 44-byte SPKI DER). Connectors default to `"require-peer-id"` unless `?peer-id=`, `trustPolicy`, or `validateRemotePeer` is configured; providers generate an ephemeral RPK identity when `serverIdentity` is omitted and default `clientTrust` fail-closed to `"allow-list"` (requiring `allowedClientPeerIds`, with explicit `"allow-any-rpk"` opt-in for local dev).
 - **Deliveries**: `"reliable-ordered"` on one persistent unidirectional stream (`1`), `"latest-only"` coalesced per `(channelId, bodyId)` on one stream + `FIN` (`2`), and `"unreliable"` over RFC 9221 QUIC datagrams (never retained, failing closed above `MaxDatagramSize`).
 
 ```ts
@@ -576,13 +590,16 @@ import {
   generateQuicRpkIdentity,
 } from "@gamecult/cultmesh-ts";
 
+const clientIdentity = generateQuicRpkIdentity();
 const provider = await CultMeshQuicRealtimeProvider.listen({
   host: "127.0.0.1",
   port: 0,
   serverIdentity: generateQuicRpkIdentity(),
+  clientTrust: "allow-list",
+  allowedClientPeerIds: [clientIdentity.peerIdHex],
 });
 
-const connector = new CultMeshQuicRealtimeConnector();
+const connector = new CultMeshQuicRealtimeConnector({ clientIdentity });
 const transport = await connector.connect(
   {
     endpoint: provider.advertisedEndpoint,

@@ -86,6 +86,26 @@ namespace GameCult.Networking
         /// Gets or sets the fraction of observed weight required for quorum.
         /// </summary>
         public double QuorumRatio { get; set; } = 0.5d;
+        private double _maxObservationWeight = 100d;
+
+        /// <summary>
+        /// Gets or sets the maximum accepted weight for a single observation.
+        /// </summary>
+        public double MaxObservationWeight
+        {
+            get => _maxObservationWeight;
+            set
+            {
+                if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0d)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(value),
+                        "MaxObservationWeight must be finite and positive.");
+                }
+
+                _maxObservationWeight = value;
+            }
+        }
         /// <summary>
         /// Gets or sets the maximum number of recent observations retained by an observation hub.
         /// </summary>
@@ -189,6 +209,14 @@ namespace GameCult.Networking
         public CultNetSimulationConsensus(CultNetSimulationConsensusOptions? options = null)
         {
             _options = options ?? new CultNetSimulationConsensusOptions();
+            if (double.IsNaN(_options.MaxObservationWeight) ||
+                double.IsInfinity(_options.MaxObservationWeight) ||
+                _options.MaxObservationWeight <= 0d)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(options),
+                    "MaxObservationWeight must be finite and positive.");
+            }
         }
 
         /// <summary>
@@ -199,7 +227,7 @@ namespace GameCult.Networking
         {
             if (observations == null) throw new ArgumentNullException(nameof(observations));
             var clean = observations
-                .Where(IsValid)
+                .Where(IsAdmissible)
                 .GroupBy(DeduplicationKey)
                 .Select(group => group.First())
                 .ToArray();
@@ -281,18 +309,30 @@ namespace GameCult.Networking
                    !string.IsNullOrWhiteSpace(observation.SubjectId) &&
                    !string.IsNullOrWhiteSpace(observation.ClaimKind) &&
                    !string.IsNullOrWhiteSpace(observation.ClaimHash) &&
+                   observation.ShardId.IndexOf('\u001F') < 0 &&
+                   observation.SubjectId.IndexOf('\u001F') < 0 &&
+                   observation.ClaimKind.IndexOf('\u001F') < 0 &&
                    !double.IsNaN(observation.Weight) &&
                    !double.IsInfinity(observation.Weight) &&
                    observation.Weight > 0d;
         }
 
-        private static double WeightOf(CultNetSimulationObservation observation)
+        internal bool IsAdmissible(CultNetSimulationObservation observation)
         {
-            return double.IsNaN(observation.Weight) ||
-                   double.IsInfinity(observation.Weight) ||
-                   observation.Weight <= 0d
-                ? 0d
-                : observation.Weight;
+            return IsValid(observation) && observation.Weight <= _options.MaxObservationWeight;
+        }
+
+        private double WeightOf(CultNetSimulationObservation observation)
+        {
+            if (double.IsNaN(observation.Weight) ||
+                double.IsInfinity(observation.Weight) ||
+                observation.Weight <= 0d ||
+                observation.Weight > _options.MaxObservationWeight)
+            {
+                return 0d;
+            }
+
+            return observation.Weight;
         }
 
         private static string DeduplicationKey(CultNetSimulationObservation observation)
@@ -401,7 +441,7 @@ namespace GameCult.Networking
         {
             ThrowIfDisposed();
             if (observation == null) throw new ArgumentNullException(nameof(observation));
-            if (!CultNetSimulationConsensus.IsValid(observation))
+            if (!_consensus.IsAdmissible(observation))
             {
                 return Array.Empty<CultNetSimulationConsensusCandidate>();
             }

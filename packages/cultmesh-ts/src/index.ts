@@ -4144,6 +4144,7 @@ export interface CultMeshRudpDocumentServerOptions extends CultMeshRudpSocketOpt
   onSessionClosed?: (session: CultMeshRudpServerSession) => void | Promise<void>;
   wireContract?: CultNetWireContract;
   sessionTimeoutMs?: number;
+  maxSessions?: number;
 }
 
 /** A write authority that has not answered in this long has refused the write. */
@@ -5774,6 +5775,7 @@ export class CultMesh {
     const bind = { host, port };
     const socket = options.socket ?? createSocket(host.includes(":") ? "udp6" : "udp4");
     type SessionRecord = {
+      sessionKey: string;
       sessionId: string;
       remote: { address: string; family: string; port: number };
       session: CultNetRudpSession;
@@ -5793,6 +5795,10 @@ export class CultMesh {
     let sendFailures = 0;
     const resendPollMs = Math.max(10, options.resendPollMs ?? 25);
     const sessionTimeoutMs = Math.max(1_000, options.sessionTimeoutMs ?? 30_000);
+    const maxSessions = options.maxSessions ?? 256;
+    if (!Number.isInteger(maxSessions) || maxSessions <= 0) {
+      throw new RangeError("CultMesh RUDP document server maxSessions must be a positive integer.");
+    }
     const decideTimeoutMs = options.writeAuthorityTimeoutMs ?? CULTMESH_RUDP_DOCUMENT_SERVER_DEFAULT_DECIDE_TIMEOUT_MS;
     // A timer past 2^31-1 ms (or NaN) fires after 1 ms in Node, which would refuse every write that is not instant.
     if (!(decideTimeoutMs > 0 && decideTimeoutMs <= 0x7fffffff)) {
@@ -5824,17 +5830,35 @@ export class CultMesh {
     socket.on("message", (wire, remote) => {
       try {
         const packet = decodeRudpPacket(wire);
-        const key = `${remote.address}:${remote.port}`;
+        if (packet.connectionId !== connectionId) {
+          return;
+        }
+        const key = `${remote.address}:${remote.port}:${packet.connectionId}`;
         const nowMs = Date.now();
         let record = sessions.get(key);
 
         if (packet.packetType === "connect") {
           const connectPayload = Uint8Array.from(packet.payload ?? []);
+          if (record?.endingDeadlineMs !== undefined) {
+            return;
+          }
           if (record?.session.connectRepeats(packet)) {
             sendPacket(record, record.session.acceptConnect(packet, nowMs));
             return;
           }
+          if (!record && sessions.size >= maxSessions) {
+            for (const [existingKey, existing] of sessions) {
+              if (existing.session.checkTimeout(nowMs, sessionTimeoutMs)) {
+                sessions.delete(existingKey);
+                closeSession(existing);
+              }
+            }
+            if (sessions.size >= maxSessions) {
+              return;
+            }
+          }
           const next: SessionRecord = {
+            sessionKey: key,
             sessionId: `${runtimeId}:${++sessionSequence}`,
             remote: { address: remote.address, family: remote.family, port: remote.port },
             connectPayload,
@@ -6173,8 +6197,7 @@ export class CultMesh {
      * the grace runs out. The resend timer ends it.
      */
     function endCappedSession(record: SessionRecord): void {
-      const key = `${record.remote.address}:${record.remote.port}`;
-      if (sessions.get(key) !== record) return;
+      if (sessions.get(record.sessionKey) !== record) return;
       record.endingDeadlineMs ??= Date.now() + CULTMESH_RUDP_DOCUMENT_SERVER_CAPPED_ANSWER_GRACE_MS;
     }
 
@@ -6182,10 +6205,9 @@ export class CultMesh {
     function endUnsendableSession(record: SessionRecord, error: Error): void {
       if (record.unsendable) return;
       record.unsendable = true;
-      const key = `${record.remote.address}:${record.remote.port}`;
       // A session that never started, or was already replaced, has nothing to end.
-      if (sessions.get(key) !== record) return;
-      sessions.delete(key);
+      if (sessions.get(record.sessionKey) !== record) return;
+      sessions.delete(record.sessionKey);
       closeSession(record);
       const goodbye = encodeRudpPacket(record.session.endUnsendableSession(error));
       sendRudpDatagram(socket, goodbye, record.remote.port, record.remote.address, () => {});
@@ -6614,19 +6636,32 @@ export class CultMesh {
       endpoint,
       options,
     );
-    client.connect(
-      options.connectPayload === undefined
-        ? undefined
-        : Uint8Array.from(options.connectPayload),
-    );
-    await waitForRudpConnected(
-      client,
-      options.connectTimeoutMs ?? 1_000,
-      `RUDP peer ${runtimeId}`,
-    );
-    return new CultNetPeer(client, {
-      wireContract: options.wireContract ?? "cultnet.schema.v0",
-    });
+    const ignoreError = (): void => undefined;
+    client.on("error", ignoreError);
+    try {
+      client.connect(
+        options.connectPayload === undefined
+          ? undefined
+          : Uint8Array.from(options.connectPayload),
+      );
+      await waitForRudpConnected(
+        client,
+        options.connectTimeoutMs ?? 1_000,
+        `RUDP peer ${runtimeId}`,
+      );
+      const peer = new CultNetPeer(client, {
+        wireContract: options.wireContract ?? "cultnet.schema.v0",
+      });
+      client.off("error", ignoreError);
+      return peer;
+    } catch (error) {
+      try {
+        client.close();
+      } catch {
+        // Best-effort cleanup; ignoreError stays attached so late socket error events do not go unhandled.
+      }
+      throw error;
+    }
   }
 
   public static async createRudpPeerForPeer(

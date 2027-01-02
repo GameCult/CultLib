@@ -20,6 +20,10 @@ const mesh = await CultMeshBrowserClient.connect({
   authorityRuntimeId: "sample.counter-daemon",
   runtimeId: "counter-browser",
   rendezvous: odin,
+  trust: {
+    mode: "authenticated-remote",
+    odinRoots: [odinRootP256Key],
+  },
 });
 
 const counter = await mesh.leaseRawDocument({

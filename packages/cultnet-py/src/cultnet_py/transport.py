@@ -1693,7 +1693,7 @@ def _channel_send_options(channel_id: str, now_ms: int) -> CultNetRudpSendOption
 
 
 def _now_ms() -> int:
-    return int(time.time() * 1000)
+    return int(time.monotonic() * 1000)
 
 
 class TcpFramedTransportConnection:

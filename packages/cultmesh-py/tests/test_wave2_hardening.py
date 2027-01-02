@@ -1,17 +1,25 @@
 from __future__ import annotations
 
+import base64
 from datetime import UTC, datetime, timedelta
 import socket
 import time
 import unittest
 
+import msgpack
 from cultcache_py import define_database_entry_type
 from cultnet_py import (
     CultNetClientAuthorityScope,
+    CultNetRudpSendOptions,
+    CultNetRudpSession,
+    CultNetRudpSessionOptions,
+    CultNetSimulationConsensus,
     CultNetSimulationConsensusOptions,
     compute_simulation_claim_hash,
+    document_put_raw,
     simulation_observation,
 )
+from cultnet_py.transport import decode_rudp_packet, encode_rudp_packet
 from cultmesh_py import (
     LOCAL_DEVELOPMENT,
     AuthorityResolver,
@@ -20,11 +28,15 @@ from cultmesh_py import (
     CultMeshAuthorityLease,
     CultMeshAuthorityLeaseCatalog,
     CultMeshGameSessionOptions,
+    CultMeshGrantAllWrites,
     CultMeshHmacAuthorityLeaseVerifier,
     CultMeshLocalServer,
     CultMeshPeerCard,
     CultMeshPeerCatalog,
+    CultMeshServerPeer,
     CultMeshSimulationFact,
+    P256PublicKey,
+    is_loopback_endpoint,
     is_protected_endpoint,
 )
 
@@ -375,6 +387,9 @@ class Wave2PythonHardeningTests(unittest.TestCase):
                 except OSError:
                     pass
             server.stop()
+            deadline = time.monotonic() + 1.0
+            while server._connection_slots._value < server.max_connections and time.monotonic() < deadline:
+                time.sleep(0.01)
 
     def test_authority_module_exports_and_exact_protected_scheme_allowlist(self) -> None:
         for allowed in (
@@ -401,6 +416,355 @@ class Wave2PythonHardeningTests(unittest.TestCase):
         route = AuthorityRoute("auth-1", "ws://127.0.0.1:9/mesh")
         verified = CultMesh.verify_authority_route("verse-1", route, trust, 1_000)
         self.assertTrue(verified.is_local_development)
+
+    def test_lease_catalog_fail_closed_revoke_epoch_and_role_aliases(self) -> None:
+        now = datetime.now(UTC)
+        default_leases = CultMeshAuthorityLeaseCatalog()
+        self.assertTrue(default_leases.require_verified_signatures)
+        unsigned = CultMeshAuthorityLease(
+            lease_id="lease:default-deny",
+            verse_id="v",
+            peer_id="p",
+            roles=("client-predictor", "shard-primary"),
+            valid_from=now - timedelta(seconds=5),
+            expires_at=now + timedelta(seconds=60),
+            issuer_runtime_id="odin",
+            authority_epoch=2,
+        )
+        default_leases.upsert(unsigned)
+        peer = CultMeshPeerCard(
+            peer_id="p",
+            verse_id="v",
+            endpoints=("rudp://127.0.0.1:1234",),
+            roles=("client-predictor", "shard-primary"),
+            authority_lease_id="lease:default-deny",
+        )
+        self.assertFalse(default_leases.is_authorized(peer, "client-predictor", at=now))
+
+        verifier = CultMeshHmacAuthorityLeaseVerifier({"odin": b"secret"})
+        leases = CultMeshAuthorityLeaseCatalog(signature_verifier=verifier.verify)
+        leases.upsert(verifier.issue(unsigned))
+        # C# canonical roles interoperate with Python legacy roles.
+        self.assertTrue(leases.is_authorized(peer, "client-prediction", at=now))
+        self.assertTrue(leases.is_authorized(peer, "simulation-authority", at=now))
+
+        # Epoch downgrade rejected.
+        downgrade = verifier.issue(CultMeshAuthorityLease(
+            lease_id="lease:default-deny",
+            verse_id="v",
+            peer_id="p",
+            roles=("client-predictor",),
+            valid_from=now - timedelta(seconds=5),
+            expires_at=now + timedelta(seconds=60),
+            issuer_runtime_id="odin",
+            authority_epoch=1,
+        ))
+        with self.assertRaises(ValueError):
+            leases.upsert(downgrade)
+
+        # Revoke denies and blocks re-upsert.
+        self.assertTrue(leases.revoke("lease:default-deny"))
+        self.assertFalse(leases.is_authorized(peer, "client-predictor", at=now))
+        with self.assertRaises(ValueError):
+            leases.upsert(verifier.issue(unsigned))
+
+        # Conflicting flags raise; un-epoched lease cannot bypass a recorded scope epoch.
+        with self.assertRaises(ValueError):
+            CultMeshAuthorityLeaseCatalog(require_verified_signatures=True, allow_unsigned_local_leases=True)
+        unepoched = verifier.issue(CultMeshAuthorityLease(
+            lease_id="lease:unepoched",
+            verse_id="v",
+            peer_id="p",
+            roles=("client-predictor",),
+            valid_from=now - timedelta(seconds=5),
+            expires_at=now + timedelta(seconds=60),
+            issuer_runtime_id="odin",
+            authority_epoch=None,
+        ))
+        with self.assertRaises(ValueError):
+            leases.upsert(unepoched)
+
+    def test_simulation_fact_immutability_and_slot_delimiter_and_weight_cap(self) -> None:
+        node = CultMesh.create_node(runtime_id="fact-imm-host")
+        verifier = CultMeshHmacAuthorityLeaseVerifier({"odin": b"secret"})
+        leases = CultMeshAuthorityLeaseCatalog(signature_verifier=verifier.verify)
+        now = datetime.now(UTC)
+        local_peer = CultMeshPeerCard(
+            peer_id="fact-imm-host",
+            verse_id="local",
+            endpoints=("rudp://127.0.0.1:0",),
+            roles=("shard-primary",),
+            authority_lease_id="lease:fact-imm",
+        )
+        leases.upsert(verifier.issue(CultMeshAuthorityLease(
+            lease_id="lease:fact-imm",
+            verse_id="local",
+            peer_id="fact-imm-host",
+            roles=("shard-primary",),
+            valid_from=now - timedelta(seconds=5),
+            expires_at=now + timedelta(seconds=60),
+            issuer_runtime_id="odin",
+        )))
+        session = CultMesh.create_game_session(
+            node,
+            CultMeshGameSessionOptions(authority_leases=leases, local_peer=local_peer),
+        )
+        cand_a = {
+            "shardId": "arena",
+            "shardEpoch": 1,
+            "frame": 5,
+            "subjectId": "bob",
+            "claimKind": "hit",
+            "claimHash": "hash-a",
+            "witnessCount": 1,
+            "supportWeight": 1.0,
+            "totalWeight": 1.0,
+            "confidence": 1.0,
+            "hasQuorum": True,
+        }
+        cand_b = {**cand_a, "claimHash": "hash-b"}
+        self.assertEqual(len(session.commit_quorum_candidates([cand_a])), 1)
+        # Idempotent re-commit passes.
+        commit_again = session.fact_committer.commit(cand_a)
+        self.assertEqual(commit_again.fact.claim_hash, "hash-a")
+        # Conflicting claim hash on same slot raises.
+        with self.assertRaises(ValueError):
+            session.fact_committer.commit(cand_b)
+        with self.assertRaises(ValueError):
+            session.commit_quorum_candidates([cand_b])
+
+        with self.assertRaises(ValueError):
+            CultMeshSimulationFact.compute_fact_id({**cand_a, "shardId": "arena\x1f1"})
+
+        # Weight > 100 or non-finite cannot overwhelm honest witnesses.
+        consensus = CultNetSimulationConsensus(CultNetSimulationConsensusOptions(minimum_witnesses=1))
+        candidates = consensus.build_candidates([
+            {
+                "witnessRuntimeId": "w1",
+                "shardId": "arena",
+                "shardEpoch": 1,
+                "frame": 5,
+                "subjectId": "bob",
+                "claimKind": "hit",
+                "claimHash": "honest",
+                "weight": 1.0,
+            },
+            {
+                "witnessRuntimeId": "forger",
+                "shardId": "arena",
+                "shardEpoch": 1,
+                "frame": 5,
+                "subjectId": "bob",
+                "claimKind": "hit",
+                "claimHash": "forged",
+                "weight": 1e300,
+            },
+        ])
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["claimHash"], "honest")
+
+        # Explicit max_observation_weight > 100.0 preserves weights up to the configured cap.
+        high_cap = CultNetSimulationConsensus(
+            CultNetSimulationConsensusOptions(minimum_witnesses=1, max_observation_weight=500.0)
+        )
+        high_candidates = high_cap.build_candidates([
+            {
+                "witnessRuntimeId": "w-high",
+                "shardId": "arena",
+                "shardEpoch": 1,
+                "frame": 6,
+                "subjectId": "bob",
+                "claimKind": "hit",
+                "claimHash": "heavy",
+                "weight": 200.0,
+            },
+        ])
+        self.assertEqual(high_candidates[0]["supportWeight"], 200.0)
+        self.assertEqual(high_candidates[0]["totalWeight"], 200.0)
+
+    def test_observation_endpoint_parsing_and_strict_host_binding_and_bounded_fanout(self) -> None:
+        from cultmesh_py.session import _extract_host, _is_ephemeral_endpoint
+
+        self.assertEqual(_extract_host("::1"), "::1")
+        self.assertEqual(_extract_host("[::1]:5000"), "::1")
+        self.assertEqual(_extract_host("cultnet://127.0.0.1:0"), "127.0.0.1")
+        self.assertTrue(_is_ephemeral_endpoint("cultnet://127.0.0.1:0"))
+        self.assertTrue(_is_ephemeral_endpoint("rudp://[::1]:0?peer-id=abc"))
+        self.assertFalse(_is_ephemeral_endpoint("cultnet://127.0.0.1:3075"))
+
+        verifier = CultMeshHmacAuthorityLeaseVerifier({"odin": b"secret"})
+        leases = CultMeshAuthorityLeaseCatalog(signature_verifier=verifier.verify)
+        peers = CultMeshPeerCatalog()
+        now = datetime.now(UTC)
+        for peer_id, endpoints in (("w-wildcard", ("cultnet://0.0.0.0:0",)), ("w-empty", ())):
+            leases.upsert(verifier.issue(CultMeshAuthorityLease(
+                lease_id=f"lease:{peer_id}",
+                verse_id="local",
+                peer_id=peer_id,
+                roles=("simulation-observer",),
+                valid_from=now - timedelta(seconds=5),
+                expires_at=now + timedelta(seconds=60),
+                shard_ids=("arena",),
+                issuer_runtime_id="odin",
+                authority_epoch=1,
+            )))
+            peers.upsert(CultMeshPeerCard(
+                peer_id=peer_id,
+                verse_id="local",
+                endpoints=endpoints,
+                roles=("simulation-observer",),
+                shard_ids=("arena",),
+                authority_lease_id=f"lease:{peer_id}",
+            ))
+        session = CultMesh.create_game_session(
+            CultMesh.create_node(runtime_id="obs-strict-host"),
+            CultMeshGameSessionOptions(peer_catalog=peers, authority_leases=leases),
+        )
+        for peer_id in ("w-wildcard", "w-empty"):
+            obs = simulation_observation(
+                message_id=f"msg-{peer_id}",
+                witness_runtime_id=peer_id,
+                shard_id="arena",
+                shard_epoch=1,
+                frame=1,
+                subject_id="bob",
+                claim_kind="hit",
+                claim_hash="h",
+            ).to_wire()
+            with self.assertRaises(PermissionError):
+                session._authorize_network_observation(obs, CultMeshServerPeer("127.0.0.1:45000", "tcp"))
+
+        # Stalled TCP subscriber does not stall RUDP writes or another subscriber when max_pending_notifications overflows.
+        note_doc = define_database_entry_type(
+            "mesh.bounded_fanout",
+            [("body", 0)],
+            schema_id="mesh.bounded_fanout.v1",
+        )
+        node = CultMesh.create_node(runtime_id="bounded-fanout-host")
+        node.register_document(note_doc)
+        server = CultMeshLocalServer(
+            node=node,
+            port=0,
+            write_authority=CultMeshGrantAllWrites(),
+            max_pending_notifications=2,
+        ).start()
+        try:
+            stalled_tcp = CultMesh.create_client("127.0.0.1", server.port, timeout_seconds=2.0)
+            writer_rudp = CultMesh.create_client(
+                endpoint=f"rudp://127.0.0.1:{server.port}",
+                timeout_seconds=2.0,
+                connection_id=server.rudp_connection_id,
+                runtime_id="rudp-writer",
+            )
+            with (
+                stalled_tcp.subscribe_database(
+                    subscription_id="sub-stalled",
+                    schema_ids=["mesh.bounded_fanout.v1"],
+                    include_snapshot=False,
+                ),
+                writer_rudp.open_transport() as transport,
+            ):
+                for idx in range(5):
+                    transport.send("schema", msgpack.packb(document_put_raw(
+                        message_id=f"put-bounded-{idx}",
+                        key=f"note:{idx}",
+                        schema_id="mesh.bounded_fanout.v1",
+                        stored_at="2026-10-01T00:00:00Z",
+                        payload=note_doc.encode_payload({"body": f"v{idx}"}),
+                    ).to_wire(), use_bin_type=True))
+                deadline = time.monotonic() + 2.0
+                while node.database.get(note_doc, "note:4") is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIsNotNone(node.database.get(note_doc, "note:4"))
+                self.assertEqual(len(server._tcp_subscribers), 0)
+        finally:
+            server.stop()
+
+    def test_pubsub_fanout_across_tcp_and_rudp_and_rudp_session_cap(self) -> None:
+        note_doc = define_database_entry_type(
+            "mesh.fanout_note",
+            [("body", 0)],
+            schema_id="mesh.fanout_note.v1",
+        )
+        node = CultMesh.create_node(runtime_id="fanout-host")
+        node.register_document(note_doc)
+        server = CultMeshLocalServer(
+            node=node,
+            port=0,
+            write_authority=CultMeshGrantAllWrites(),
+            max_rudp_sessions=1,
+        ).start()
+        try:
+            tcp_a = CultMesh.create_client("127.0.0.1", server.port, timeout_seconds=2.0)
+            tcp_b = CultMesh.create_client("127.0.0.1", server.port, timeout_seconds=2.0)
+            rudp_sub = CultMesh.create_client(
+                endpoint=f"rudp://127.0.0.1:{server.port}",
+                timeout_seconds=2.0,
+                connection_id=server.rudp_connection_id,
+                runtime_id="rudp-sub",
+            )
+            with (
+                tcp_b.subscribe_database(
+                    subscription_id="sub-b",
+                    schema_ids=["mesh.fanout_note.v1"],
+                    include_snapshot=False,
+                ) as sub_b,
+                rudp_sub.subscribe_database(
+                    subscription_id="sub-rudp",
+                    schema_ids=["mesh.fanout_note.v1"],
+                    include_snapshot=False,
+                ) as sub_rudp,
+            ):
+                # Extra RUDP peer from a different socket must be dropped when max_rudp_sessions=1.
+                extra_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                extra_sock.bind(("127.0.0.1", 0))
+                extra_sock.settimeout(0.15)
+                try:
+                    extra_sess = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=server.rudp_connection_id))
+                    extra_sock.sendto(encode_rudp_packet(extra_sess.create_connect(0, b"extra")), ("127.0.0.1", server.port))
+                    with self.assertRaises(TimeoutError):
+                        extra_sock.recvfrom(4096)
+                finally:
+                    extra_sock.close()
+
+                time.sleep(0.05)
+                with tcp_a.subscribe_database(
+                    subscription_id="sub-writer",
+                    schema_ids=["mesh.other.v1"],
+                    include_snapshot=False,
+                ) as writer:
+                    writer.send(document_put_raw(
+                        message_id="put-fanout",
+                        key="note:fanout",
+                        schema_id="mesh.fanout_note.v1",
+                        stored_at="2026-10-01T00:00:00Z",
+                        payload=note_doc.encode_payload({"body": "hello-all"}),
+                    ))
+
+                tcp_b_note = sub_b.read_next()
+                self.assertEqual(tcp_b_note["schemaVersion"], "cultnet.database_change_raw.v0")
+                self.assertEqual(tcp_b_note["document"]["recordKey"], "note:fanout")
+
+                rudp_note = sub_rudp.read_next()
+                self.assertEqual(rudp_note["schemaVersion"], "cultnet.database_change_raw.v0")
+                self.assertEqual(rudp_note["document"]["recordKey"], "note:fanout")
+        finally:
+            server.stop()
+
+    def test_authority_loopback_and_p256_coordinate_length_validation(self) -> None:
+        self.assertTrue(is_loopback_endpoint("https://127.0.0.1:443/a"))
+        self.assertTrue(is_loopback_endpoint("https://127.5.6.7:443/a"))
+        self.assertTrue(is_loopback_endpoint("https://[::1]:443/a"))
+        self.assertTrue(is_loopback_endpoint("https://localhost:443/a"))
+        self.assertFalse(is_loopback_endpoint("https://loopback:443/a"))
+        self.assertFalse(is_loopback_endpoint("https://127.999.999.999:443/a"))
+
+        short_b64 = base64.b64encode(b"short").decode("ascii")
+        valid_b64 = base64.b64encode(b"\x01" * 32).decode("ascii")
+        with self.assertRaises(ValueError):
+            P256PublicKey("k1", short_b64, valid_b64)
+        with self.assertRaises(ValueError):
+            P256PublicKey("k1", valid_b64, short_b64)
 
 
 if __name__ == "__main__":

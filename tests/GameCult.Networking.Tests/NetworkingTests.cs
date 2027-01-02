@@ -7252,6 +7252,100 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
+        public void CultNetSimulationConsensus_RejectsForgedExtremeWeightAboveMaxObservationWeight()
+        {
+            var honestHash = CultNetSimulationObservation.ComputeClaimHash("honest");
+            var forgedHash = CultNetSimulationObservation.ComputeClaimHash("forged");
+            var defaultConsensus = new CultNetSimulationConsensus(new CultNetSimulationConsensusOptions
+            {
+                MinimumWitnesses = 1,
+                MinimumWeight = 1d,
+                QuorumRatio = 0.5d
+            });
+
+            // Forged weights > MaxObservationWeight (default 100.0) are rejected outright so a single
+            // honest 1.0 witness wins without the forged observation inflating TotalWeight.
+            var defaultCandidates = defaultConsensus.BuildCandidates(
+            [
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-1",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 11,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = honestHash,
+                    Weight = 1d
+                },
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-forger",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 11,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = forgedHash,
+                    Weight = 1e300d
+                }
+            ]);
+
+            Assert.That(defaultCandidates, Has.Count.EqualTo(1));
+            Assert.That(defaultCandidates[0].ClaimHash, Is.EqualTo(honestHash));
+            Assert.That(defaultCandidates[0].SupportWeight, Is.EqualTo(1d));
+            Assert.That(defaultCandidates[0].TotalWeight, Is.EqualTo(1d));
+            Assert.That(defaultCandidates[0].HasQuorum, Is.True);
+
+            // Configured MaxObservationWeight enforces the exact boundary (admits == cap, rejects > cap)
+            // and invalid MaxObservationWeight rejects on setter.
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                new CultNetSimulationConsensusOptions { MaxObservationWeight = 0d });
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                new CultNetSimulationConsensusOptions { MaxObservationWeight = double.PositiveInfinity });
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                new CultNetSimulationConsensusOptions { MaxObservationWeight = double.NaN });
+
+            var boundedConsensus = new CultNetSimulationConsensus(new CultNetSimulationConsensusOptions
+            {
+                MinimumWitnesses = 1,
+                MinimumWeight = 1d,
+                QuorumRatio = 0.5d,
+                MaxObservationWeight = 5d
+            });
+            var boundedCandidates = boundedConsensus.BuildCandidates(
+            [
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-exact",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 12,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = honestHash,
+                    Weight = 5d
+                },
+                new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "watcher-over",
+                    ShardId = "arena",
+                    ShardEpoch = 1,
+                    Frame = 12,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = forgedHash,
+                    Weight = 6d
+                }
+            ]);
+            Assert.That(boundedCandidates, Has.Count.EqualTo(1));
+            Assert.That(boundedCandidates[0].ClaimHash, Is.EqualTo(honestHash));
+            Assert.That(boundedCandidates[0].SupportWeight, Is.EqualTo(5d));
+            Assert.That(boundedCandidates[0].TotalWeight, Is.EqualTo(5d));
+            Assert.That(boundedCandidates[0].HasQuorum, Is.True);
+        }
+
+        [Test]
         public void CultNetSimulationConsensus_EscapesDelimiterInjectionInKeys()
         {
             var claimA = CultNetSimulationObservation.ComputeClaimHash("a");
@@ -7319,7 +7413,8 @@ namespace GameCult.Networking.Tests
             {
                 MinimumWitnesses = 2,
                 MinimumWeight = 1d,
-                QuorumRatio = 0.75d
+                QuorumRatio = 0.75d,
+                MaxObservationWeight = double.MaxValue
             });
 
             var claim = CultNetSimulationObservation.ComputeClaimHash("hit", "max-weight");

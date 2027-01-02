@@ -143,11 +143,13 @@ class CultMesh:
     def create_authority_lease_catalog(
         *,
         signature_verifier: AuthorityLeaseVerifier | None = None,
-        require_verified_signatures: bool = False,
+        require_verified_signatures: bool | None = None,
+        allow_unsigned_local_leases: bool = False,
     ) -> CultMeshAuthorityLeaseCatalog:
         return CultMeshAuthorityLeaseCatalog(
             signature_verifier=signature_verifier,
             require_verified_signatures=require_verified_signatures,
+            allow_unsigned_local_leases=allow_unsigned_local_leases,
         )
 
     @staticmethod
