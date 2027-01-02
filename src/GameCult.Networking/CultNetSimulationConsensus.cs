@@ -86,10 +86,26 @@ namespace GameCult.Networking
         /// Gets or sets the fraction of observed weight required for quorum.
         /// </summary>
         public double QuorumRatio { get; set; } = 0.5d;
+        private double _maxObservationWeight = 100d;
+
         /// <summary>
         /// Gets or sets the maximum accepted weight for a single observation.
         /// </summary>
-        public double MaxObservationWeight { get; set; } = 100d;
+        public double MaxObservationWeight
+        {
+            get => _maxObservationWeight;
+            set
+            {
+                if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0d)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(value),
+                        "MaxObservationWeight must be finite and positive.");
+                }
+
+                _maxObservationWeight = value;
+            }
+        }
         /// <summary>
         /// Gets or sets the maximum number of recent observations retained by an observation hub.
         /// </summary>
@@ -303,19 +319,20 @@ namespace GameCult.Networking
 
         internal bool IsAdmissible(CultNetSimulationObservation observation)
         {
-            return IsValid(observation);
+            return IsValid(observation) && observation.Weight <= _options.MaxObservationWeight;
         }
 
         private double WeightOf(CultNetSimulationObservation observation)
         {
             if (double.IsNaN(observation.Weight) ||
                 double.IsInfinity(observation.Weight) ||
-                observation.Weight <= 0d)
+                observation.Weight <= 0d ||
+                observation.Weight > _options.MaxObservationWeight)
             {
                 return 0d;
             }
 
-            return Math.Min(observation.Weight, _options.MaxObservationWeight);
+            return observation.Weight;
         }
 
         private static string DeduplicationKey(CultNetSimulationObservation observation)

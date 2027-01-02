@@ -1784,13 +1784,20 @@ class CultMeshAuthorityLeaseCatalog(
             throw IOException("CultMesh authority lease authorityEpoch must be non-negative")
         }
         val subscriberSnapshot = synchronized(lock) {
+            if (lease.leaseId in revokedLeaseIds) {
+                throw IOException("CultMesh authority lease ${lease.leaseId} was revoked and cannot be re-upserted")
+            }
+            val existing = knownLeases[lease.leaseId]
+            val scopeKey = leaseScopeKey(lease.verseId, lease.peerId)
+            val previousEpoch = maxEpochByScope[scopeKey]
+            if (previousEpoch != null && (lease.authorityEpoch == null || lease.authorityEpoch < previousEpoch)) {
+                throw IOException("CultMesh authority lease authorityEpoch must not regress")
+            }
+            if (existing?.authorityEpoch != null && (lease.authorityEpoch == null || lease.authorityEpoch < existing.authorityEpoch)) {
+                throw IOException("CultMesh authority lease authorityEpoch must not regress")
+            }
             if (lease.authorityEpoch != null) {
-                val scopeKey = leaseScopeKey(lease.verseId, lease.peerId)
-                val previousEpoch = maxEpochByScope[scopeKey]
-                if (previousEpoch != null && lease.authorityEpoch < previousEpoch) {
-                    throw IOException("CultMesh authority lease authorityEpoch must not regress")
-                }
-                maxEpochByScope[scopeKey] = lease.authorityEpoch
+                maxEpochByScope[scopeKey] = maxOf(previousEpoch ?: lease.authorityEpoch, lease.authorityEpoch)
             }
             if (lease.revoked) {
                 revokedLeaseIds.add(lease.leaseId)
@@ -1815,10 +1822,12 @@ class CultMeshAuthorityLeaseCatalog(
             val found = knownLeases[leaseId] ?: return false
             if (found.revoked || found.leaseId in revokedLeaseIds) return false
             val scopeKey = leaseScopeKey(found.verseId, found.peerId)
+            val maxEpoch = maxEpochByScope[scopeKey]
+            if (maxEpoch != null && (found.authorityEpoch == null || found.authorityEpoch < maxEpoch)) {
+                return false
+            }
             if (found.authorityEpoch != null) {
                 if (found.authorityEpoch < 0L) return false
-                val maxEpoch = maxEpochByScope[scopeKey]
-                if (maxEpoch != null && found.authorityEpoch < maxEpoch) return false
             } else if (!allowUnsignedLocalLeases) {
                 return false
             }
@@ -5437,7 +5446,8 @@ private fun cultNetWebSocketClientValidatesSchemeAcceptQueryAndBounds() {
         check(pongReceived.contentEquals(expectedPong))
     }
 
-    // 8. CultMeshAuthorityLeaseCatalog handles concurrent upserts, reads, and revokes without ConcurrentModificationException.
+    // 8. CultMeshAuthorityLeaseCatalog handles concurrent upserts, reads, and revokes without ConcurrentModificationException,
+    // blocks re-upsert of revoked leases, and rejects un-epoched leases once an epoch is recorded for the scope.
     val concurrentVerifier = CultMeshHmacAuthorityLeaseVerifier(mapOf("odin" to "secret".toByteArray()))
     val concurrentCatalog = CultMesh.createAuthorityLeaseCatalog(signatureVerifier = concurrentVerifier)
     val now = Instant.now()
@@ -5464,6 +5474,99 @@ private fun cultNetWebSocketClientValidatesSchemeAcceptQueryAndBounds() {
         }.apply { start() }
     }
     workers.forEach { it.join(2_000) }
+    check(concurrentCatalog.revoke("lease:1:40"))
+    val reupsertFailed = runCatching {
+        concurrentCatalog.upsert(
+            concurrentVerifier.issue(
+                CultMeshAuthorityLease(
+                    leaseId = "lease:1:40",
+                    verseId = "v",
+                    peerId = "peer:1",
+                    roles = listOf("shard-primary"),
+                    shardIds = listOf("s1"),
+                    issuerRuntimeId = "odin",
+                    validFrom = now.minusSeconds(10),
+                    expiresAt = now.plusSeconds(60),
+                    authorityEpoch = 41L,
+                ),
+            ),
+        )
+    }.isFailure
+    check(reupsertFailed)
+
+    val epochScopeCatalog = CultMesh.createAuthorityLeaseCatalog(allowUnsignedLocalLeases = true)
+    epochScopeCatalog.upsert(
+        CultMeshAuthorityLease(
+            leaseId = "lease:epoched",
+            verseId = "v",
+            peerId = "peer:epoched",
+            roles = listOf("shard-primary"),
+            shardIds = listOf("s1"),
+            issuerRuntimeId = "odin",
+            validFrom = now.minusSeconds(10),
+            expiresAt = now.plusSeconds(60),
+            authorityEpoch = 3L,
+        ),
+    )
+    val nullEpochRejected = runCatching {
+        epochScopeCatalog.upsert(
+            CultMeshAuthorityLease(
+                leaseId = "lease:null-epoch",
+                verseId = "v",
+                peerId = "peer:epoched",
+                roles = listOf("shard-primary"),
+                shardIds = listOf("s1"),
+                issuerRuntimeId = "odin",
+                validFrom = now.minusSeconds(10),
+                expiresAt = now.plusSeconds(60),
+                authorityEpoch = null,
+            ),
+        )
+    }.isFailure
+    check(nullEpochRejected)
+
+    // 9. Mid-fragment timeout preserves buffered fragments so the next receiveSchemaMessage resumes cleanly.
+    ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+        val responseBytes = encodeCultNetMessage(cultNetHello("kotlin-ws-fragment-resume"))
+        val split = responseBytes.size / 2
+        val sendPart2 = java.util.concurrent.CountDownLatch(1)
+        val worker = Thread {
+            server.accept().use { accepted ->
+                val input = accepted.getInputStream()
+                val output = accepted.getOutputStream()
+                val handshake = readWebSocketHandshake(input)
+                val keyLine = handshake.lines().first { it.startsWith("Sec-WebSocket-Key:", ignoreCase = true) }
+                val clientKey = keyLine.substringAfter(":").trim()
+                val accept = Base64.getEncoder().encodeToString(
+                    MessageDigest.getInstance("SHA-1").digest((clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(StandardCharsets.US_ASCII)),
+                )
+                output.write(
+                    ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+                        .toByteArray(StandardCharsets.US_ASCII),
+                )
+                output.flush()
+                output.write(0x02)
+                output.write(split)
+                output.write(responseBytes.copyOfRange(0, split))
+                output.flush()
+                sendPart2.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                val part2 = responseBytes.copyOfRange(split, responseBytes.size)
+                output.write(0x80)
+                output.write(part2.size)
+                output.write(part2)
+                output.flush()
+            }
+        }
+        worker.isDaemon = true
+        worker.start()
+        CultNetWebSocketTransportConnection.connect(URI("ws://127.0.0.1:${server.localPort}/mesh")).use { conn ->
+            check(conn.receiveSchemaMessage(timeoutMs = 50) == null)
+            sendPart2.countDown()
+            val resumed = conn.receiveSchemaMessage(timeoutMs = 2_000)
+            check(resumed != null && resumed.body["runtimeId"] == "kotlin-ws-fragment-resume")
+        }
+        worker.join(1_000)
+    }
 }
 
 private fun cultMeshStreamCatalogNegotiatesBodyTransports() {
@@ -6273,6 +6376,9 @@ class CultNetWebSocketClient private constructor(
     private val random: SecureRandom,
     private val maxPayloadBytes: Int,
 ) : AutoCloseable {
+    private var pendingFragmentOpcode: Int = -1
+    private var pendingFragmentBuffer: ByteArrayOutputStream? = null
+
     companion object {
         const val DEFAULT_MAX_PAYLOAD_BYTES: Int = 16 * 1024 * 1024
         private const val MAX_HTTP_HEADER_BYTES: Int = 64 * 1024
@@ -6474,8 +6580,6 @@ class CultNetWebSocketClient private constructor(
 
     fun readMessageFrame(timeoutMs: Long? = null): CultNetFrame? {
         val deadlineNanos = timeoutMs?.let { System.nanoTime() + it.coerceAtLeast(1L) * 1_000_000L }
-        var fragmentOpcode = -1
-        var accumulated: ByteArrayOutputStream? = null
         while (true) {
             val frame = if (deadlineNanos != null) {
                 val remainingMs = ((deadlineNanos - System.nanoTime()) + 999_999L) / 1_000_000L
@@ -6488,29 +6592,42 @@ class CultNetWebSocketClient private constructor(
                 0x9 -> sendFrame(0xA, frame.payload)
                 0xA -> continue
                 0x8 -> {
+                    pendingFragmentOpcode = -1
+                    pendingFragmentBuffer = null
                     val closePayload = if (frame.payload.size >= 2) frame.payload.copyOf(2) else ByteArray(0)
                     runCatching { sendFrame(0x8, closePayload) }
                     return null
                 }
                 0x1, 0x2 -> {
-                    if (accumulated != null) {
+                    if (pendingFragmentBuffer != null) {
+                        pendingFragmentOpcode = -1
+                        pendingFragmentBuffer = null
                         throw IOException("Unexpected WebSocket data frame while fragmented message is incomplete")
                     }
                     if (frame.fin) return frame
-                    fragmentOpcode = frame.opcode
-                    accumulated = ByteArrayOutputStream().apply { write(frame.payload) }
+                    pendingFragmentOpcode = frame.opcode
+                    pendingFragmentBuffer = ByteArrayOutputStream().apply { write(frame.payload) }
                 }
                 0x0 -> {
-                    val buffer = accumulated ?: throw IOException("Unexpected WebSocket continuation frame")
+                    val buffer = pendingFragmentBuffer ?: throw IOException("Unexpected WebSocket continuation frame")
                     if (buffer.size().toLong() + frame.payload.size.toLong() > maxPayloadBytes.toLong()) {
+                        pendingFragmentOpcode = -1
+                        pendingFragmentBuffer = null
                         throw IOException("Fragmented WebSocket payload exceeds maxPayloadBytes $maxPayloadBytes")
                     }
                     buffer.write(frame.payload)
                     if (frame.fin) {
-                        return CultNetFrame(fragmentOpcode, buffer.toByteArray(), fin = true)
+                        val opcode = pendingFragmentOpcode
+                        pendingFragmentOpcode = -1
+                        pendingFragmentBuffer = null
+                        return CultNetFrame(opcode, buffer.toByteArray(), fin = true)
                     }
                 }
-                else -> throw IOException("Unsupported WebSocket opcode ${frame.opcode}")
+                else -> {
+                    pendingFragmentOpcode = -1
+                    pendingFragmentBuffer = null
+                    throw IOException("Unsupported WebSocket opcode ${frame.opcode}")
+                }
             }
         }
     }
@@ -6543,6 +6660,8 @@ class CultNetWebSocketClient private constructor(
     fun sendBinary(payload: ByteArray) = sendFrame(0x2, payload, fin = true)
 
     override fun close() {
+        pendingFragmentOpcode = -1
+        pendingFragmentBuffer = null
         try {
             socket.close()
         } catch (_: IOException) {

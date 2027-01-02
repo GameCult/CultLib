@@ -153,16 +153,17 @@ class CultNetSimulationConsensus:
         return [candidate.to_wire() for candidate in self.build_candidate_objects(observations)]
 
     def _build_candidate(self, observations: list[dict[str, Any]]) -> CultNetSimulationConsensusCandidate:
-        total_weight = sum(_weight_of(observation) for observation in observations)
+        max_weight = self.options.max_observation_weight
+        total_weight = sum(_weight_of(observation, max_weight) for observation in observations)
         claim_groups: dict[str, list[dict[str, Any]]] = {}
         for observation in observations:
             claim_groups.setdefault(str(observation.get("claimHash") or ""), []).append(observation)
         claim_hash, best_observations = sorted(
             claim_groups.items(),
-            key=lambda item: (-sum(_weight_of(observation) for observation in item[1]), item[0]),
+            key=lambda item: (-sum(_weight_of(observation, max_weight) for observation in item[1]), item[0]),
         )[0]
         first = sorted(best_observations, key=lambda observation: str(observation.get("witnessRuntimeId") or ""))[0]
-        support_weight = sum(_weight_of(observation) for observation in best_observations)
+        support_weight = sum(_weight_of(observation, max_weight) for observation in best_observations)
         witness_count = len({str(observation.get("witnessRuntimeId") or "") for observation in best_observations})
         confidence = 0.0 if total_weight <= 0.0 else support_weight / total_weight
         return CultNetSimulationConsensusCandidate(

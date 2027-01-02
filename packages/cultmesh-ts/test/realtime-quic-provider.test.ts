@@ -1358,3 +1358,36 @@ test("inbox bounds keyed latest-only entries at 8192 and outbox rejects stale ge
     provider.dispose();
   }
 });
+
+test("single flooding peer hits per-peer reliable share cap without starving peer 2", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await startProvider();
+  try {
+    const flooder = await dialProvider(provider);
+    try {
+      await waitUntil(() => provider.connectionCount === 1);
+      for (let seq = 1n; seq <= 850n; seq += 1n) {
+        try {
+          await flooder.sendFrame(testFrame({ delivery: "reliable-ordered", sequence: seq }));
+        } catch {
+          break;
+        }
+      }
+      await waitUntil(() => provider.connectionCount === 0, 3_000);
+      assert.equal(provider.receiveQueueSize, 768);
+
+      const healthy = await dialProvider(provider);
+      try {
+        await waitUntil(() => provider.connectionCount === 1);
+        await healthy.sendFrame(testFrame({ delivery: "reliable-ordered", bodyId: "body:healthy", sequence: 1n }));
+        await waitUntil(() => provider.receiveQueueSize === 769, 3_000);
+      } finally {
+        healthy.dispose();
+      }
+    } finally {
+      flooder.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});

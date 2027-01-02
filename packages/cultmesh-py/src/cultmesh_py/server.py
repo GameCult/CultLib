@@ -103,8 +103,11 @@ class _DatabaseSubscription:
 class _TcpPeerSubscriber:
     subscriber_id: int
     transport: TcpFramedTransportConnection
+    client: socket.socket
     send_lock: threading.Lock = field(default_factory=threading.Lock)
     subscriptions: dict[str, _DatabaseSubscription] = field(default_factory=dict)
+    pending_notifications: deque[bytes] = field(default_factory=deque)
+    notify_event: threading.Event = field(default_factory=threading.Event)
     dead: bool = False
 
 
@@ -150,6 +153,7 @@ class CultMeshLocalServer:
     max_rudp_sessions: int = 256
     rudp_idle_timeout_ms: int = 60_000
     tcp_idle_timeout_seconds: float = 60.0
+    max_pending_notifications: int = 1024
     _socket: socket.socket | None = field(default=None, init=False, repr=False)
     _rudp_socket: socket.socket | None = field(default=None, init=False, repr=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
@@ -181,6 +185,8 @@ class CultMeshLocalServer:
             raise ValueError("max_connections must be greater than zero")
         if self.tcp_idle_timeout_seconds <= 0:
             raise ValueError("tcp_idle_timeout_seconds must be greater than zero")
+        if self.max_pending_notifications <= 0:
+            raise ValueError("max_pending_notifications must be greater than zero")
         self._connection_slots = threading.Semaphore(self.max_connections)
         if self.max_snapshot_bytes is not None and self.max_snapshot_bytes <= 0:
             raise ValueError("max_snapshot_bytes must be greater than zero")
@@ -347,8 +353,40 @@ class CultMeshLocalServer:
                 self._connection_slots.release()
                 raise
 
+    def _tcp_sender_loop(self, tcp_subscriber: _TcpPeerSubscriber) -> None:
+        while not self._stop.is_set():
+            batch: list[bytes] = []
+            with self._pub_sub_lock:
+                if tcp_subscriber.dead:
+                    return
+                if not tcp_subscriber.pending_notifications:
+                    tcp_subscriber.notify_event.clear()
+                else:
+                    while tcp_subscriber.pending_notifications:
+                        batch.append(tcp_subscriber.pending_notifications.popleft())
+            if not batch:
+                tcp_subscriber.notify_event.wait(timeout=0.1)
+                continue
+            try:
+                with tcp_subscriber.send_lock:
+                    if tcp_subscriber.dead:
+                        return
+                    for payload in batch:
+                        tcp_subscriber.transport.send("schema", payload)
+            except (OSError, TimeoutError):
+                with self._pub_sub_lock:
+                    tcp_subscriber.dead = True
+                    tcp_subscriber.pending_notifications.clear()
+                    self._tcp_subscribers.pop(tcp_subscriber.subscriber_id, None)
+                try:
+                    tcp_subscriber.client.close()
+                except OSError:
+                    pass
+                return
+
     def _handle_connection(self, client: socket.socket, peer: CultMeshServerPeer) -> None:
         tcp_subscriber: _TcpPeerSubscriber | None = None
+        sender_thread: threading.Thread | None = None
         try:
             with client:
                 client.settimeout(self.tcp_idle_timeout_seconds)
@@ -365,8 +403,18 @@ class CultMeshLocalServer:
                 with self._pub_sub_lock:
                     self._next_subscriber_id += 1
                     subscriber_id = self._next_subscriber_id
-                    tcp_subscriber = _TcpPeerSubscriber(subscriber_id=subscriber_id, transport=transport)
+                    tcp_subscriber = _TcpPeerSubscriber(
+                        subscriber_id=subscriber_id,
+                        transport=transport,
+                        client=client,
+                    )
                     self._tcp_subscribers[subscriber_id] = tcp_subscriber
+                sender_thread = threading.Thread(
+                    target=self._tcp_sender_loop,
+                    args=(tcp_subscriber,),
+                    daemon=True,
+                )
+                sender_thread.start()
                 undecodable_in_a_row = 0
                 while not self._stop.is_set():
                     try:
@@ -414,7 +462,11 @@ class CultMeshLocalServer:
             if tcp_subscriber is not None:
                 with self._pub_sub_lock:
                     tcp_subscriber.dead = True
+                    tcp_subscriber.pending_notifications.clear()
                     self._tcp_subscribers.pop(tcp_subscriber.subscriber_id, None)
+                tcp_subscriber.notify_event.set()
+            if sender_thread is not None:
+                sender_thread.join(timeout=1.0)
             self._connection_slots.release()
 
     def _rudp_loop(self) -> None:
@@ -930,7 +982,7 @@ class CultMeshLocalServer:
     ) -> list[dict[str, Any]]:
         if source_subscriber_id is None:
             return build(fallback_subscriptions)
-        tcp_deliveries: list[tuple[_TcpPeerSubscriber, list[dict[str, Any]]]] = []
+        stale_clients: list[socket.socket] = []
         with self._pub_sub_lock:
             own_notifications = build(fallback_subscriptions)
             for sub_id, tcp_sub in list(self._tcp_subscribers.items()):
@@ -939,8 +991,18 @@ class CultMeshLocalServer:
                 if not tcp_sub.subscriptions:
                     continue
                 notes = build(tcp_sub.subscriptions)
-                if notes:
-                    tcp_deliveries.append((tcp_sub, notes))
+                if not notes:
+                    continue
+                encoded = [msgpack.packb(note, use_bin_type=True) for note in notes]
+                if len(tcp_sub.pending_notifications) + len(encoded) > self.max_pending_notifications:
+                    tcp_sub.dead = True
+                    tcp_sub.pending_notifications.clear()
+                    self._tcp_subscribers.pop(sub_id, None)
+                    tcp_sub.notify_event.set()
+                    stale_clients.append(tcp_sub.client)
+                    continue
+                tcp_sub.pending_notifications.extend(encoded)
+                tcp_sub.notify_event.set()
             for sub_id, rudp_peer in list(self._rudp_subscribers.items()):
                 if sub_id == source_subscriber_id or rudp_peer.ending_deadline_ms is not None:
                     continue
@@ -948,19 +1010,15 @@ class CultMeshLocalServer:
                     continue
                 notes = build(rudp_peer.subscriptions)
                 if notes:
-                    rudp_peer.pending_notifications.extend(notes)
-
-        for tcp_sub, notes in tcp_deliveries:
-            try:
-                with tcp_sub.send_lock:
-                    if tcp_sub.dead:
-                        continue
                     for note in notes:
-                        tcp_sub.transport.send("schema", msgpack.packb(note, use_bin_type=True))
+                        while len(rudp_peer.pending_notifications) >= self.max_pending_notifications:
+                            rudp_peer.pending_notifications.popleft()
+                        rudp_peer.pending_notifications.append(note)
+        for client in stale_clients:
+            try:
+                client.close()
             except OSError:
-                with self._pub_sub_lock:
-                    tcp_sub.dead = True
-                    self._tcp_subscribers.pop(tcp_sub.subscriber_id, None)
+                pass
         return own_notifications
 
     def _message_invalid(self, message: dict[str, Any], field: str, reason: str) -> dict[str, Any]:
@@ -1375,7 +1433,7 @@ class CultMeshLocalServer:
 
 
 def _now_ms() -> int:
-    return int(time.time() * 1000)
+    return int(time.monotonic() * 1000)
 
 
 def _schema_document_map(documents: list[Any]) -> dict[str, Any]:

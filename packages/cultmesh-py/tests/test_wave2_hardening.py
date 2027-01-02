@@ -33,6 +33,7 @@ from cultmesh_py import (
     CultMeshLocalServer,
     CultMeshPeerCard,
     CultMeshPeerCatalog,
+    CultMeshServerPeer,
     CultMeshSimulationFact,
     P256PublicKey,
     is_loopback_endpoint,
@@ -386,6 +387,9 @@ class Wave2PythonHardeningTests(unittest.TestCase):
                 except OSError:
                     pass
             server.stop()
+            deadline = time.monotonic() + 1.0
+            while server._connection_slots._value < server.max_connections and time.monotonic() < deadline:
+                time.sleep(0.01)
 
     def test_authority_module_exports_and_exact_protected_scheme_allowlist(self) -> None:
         for allowed in (
@@ -463,6 +467,22 @@ class Wave2PythonHardeningTests(unittest.TestCase):
         self.assertFalse(leases.is_authorized(peer, "client-predictor", at=now))
         with self.assertRaises(ValueError):
             leases.upsert(verifier.issue(unsigned))
+
+        # Conflicting flags raise; un-epoched lease cannot bypass a recorded scope epoch.
+        with self.assertRaises(ValueError):
+            CultMeshAuthorityLeaseCatalog(require_verified_signatures=True, allow_unsigned_local_leases=True)
+        unepoched = verifier.issue(CultMeshAuthorityLease(
+            lease_id="lease:unepoched",
+            verse_id="v",
+            peer_id="p",
+            roles=("client-predictor",),
+            valid_from=now - timedelta(seconds=5),
+            expires_at=now + timedelta(seconds=60),
+            issuer_runtime_id="odin",
+            authority_epoch=None,
+        ))
+        with self.assertRaises(ValueError):
+            leases.upsert(unepoched)
 
     def test_simulation_fact_immutability_and_slot_delimiter_and_weight_cap(self) -> None:
         node = CultMesh.create_node(runtime_id="fact-imm-host")
@@ -542,6 +562,123 @@ class Wave2PythonHardeningTests(unittest.TestCase):
         ])
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["claimHash"], "honest")
+
+        # Explicit max_observation_weight > 100.0 preserves weights up to the configured cap.
+        high_cap = CultNetSimulationConsensus(
+            CultNetSimulationConsensusOptions(minimum_witnesses=1, max_observation_weight=500.0)
+        )
+        high_candidates = high_cap.build_candidates([
+            {
+                "witnessRuntimeId": "w-high",
+                "shardId": "arena",
+                "shardEpoch": 1,
+                "frame": 6,
+                "subjectId": "bob",
+                "claimKind": "hit",
+                "claimHash": "heavy",
+                "weight": 200.0,
+            },
+        ])
+        self.assertEqual(high_candidates[0]["supportWeight"], 200.0)
+        self.assertEqual(high_candidates[0]["totalWeight"], 200.0)
+
+    def test_observation_endpoint_parsing_and_strict_host_binding_and_bounded_fanout(self) -> None:
+        from cultmesh_py.session import _extract_host, _is_ephemeral_endpoint
+
+        self.assertEqual(_extract_host("::1"), "::1")
+        self.assertEqual(_extract_host("[::1]:5000"), "::1")
+        self.assertEqual(_extract_host("cultnet://127.0.0.1:0"), "127.0.0.1")
+        self.assertTrue(_is_ephemeral_endpoint("cultnet://127.0.0.1:0"))
+        self.assertTrue(_is_ephemeral_endpoint("rudp://[::1]:0?peer-id=abc"))
+        self.assertFalse(_is_ephemeral_endpoint("cultnet://127.0.0.1:3075"))
+
+        verifier = CultMeshHmacAuthorityLeaseVerifier({"odin": b"secret"})
+        leases = CultMeshAuthorityLeaseCatalog(signature_verifier=verifier.verify)
+        peers = CultMeshPeerCatalog()
+        now = datetime.now(UTC)
+        for peer_id, endpoints in (("w-wildcard", ("cultnet://0.0.0.0:0",)), ("w-empty", ())):
+            leases.upsert(verifier.issue(CultMeshAuthorityLease(
+                lease_id=f"lease:{peer_id}",
+                verse_id="local",
+                peer_id=peer_id,
+                roles=("simulation-observer",),
+                valid_from=now - timedelta(seconds=5),
+                expires_at=now + timedelta(seconds=60),
+                shard_ids=("arena",),
+                issuer_runtime_id="odin",
+                authority_epoch=1,
+            )))
+            peers.upsert(CultMeshPeerCard(
+                peer_id=peer_id,
+                verse_id="local",
+                endpoints=endpoints,
+                roles=("simulation-observer",),
+                shard_ids=("arena",),
+                authority_lease_id=f"lease:{peer_id}",
+            ))
+        session = CultMesh.create_game_session(
+            CultMesh.create_node(runtime_id="obs-strict-host"),
+            CultMeshGameSessionOptions(peer_catalog=peers, authority_leases=leases),
+        )
+        for peer_id in ("w-wildcard", "w-empty"):
+            obs = simulation_observation(
+                message_id=f"msg-{peer_id}",
+                witness_runtime_id=peer_id,
+                shard_id="arena",
+                shard_epoch=1,
+                frame=1,
+                subject_id="bob",
+                claim_kind="hit",
+                claim_hash="h",
+            ).to_wire()
+            with self.assertRaises(PermissionError):
+                session._authorize_network_observation(obs, CultMeshServerPeer("127.0.0.1:45000", "tcp"))
+
+        # Stalled TCP subscriber does not stall RUDP writes or another subscriber when max_pending_notifications overflows.
+        note_doc = define_database_entry_type(
+            "mesh.bounded_fanout",
+            [("body", 0)],
+            schema_id="mesh.bounded_fanout.v1",
+        )
+        node = CultMesh.create_node(runtime_id="bounded-fanout-host")
+        node.register_document(note_doc)
+        server = CultMeshLocalServer(
+            node=node,
+            port=0,
+            write_authority=CultMeshGrantAllWrites(),
+            max_pending_notifications=2,
+        ).start()
+        try:
+            stalled_tcp = CultMesh.create_client("127.0.0.1", server.port, timeout_seconds=2.0)
+            writer_rudp = CultMesh.create_client(
+                endpoint=f"rudp://127.0.0.1:{server.port}",
+                timeout_seconds=2.0,
+                connection_id=server.rudp_connection_id,
+                runtime_id="rudp-writer",
+            )
+            with (
+                stalled_tcp.subscribe_database(
+                    subscription_id="sub-stalled",
+                    schema_ids=["mesh.bounded_fanout.v1"],
+                    include_snapshot=False,
+                ),
+                writer_rudp.open_transport() as transport,
+            ):
+                for idx in range(5):
+                    transport.send("schema", msgpack.packb(document_put_raw(
+                        message_id=f"put-bounded-{idx}",
+                        key=f"note:{idx}",
+                        schema_id="mesh.bounded_fanout.v1",
+                        stored_at="2026-10-01T00:00:00Z",
+                        payload=note_doc.encode_payload({"body": f"v{idx}"}),
+                    ).to_wire(), use_bin_type=True))
+                deadline = time.monotonic() + 2.0
+                while node.database.get(note_doc, "note:4") is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIsNotNone(node.database.get(note_doc, "note:4"))
+                self.assertEqual(len(server._tcp_subscribers), 0)
+        finally:
+            server.stop()
 
     def test_pubsub_fanout_across_tcp_and_rudp_and_rudp_session_cap(self) -> None:
         note_doc = define_database_entry_type(

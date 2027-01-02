@@ -251,6 +251,11 @@ class CultMeshRealtimeInbox<T> {
     return this.unreliableCount + this.reliableCount;
   }
 
+  /** Configured reliable-ordered queue capacity. */
+  get reliableCapacity(): number {
+    return this.maxUnkeyedFrames;
+  }
+
   /**
    * Publishes `value`, coalescing on `key` when given.
    * Unkeyed entries enforce `maxUnkeyedFrames` separately per delivery class:
@@ -1548,8 +1553,11 @@ export class CultMeshQuicRealtimeProvider {
       } else if (frame.delivery === "unreliable") {
         this.received.publish(frame, undefined, "drop-oldest");
       } else {
-        const peerCount = this.peers.size;
-        const perPeerCap = peerCount <= 1 ? 1024 : Math.max(16, Math.floor(1024 / peerCount));
+        const cap = this.received.reliableCapacity;
+        const perPeerCap =
+          this.peers.size <= 1
+            ? Math.max(16, cap - Math.min(256, Math.max(64, Math.floor(cap / 4))))
+            : Math.min(256, Math.max(16, Math.floor(cap / this.peers.size)));
         if (!this.received.publish(frame, undefined, "reject", transport, perPeerCap)) {
           transport.fault(new Error("CultMesh reliable-ordered peer receive share exceeded."));
           return;

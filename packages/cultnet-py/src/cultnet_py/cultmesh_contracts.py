@@ -385,6 +385,10 @@ class CultMeshAuthorityLeaseCatalog:
     def __post_init__(self) -> None:
         if self.require_verified_signatures is None:
             self.require_verified_signatures = not self.allow_unsigned_local_leases
+        elif self.require_verified_signatures and self.allow_unsigned_local_leases:
+            raise ValueError(
+                "CultMeshAuthorityLeaseCatalog cannot set both require_verified_signatures=True and allow_unsigned_local_leases=True"
+            )
 
     @property
     def leases(self) -> tuple[CultMeshAuthorityLease, ...]:
@@ -408,16 +412,23 @@ class CultMeshAuthorityLeaseCatalog:
         with self._lock:
             if lease.lease_id in self._revoked_lease_ids:
                 raise ValueError(f"CultMesh authority lease {lease.lease_id!r} was revoked and cannot be re-upserted")
+            if lease.authority_epoch is not None and lease.authority_epoch < 0:
+                raise ValueError("CultMesh authority lease authority_epoch must be non-negative")
             existing = self._leases.get(lease.lease_id)
             if existing is not None and existing.authority_epoch is not None:
                 if lease.authority_epoch is None or lease.authority_epoch < existing.authority_epoch:
                     raise ValueError("CultMesh authority lease authority_epoch must not regress")
-            if lease.authority_epoch is not None:
-                scope_key = (lease.verse_id, lease.peer_id)
-                previous_epoch = self._max_epoch_by_scope.get(scope_key)
-                if previous_epoch is not None and lease.authority_epoch < previous_epoch:
+            scope_key = (lease.verse_id, lease.peer_id)
+            previous_epoch = self._max_epoch_by_scope.get(scope_key)
+            if previous_epoch is not None:
+                if lease.authority_epoch is None or lease.authority_epoch < previous_epoch:
                     raise ValueError("CultMesh authority lease authority_epoch must not regress")
-                self._max_epoch_by_scope[scope_key] = lease.authority_epoch
+            if lease.authority_epoch is not None:
+                self._max_epoch_by_scope[scope_key] = (
+                    lease.authority_epoch
+                    if previous_epoch is None
+                    else max(previous_epoch, lease.authority_epoch)
+                )
             if lease.revoked:
                 self._revoked_lease_ids.add(lease.lease_id)
             self._leases[lease.lease_id] = lease
@@ -443,10 +454,9 @@ class CultMeshAuthorityLeaseCatalog:
                 return False
             if lease.revoked or lease.lease_id in self._revoked_lease_ids:
                 return False
-            if lease.authority_epoch is not None:
-                max_epoch = self._max_epoch_by_scope.get((lease.verse_id, lease.peer_id))
-                if max_epoch is not None and lease.authority_epoch < max_epoch:
-                    return False
+            max_epoch = self._max_epoch_by_scope.get((lease.verse_id, lease.peer_id))
+            if max_epoch is not None and (lease.authority_epoch is None or lease.authority_epoch < max_epoch):
+                return False
             if not self._is_verified(lease):
                 return False
             return lease.covers(peer, role, shard_id, at)
@@ -458,7 +468,7 @@ class CultMeshAuthorityLeaseCatalog:
 
     def _is_verified(self, lease: CultMeshAuthorityLease) -> bool:
         if self.signature_verifier is None:
-            return (not self.require_verified_signatures) or self.allow_unsigned_local_leases
+            return bool(self.allow_unsigned_local_leases and not self.require_verified_signatures)
         return self.signature_verifier(lease)
 
 

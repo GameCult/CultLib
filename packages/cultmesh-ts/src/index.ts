@@ -6657,8 +6657,8 @@ export class CultMesh {
     } catch (error) {
       try {
         client.close();
-      } finally {
-        client.off("error", ignoreError);
+      } catch {
+        // Best-effort cleanup; ignoreError stays attached so late socket error events do not go unhandled.
       }
       throw error;
     }

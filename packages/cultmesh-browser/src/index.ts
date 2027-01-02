@@ -676,10 +676,9 @@ export class CultMeshBrowserClient implements AsyncDisposable {
     this.#socket = socket;
     this.#lastInboundAtMs = Date.now();
     socket.onmessage = event => {
-      this.#receiveTail = this.#receiveTail.then(
-        () => this.receive(event, generation),
-        () => this.receive(event, generation),
-      );
+      this.#receiveTail = this.#receiveTail
+        .then(() => this.receive(event, generation))
+        .catch(() => undefined);
     };
     socket.onerror = () => undefined;
     socket.onclose = () => this.handleClosed(generation);

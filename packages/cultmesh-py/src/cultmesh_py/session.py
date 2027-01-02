@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ipaddress
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import urlsplit
 
 from cultcache_py.documents import DocumentDefinition
 from cultnet_py import (
@@ -214,6 +216,15 @@ class CultMeshGameSession:
         message: dict[str, Any],
         peer: Any | None = None,
     ) -> None:
+        """Authorizes an incoming observation against authority leases and transport identity.
+
+        Python's ``CultMeshServerPeer`` exposes ``(endpoint, transport)`` without a
+        cryptographic TLS-RPK/HMAC identity at the TCP/RUDP socket layer unless an
+        ``authenticated_peer_id`` or ``authenticated_username`` attribute is attached.
+        When no authenticated identity is present, authorization binds ``witnessRuntimeId``
+        to concrete non-wildcard hosts listed in ``peer_catalog`` and fails closed if no
+        concrete host is registered.
+        """
         witness_id, obs_shard = self._observation_context(message)
         if not witness_id:
             raise PermissionError("Simulation observation witnessRuntimeId is required")
@@ -226,20 +237,41 @@ class CultMeshGameSession:
             at=None,
         )
         if peer is not None:
-            remote_endpoint = str(getattr(peer, "endpoint", "") or "")
-            peer_card = self.peer_catalog.get(witness_id)
-            if remote_endpoint and peer_card is not None and peer_card.endpoints:
-                remote_host = _extract_host(remote_endpoint)
-                advertised_hosts = {
-                    host
-                    for ep in peer_card.endpoints
-                    for host in [_extract_host(ep)]
-                    if host and host not in {"0.0.0.0", "::"} and not _is_ephemeral_endpoint(ep)
-                }
-                if advertised_hosts and remote_host not in advertised_hosts:
+            authenticated_id = (
+                getattr(peer, "authenticated_peer_id", None)
+                or getattr(peer, "authenticated_username", None)
+            )
+            if authenticated_id:
+                if str(authenticated_id) != witness_id:
                     raise PermissionError(
-                        f"Transport peer {remote_endpoint!r} cannot impersonate witness {witness_id!r}"
+                        f"Authenticated peer {authenticated_id!r} cannot impersonate witness {witness_id!r}"
                     )
+                return
+            remote_endpoint = str(getattr(peer, "endpoint", "") or "")
+            remote_host = _extract_host(remote_endpoint)
+            if not remote_host:
+                raise PermissionError(
+                    f"Transport peer {remote_endpoint!r} has no host bound for witness {witness_id!r}"
+                )
+            peer_card = self.peer_catalog.get(witness_id)
+            if peer_card is None or not peer_card.endpoints:
+                raise PermissionError(
+                    f"Witness {witness_id!r} has no peer catalog endpoints bound to transport peer {remote_endpoint!r}"
+                )
+            advertised_hosts = {
+                host
+                for ep in peer_card.endpoints
+                for host in [_extract_host(ep)]
+                if host and not _is_wildcard_host(host)
+            }
+            if not advertised_hosts:
+                raise PermissionError(
+                    f"Witness {witness_id!r} has no concrete host endpoint bound to transport peer {remote_endpoint!r}"
+                )
+            if remote_host not in advertised_hosts:
+                raise PermissionError(
+                    f"Transport peer {remote_endpoint!r} cannot impersonate witness {witness_id!r}"
+                )
 
     def _resolve_peer_for_authority(
         self,
@@ -630,16 +662,49 @@ class CultMeshGameSession:
 
 def _extract_host(endpoint: str) -> str:
     value = endpoint.strip()
-    if "://" in value:
-        value = value.split("://", 1)[1]
-    value = value.split("/", 1)[0].split("?", 1)[0]
-    if "@" in value:
-        value = value.rsplit("@", 1)[1]
-    if value.startswith("[") and "]" in value:
-        return value[1:value.index("]")].lower()
-    return value.rsplit(":", 1)[0].lower()
+    if not value:
+        return ""
+    try:
+        return str(ipaddress.ip_address(value)).lower()
+    except ValueError:
+        pass
+    parsed = urlsplit(value if "://" in value else f"//{value}")
+    if parsed.hostname:
+        return parsed.hostname.lower()
+    authority = value.split("://", 1)[-1].split("/", 1)[0].split("?", 1)[0]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    if authority.startswith("[") and "]" in authority:
+        return authority[1:authority.index("]")].lower()
+    return authority.rsplit(":", 1)[0].lower()
+
+
+def _is_wildcard_host(host: str) -> bool:
+    if host in {"*", "0.0.0.0", "::"}:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_unspecified
+    except ValueError:
+        return False
 
 
 def _is_ephemeral_endpoint(endpoint: str) -> bool:
-    value = endpoint.strip().split("/", 1)[0].split("?", 1)[0]
-    return value.endswith(":0")
+    value = endpoint.strip()
+    if not value:
+        return False
+    parsed = urlsplit(value if "://" in value else f"//{value}")
+    try:
+        if parsed.port is not None:
+            return parsed.port == 0
+    except ValueError:
+        pass
+    authority = value.split("://", 1)[-1].split("/", 1)[0].split("?", 1)[0]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    if authority.startswith("["):
+        return authority.endswith("]:0")
+    try:
+        ipaddress.ip_address(authority)
+        return False
+    except ValueError:
+        return authority.endswith(":0")
