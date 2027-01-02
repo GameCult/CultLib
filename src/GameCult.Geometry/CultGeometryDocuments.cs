@@ -1,6 +1,8 @@
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using GameCult.Caching;
@@ -87,28 +89,54 @@ namespace GameCult.Geometry
 
         public string StableFingerprint()
         {
-            var claims = Claims ?? Array.Empty<CultGeometryFeatureClaim>();
-            var children = Children ?? Array.Empty<CultGeometryDomainNode>();
-            var parts = new string[5 + claims.Length + children.Length];
-            parts[0] = Name ?? string.Empty;
-            parts[1] = Kind ?? string.Empty;
-            parts[2] = StableVector(Translation);
-            parts[3] = StableVector(RotationXyzw);
-            parts[4] = Seed.ToString(CultureInfo.InvariantCulture);
+            return StableFingerprint(new HashSet<CultGeometryDomainNode>(ReferenceComparer.Instance));
+        }
 
-            var offset = 5;
-            for (var i = 0; i < claims.Length; i++)
+        private string StableFingerprint(HashSet<CultGeometryDomainNode> ancestors)
+        {
+            if (!ancestors.Add(this))
             {
-                parts[offset + i] = claims[i]?.StableFingerprint() ?? string.Empty;
+                throw new InvalidOperationException("Cycle detected in CultGeometryDomainNode graph.");
             }
 
-            offset += claims.Length;
-            for (var i = 0; i < children.Length; i++)
+            try
             {
-                parts[offset + i] = children[i]?.StableFingerprint() ?? string.Empty;
-            }
+                var claims = Claims ?? Array.Empty<CultGeometryFeatureClaim>();
+                var children = Children ?? Array.Empty<CultGeometryDomainNode>();
+                var parts = new string[5 + claims.Length + children.Length];
+                parts[0] = Name ?? string.Empty;
+                parts[1] = Kind ?? string.Empty;
+                parts[2] = StableVector(Translation);
+                parts[3] = StableVector(RotationXyzw);
+                parts[4] = Seed.ToString(CultureInfo.InvariantCulture);
 
-            return StableArray(parts);
+                var offset = 5;
+                for (var i = 0; i < claims.Length; i++)
+                {
+                    parts[offset + i] = claims[i]?.StableFingerprint() ?? string.Empty;
+                }
+
+                offset += claims.Length;
+                for (var i = 0; i < children.Length; i++)
+                {
+                    parts[offset + i] = children[i]?.StableFingerprint(ancestors) ?? string.Empty;
+                }
+
+                return StableArray(parts);
+            }
+            finally
+            {
+                ancestors.Remove(this);
+            }
+        }
+
+        private sealed class ReferenceComparer : IEqualityComparer<CultGeometryDomainNode>
+        {
+            public static readonly ReferenceComparer Instance = new();
+
+            public bool Equals(CultGeometryDomainNode? x, CultGeometryDomainNode? y) => ReferenceEquals(x, y);
+
+            public int GetHashCode(CultGeometryDomainNode obj) => RuntimeHelpers.GetHashCode(obj);
         }
     }
 

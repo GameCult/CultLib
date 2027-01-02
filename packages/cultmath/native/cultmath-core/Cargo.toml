@@ -2,10 +2,13 @@
 name = "cultmath-core"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+description = "Native batch math kernels and C ABI exports for CultMath."
+repository = "https://github.com/GameCult/CultLib"
 
 [lib]
 name = "cultmath_core"
-crate-type = ["cdylib", "staticlib"]
+crate-type = ["rlib", "cdylib", "staticlib"]
 
 [profile.release]
 lto = "thin"

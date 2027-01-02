@@ -639,4 +639,69 @@ public sealed class MathTests
             alc.Unload();
         }
     }
+
+    [Fact]
+    public void VoronoiHandlesUnalignedFloatSpansCleanly()
+    {
+        var raw = new byte[32];
+        var xs = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(raw.AsSpan(1, 8));
+        var ys = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(raw.AsSpan(9, 8));
+        var spans = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(raw.AsSpan(17, 8));
+        xs[0] = 10.0f;
+        xs[1] = 25.0f;
+        ys[0] = 20.0f;
+        ys[1] = 35.0f;
+        spans[0] = 8.0f;
+        spans[1] = 8.0f;
+        var tones = new[] { CultMathTone.Header, CultMathTone.Body };
+        var colors = new Color32[2];
+
+        Voronoi.SampleTones(xs, ys, tones, spans, 1080.0f, 12, colors);
+
+        Assert.Equal(Voronoi.SampleTone(10.0f, 20.0f, 1080.0f, 12, CultMathTone.Header, 8.0f), colors[0]);
+        Assert.Equal(Voronoi.SampleTone(25.0f, 35.0f, 1080.0f, 12, CultMathTone.Body, 8.0f), colors[1]);
+    }
+
+    [Fact]
+    public void VoronoiProbesInternalLibraryAfterDllNotFoundException()
+    {
+        var asmPath = typeof(Voronoi).Assembly.Location;
+        var alc = new System.Runtime.Loader.AssemblyLoadContext("voronoi-internal-probe", isCollectible: true);
+        try
+        {
+            var probed = new List<string>();
+            var isolatedAsm = alc.LoadFromAssemblyPath(asmPath);
+            System.Runtime.InteropServices.NativeLibrary.SetDllImportResolver(isolatedAsm, (name, _, _) =>
+            {
+                probed.Add(name);
+                throw new DllNotFoundException($"Simulated missing library: {name}");
+            });
+
+            var voronoiType = isolatedAsm.GetType("CultMath.Voronoi", throwOnError: true)!;
+            var toneType = isolatedAsm.GetType("CultMath.CultMathTone", throwOnError: true)!;
+            var sampleTone = voronoiType.GetMethod("SampleTone", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)!;
+            var nativeAvailableProp = voronoiType.GetProperty("NativeAvailable", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)!;
+
+            var colorObj = sampleTone.Invoke(null, new object[] { 10.0f, 20.0f, 1080.0f, 12, Enum.ToObject(toneType, (byte)CultMathTone.Header), 8.0f })!;
+            var colorType = colorObj.GetType();
+            var r = (byte)colorType.GetProperty("r")!.GetValue(colorObj)!;
+            var g = (byte)colorType.GetProperty("g")!.GetValue(colorObj)!;
+            var b = (byte)colorType.GetProperty("b")!.GetValue(colorObj)!;
+            var a = (byte)colorType.GetProperty("a")!.GetValue(colorObj)!;
+
+            Assert.Equal(new[] { "cultmath_core", "__Internal" }, probed);
+            Assert.False((bool)nativeAvailableProp.GetValue(null)!);
+
+            // Subsequent calls must not re-probe once both failed.
+            _ = sampleTone.Invoke(null, new object[] { 10.0f, 20.0f, 1080.0f, 12, Enum.ToObject(toneType, (byte)CultMathTone.Header), 8.0f });
+            Assert.Equal(2, probed.Count);
+
+            var expected = Voronoi.SampleTone(10.0f, 20.0f, 1080.0f, 12, CultMathTone.Header, 8.0f);
+            Assert.Equal((expected.r, expected.g, expected.b, expected.a), (r, g, b, a));
+        }
+        finally
+        {
+            alc.Unload();
+        }
+    }
 }

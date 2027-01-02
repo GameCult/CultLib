@@ -37,7 +37,7 @@ public sealed class ExprGraph
         for (var i = 0; i < nodes.Length; i++)
         {
             SlotStart[i] = slots;
-            slots += nodes[i].ResultCount;
+            slots = checked(slots + nodes[i].ResultCount);
         }
 
         SlotCount = slots;
@@ -86,6 +86,12 @@ public sealed class ExprGraph
         IReadOnlyList<int> outputNodes,
         IReadOnlyList<ExprNode> nodes)
     {
+        if (inputNames is null) throw new ArgumentNullException(nameof(inputNames));
+        if (paramNames is null) throw new ArgumentNullException(nameof(paramNames));
+        if (paramDefaultBits is null) throw new ArgumentNullException(nameof(paramDefaultBits));
+        if (outputNames is null) throw new ArgumentNullException(nameof(outputNames));
+        if (outputNodes is null) throw new ArgumentNullException(nameof(outputNodes));
+        if (nodes is null) throw new ArgumentNullException(nameof(nodes));
         if (version != FormatVersion) throw new ExprGraphException("version");
         if (paramNames.Count != paramDefaultBits.Count || outputNames.Count != outputNodes.Count) throw new ExprGraphException("port-count");
         CheckPortNames(inputNames);
@@ -108,6 +114,7 @@ public sealed class ExprGraph
     /// <summary>A port name is <c>[A-Za-z_][A-Za-z0-9_]*</c>.</summary>
     internal static void CheckPortName(string name)
     {
+        if (name is null) throw new ArgumentNullException(nameof(name));
         if (name.Length == 0 || !IsHead(name[0])) throw new ExprGraphException("port-name");
         for (var i = 1; i < name.Length; i++)
             if (!IsHead(name[i]) && !(name[i] >= '0' && name[i] <= '9')) throw new ExprGraphException("port-name");
@@ -128,6 +135,7 @@ public sealed class ExprGraph
     /// <summary>The rules for one node given the nodes before it. The builder runs this per call, the validator per node.</summary>
     internal static void CheckNode(int index, ExprNode node, IReadOnlyList<ExprNode> before, int inputCount, int paramCount)
     {
+        if (node is null) throw new ArgumentNullException(nameof(node));
         var operands = node.Operands;
         switch (node.Kind)
         {

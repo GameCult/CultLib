@@ -659,4 +659,68 @@ public sealed class BatchMathTests
             Assert.Equal(negZeroBits, BitConverter.SingleToInt32Bits(ay[i]));
         }
     }
+
+    [Fact]
+    public void EulerIntegrationRejectsOverlappingSpans()
+    {
+        var shared = new float[8];
+        var mask = new float[8];
+        var px = new float[8];
+        var py = new float[8];
+        var vx = new float[8];
+        var vy = new float[8];
+        var ax = new float[8];
+        var ay = new float[8];
+
+        Assert.Throws<ArgumentException>(() => BatchMath.IntegrateSemiImplicitEuler2D(0.1f, shared, shared, py, vx, vy, ax, ay));
+        Assert.Throws<ArgumentException>(() => BatchMath.IntegrateSemiImplicitEuler2D(0.1f, mask, shared, py, vx, vy, shared, ay));
+        Assert.Throws<ArgumentException>(() => BatchMath.IntegrateSemiImplicitEuler2D(0.1f, mask, shared, shared, vx, vy, ax, ay));
+        Assert.Throws<ArgumentException>(() => BatchMath.IntegrateSemiImplicitEuler2D(0.1f, mask, px, py, shared, vy, ax, shared));
+        Assert.Throws<ArgumentException>(() => BatchMath.IntegrateSemiImplicitEuler2D(0.1f, mask, px, py, shared, shared, ax, ay));
+
+        var f2Shared = new float2[4];
+        var f2Other = new float2[4];
+        var f2Mask = new float[4];
+        Assert.Throws<ArgumentException>(() => BatchMath.IntegrateSemiImplicitEuler2D(0.1f, f2Mask, f2Shared, f2Shared, f2Other));
+        Assert.Throws<ArgumentException>(() => BatchMath.IntegrateSemiImplicitEuler2D(0.1f, f2Mask, f2Shared, f2Other, f2Shared));
+        Assert.Throws<ArgumentException>(() => BatchMath.IntegrateSemiImplicitEuler2D(0.1f, f2Mask, f2Other, f2Shared, f2Shared));
+    }
+
+    [Theory]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    [InlineData(float.NegativeInfinity)]
+    [InlineData(-0.1f)]
+    [InlineData(1.1f)]
+    public void EulerIntegrationRejectsNonFiniteAndOutOfRangeDynamicMask(float badMask)
+    {
+        var count = BatchMath.LaneCount + 2;
+        foreach (var badIndex in new[] { 0, count - 1 })
+        {
+            var mask = new float[count];
+            Array.Fill(mask, 1.0f);
+            mask[badIndex] = badMask;
+            var px = new float[count];
+            var py = new float[count];
+            var vx = new float[count];
+            var vy = new float[count];
+            var ax = new float[count];
+            var ay = new float[count];
+            Array.Fill(px, 2.0f);
+            Array.Fill(ax, 5.0f);
+
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                BatchMath.IntegrateSemiImplicitEuler2D(0.5f, mask, px, py, vx, vy, ax, ay));
+            Assert.All(px, v => Assert.Equal(2.0f, v));
+            Assert.All(vx, v => Assert.Equal(0.0f, v));
+        }
+
+        var f2Mask = new[] { 1.0f, badMask };
+        var f2Pos = new[] { new float2(2.0f, 3.0f), new float2(4.0f, 5.0f) };
+        var f2Vel = new[] { new float2(0.0f, 0.0f), new float2(0.0f, 0.0f) };
+        var f2Acc = new[] { new float2(5.0f, 5.0f), new float2(5.0f, 5.0f) };
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            BatchMath.IntegrateSemiImplicitEuler2D(0.5f, f2Mask, f2Pos, f2Vel, f2Acc));
+        Assert.Equal(new float2(2.0f, 3.0f), f2Pos[0]);
+    }
 }

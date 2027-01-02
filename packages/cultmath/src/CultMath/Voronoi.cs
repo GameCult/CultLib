@@ -5,9 +5,10 @@ namespace CultMath;
 
 public static class Voronoi
 {
-    private static volatile bool nativeAvailable = true;
+    // 0 = unprobed (try cultmath_core then __Internal), 1 = cultmath_core, 2 = __Internal, 3 = unavailable.
+    private static volatile int nativeLibraryState;
 
-    public static bool NativeAvailable => nativeAvailable;
+    public static bool NativeAvailable => nativeLibraryState != 3;
 
     public static Color32 SampleTone(float x, float y, float resolutionY, int frameIndex, CultMathTone tone, float span)
     {
@@ -67,13 +68,30 @@ public static class Voronoi
         int frameIndex,
         Span<Color32> colors)
     {
-        try
+        var state = nativeLibraryState;
+        if (state == 3)
         {
-            fixed (float* xPtr = xs)
-            fixed (float* yPtr = ys)
-            fixed (CultMathTone* tonePtr = tones)
-            fixed (float* spanPtr = spans)
-            fixed (Color32* colorPtr = colors)
+            return false;
+        }
+
+        fixed (float* xPtr = xs)
+        fixed (float* yPtr = ys)
+        fixed (CultMathTone* tonePtr = tones)
+        fixed (float* spanPtr = spans)
+        fixed (Color32* colorPtr = colors)
+        {
+            // cultmath-core requires 4-byte alignment for f32 slices; fall back to managed parity for unaligned spans.
+            if ((((nuint)xPtr | (nuint)yPtr | (nuint)spanPtr) & 3u) != 0)
+            {
+                return false;
+            }
+
+            if (state == 2)
+            {
+                return TryInvokeNativeInternal(xPtr, yPtr, (byte*)tonePtr, spanPtr, (nuint)xs.Length, resolutionY, frameIndex, colorPtr);
+            }
+
+            try
             {
                 var result = Native.cultmath_apollonian_voronoi_tones(
                     xPtr,
@@ -84,6 +102,11 @@ public static class Voronoi
                     resolutionY,
                     frameIndex,
                     colorPtr);
+                if (state == 0)
+                {
+                    nativeLibraryState = 1;
+                }
+
                 if (result == 0)
                 {
                     return true;
@@ -91,18 +114,68 @@ public static class Voronoi
 
                 throw new ArgumentException("CultMath native Voronoi rejected invalid, misaligned, or overlapping buffers.");
             }
+            catch (DllNotFoundException)
+            {
+                if (state == 0)
+                {
+                    return TryInvokeNativeInternal(xPtr, yPtr, (byte*)tonePtr, spanPtr, (nuint)xs.Length, resolutionY, frameIndex, colorPtr);
+                }
+
+                nativeLibraryState = 3;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                nativeLibraryState = 3;
+            }
+            catch (BadImageFormatException)
+            {
+                nativeLibraryState = 3;
+            }
+        }
+
+        return false;
+    }
+
+    private static unsafe bool TryInvokeNativeInternal(
+        float* xPtr,
+        float* yPtr,
+        byte* tonePtr,
+        float* spanPtr,
+        nuint count,
+        float resolutionY,
+        int frameIndex,
+        Color32* colorPtr)
+    {
+        try
+        {
+            var result = Native.cultmath_apollonian_voronoi_tones_internal(
+                xPtr,
+                yPtr,
+                tonePtr,
+                spanPtr,
+                count,
+                resolutionY,
+                frameIndex,
+                colorPtr);
+            nativeLibraryState = 2;
+            if (result == 0)
+            {
+                return true;
+            }
+
+            throw new ArgumentException("CultMath native Voronoi rejected invalid, misaligned, or overlapping buffers.");
         }
         catch (DllNotFoundException)
         {
-            nativeAvailable = false;
+            nativeLibraryState = 3;
         }
         catch (EntryPointNotFoundException)
         {
-            nativeAvailable = false;
+            nativeLibraryState = 3;
         }
         catch (BadImageFormatException)
         {
-            nativeAvailable = false;
+            nativeLibraryState = 3;
         }
 
         return false;
@@ -234,8 +307,19 @@ public static class Voronoi
 
     private static unsafe partial class Native
     {
-        [DllImport("cultmath_core", CallingConvention = CallingConvention.Cdecl)]
+        [DllImport("cultmath_core", EntryPoint = "cultmath_apollonian_voronoi_tones", CallingConvention = CallingConvention.Cdecl)]
         public static extern int cultmath_apollonian_voronoi_tones(
+            float* xs,
+            float* ys,
+            byte* tones,
+            float* spans,
+            nuint count,
+            float resolutionY,
+            int frameIndex,
+            Color32* outColors);
+
+        [DllImport("__Internal", EntryPoint = "cultmath_apollonian_voronoi_tones", CallingConvention = CallingConvention.Cdecl)]
+        public static extern int cultmath_apollonian_voronoi_tones_internal(
             float* xs,
             float* ys,
             byte* tones,

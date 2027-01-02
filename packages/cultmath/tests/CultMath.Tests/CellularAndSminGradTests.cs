@@ -192,6 +192,51 @@ public sealed class CellularAndSminGradTests
         Assert.True(float.IsNaN(r.x) && float.IsNaN(r.y) && float.IsNaN(r.z) && float.IsNaN(r.w), $"expected all-NaN for k={k}, got {r}");
     }
 
+    [Fact]
+    public void SminGradEqualNonFiniteWAndOutOfBandWinningGradientAvoidNaNInCSharpAndHlsl()
+    {
+        var (assembly, errors) = HlslSourceCompatibilityTests.CompileShaderMirror();
+        Assert.True(assembly is not null, string.Join(Environment.NewLine, errors));
+        var shaderType = assembly!.GetType("CultMathHlsl.HlslShader")!;
+        var shader = Activator.CreateInstance(shaderType);
+        var hlslSminGrad = shaderType.GetMethod("cultmath_smin_grad", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        // Equal +Inf/-Inf weights must not produce b.w - a.w = NaN.
+        var posInfA = new float4(1.0f, 2.0f, 3.0f, float.PositiveInfinity);
+        var posInfB = new float4(3.0f, 4.0f, 5.0f, float.PositiveInfinity);
+        var negInfA = new float4(1.0f, 2.0f, 3.0f, float.NegativeInfinity);
+        var negInfB = new float4(3.0f, 4.0f, 5.0f, float.NegativeInfinity);
+
+        foreach (var (a, b, expectedW) in new[]
+        {
+            (posInfA, posInfB, float.PositiveInfinity),
+            (negInfA, negInfB, float.NegativeInfinity),
+        })
+        {
+            var cs = math.smin_grad(a, b, 1.0f);
+            var hlsl = (float4)hlslSminGrad.Invoke(shader, new object[] { a, b, 1.0f })!;
+            Assert.Equal(expectedW, cs.w);
+            Assert.Equal(cs, hlsl);
+            Assert.False(float.IsNaN(cs.x) || float.IsNaN(cs.y) || float.IsNaN(cs.z) || float.IsNaN(cs.w));
+        }
+
+        // Outside the blend band (h <= 0 or h >= 1), a NaN/Inf gradient on the losing input must not poison the winner.
+        var cleanA = new float4(1.0f, -2.0f, 3.0f, -5.0f);
+        var poisonedB = new float4(float.NaN, float.PositiveInfinity, float.NegativeInfinity, 5.0f);
+        Assert.Equal(cleanA, math.smin_grad(cleanA, poisonedB, 1.0f));
+        Assert.Equal(cleanA, (float4)hlslSminGrad.Invoke(shader, new object[] { cleanA, poisonedB, 1.0f })!);
+        Assert.Equal(cleanA, math.smin_grad(poisonedB, cleanA, 1.0f));
+        Assert.Equal(cleanA, (float4)hlslSminGrad.Invoke(shader, new object[] { poisonedB, cleanA, 1.0f })!);
+
+        // One infinite weight with finite weight returns the finite winner without Inf * 0 = NaN.
+        var infA = new float4(1.0f, 2.0f, 3.0f, float.PositiveInfinity);
+        var finiteB = new float4(4.0f, 5.0f, 6.0f, 1.0f);
+        Assert.Equal(finiteB, math.smin_grad(infA, finiteB, 1.0f));
+        Assert.Equal(finiteB, (float4)hlslSminGrad.Invoke(shader, new object[] { infA, finiteB, 1.0f })!);
+        Assert.Equal(finiteB, math.smin_grad(finiteB, infA, 1.0f));
+        Assert.Equal(finiteB, (float4)hlslSminGrad.Invoke(shader, new object[] { finiteB, infA, 1.0f })!);
+    }
+
     // ---- cellular ----
 
     [Fact]

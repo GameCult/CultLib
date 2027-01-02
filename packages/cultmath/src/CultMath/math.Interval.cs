@@ -64,6 +64,11 @@ public static partial class math
     /// <summary>Encloses abs(x) for x in a; an interval straddling zero gives [0, max(-lo, hi)]. Exact.</summary>
     public static float2 iv_abs(float2 a)
     {
+        if (float.IsNaN(a.x) || float.IsNaN(a.y))
+        {
+            return new(float.NaN, float.NaN);
+        }
+
         if (a.x >= 0.0f)
             return a;
         if (a.y <= 0.0f)
@@ -115,7 +120,7 @@ public static partial class math
         var lo = exp(a.x);
         var hi = exp(a.y);
         return new(
-            lo > 0.0f ? asfloat(asuint(lo) - 1u) : 0.0f,
+            float.IsNaN(lo) ? lo : (lo > 0.0f ? asfloat(asuint(lo) - 1u) : 0.0f),
             float.IsPositiveInfinity(hi) || float.IsNaN(hi) ? hi : asfloat(asuint(hi) + 1u));
     }
 
@@ -239,6 +244,11 @@ public static partial class math
         var cx = centreSlope.x * zm;
         var cy = centreSlope.y * zm;
         var radius = (z1 - z0) * 0.5f * axis + z1 * footprintPerDepth + warp;
+        if (radius < 0.0f)
+        {
+            radius = 0.0f;
+        }
+
         radius += (abs(cx) + abs(cy) + abs(zm) + radius) * 9.5367431640625e-7f;
         return new float4(cx, cy, zm, radius);
     }

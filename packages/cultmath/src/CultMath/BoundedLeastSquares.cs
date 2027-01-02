@@ -158,9 +158,10 @@ public static class BoundedLeastSquares
     {
         if (m < 0 || n < 0)
             throw new ArgumentException("BoundedLeastSquares: dimensions must be non-negative.");
-        var aCount = checked(m * n);
-        if (a.Length < aCount || b.Length < m || lo.Length < n || hi.Length < n)
+        var longCount = (long)m * n;
+        if (a.Length < longCount || b.Length < m || lo.Length < n || hi.Length < n)
             throw new ArgumentException("BoundedLeastSquares: span shorter than the stated dimensions.");
+        var aCount = (int)longCount;
 
         if (!(kktRelativeTolerance > 0.0) || double.IsPositiveInfinity(kktRelativeTolerance))
             return BoundedLeastSquaresInput.InvalidTolerance;
@@ -240,10 +241,15 @@ public static class BoundedLeastSquares
     {
         if (m < 0 || n < 0)
             throw new ArgumentException("BoundedLeastSquares: dimensions must be non-negative.");
-        var aCount = checked(m * n);
-        var workspaceLength = WorkspaceLength(n);
-        if (a.Length < aCount || b.Length < m || lo.Length < n || hi.Length < n || x.Length < n || workspace.Length < workspaceLength)
+        if (maxIterations < 0)
+            throw new ArgumentOutOfRangeException(nameof(maxIterations), "Maximum iterations must be non-negative.");
+        var longCount = (long)m * n;
+        if (a.Length < longCount || b.Length < m || lo.Length < n || hi.Length < n || x.Length < n)
             throw new ArgumentException("BoundedLeastSquares: span shorter than the stated dimensions.");
+        var workspaceLength = WorkspaceLength(n);
+        if (workspace.Length < workspaceLength)
+            throw new ArgumentException("BoundedLeastSquares: span shorter than the stated dimensions.");
+        var aCount = (int)longCount;
         var aSlice = a.Slice(0, aCount);
         var bSlice = b.Slice(0, m);
         var loSlice = lo.Slice(0, n);
@@ -403,7 +409,7 @@ public static class BoundedLeastSquares
         for (var i = 0; i < freeCount; i++)
         {
             var magnitude = Math.Abs(g[freeIndex[i]]);
-            if (magnitude > kktTol)
+            if (!(magnitude <= kktTol))
             {
                 trace?.Record(SolveEvent.FreeViolated, freeIndex[i], magnitude, kktTol, 0.0);
                 violated = true;
@@ -447,6 +453,14 @@ public static class BoundedLeastSquares
         int release, bool freeViolated, double kktTol, ref double fMark,
         ReadOnlySpan<double> x, ReadOnlySpan<double> g, ReadOnlySpan<double> atb, int n, ISolveTrace? trace)
     {
+        for (var j = 0; j < n; j++)
+        {
+            if (!double.IsFinite(x[j]) || !double.IsFinite(g[j]))
+            {
+                return false;
+            }
+        }
+
         if (release < 0 && !freeViolated)
         {
             trace?.Record(SolveEvent.Kkt, -1, kktTol, 0.0, 0.0);
@@ -455,6 +469,11 @@ public static class BoundedLeastSquares
         if (release < 0)
         {
             var f = Objective(x, g, atb, n, out var fScale);
+            if (!double.IsFinite(f) || !double.IsFinite(fScale))
+            {
+                return false;
+            }
+
             var allowance = StallRelativeTolerance * fScale;
             var stalled = f >= fMark - allowance;
             trace?.Record(stalled ? SolveEvent.Stall : SolveEvent.Miss, -1, f, fMark, allowance);

@@ -85,6 +85,40 @@ namespace GameCult.Geometry.Tests
         }
 
         [Test]
+        public void GeometryPrimitives_ContainsHandlesOppositeExtremeFiniteCoordinates()
+        {
+            var circle = new CultCircle(new float2(-1e38f, 0f), 1e37f);
+            circle.Contains(new float2(1e38f, 0f)).Should().BeFalse();
+            var hugeCircle = new CultCircle(new float2(-1e38f, 0f), float.MaxValue);
+            hugeCircle.Contains(new float2(1e38f, 0f)).Should().BeTrue();
+
+            var sphere = new CultSphere(new float3(-1e38f, 0f, 0f), 1e37f);
+            sphere.Contains(new float3(1e38f, 0f, 0f)).Should().BeFalse();
+            var hugeSphere = new CultSphere(new float3(-1e38f, 0f, 0f), float.MaxValue);
+            hugeSphere.Contains(new float3(1e38f, 0f, 0f)).Should().BeTrue();
+        }
+
+        [Test]
+        public void GeometryDomainNode_StableFingerprintDetectsCyclesAndAllowsSharedDagNodes()
+        {
+            var selfCyclic = new CultGeometryDomainNode { Name = "self" };
+            selfCyclic.Children = [selfCyclic];
+            Action selfCycle = () => _ = selfCyclic.StableFingerprint();
+            selfCycle.Should().Throw<InvalidOperationException>();
+
+            var a = new CultGeometryDomainNode { Name = "a" };
+            var b = new CultGeometryDomainNode { Name = "b", Children = [a] };
+            a.Children = [b];
+            Action twoNodeCycle = () => _ = a.StableFingerprint();
+            twoNodeCycle.Should().Throw<InvalidOperationException>();
+
+            var sharedLeaf = new CultGeometryDomainNode { Name = "leaf", Kind = "Leaf" };
+            var dagRoot = new CultGeometryDomainNode { Name = "root", Children = [sharedLeaf, sharedLeaf] };
+            Action validDag = () => _ = dagRoot.StableFingerprint();
+            validDag.Should().NotThrow();
+        }
+
+        [Test]
         public void GeometryDocuments_HandleNullArraysAndNormalizeNegativeZero()
         {
             var domain = new CultGeometryDomainDocument

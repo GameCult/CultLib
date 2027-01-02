@@ -14,7 +14,8 @@ shader semantics.
 
 ## Current Surface
 
-- `float2`, `float3`, `float4`
+- `float2`, `float3`, `float4`, `int2`, `int3`, `int4`, `bool2`, `bool3`, `bool4`,
+  `double2`, `double3`, `float2x2`, `float3x3`, `quaternion`, `rect`
 - component-wise arithmetic
 - scalar-to-vector splats
 - every HLSL swizzle (`xyzw` and `rgba`, repeats readable, non-repeating
@@ -22,6 +23,8 @@ shader semantics.
   `tools/generate-swizzles.ps1`
 - conversions to and from `System.Numerics`
 - `Random`, a compact deterministic XORShift stream with scalar and vector draws
+- `BoundedLeastSquares`, a zero-allocation double-internal primal active-set box-constrained least-squares solver
+- `CultMath.Expr`, an immutable scalar SSA expression graph, canonical builder, and batch evaluator
 - `BatchMath` SoA kernels over `Span<float>` / `ReadOnlySpan<float>` using
   `System.Numerics.Vector<float>` when available, including radial falloff
   acceleration and semi-implicit Euler integration
@@ -184,12 +187,12 @@ CultMath keeps portable DXC outside git under `packages/cultmath/.tools/`:
 .\packages\cultmath\tools\compile-hlsl.ps1
 .\packages\cultmath\tools\get-spirv-cross.ps1
 .\packages\cultmath\tools\compile-hlsl-spirv.ps1 `
-  -ShaderPath E:\Projects\Odin\crates\muninn-move-tracker\shaders\MoveSphereCandidate.comp.hlsl `
-  -OutputPath E:\Projects\Odin\crates\muninn-move-tracker\artifacts\shader\MoveSphereCandidate.comp.spv `
-  -IncludePath E:\Projects\CultLib\packages\cultmath\shaders
+  -ShaderPath <path-to-shader.comp.hlsl> `
+  -OutputPath <path-to-output.comp.spv> `
+  -IncludePath .\packages\cultmath\shaders
 .\packages\cultmath\tools\compile-spirv-metal.ps1 `
-  -SpirvPath E:\Projects\Odin\crates\muninn-move-tracker\artifacts\shader\MoveSphereCandidate.comp.spv `
-  -OutputPath E:\Projects\Odin\crates\muninn-move-tracker\artifacts\shader\MoveSphereCandidate.comp.metal
+  -SpirvPath <path-to-output.comp.spv> `
+  -OutputPath <path-to-output.comp.metal>
 ```
 
 `tools/glsl/build-glsl.sh <outdir>` (Linux, repository root) builds the library GLSL from the HLSL with dxc, SPIRV-Cross and SPIRV-Tools and writes `core.glsl`, `cycles.glsl` and `phacelle.glsl` bodies into `<outdir>`. It does not yet own the committed GLSL; `GlslLowering` still does. `GLSL_DIR=<outdir> tools/device/run-lavapipe.sh` runs that output on lavapipe and compares it with the HLSL results bit for bit instead of judging the committed files. That comparison is in strict form (dxc `-Gis` and a `NoContraction` decoration on every float result of both modules), and a consumer overrides `CULTMATH_MAX_SITES` in the built GLSL the same way as in HLSL: define it before including `core.glsl`.
@@ -207,9 +210,9 @@ toolchain.
 
 The lavapipe conforming run executes every fixture family through the HLSL (dxc) and the committed GLSL
 (glslang) on Mesa lavapipe and judges the results in `GlslMirrorTests.DeviceResultsHoldFixture`. It needs a Linux
-container with apt: from the repo root, `tools/stopgap/ygg-verify.sh <repo> <rev> mcr.microsoft.com/dotnet/sdk:10.0
-'bash packages/cultmath/tools/device/run-lavapipe.sh'`. `WRITE_BOUNDS=1` in front of the script re-records the
-device's bounds file and prints it between `BOUNDS-BEGIN` and `BOUNDS-END`.
+container with apt (for example `mcr.microsoft.com/dotnet/sdk:10.0`) running
+`bash packages/cultmath/tools/device/run-lavapipe.sh` from the repository root. `WRITE_BOUNDS=1` in front of the
+script re-records the device's bounds file and prints it between `BOUNDS-BEGIN` and `BOUNDS-END`.
 
 ## Doctrine
 

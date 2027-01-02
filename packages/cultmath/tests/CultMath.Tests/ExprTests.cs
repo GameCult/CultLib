@@ -635,4 +635,21 @@ public sealed class ExprTests
         Assert.Equal(new[] { "p" }, built.ParamNames);
         Assert.Equal(new[] { BitConverter.SingleToInt32Bits(1.0f) }, built.ParamDefaultBits);
     }
+
+    [Fact]
+    public void CreateRejectsNullArgumentsAndNullElements()
+    {
+        var emptyStrings = Array.Empty<string>();
+        var emptyInts = Array.Empty<int>();
+        var emptyNodes = Array.Empty<ExprNode>();
+
+        Assert.Throws<ArgumentNullException>(() => ExprGraph.Create(ExprGraph.FormatVersion, null!, emptyStrings, emptyInts, emptyStrings, emptyInts, emptyNodes));
+        Assert.Throws<ArgumentNullException>(() => ExprGraph.Create(ExprGraph.FormatVersion, emptyStrings, null!, emptyInts, emptyStrings, emptyInts, emptyNodes));
+        Assert.Throws<ArgumentNullException>(() => ExprGraph.Create(ExprGraph.FormatVersion, emptyStrings, emptyStrings, null!, emptyStrings, emptyInts, emptyNodes));
+        Assert.Throws<ArgumentNullException>(() => ExprGraph.Create(ExprGraph.FormatVersion, emptyStrings, emptyStrings, emptyInts, null!, emptyInts, emptyNodes));
+        Assert.Throws<ArgumentNullException>(() => ExprGraph.Create(ExprGraph.FormatVersion, emptyStrings, emptyStrings, emptyInts, emptyStrings, null!, emptyNodes));
+        Assert.Throws<ArgumentNullException>(() => ExprGraph.Create(ExprGraph.FormatVersion, emptyStrings, emptyStrings, emptyInts, emptyStrings, emptyInts, null!));
+        Assert.Throws<ArgumentNullException>(() => ExprGraph.Create(ExprGraph.FormatVersion, new string[] { null! }, emptyStrings, emptyInts, emptyStrings, emptyInts, emptyNodes));
+        Assert.Throws<ArgumentNullException>(() => ExprGraph.Create(ExprGraph.FormatVersion, emptyStrings, emptyStrings, emptyInts, emptyStrings, emptyInts, new ExprNode[] { null! }));
+    }
 }
