@@ -4,14 +4,16 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using GameCult.Caching;
 using GameCult.Logging;
 using Isopoh.Cryptography.Argon2;
-using LiteNetLib;
 using MessagePack;
 using R3;
 
@@ -24,6 +26,15 @@ namespace GameCult.Networking
     {
         private const string UsernamePattern = @"^[A-Za-z0-9]+(?:[ _-][A-Za-z0-9]+)*$";
         private const int DefaultPort = 3075;
+        private const uint DefaultConnectionId = 0x43554c54;
+        private const int DefaultMaxFragmentBytes = 1024;
+        private const int DefaultMaxPendingReliablePackets = 256;
+        private const int DefaultMaxFragmentsPerSet = 4096;
+        private const int DefaultMaxPeers = 1024;
+        private const long DefaultPeerTimeoutMs = 30_000;
+        private const long DefaultResendDelayMs = 25;
+        private static readonly byte[] SessionExpiredReason = Encoding.UTF8.GetBytes("session expired");
+        private static readonly byte[] ServerStoppedReason = Encoding.UTF8.GetBytes("server stopped");
         private const int MinPasswordLength = 8;
         private const int MaxPasswordLength = 1024;
         private const int MaxEmailLength = 320;
@@ -40,7 +51,7 @@ namespace GameCult.Networking
         private static readonly string DummyArgon2Hash = Argon2.Hash("cultnet-dummy-timing-guard-password", memoryCost: PasswordHashMemoryCost);
 
         private readonly ConcurrentDictionary<Type, Delegate> _messageDelegates = new();
-        private readonly ConcurrentDictionary<Type, Delegate> _cultNetMessageDelegates = new();
+        private readonly ConcurrentDictionary<Type, Delegate> _legacyServerPeerMessageDelegates = new();
         private readonly ConcurrentDictionary<Type, Delegate> _cultNetServerPeerMessageDelegates = new();
         private readonly ConcurrentDictionary<Delegate, Delegate> _cultNetSchemaPeerAdapters = new();
         private readonly ConcurrentDictionary<long, User> _users = new();
@@ -52,7 +63,10 @@ namespace GameCult.Networking
         private readonly IDisposable _cleanupSubscription;
         private readonly CultCache _database;
         private readonly ServerSecurityOptions _security;
-        private NetManager? _netManager;
+        private Socket? _socket;
+        private CultNetRudpSocketTransportServer? _transport;
+        private CancellationTokenSource? _pumpCts;
+        private Thread? _pumpThread;
         private Stopwatch? _timer;
         private ILogger _logger = new NullLogger();
         private bool _disposed;
@@ -86,19 +100,29 @@ namespace GameCult.Networking
         /// </summary>
         public int Port { get; set; } = DefaultPort;
 
+        /// <summary>
+        /// Gets or sets the RUDP connection identifier accepted by this server.
+        /// </summary>
+        public uint ConnectionId { get; set; } = DefaultConnectionId;
+
+        internal CultNetRudpSocketTransportServer? Transport => _transport;
+
         private float Time => (float)(_timer?.Elapsed.TotalSeconds ?? 0d);
 
         /// <summary>
-        /// Gets a transport profile describing the server's LiteNetLib production lane.
+        /// Gets a transport profile describing the server's RUDP production lane.
         /// </summary>
-        public CultNetTransportProfile TransportProfile => CultNetTransportProfiles.CreateLiteNetLib(
-            "csharp-server",
-            new LiteNetLibTransportProfileOptions
-            {
-                TransportId = "litenetlib-server",
-                Host = "0.0.0.0",
-                Port = Port
-            });
+        public CultNetTransportProfile TransportProfile =>
+            _transport?.Profile ?? CultNetTransportProfiles.CreateRudp(
+                "csharp-server",
+                new RudpTransportProfileOptions
+                {
+                    TransportId = "rudp-server",
+                    Host = "0.0.0.0",
+                    Port = Port,
+                    MaxFragmentBytes = DefaultMaxFragmentBytes,
+                    MaxPendingReliablePackets = DefaultMaxPendingReliablePackets
+                });
 
         /// <summary>
         /// Initializes a new server instance over the supplied cache.
@@ -110,33 +134,33 @@ namespace GameCult.Networking
             _database = cache;
             _security = security ?? ServerSecurityOptions.FromEnvironment();
             LogSensitivePayloads = false;
-            AddMessageListener<ChangeNameMessage>(async message =>
+            AddMessageListener<ChangeNameMessage>(async (message, serverPeer) =>
             {
                 try
                 {
-                    if (message?.Peer == null)
+                    if (message == null || serverPeer.TransportPeer == null)
                     {
                         return;
                     }
 
                     if (string.IsNullOrEmpty(message.Name) || !IsValidUsername(message.Name))
                     {
-                        SendLegacy(message.Peer, new ErrorMessage { Error = "Username Invalid" });
+                        SendLegacy(serverPeer.TransportPeer, new ErrorMessage { Error = "Username Invalid" });
                         return;
                     }
 
                     if (_database.GetByName<PlayerData>(message.Name) != null)
                     {
-                        SendLegacy(message.Peer, new ErrorMessage { Error = "Username Taken" });
+                        SendLegacy(serverPeer.TransportPeer, new ErrorMessage { Error = "Username Taken" });
                         return;
                     }
 
-                    if (_users.TryGetValue(message.Peer.Id, out var user))
+                    if (_users.TryGetValue(serverPeer.TransportPeer.PeerId, out var user))
                     {
                         var data = SessionData(user);
                         if (data == null)
                         {
-                            SendLegacy(message.Peer, new ErrorMessage { Error = "User Not Verified" });
+                            SendLegacy(serverPeer.TransportPeer, new ErrorMessage { Error = "User Not Verified" });
                             return;
                         }
 
@@ -295,7 +319,7 @@ namespace GameCult.Networking
         public void ClearMessageListeners()
         {
             _messageDelegates.Clear();
-            _cultNetMessageDelegates.Clear();
+            _legacyServerPeerMessageDelegates.Clear();
             _cultNetServerPeerMessageDelegates.Clear();
         }
 
@@ -317,38 +341,29 @@ namespace GameCult.Networking
         }
 
         /// <summary>
-        /// Adds a listener for a specific authenticated message type.
+        /// Adds a peer-aware listener for a specific authenticated legacy message type.
         /// </summary>
-        public void On<T>(Action<T> callback) where T : Message
+        /// <typeparam name="T">The message type to subscribe to.</typeparam>
+        /// <param name="callback">The callback to invoke when the message is received.</param>
+        public void AddMessageListener<T>(Func<T, CultNetServerPeer, Task> callback) where T : Message
         {
-            AddMessageListener(callback);
-        }
-
-        /// <summary>
-        /// Adds a listener for a modern CultNet schema-v0 message type.
-        /// </summary>
-        public void AddCultNetMessageListener<T>(Func<T, NetPeer, Task> callback) where T : ICultNetSchemaMessage
-        {
+            if (callback == null) throw new ArgumentNullException(nameof(callback));
             var type = typeof(T);
-            _cultNetMessageDelegates.AddOrUpdate(type,
+            _legacyServerPeerMessageDelegates.AddOrUpdate(type,
                 _ => callback,
                 (t, current) =>
                 {
-                    var combined = Delegate.Combine(current, callback) as Func<T, NetPeer, Task>;
+                    var combined = Delegate.Combine(current, callback) as Func<T, CultNetServerPeer, Task>;
                     return combined ?? throw new InvalidOperationException($"Failed to combine delegates for {t.Name}");
                 });
         }
 
         /// <summary>
-        /// Adds a listener for a modern CultNet schema-v0 message type.
+        /// Adds a listener for a specific authenticated message type.
         /// </summary>
-        public void AddCultNetMessageListener<T>(Action<T, NetPeer> callback) where T : ICultNetSchemaMessage
+        public void On<T>(Action<T> callback) where T : Message
         {
-            AddCultNetMessageListener<T>((message, peer) =>
-            {
-                callback(message, peer);
-                return Task.CompletedTask;
-            });
+            AddMessageListener(callback);
         }
 
         /// <summary>
@@ -381,22 +396,6 @@ namespace GameCult.Networking
         }
 
         /// <summary>
-        /// Adds a listener for a modern CultNet schema-v0 message type.
-        /// </summary>
-        public void OnCultNet<T>(Func<T, NetPeer, Task> callback) where T : ICultNetSchemaMessage
-        {
-            AddCultNetMessageListener(callback);
-        }
-
-        /// <summary>
-        /// Adds a listener for a modern CultNet schema-v0 message type.
-        /// </summary>
-        public void OnCultNet<T>(Action<T, NetPeer> callback) where T : ICultNetSchemaMessage
-        {
-            AddCultNetMessageListener(callback);
-        }
-
-        /// <summary>
         /// Adds a transport-aware listener for a modern CultNet schema-v0 message type.
         /// </summary>
         public void OnCultNet<T>(Func<T, CultNetServerPeer, Task> callback)
@@ -425,42 +424,64 @@ namespace GameCult.Networking
         }
 
         /// <summary>
-        /// Sends a legacy GameCult.Networking union message through this server's per-peer LiteNetLib adapter.
+        /// Sends a legacy GameCult.Networking union message to a connected RUDP peer.
         /// </summary>
-        public void Send(NetPeer? peer, Message message)
+        public void Send(CultNetRudpSocketServerPeer? peer, Message message)
         {
             SendLegacy(peer, message);
         }
 
         /// <summary>
-        /// Sends a CultNet schema-v0 message through this server's per-peer LiteNetLib adapter.
+        /// Sends a CultNet schema-v0 message to a connected RUDP peer.
         /// </summary>
-        public void SendCultNet<T>(NetPeer? peer, T message)
+        public void SendCultNet<T>(CultNetRudpSocketServerPeer? peer, T message)
             where T : ICultNetSchemaMessage
         {
             SendSchema(peer, message);
         }
 
         /// <summary>
-        /// Gets the transport-aware server peer context for a connected LiteNetLib peer.
+        /// Gets the transport-aware server peer context for a connected RUDP peer.
         /// </summary>
-        public CultNetServerPeer GetPeerContext(NetPeer peer)
+        public CultNetServerPeer GetPeerContext(CultNetRudpSocketServerPeer peer)
         {
             if (peer == null) throw new ArgumentNullException(nameof(peer));
-            var user = _users.GetOrAdd(
-                peer.Id,
-                _ => new User { Peer = peer, Transport = new LiteNetLibTransportConnection(peer) });
+            var user = GetOrCreateUser(peer);
             return CreateServerPeer(peer, user);
         }
 
-        private CultNetServerPeer CreateServerPeer(NetPeer peer, User user)
+        private User GetOrCreateUser(CultNetRudpSocketServerPeer peer)
         {
-            user.Transport ??= new LiteNetLibTransportConnection(peer);
-            var authenticatedUsername = SessionData(user)?.Username;
-            var authenticatedPlayerId = string.IsNullOrWhiteSpace(authenticatedUsername)
+            var user = _users.GetOrAdd(peer.PeerId, _ => new User
+            {
+                Peer = peer,
+                ReceiptChannel = CreateReceiptChannel(peer)
+            });
+            user.ReceiptChannel ??= CreateReceiptChannel(peer);
+            return user;
+        }
+
+        private CultNetWriteReceiptChannel CreateReceiptChannel(CultNetRudpSocketServerPeer peer) =>
+            new(
+                message => SendSchema(peer, message),
+                () => EndPeerSession(peer, RudpCultNetSchemaServer.WriteAnswerFailedReason));
+
+        private CultNetServerPeer CreateServerPeer(CultNetRudpSocketServerPeer peer, User? user)
+        {
+            var receiptChannel = user?.ReceiptChannel ?? CreateReceiptChannel(peer);
+            var authenticatedUsername = user != null ? SessionData(user)?.Username : null;
+            var authenticatedPlayerId = user == null || string.IsNullOrWhiteSpace(authenticatedUsername)
                 ? Guid.Empty
                 : user.PlayerId;
-            return new CultNetServerPeer(peer, user.Transport, authenticatedPlayerId, authenticatedUsername);
+            return new CultNetServerPeer(
+                peer,
+                receiptChannel,
+                () => _transport?.Stats ?? new CultNetTransportStats(),
+                message => SendLegacy(peer, message),
+                message => SendSchema(peer, message),
+                () => EndPeerSession(peer, RudpCultNetSchemaServer.WriteAnswerFailedReason),
+                authenticatedPlayerId,
+                authenticatedUsername);
         }
 
         /// <summary>
@@ -473,7 +494,14 @@ namespace GameCult.Networking
             if (_messageDelegates.TryGetValue(typeof(T), out var currentDelegate))
             {
                 var newDelegate = Delegate.Remove(currentDelegate, callback) as Action<T>;
-                _messageDelegates[typeof(T)] = newDelegate!;
+                if (newDelegate == null)
+                {
+                    _messageDelegates.TryRemove(typeof(T), out _);
+                }
+                else
+                {
+                    _messageDelegates[typeof(T)] = newDelegate;
+                }
             }
         }
 
@@ -495,19 +523,6 @@ namespace GameCult.Networking
                 callback = adapter;
             }
 
-            if (_cultNetMessageDelegates.TryGetValue(typeof(T), out var currentDelegate))
-            {
-                var newDelegate = Delegate.Remove(currentDelegate, callback);
-                if (newDelegate == null)
-                {
-                    _cultNetMessageDelegates.TryRemove(typeof(T), out _);
-                }
-                else
-                {
-                    _cultNetMessageDelegates[typeof(T)] = newDelegate;
-                }
-            }
-
             if (_cultNetServerPeerMessageDelegates.TryGetValue(typeof(T), out var currentServerPeerDelegate))
             {
                 var newDelegate = Delegate.Remove(currentServerPeerDelegate, callback);
@@ -523,16 +538,45 @@ namespace GameCult.Networking
         }
 
         /// <summary>
-        /// Stops the underlying LiteNetLib server.
+        /// Stops the underlying RUDP server.
         /// </summary>
         public void Stop()
         {
-            _netManager?.Stop();
-            _netManager = null;
+            var cts = _pumpCts;
+            var pumpThread = _pumpThread;
+            var transport = _transport;
+            _pumpCts = null;
+            _pumpThread = null;
+            _transport = null;
+            _socket = null;
+
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch (ObjectDisposedException) { }
+            }
+
+            if (pumpThread != null && pumpThread != Thread.CurrentThread)
+            {
+                pumpThread.Join(TimeSpan.FromMilliseconds(500));
+            }
+
+            if (transport != null)
+            {
+                transport.PeerDisconnected -= OnTransportPeerDisconnected;
+                transport.Dispose();
+            }
+
+            cts?.Dispose();
+
+            foreach (var entry in _users.ToArray())
+            {
+                entry.Value.Disconnected = true;
+            }
+            _users.Clear();
         }
 
         /// <summary>
-        /// Starts listening for connections and configures message handlers.
+        /// Starts listening for RUDP connections and configures message handlers.
         /// </summary>
         public void Start()
         {
@@ -544,188 +588,265 @@ namespace GameCult.Networking
             Stop();
             _timer = Stopwatch.StartNew();
 
-            var listener = new EventBasedNetListener();
-            _netManager = new NetManager(listener)
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.Bind(new IPEndPoint(IPAddress.Any, Port));
+            Port = ((IPEndPoint)socket.LocalEndPoint!).Port;
+
+            var transport = new CultNetRudpSocketTransportServer(new CultNetRudpSocketTransportServerOptions
             {
-                UnsyncedEvents = true,
-                NatPunchEnabled = true
-            };
-            _netManager.Start(Port);
-            Port = _netManager.LocalPort;
+                RuntimeId = "csharp-server",
+                Socket = socket,
+                ConnectionId = ConnectionId,
+                ResendDelayMs = DefaultResendDelayMs,
+                TransportId = "rudp-server",
+                MaxFragmentBytes = DefaultMaxFragmentBytes,
+                MaxPendingReliablePackets = DefaultMaxPendingReliablePackets,
+                MaxFragmentsPerSet = DefaultMaxFragmentsPerSet,
+                MaxPeers = DefaultMaxPeers,
+                PeerTimeoutMs = DefaultPeerTimeoutMs,
+                ShouldAcceptPeer = remote => remote is not IPEndPoint ip || CheckConnectionRateLimit(ip.Address.ToString())
+            });
+            transport.PeerDisconnected += OnTransportPeerDisconnected;
 
-            listener.NetworkErrorEvent += (point, code) => Logger.LogInfo($"{point.Address}: Error {code}");
-
-            listener.ConnectionRequestEvent += request =>
+            _socket = socket;
+            _transport = transport;
+            _pumpCts = new CancellationTokenSource();
+            var token = _pumpCts.Token;
+            _pumpThread = new Thread(() => Pump(transport, token))
             {
-                if (CheckConnectionRateLimit(request.RemoteEndPoint.Address.ToString()))
-                {
-                    request.AcceptIfKey(_security.ConnectionKey);
-                }
-                else
-                {
-                    request.Reject();
-                }
+                IsBackground = true,
+                Name = "CultNet RUDP server pump"
             };
-
-            listener.PeerConnectedEvent += peer =>
-            {
-                Logger.LogInfo($"User Connected: {peer.Address}");
-                var newUser = new User { Peer = peer, Transport = new LiteNetLibTransportConnection(peer) };
-                _users.AddOrUpdate(
-                    peer.Id,
-                    newUser,
-                    (_, existing) =>
-                    {
-                        if (!ReferenceEquals(existing.Peer, peer))
-                        {
-                            existing.Disconnected = true;
-                            return newUser;
-                        }
-
-                        return existing;
-                    });
-            };
-
-            listener.PeerDisconnectedEvent += (peer, info) =>
-            {
-                Logger.LogInfo($"User Disconnected: {peer.Address}");
-                CultNetServerPeer context;
-                if (_users.TryGetValue(peer.Id, out var existingUser) &&
-                    ReferenceEquals(existingUser.Peer, peer) &&
-                    ((ICollection<KeyValuePair<long, User>>)_users).Remove(new KeyValuePair<long, User>(peer.Id, existingUser)))
-                {
-                    context = CreateServerPeer(peer, existingUser);
-                    existingUser.Disconnected = true;
-                }
-                else
-                {
-                    context = new CultNetServerPeer(peer, new LiteNetLibTransportConnection(peer));
-                }
-                PeerDisconnected?.Invoke(context);
-            };
-
-            listener.NetworkLatencyUpdateEvent += (peer, latency) =>
-            {
-                if (_users.TryGetValue(peer.Id, out var user))
-                {
-                    user.Latency = latency;
-                }
-            };
-
-            listener.NetworkReceiveEvent += async (peer, reader, channel, method) =>
-            {
-                try
-                {
-                    if (peer.ConnectionState != ConnectionState.Connected)
-                    {
-                        return;
-                    }
-
-                    var bytes = reader.GetRemainingBytes();
-                    var user = TryAdmitReceiveUser(peer);
-                    if (user == null)
-                    {
-                        return;
-                    }
-                    user.Transport ??= new LiteNetLibTransportConnection(peer);
-                    var transport = user.Transport;
-                    var frame = transport.Receive(bytes);
-                    if (string.Equals(frame.ChannelId, "schema", StringComparison.Ordinal))
-                    {
-                        var cultNetMessage = LiteNetLibTransportConnection.DecodeSchema(frame);
-                        Logger.LogDebug($"Received CultNet schema message {cultNetMessage.SchemaVersion}");
-                        if (transport.RefuseUnreliableWrite(cultNetMessage, method)) return;
-                        await HandleCultNetSchemaMessageAsync(peer, user, cultNetMessage).ConfigureAwait(false);
-                        return;
-                    }
-
-                    Message message;
-                    try
-                    {
-                        message = LiteNetLibTransportConnection.DecodeLegacy(frame);
-                    }
-                    catch (Exception ex) when (transport.WriteReceipts != null)
-                    {
-                        // A frame that decodes on neither channel is classed legacy, so this is where an unreadable frame lands.
-                        // A receipt-capable peer is told which frame was unreadable (by its id, if the frame still holds one).
-                        Logger.LogWarning($"CultNet frame unreadable: {ex.Message}");
-                        transport.AnswerUnreadableSchemaFrame(frame.Payload);
-                        return;
-                    }
-
-                    if (LogSensitivePayloads)
-                    {
-                        Logger.LogDebug($"Received message: {MessagePackSerializer.ConvertToJson(new ReadOnlyMemory<byte>(frame.Payload))}");
-                    }
-                    else
-                    {
-                        Logger.LogDebug($"Received message {message?.GetType().Name ?? "unknown"}");
-                    }
-                    if (message == null)
-                    {
-                        return;
-                    }
-
-                    message.Peer = peer;
-                    if (message is LoginMessage or RegisterMessage or VerifyMessage)
-                    {
-                        if (IsVerified(user))
-                        {
-                            await SendSessionTokenAsync(peer, user, user.PlayerId, expectedSessionVersion: user.SessionVersion).ConfigureAwait(false);
-                            return;
-                        }
-
-                        if (!CheckAuthRateLimit(peer.Address.ToString()))
-                        {
-                            SendLegacy(peer, new ErrorMessage { Error = "Too Many Attempts" });
-                            return;
-                        }
-
-                        switch (message)
-                        {
-                            case RegisterMessage register:
-                                await HandleRegisterAsync(peer, user, register).ConfigureAwait(false);
-                                break;
-                            case VerifyMessage verify:
-                                await HandleVerifyAsync(peer, user, verify).ConfigureAwait(false);
-                                break;
-                            case LoginMessage login:
-                                await HandleLoginAsync(peer, user, login).ConfigureAwait(false);
-                                break;
-                        }
-                    }
-                    else if (IsVerified(user))
-                    {
-                        if (_messageDelegates.TryGetValue(message.GetType(), out var del) && del != null)
-                        {
-                            del.DynamicInvoke(message);
-                        }
-                        else
-                        {
-                            Logger.LogWarning($"No listener for {message.GetType().Name}");
-                        }
-
-                        await RefreshSessionIfNeededAsync(peer, user).ConfigureAwait(false);
-                        if (IsActiveUser(peer, user) && IsVerified(user))
-                        {
-                            user.SessionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
-                        }
-                    }
-                    else
-                    {
-                        SendLegacy(peer, new ErrorMessage { Error = "User Not Verified" });
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Logger.LogError($"Message processing failed: {ex.Message}");
-                }
-            };
+            _pumpThread.Start();
 
             Logger.LogInfo($"Server started on port {Port}.");
         }
 
-        private async Task HandleCultNetSchemaMessageAsync(NetPeer peer, User user, ICultNetSchemaMessage message)
+        private void Pump(CultNetRudpSocketTransportServer transport, CancellationToken token)
+        {
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    var consumed = 0;
+                    while (consumed < 256 && !token.IsCancellationRequested && transport.TryReceiveOnce(out var delivered))
+                    {
+                        consumed++;
+                        if (delivered != null)
+                        {
+                            EnqueuePeerDispatch(transport, delivered, token);
+                        }
+                    }
+
+                    transport.PollResends();
+                    if (consumed == 0)
+                    {
+                        Thread.Sleep(1);
+                    }
+                }
+            }
+            catch (ObjectDisposedException) when (token.IsCancellationRequested || _disposed)
+            {
+            }
+            catch (SocketException) when (token.IsCancellationRequested || _disposed)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError($"Server RUDP pump failed: {ex.Message}");
+            }
+        }
+
+        private void EnqueuePeerDispatch(
+            CultNetRudpSocketTransportServer transport,
+            CultNetRudpSocketServerFrame delivered,
+            CancellationToken token)
+        {
+            var peer = delivered.Peer;
+            var user = TryAdmitReceiveUser(peer);
+            if (user == null)
+            {
+                return;
+            }
+
+            lock (user.DispatchGate)
+            {
+                var previous = user.DispatchTail;
+                user.DispatchTail = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await previous.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+
+                    if (!token.IsCancellationRequested &&
+                        ReferenceEquals(_transport, transport) &&
+                        IsActiveUser(peer, user))
+                    {
+                        await DispatchFrameAsync(peer, user, delivered.Frame).ConfigureAwait(false);
+                    }
+                }, CancellationToken.None);
+            }
+        }
+
+        private void OnTransportPeerDisconnected(CultNetRudpSocketServerPeer peer)
+        {
+            Logger.LogInfo($"User Disconnected: {peer.RemoteEndPoint}");
+            CultNetServerPeer context;
+            if (_users.TryGetValue(peer.PeerId, out var existingUser) &&
+                ReferenceEquals(existingUser.Peer, peer) &&
+                ((ICollection<KeyValuePair<long, User>>)_users).Remove(new KeyValuePair<long, User>(peer.PeerId, existingUser)))
+            {
+                context = CreateServerPeer(peer, existingUser);
+                existingUser.Disconnected = true;
+            }
+            else
+            {
+                context = CreateServerPeer(peer, null);
+            }
+
+            PeerDisconnected?.Invoke(context);
+        }
+
+        private async Task DispatchFrameAsync(
+            CultNetRudpSocketServerPeer peer,
+            User user,
+            CultNetTransportFrame frame)
+        {
+            try
+            {
+                if (!IsActiveUser(peer, user) || !peer.Connected)
+                {
+                    return;
+                }
+
+                if (CultNetFrameClassifier.TryDeserializeCultNet(frame.Payload, out var cultNetMessage))
+                {
+                    Logger.LogDebug($"Received CultNet schema message {cultNetMessage.SchemaVersion}");
+                    var isReliableNonSequenced = frame.Reliable && !frame.Sequenced;
+                    if (user.ReceiptChannel!.RefuseUnreliableWrite(cultNetMessage, isReliableNonSequenced))
+                    {
+                        return;
+                    }
+
+                    await HandleCultNetSchemaMessageAsync(peer, user, cultNetMessage).ConfigureAwait(false);
+                    return;
+                }
+
+                Message message;
+                try
+                {
+                    message = MessageSerialization.Deserialize<Message>(frame.Payload);
+                }
+                catch (Exception ex)
+                {
+                    if (user.ReceiptChannel?.WriteReceipts != null)
+                    {
+                        // A frame that decodes on neither channel is classed legacy, so this is where an unreadable frame lands.
+                        // A receipt-capable peer is told which frame was unreadable (by its id, if the frame still holds one).
+                        Logger.LogWarning($"CultNet frame unreadable: {ex.Message}");
+                        user.ReceiptChannel.AnswerUnreadableSchemaFrame(frame.Payload);
+                    }
+                    else
+                    {
+                        Logger.LogError($"Message processing failed: {ex.Message}");
+                    }
+
+                    return;
+                }
+
+                if (LogSensitivePayloads)
+                {
+                    Logger.LogDebug($"Received message: {MessagePackSerializer.ConvertToJson(new ReadOnlyMemory<byte>(frame.Payload))}");
+                }
+                else
+                {
+                    Logger.LogDebug($"Received message {message?.GetType().Name ?? "unknown"}");
+                }
+
+                if (message == null)
+                {
+                    return;
+                }
+
+                if (message is LoginMessage or RegisterMessage or VerifyMessage)
+                {
+                    if (IsVerified(user))
+                    {
+                        await SendSessionTokenAsync(peer, user, user.PlayerId, expectedSessionVersion: user.SessionVersion).ConfigureAwait(false);
+                        return;
+                    }
+
+                    var remoteIp = (peer.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? string.Empty;
+                    if (!CheckAuthRateLimit(remoteIp))
+                    {
+                        SendLegacy(peer, new ErrorMessage { Error = "Too Many Attempts" });
+                        return;
+                    }
+
+                    switch (message)
+                    {
+                        case RegisterMessage register:
+                            await HandleRegisterAsync(peer, user, register).ConfigureAwait(false);
+                            break;
+                        case VerifyMessage verify:
+                            await HandleVerifyAsync(peer, user, verify).ConfigureAwait(false);
+                            break;
+                        case LoginMessage login:
+                            await HandleLoginAsync(peer, user, login).ConfigureAwait(false);
+                            break;
+                    }
+                }
+                else if (IsVerified(user))
+                {
+                    var dispatched = false;
+                    if (_messageDelegates.TryGetValue(message.GetType(), out var del) && del != null)
+                    {
+                        del.DynamicInvoke(message);
+                        dispatched = true;
+                    }
+
+                    if (_legacyServerPeerMessageDelegates.TryGetValue(message.GetType(), out var serverPeerDel) && serverPeerDel != null)
+                    {
+                        var serverPeer = CreateServerPeer(peer, user);
+                        foreach (var listener in serverPeerDel.GetInvocationList())
+                        {
+                            var result = listener.DynamicInvoke(message, serverPeer);
+                            if (result is Task task)
+                            {
+                                await task.ConfigureAwait(false);
+                            }
+                        }
+
+                        dispatched = true;
+                    }
+
+                    if (!dispatched)
+                    {
+                        Logger.LogWarning($"No listener for {message.GetType().Name}");
+                    }
+
+                    await RefreshSessionIfNeededAsync(peer, user).ConfigureAwait(false);
+                    if (IsActiveUser(peer, user) && IsVerified(user))
+                    {
+                        user.SessionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
+                    }
+                }
+                else
+                {
+                    SendLegacy(peer, new ErrorMessage { Error = "User Not Verified" });
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError($"Message processing failed: {ex.Message}");
+            }
+        }
+
+        private async Task HandleCultNetSchemaMessageAsync(CultNetRudpSocketServerPeer peer, User user, ICultNetSchemaMessage message)
         {
             if (!IsVerified(user) && !CanProcessBeforeVerification(message))
             {
@@ -734,23 +855,9 @@ namespace GameCult.Networking
             }
 
             var handled = false;
-            if (_cultNetMessageDelegates.TryGetValue(message.GetType(), out var del) && del != null)
-            {
-                foreach (var listener in del.GetInvocationList())
-                {
-                    var result = listener.DynamicInvoke(message, peer);
-                    if (result is Task task)
-                    {
-                        await task.ConfigureAwait(false);
-                    }
-                }
-
-                handled = true;
-            }
-
             if (_cultNetServerPeerMessageDelegates.TryGetValue(message.GetType(), out var serverPeerDel) && serverPeerDel != null)
             {
-                if (!IsActiveUser(peer, user) || peer.ConnectionState != ConnectionState.Connected)
+                if (!IsActiveUser(peer, user) || !peer.Connected)
                 {
                     return;
                 }
@@ -821,7 +928,7 @@ namespace GameCult.Networking
             Stop();
         }
 
-        private async Task HandleRegisterAsync(NetPeer peer, User user, RegisterMessage register)
+        private async Task HandleRegisterAsync(CultNetRudpSocketServerPeer peer, User user, RegisterMessage register)
         {
             string? name;
             string? email;
@@ -884,7 +991,7 @@ namespace GameCult.Networking
             await SendSessionTokenAsync(peer, user, newUserData).ConfigureAwait(false);
         }
 
-        private async Task HandleVerifyAsync(NetPeer peer, User user, VerifyMessage verify)
+        private async Task HandleVerifyAsync(CultNetRudpSocketServerPeer peer, User user, VerifyMessage verify)
         {
             string? token;
             try
@@ -923,7 +1030,7 @@ namespace GameCult.Networking
             await SendSessionTokenAsync(peer, user, player, expectedSessionVersion: sessionVersion).ConfigureAwait(false);
         }
 
-        private async Task HandleLoginAsync(NetPeer peer, User user, LoginMessage login)
+        private async Task HandleLoginAsync(CultNetRudpSocketServerPeer peer, User user, LoginMessage login)
         {
             string? auth;
             string? password;
@@ -969,10 +1076,10 @@ namespace GameCult.Networking
             await SendSessionTokenAsync(peer, user, userData).ConfigureAwait(false);
         }
 
-        private bool IsActiveUser(NetPeer peer, User expectedUser) =>
+        private bool IsActiveUser(CultNetRudpSocketServerPeer peer, User expectedUser) =>
             !expectedUser.Disconnected &&
             ReferenceEquals(expectedUser.Peer, peer) &&
-            _users.TryGetValue(peer.Id, out var current) &&
+            _users.TryGetValue(peer.PeerId, out var current) &&
             ReferenceEquals(current, expectedUser);
 
         private bool IsVerified(User? user)
@@ -1000,16 +1107,16 @@ namespace GameCult.Networking
             return player != null && player.SessionVersion == user.SessionVersion ? player : null;
         }
 
-        internal User? TryAdmitReceiveUser(NetPeer peer)
+        internal User? TryAdmitReceiveUser(CultNetRudpSocketServerPeer peer)
         {
-            var user = _users.GetOrAdd(peer.Id, _ => new User { Peer = peer, Transport = new LiteNetLibTransportConnection(peer) });
+            var user = GetOrCreateUser(peer);
             if (!ReferenceEquals(user.Peer, peer))
             {
                 return null;
             }
-            if (user.Disconnected || peer.ConnectionState != ConnectionState.Connected)
+            if (user.Disconnected || !peer.Connected)
             {
-                ((ICollection<KeyValuePair<long, User>>)_users).Remove(new KeyValuePair<long, User>(peer.Id, user));
+                ((ICollection<KeyValuePair<long, User>>)_users).Remove(new KeyValuePair<long, User>(peer.PeerId, user));
                 return null;
             }
             return user;
@@ -1040,10 +1147,13 @@ namespace GameCult.Networking
                 var unverifiedTimedOut = user.PlayerId == Guid.Empty && now - user.ConnectedAtUtc > UnverifiedPeerTimeout;
                 if (sessionExpired || unverifiedTimedOut)
                 {
-                    if (_users.TryRemove(entry.Key, out var removed))
+                    if (_transport != null && user.Peer != null)
+                    {
+                        EndPeerSession(user.Peer, SessionExpiredReason);
+                    }
+                    else if (_users.TryRemove(entry.Key, out var removed))
                     {
                         removed.Disconnected = true;
-                        removed.Peer.Disconnect();
                     }
                 }
             }
@@ -1054,7 +1164,7 @@ namespace GameCult.Networking
         }
 
         private Task SendSessionTokenAsync(
-            NetPeer peer,
+            CultNetRudpSocketServerPeer peer,
             User expectedUser,
             Guid playerId,
             long? expectedSessionVersion = null,
@@ -1074,7 +1184,7 @@ namespace GameCult.Networking
         }
 
         private async Task SendSessionTokenAsync(
-            NetPeer peer,
+            CultNetRudpSocketServerPeer peer,
             User expectedUser,
             PlayerData player,
             long? expectedSessionVersion = null,
@@ -1149,7 +1259,7 @@ namespace GameCult.Networking
             });
         }
 
-        private async Task RefreshSessionIfNeededAsync(NetPeer peer, User user)
+        private async Task RefreshSessionIfNeededAsync(CultNetRudpSocketServerPeer peer, User user)
         {
             if (!IsActiveUser(peer, user) || user.PlayerId == Guid.Empty)
             {
@@ -1165,55 +1275,75 @@ namespace GameCult.Networking
             await SendSessionTokenAsync(peer, user, user.PlayerId, expectedSessionVersion: user.SessionVersion, onlyIfRefreshNeeded: true).ConfigureAwait(false);
         }
 
-        private void SendLegacy(NetPeer? peer, Message message)
+        private void SendLegacy(CultNetRudpSocketServerPeer? peer, Message message)
         {
-            if (peer == null)
+            if (peer == null || message == null)
             {
                 return;
             }
 
-            if (_users.TryGetValue(peer.Id, out var user))
+            var transport = _transport;
+            if (transport == null)
+            {
+                return;
+            }
+
+            if (_users.TryGetValue(peer.PeerId, out var user))
             {
                 if (user.Disconnected || !ReferenceEquals(user.Peer, peer))
                 {
                     return;
                 }
 
-                user.Transport ??= new LiteNetLibTransportConnection(peer);
-                user.Transport.SendLegacy(message);
+                transport.SendSchema(peer, MessageSerialization.Serialize(message));
                 return;
             }
 
-            if (peer.ConnectionState == ConnectionState.Connected)
+            if (peer.Connected)
             {
-                GetPeerContext(peer).Send(message);
+                transport.SendSchema(peer, MessageSerialization.Serialize(message));
             }
         }
 
-        private void SendSchema<T>(NetPeer? peer, T message)
+        private void SendSchema<T>(CultNetRudpSocketServerPeer? peer, T message)
             where T : ICultNetSchemaMessage
         {
-            if (peer == null)
+            if (peer == null || message == null)
             {
                 return;
             }
 
-            if (_users.TryGetValue(peer.Id, out var user))
+            var transport = _transport;
+            if (transport == null)
+            {
+                return;
+            }
+
+            if (_users.TryGetValue(peer.PeerId, out var user))
             {
                 if (user.Disconnected || !ReferenceEquals(user.Peer, peer))
                 {
                     return;
                 }
 
-                user.Transport ??= new LiteNetLibTransportConnection(peer);
-                user.Transport.SendSchema(message);
+                transport.SendSchemaMessage(peer, message);
                 return;
             }
 
-            if (peer.ConnectionState == ConnectionState.Connected)
+            if (peer.Connected)
             {
-                GetPeerContext(peer).SendCultNet(message);
+                transport.SendSchemaMessage(peer, message);
             }
+        }
+
+        private void EndPeerSession(CultNetRudpSocketServerPeer? peer, byte[] reason)
+        {
+            if (peer == null)
+            {
+                return;
+            }
+
+            _transport?.RequestEndPeerSession(peer, reason);
         }
 
         private sealed class RateLimiterTable
@@ -1433,43 +1563,52 @@ namespace GameCult.Networking
         ICultNetAuthenticatedSchemaPeer,
         ICultNetReceiptAwarePeer
     {
+        private readonly CultNetWriteReceiptChannel _receiptChannel;
+        private readonly Func<CultNetTransportStats> _getStats;
+        private readonly Action<Message> _sendLegacy;
+        private readonly Action<ICultNetSchemaMessage> _sendSchema;
+        private readonly Action _end;
+
         internal CultNetServerPeer(
-            NetPeer peer,
-            LiteNetLibTransportConnection transport,
+            CultNetRudpSocketServerPeer transportPeer,
+            CultNetWriteReceiptChannel receiptChannel,
+            Func<CultNetTransportStats> getStats,
+            Action<Message> sendLegacy,
+            Action<ICultNetSchemaMessage> sendSchema,
+            Action end,
             Guid authenticatedPlayerId = default,
             string? authenticatedUsername = null)
         {
-            Peer = peer ?? throw new ArgumentNullException(nameof(peer));
-            Transport = transport ?? throw new ArgumentNullException(nameof(transport));
+            TransportPeer = transportPeer ?? throw new ArgumentNullException(nameof(transportPeer));
+            _receiptChannel = receiptChannel ?? throw new ArgumentNullException(nameof(receiptChannel));
+            _getStats = getStats ?? throw new ArgumentNullException(nameof(getStats));
+            _sendLegacy = sendLegacy ?? throw new ArgumentNullException(nameof(sendLegacy));
+            _sendSchema = sendSchema ?? throw new ArgumentNullException(nameof(sendSchema));
+            _end = end ?? throw new ArgumentNullException(nameof(end));
             AuthenticatedPlayerId = authenticatedPlayerId;
             AuthenticatedUsername = authenticatedUsername;
         }
 
         /// <summary>
-        /// Gets the underlying LiteNetLib peer identity.
+        /// Gets the underlying RUDP peer identity.
         /// </summary>
-        public NetPeer Peer { get; }
+        public CultNetRudpSocketServerPeer TransportPeer { get; }
 
         /// <inheritdoc />
-        public EndPoint RemoteEndPoint => new IPEndPoint(Peer.Address, Peer.Port);
+        public EndPoint RemoteEndPoint => TransportPeer.RemoteEndPoint;
 
         /// <inheritdoc />
-        public string PeerKey => Peer != null
-            ? $"litenetlib:{Peer.Id}"
-            : $"litenetlib-uninitialized:{RuntimeHelpers.GetHashCode(this)}";
+        public string PeerKey => TransportPeer != null
+            ? $"rudp:{TransportPeer.PeerId}"
+            : $"rudp-uninitialized:{RuntimeHelpers.GetHashCode(this)}";
 
         /// <inheritdoc />
-        public bool IsConnected => Peer?.ConnectionState == ConnectionState.Connected;
+        public bool IsConnected => TransportPeer?.Connected == true;
 
         /// <inheritdoc />
-        public void End() => Transport?.End();
+        public void End() => _end();
 
-        CultNetWriteReceiptChannel? ICultNetReceiptAwarePeer.WriteReceiptChannel => Transport?.ReceiptChannel;
-
-        /// <summary>
-        /// Gets the channel-aware LiteNetLib transport adapter for this peer.
-        /// </summary>
-        public LiteNetLibTransportConnection Transport { get; }
+        CultNetWriteReceiptChannel? ICultNetReceiptAwarePeer.WriteReceiptChannel => _receiptChannel;
 
         /// <summary>
         /// Gets the authenticated player identifier bound to this server peer, or <see cref="Guid.Empty"/> if unauthenticated.
@@ -1487,25 +1626,25 @@ namespace GameCult.Networking
         public bool IsAuthenticated => AuthenticatedPlayerId != Guid.Empty && !string.IsNullOrWhiteSpace(AuthenticatedUsername);
 
         /// <summary>
-        /// Gets a snapshot of transport counters for this peer.
+        /// Gets a snapshot of transport counters for this peer's host server.
         /// </summary>
-        public CultNetTransportStats Stats => Transport.Stats;
+        public CultNetTransportStats Stats => _getStats();
 
         /// <summary>
-        /// Sends a legacy GameCult.Networking union message through the peer transport adapter.
+        /// Sends a legacy GameCult.Networking union message through the server RUDP transport.
         /// </summary>
         public void Send(Message message)
         {
-            Transport.SendLegacy(message);
+            _sendLegacy(message);
         }
 
         /// <summary>
-        /// Sends a CultNet schema-v0 message through the peer transport adapter.
+        /// Sends a CultNet schema-v0 message through the server RUDP transport.
         /// </summary>
         public void SendCultNet<T>(T message)
             where T : ICultNetSchemaMessage
         {
-            Transport.SendSchema(message);
+            _sendSchema(message);
         }
     }
 
@@ -1531,14 +1670,15 @@ namespace GameCult.Networking
     public class User
     {
         /// <summary>
-        /// The connected network peer.
+        /// The connected RUDP peer.
         /// </summary>
-        public NetPeer Peer = null!;
+        public CultNetRudpSocketServerPeer Peer = null!;
 
-        /// <summary>
-        /// Channel-aware LiteNetLib transport adapter for this peer.
-        /// </summary>
-        public LiteNetLibTransportConnection? Transport;
+        internal CultNetWriteReceiptChannel? ReceiptChannel;
+
+        internal readonly object DispatchGate = new();
+
+        internal Task DispatchTail = Task.CompletedTask;
 
         /// <summary>
         /// The last reported latency for the peer.

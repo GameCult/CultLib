@@ -147,9 +147,6 @@ namespace GameCult.Mesh
         /// <summary>Gets or sets client security options for endpoint-created clients.</summary>
         public ClientSecurityOptions? Security { get; set; }
 
-        /// <summary>Gets or sets a callback used to configure endpoint-created LiteNetLib clients.</summary>
-        public Action<Client>? ConfigureClient { get; set; }
-
         /// <summary>Gets or sets the runtime id used by endpoint-created RUDP clients.</summary>
         public string? RudpRuntimeId { get; set; }
 
@@ -2103,7 +2100,7 @@ namespace GameCult.Mesh
             var resolvedOptions = options ?? new CultMeshPeerSnapshotDocumentOptions();
             return DocumentFromPeerSnapshot<TDocument>(
                 queryContext => RequestPeerSnapshotAsync<TDocument>(
-                    () => CultNetSchemaClients.CreateForEndpoint(endpoint, resolvedOptions.Security, resolvedOptions.ConfigureClient),
+                    () => CultNetSchemaClients.CreateForEndpoint(endpoint, resolvedOptions.Security),
                     endpoint,
                     recordKey,
                     queryContext,
@@ -2742,7 +2739,6 @@ namespace GameCult.Mesh
                             ? $"cultmesh:{context.RuntimeId}:snapshot"
                             : options.MessageIdPrefix,
                         Security = options.Security,
-                        ConfigureClient = options.ConfigureClient,
                         RudpRuntimeId = string.IsNullOrWhiteSpace(options.RudpRuntimeId)
                             ? context.RuntimeId
                             : options.RudpRuntimeId,
@@ -3255,26 +3251,6 @@ namespace GameCult.Mesh
             CultMeshPeerExchangeClientOptions? options = null)
         {
             return new CultMeshPeerExchangeClient(options);
-        }
-
-        /// <summary>
-        /// Creates a CultNet client configured for CultMesh use.
-        /// </summary>
-        public static Client CreateClient(ClientSecurityOptions? security = null, Action<Client>? configureClient = null)
-        {
-            return CultNetLocal.CreateClient(security, configureClient);
-        }
-
-        /// <summary>
-        /// Creates and connects a CultNet client to a CultMesh node.
-        /// </summary>
-        public static Client ConnectClient(
-            string host = "localhost",
-            int port = 3075,
-            ClientSecurityOptions? security = null,
-            Action<Client>? configureClient = null)
-        {
-            return CultNetLocal.ConnectClient(host, port, security, configureClient);
         }
 
         // A socket bound to loopback cannot send off the host on Windows, so a client keeps

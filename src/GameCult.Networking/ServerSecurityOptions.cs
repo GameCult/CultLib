@@ -10,7 +10,7 @@ namespace GameCult.Networking
     public sealed class ServerSecurityOptions
     {
         /// <summary>
-        /// Environment variable name for the LiteNetLib connection key.
+        /// Environment variable name for the shared connection key.
         /// </summary>
         public const string ConnectionKeyEnvironmentVariable = "GAMECULT_CONNECTION_KEY";
 
@@ -23,7 +23,7 @@ namespace GameCult.Networking
         private readonly byte[] _sessionSigningKey;
 
         /// <summary>
-        /// Shared LiteNetLib connection key and encryption seed.
+        /// Shared connection key and credential encryption seed.
         /// </summary>
         public string ConnectionKey { get; }
 

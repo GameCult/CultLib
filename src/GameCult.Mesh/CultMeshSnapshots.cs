@@ -33,11 +33,8 @@ namespace GameCult.Mesh
         /// <summary>Gets or sets the message id prefix used for snapshot requests.</summary>
         public string? MessageIdPrefix { get; set; }
 
-        /// <summary>Gets or sets client security options for endpoint-created LiteNetLib clients.</summary>
+        /// <summary>Gets or sets client security options for endpoint-created clients.</summary>
         public ClientSecurityOptions? Security { get; set; }
-
-        /// <summary>Gets or sets a callback used to configure endpoint-created LiteNetLib clients.</summary>
-        public Action<Client>? ConfigureClient { get; set; }
 
         /// <summary>Gets or sets a custom schema client factory.</summary>
         public Func<ICultNetSchemaClient>? CreateClient { get; set; }
@@ -823,7 +820,7 @@ namespace GameCult.Mesh
                         options.RudpResendDelayMs);
                 }
 
-                return CultNetSchemaClients.CreateForEndpoint(endpoint, options.Security, options.ConfigureClient);
+                return CultNetSchemaClients.CreateForEndpoint(endpoint, options.Security);
             };
         }
 

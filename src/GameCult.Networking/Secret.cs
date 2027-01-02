@@ -28,7 +28,7 @@ namespace GameCult.Networking
         private static ServerSecurityOptions? _configuredOptions;
 
         /// <summary>
-        /// Shared LiteNetLib connection key from the configured default options.
+        /// Shared connection key from the configured default options.
         /// </summary>
         public static string ConnectionKey => GetDefaultOptions().ConnectionKey;
 

@@ -95,13 +95,8 @@ namespace GameCult.Networking
         public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
         /// <summary>
-        /// Gets or sets a callback used to customize each ephemeral forwarding client.
-        /// </summary>
-        public Action<Client>? ConfigureClient { get; set; }
-
-        /// <summary>
         /// Gets or sets the schema-v0 client factory. Defaults to an endpoint-aware adapter:
-        /// rudp:// endpoints use the C# RUDP schema client and cultnet:// endpoints use LiteNetLib.
+        /// rudp:// endpoints use the C# RUDP schema client and cultnet+tcp:// endpoints use framed TCP.
         /// </summary>
         public Func<ICultNetSchemaClient>? CreateClient { get; set; }
 
@@ -170,7 +165,7 @@ namespace GameCult.Networking
                 string.IsNullOrWhiteSpace(uri.Host))
             {
                 throw new FormatException(
-                    $"CultNet endpoint '{endpoint}' must use cultnet+tcp://host:port, cultnet://host:port, or rudp://host:port.");
+                    $"CultNet endpoint '{endpoint}' must use cultnet+tcp://host:port or rudp://host:port.");
             }
 
             return (uri.Host, uri.IsDefaultPort ? 3075 : uri.Port);
@@ -226,13 +221,12 @@ namespace GameCult.Networking
         private ICultNetSchemaClient CreateClient(string endpoint)
         {
             return _options.CreateClient?.Invoke()
-                   ?? CultNetSchemaClients.CreateForEndpoint(endpoint, _options.Security, _options.ConfigureClient);
+                   ?? CultNetSchemaClients.CreateForEndpoint(endpoint, _options.Security);
         }
 
         private static bool IsSupportedSchemaEndpointScheme(string scheme)
         {
             return string.Equals(scheme, "cultnet+tcp", StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(scheme, "cultnet", StringComparison.OrdinalIgnoreCase) ||
                    string.Equals(scheme, "rudp", StringComparison.OrdinalIgnoreCase);
         }
 

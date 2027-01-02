@@ -63,57 +63,6 @@ namespace GameCult.Networking
     }
 
     /// <summary>
-    /// LiteNetLib-backed implementation of the CultNet schema client port.
-    /// </summary>
-    public sealed class LiteNetLibCultNetSchemaClient : ICultNetSchemaClient
-    {
-        private readonly Client _client;
-
-        /// <summary>
-        /// Creates a LiteNetLib schema client adapter.
-        /// </summary>
-        public LiteNetLibCultNetSchemaClient(
-            ClientSecurityOptions? security = null,
-            Action<Client>? configureClient = null)
-        {
-            _client = new Client(security ?? ClientSecurityOptions.Development())
-            {
-                AllowUnverifiedCultNetMessages = true
-            };
-            configureClient?.Invoke(_client);
-        }
-
-        /// <inheritdoc />
-        public bool Connected => _client.Connected;
-
-        /// <inheritdoc />
-        public void Connect(string host, int port)
-        {
-            _client.Connect(host, port);
-        }
-
-        /// <inheritdoc />
-        public void SendCultNet<T>(T message)
-            where T : ICultNetSchemaMessage
-        {
-            _client.SendCultNet(message);
-        }
-
-        /// <inheritdoc />
-        public void OnCultNet<T>(Action<T> callback)
-            where T : ICultNetSchemaMessage
-        {
-            _client.OnCultNet(callback);
-        }
-
-        /// <inheritdoc />
-        public void Dispose()
-        {
-            _client.Dispose();
-        }
-    }
-
-    /// <summary>
     /// RUDP-backed implementation of the CultNet schema client port.
     /// </summary>
     public sealed class RudpCultNetSchemaClient : ICultNetSchemaClient, ICultNetSchemaClientHealth
@@ -330,16 +279,6 @@ namespace GameCult.Networking
     public static class CultNetSchemaClients
     {
         /// <summary>
-        /// Creates the default C# LiteNetLib schema client adapter.
-        /// </summary>
-        public static ICultNetSchemaClient CreateLiteNetLib(
-            ClientSecurityOptions? security = null,
-            Action<Client>? configureClient = null)
-        {
-            return new LiteNetLibCultNetSchemaClient(security, configureClient);
-        }
-
-        /// <summary>
         /// Creates the C# RUDP schema client adapter.
         /// </summary>
         public static ICultNetSchemaClient CreateRudp(
@@ -360,8 +299,7 @@ namespace GameCult.Networking
         /// </summary>
         public static ICultNetSchemaClient CreateForEndpoint(
             string endpoint,
-            ClientSecurityOptions? security = null,
-            Action<Client>? configureClient = null)
+            ClientSecurityOptions? security = null)
         {
             if (string.IsNullOrWhiteSpace(endpoint))
             {
@@ -383,13 +321,8 @@ namespace GameCult.Networking
                 return CreateTcpFramed();
             }
 
-            if (string.Equals(uri.Scheme, "cultnet", StringComparison.OrdinalIgnoreCase))
-            {
-                return CreateLiteNetLib(security, configureClient);
-            }
-
             throw new FormatException(
-                $"CultNet endpoint '{endpoint}' must use cultnet+tcp://host:port, cultnet://host:port, or rudp://host:port.");
+                $"CultNet endpoint '{endpoint}' must use cultnet+tcp://host:port or rudp://host:port.");
         }
     }
 }
