@@ -6435,13 +6435,28 @@ export class CultMesh {
       },
     );
     const peer = await CultMesh.createRudpPeer(runtimeId, connectionId, endpoint, options);
+    let peerError: Error | undefined;
+    let onPeerError: ((error: Error) => void) | undefined;
+    peer.on("error", (error) => {
+      peerError = error instanceof Error ? error : new Error(String(error));
+      onPeerError?.(peerError);
+    });
     try {
       if (options.sendOnly) {
         try {
+          if (peerError) throw peerError;
           peer.send(put);
-          await peer.flush(options.flushTimeoutMs ?? 30_000);
+          await Promise.race([
+            peer.flush(options.flushTimeoutMs ?? 30_000),
+            new Promise<never>((_, reject) => {
+              onPeerError = reject;
+              if (peerError) reject(peerError);
+            }),
+          ]);
         } catch {
           throw new CultMeshRudpWriteUnconfirmedError(messageId, "local_send_failed");
+        } finally {
+          onPeerError = undefined;
         }
         return "sent";
       }
@@ -6461,7 +6476,11 @@ export class CultMesh {
         }
       });
       peer.on("close", () => tracker?.sessionEnd(Date.now()));
-      if (options.writeReceipts) {
+      onPeerError = () => {
+        serverHello?.();
+        tracker?.sessionEnd(Date.now());
+      };
+      if (options.writeReceipts && !peerError) {
         const answered = new Promise<void>((resolve) => { serverHello = resolve; });
         peer.sendHello({
           schemaVersion: "cultnet.hello.v0", runtimeId, runtimeKind: "cultmesh-ts",
@@ -6477,15 +6496,33 @@ export class CultMesh {
       });
       tracker = writeTracker;
       writeTracker.send(messageId, Date.now());
-      try {
-        peer.send(put);
-        // The flush may not outlast the result window: a send nobody acknowledged by then is a local send failure.
-        const windowRemaining = writeTracker.nextDeadlineMs(Date.now()) ?? 0;
-        await peer.flush(Math.min(options.flushTimeoutMs ?? 30_000, Math.max(windowRemaining, 1)));
-      } catch {
-        // Our own send failed or was never acknowledged: the put may or may not have left. Never a refusal.
+      if (peerError) {
         writeTracker.sendFailed(messageId, Date.now());
+      } else {
+        let rejectFlush: ((error: Error) => void) | undefined;
+        onPeerError = (error) => {
+          rejectFlush?.(error);
+          writeTracker.sessionEnd(Date.now());
+        };
+        try {
+          peer.send(put);
+          // The flush may not outlast the result window: a send nobody acknowledged by then is a local send failure.
+          const windowRemaining = writeTracker.nextDeadlineMs(Date.now()) ?? 0;
+          await Promise.race([
+            peer.flush(Math.min(options.flushTimeoutMs ?? 30_000, Math.max(windowRemaining, 1))),
+            new Promise<never>((_, reject) => {
+              rejectFlush = reject;
+              if (peerError) reject(peerError);
+            }),
+          ]);
+        } catch {
+          // Our own send failed or was never acknowledged: the put may or may not have left. Never a refusal.
+          writeTracker.sendFailed(messageId, Date.now());
+        } finally {
+          rejectFlush = undefined;
+        }
       }
+      onPeerError = () => writeTracker.sessionEnd(Date.now());
       while (!settlement) {
         const remaining = writeTracker.nextDeadlineMs(Date.now()) ?? 0;
         await new Promise<void>((resolve) => {
@@ -6498,6 +6535,7 @@ export class CultMesh {
       if (settlement.outcome === "unconfirmed") throw new CultMeshRudpWriteUnconfirmedError(messageId, settlement.reason);
       return "admitted";
     } finally {
+      onPeerError = undefined;
       peer.close();
     }
   }
@@ -6511,6 +6549,10 @@ export class CultMesh {
     requireNonEmpty(recordKey, "recordKey");
     const messageId = options.messageId ?? `${runtimeId}:${binding.definition.type}:${recordKey}`;
     const peer = await CultMesh.createRudpPeer(runtimeId, connectionId, endpoint, options);
+    let onReceiptError: ((error: Error) => void) | undefined;
+    peer.on("error", (error) => {
+      onReceiptError?.(error instanceof Error ? error : new Error(String(error)));
+    });
     try {
       const receipt = new Promise<CultCacheDocumentValue<TReceiptDefinition>>((resolve, reject) => {
         const timeout = setTimeout(() => { cleanup(); reject(new Error(`Timed out waiting for RUDP application receipt for ${recordKey}.`)); }, options.receiptTimeoutMs ?? 5_000);
@@ -6523,14 +6565,18 @@ export class CultMesh {
             resolve(decoded);
           } catch (error) { cleanup(); reject(error); }
         };
-        const cleanup = (): void => { clearTimeout(timeout); peer.off("message", onMessage); };
+        const cleanup = (): void => { clearTimeout(timeout); peer.off("message", onMessage); onReceiptError = undefined; };
+        onReceiptError = (error) => { cleanup(); reject(error); };
         peer.on("message", onMessage);
       });
       peer.send(new CultNetDocumentRegistry([binding]).createRawDocumentPutMessage(binding, messageId, recordKey, value, {
         sourceRuntimeId: options.sourceRuntimeId ?? runtimeId, sourceAgentId: options.sourceAgentId, sourceRole: options.sourceRole, tags: options.tags,
       }));
       return await receipt;
-    } finally { peer.close(); }
+    } finally {
+      onReceiptError = undefined;
+      peer.close();
+    }
   }
 
   public static async createRudpServer(

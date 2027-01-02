@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import dgram, { type Socket } from "node:dgram";
 import test from "node:test";
 import {
+  CultNetPeer,
   CultNetRudpSession,
+  CultNetRudpSocketTransportConnection,
   decodeRudpPacket,
   encodeRudpPacket,
   invokeCultNetOperation,
@@ -214,5 +216,117 @@ test("operation service close() fences in-flight handlers and permanent send err
     assert.equal(ok.messageId, "after-unsendable");
   } finally {
     await emsgServer.close();
+  }
+});
+
+test("operation service binds IPv6 ::1 and serves round-trip RPC via invokeCultNetOperation", async () => {
+  const server = await startCultNetOperationServer({
+    runtimeId: "ipv6-sidecar",
+    host: "::1",
+    handler: (request) => makeResponse(request),
+  });
+  try {
+    assert.match(server.endpoint, /^rudp:\/\/\[::1\]:\d+$/);
+    const response = await invokeCultNetOperation(server.endpoint, makeRequest("ipv6-rpc"), {
+      runtimeId: "ipv6-client",
+      timeoutMs: 2_000,
+    });
+    assert.equal(response.messageId, "ipv6-rpc");
+    assert.equal(response.status, "ok");
+  } finally {
+    await server.close();
+  }
+});
+
+test("operation service acknowledges slow RPC request immediately before awaiting handler, avoiding client retransmits", async () => {
+  let handlerCalls = 0;
+  const server = await startCultNetOperationServer({
+    runtimeId: "slow-handler-sidecar",
+    handler: async (request) => {
+      handlerCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return makeResponse(request);
+    },
+  });
+  const port = Number(new URL(server.endpoint).port);
+  const socket = await bindUdpSocket();
+  const rawSend = socket.send.bind(socket);
+  let clientDataPacketsSent = 0;
+  let requestSentAtMs: number | undefined;
+  let requestSequence: number | undefined;
+  let ackReceivedAtMs: number | undefined;
+
+  socket.send = ((wire: Uint8Array, ...args: unknown[]) => {
+    const pkt = decodeRudpPacket(wire);
+    if (pkt.packetType === "data") {
+      clientDataPacketsSent += 1;
+      if (requestSentAtMs === undefined) {
+        requestSentAtMs = Date.now();
+        requestSequence = pkt.sequence;
+      }
+    }
+    return (rawSend as (...params: unknown[]) => boolean)(wire, ...args);
+  }) as typeof socket.send;
+
+  socket.on("message", (wire) => {
+    const pkt = decodeRudpPacket(wire);
+    if (
+      requestSequence !== undefined
+      && ackReceivedAtMs === undefined
+      && (pkt.packetType === "ack" || pkt.packetType === "data")
+      && pkt.ack === requestSequence
+    ) {
+      ackReceivedAtMs = Date.now();
+    }
+  });
+
+  const transport = new CultNetRudpSocketTransportConnection({
+    mode: "client",
+    runtimeId: "slow-handler-client",
+    transportId: "slow-handler-client.operations",
+    socket,
+    remoteHost: "127.0.0.1",
+    remotePort: port,
+    connectionId: 0x43554c54,
+  });
+  const peer = new CultNetPeer(transport, { wireContract: "cultnet.schema.v0" });
+  transport.on("error", () => {});
+
+  try {
+    transport.connect();
+    const deadline = Date.now() + 2_000;
+    while (!transport.connected) {
+      if (Date.now() >= deadline) throw new Error("Timed out waiting for RUDP connect.");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    const response = await new Promise<CultNetOperationResponseMessage>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for slow RPC response.")), 3_000);
+      peer.on("message", (msg) => {
+        const candidate = msg as CultNetOperationResponseMessage;
+        if (candidate.schemaVersion === "cultnet.operation_response.v0" && candidate.messageId === "slow-rpc") {
+          clearTimeout(timer);
+          resolve(candidate);
+        }
+      });
+      peer.send(makeRequest("slow-rpc"));
+    });
+
+    assert.equal(response.messageId, "slow-rpc");
+    assert.equal(response.status, "ok");
+    assert.equal(handlerCalls, 1);
+    assert.ok(requestSentAtMs !== undefined && ackReceivedAtMs !== undefined, "expected immediate ACK from server");
+    assert.ok(
+      ackReceivedAtMs - requestSentAtMs < 200,
+      `expected server ACK before 400ms handler finished, got ${ackReceivedAtMs - requestSentAtMs}ms`,
+    );
+    assert.equal(
+      clientDataPacketsSent,
+      1,
+      `expected zero client RUDP retransmits during 400ms handler, got ${clientDataPacketsSent} data packets`,
+    );
+  } finally {
+    transport.close();
+    await server.close();
   }
 });
