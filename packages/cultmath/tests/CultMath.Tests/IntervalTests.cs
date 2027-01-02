@@ -402,9 +402,27 @@ public sealed class IntervalTests
         Assert.True(float.IsNaN(expNan.x) && !float.IsNaN(expNan.y));
         Assert.True(float.IsNaN(mirrorExpNan.x) && !float.IsNaN(mirrorExpNan.y));
 
+        var expInf = iv_exp(new float2(100.0f, 200.0f));
+        var mirrorExpInf = (float2)hlslExp.Invoke(shader, new object[] { new float2(100.0f, 200.0f) })!;
+        Assert.Equal(float.PositiveInfinity, expInf.x);
+        Assert.Equal(float.PositiveInfinity, expInf.y);
+        Assert.Equal(expInf, mirrorExpInf);
+
+        var expInfInput = iv_exp(new float2(float.PositiveInfinity, float.PositiveInfinity));
+        var mirrorExpInfInput = (float2)hlslExp.Invoke(shader, new object[] { new float2(float.PositiveInfinity, float.PositiveInfinity) })!;
+        Assert.Equal(float.PositiveInfinity, expInfInput.x);
+        Assert.Equal(float.PositiveInfinity, expInfInput.y);
+        Assert.Equal(expInfInput, mirrorExpInfInput);
+
         var ball = iv_frustum_ball(new float2(0.1f, -0.2f), 10.0f, 2.0f, -1.0f, -5.0f);
         var mirrorBall = (float4)hlslFrustum.Invoke(shader, new object[] { new float2(0.1f, -0.2f), 10.0f, 2.0f, -1.0f, -5.0f })!;
         Assert.True(ball.w >= 0.0f);
         Assert.Equal(ball, mirrorBall);
+
+        var orderedBall = iv_frustum_ball(new float2(0.1f, -0.2f), 2.0f, 10.0f, 0.05f, 0.5f);
+        var swappedBall = iv_frustum_ball(new float2(0.1f, -0.2f), 10.0f, 2.0f, 0.05f, 0.5f);
+        var mirrorSwappedBall = (float4)hlslFrustum.Invoke(shader, new object[] { new float2(0.1f, -0.2f), 10.0f, 2.0f, 0.05f, 0.5f })!;
+        Assert.Equal(orderedBall, swappedBall);
+        Assert.Equal(orderedBall, mirrorSwappedBall);
     }
 }

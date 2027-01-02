@@ -544,14 +544,13 @@ float4 cultmath_smin_grad(float4 a, float4 b, float k)
 {
     if ((asuint(a.w) & 0x7fffffffu) > 0x7f800000u ||
         (asuint(b.w) & 0x7fffffffu) > 0x7f800000u ||
-        (asuint(k) & 0x7fffffffu) > 0x7f800000u ||
-        asuint(k) == 0x7f800000u)
+        (asuint(k) & 0x7fffffffu) > 0x7f800000u)
     {
         float qnan = asfloat(0x7fc00000u);
         return float4(qnan, qnan, qnan, qnan);
     }
 
-    if (k <= 0.0)
+    if (!(k > 0.0) || (asuint(k) & 0x7fffffffu) >= 0x7f800000u)
     {
         return a.w < b.w ? a : b;
     }

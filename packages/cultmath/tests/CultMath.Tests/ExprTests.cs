@@ -607,6 +607,11 @@ public sealed class ExprTests
         Assert.Equal(ExprNodeKind.Call, ExprNode.FromWire("nope", Array.Empty<int>(), 0).Kind);
         Assert.Equal(new[] { ExprNodeKind.Input, ExprNodeKind.Param, ExprNodeKind.Const, ExprNodeKind.Pick },
             new[] { "input", "param", "const", "pick" }.Select(name => ExprNode.FromWire(name, Array.Empty<int>(), 0).Kind));
+
+        Assert.Throws<ArgumentNullException>("wireName", () => ExprNode.FromWire(null!, Array.Empty<int>(), 0));
+        Assert.Throws<ArgumentNullException>("operands", () => ExprNode.FromWire("add", null!, 0));
+        Assert.Throws<ArgumentNullException>("op", () => ExprNode.Call(null!, Array.Empty<int>()));
+        Assert.Throws<ArgumentNullException>("operands", () => ExprNode.Call("add", null!));
     }
 
     [Fact]

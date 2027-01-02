@@ -544,14 +544,13 @@ vec4 cultmath_smin_grad(vec4 a, vec4 b, float k)
 {
     if ((floatBitsToUint(a.w) & 0x7fffffffu) > 0x7f800000u ||
         (floatBitsToUint(b.w) & 0x7fffffffu) > 0x7f800000u ||
-        (floatBitsToUint(k) & 0x7fffffffu) > 0x7f800000u ||
-        floatBitsToUint(k) == 0x7f800000u)
+        (floatBitsToUint(k) & 0x7fffffffu) > 0x7f800000u)
     {
         float qnan = uintBitsToFloat(0x7fc00000u);
         return vec4(qnan, qnan, qnan, qnan);
     }
 
-    if (k <= 0.0)
+    if (!(k > 0.0) || (floatBitsToUint(k) & 0x7fffffffu) >= 0x7f800000u)
     {
         return a.w < b.w ? a : b;
     }
@@ -958,7 +957,7 @@ vec2 cultmath_iv_exp(vec2 a)
     float lo = exp(a.x);
     float hi = exp(a.y);
     return vec2(
-        (floatBitsToUint(lo) & 0x7fffffffu) > 0x7f800000u ? lo : (lo > 0.0 ? uintBitsToFloat(floatBitsToUint(lo) - 1u) : 0.0),
+        (floatBitsToUint(lo) & 0x7fffffffu) >= 0x7f800000u ? lo : (lo > 0.0 ? uintBitsToFloat(floatBitsToUint(lo) - 1u) : 0.0),
         (floatBitsToUint(hi) & 0x7fffffffu) >= 0x7f800000u ? hi : uintBitsToFloat(floatBitsToUint(hi) + 1u));
 }
 
@@ -1036,7 +1035,7 @@ vec4 cultmath_iv_frustum_ball(vec2 centreSlope, float z0, float z1, float footpr
     float axis = sqrt(centreSlope.x * centreSlope.x + centreSlope.y * centreSlope.y + 1.0);
     float cx = centreSlope.x * zm;
     float cy = centreSlope.y * zm;
-    float radius = (z1 - z0) * 0.5 * axis + z1 * footprintPerDepth + warp;
+    float radius = abs(z1 - z0) * 0.5 * axis + max(z0, z1) * footprintPerDepth + warp;
     if (radius < 0.0)
     {
         radius = 0.0;

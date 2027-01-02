@@ -120,7 +120,7 @@ public static partial class math
         var lo = exp(a.x);
         var hi = exp(a.y);
         return new(
-            float.IsNaN(lo) ? lo : (lo > 0.0f ? asfloat(asuint(lo) - 1u) : 0.0f),
+            float.IsFinite(lo) ? (lo > 0.0f ? asfloat(asuint(lo) - 1u) : 0.0f) : lo,
             float.IsPositiveInfinity(hi) || float.IsNaN(hi) ? hi : asfloat(asuint(hi) + 1u));
     }
 
@@ -243,7 +243,7 @@ public static partial class math
         var axis = sqrt(centreSlope.x * centreSlope.x + centreSlope.y * centreSlope.y + 1.0f);
         var cx = centreSlope.x * zm;
         var cy = centreSlope.y * zm;
-        var radius = (z1 - z0) * 0.5f * axis + z1 * footprintPerDepth + warp;
+        var radius = abs(z1 - z0) * 0.5f * axis + max(z0, z1) * footprintPerDepth + warp;
         if (radius < 0.0f)
         {
             radius = 0.0f;

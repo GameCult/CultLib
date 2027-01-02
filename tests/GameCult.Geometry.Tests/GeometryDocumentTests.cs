@@ -172,6 +172,71 @@ namespace GameCult.Geometry.Tests
         }
 
         [Test]
+        public void GeometryDomainNode_StableFingerprintRejectsSubCharLimitTwentyOneNodeDiamondDag()
+        {
+            // 21 nodes (1 leaf + 20 binary levels) => 2^21 - 1 = 2,097,151 unfolded visits,
+            // while empty-field nodes stay around ~12.5M chars (< 16M char cap).
+            var diamond = new CultGeometryDomainNode();
+            for (var i = 0; i < 20; i++)
+            {
+                diamond = new CultGeometryDomainNode
+                {
+                    Children = [diamond, diamond],
+                };
+            }
+
+            Action diamondFingerprint = () => _ = diamond.StableFingerprint();
+            diamondFingerprint.Should().Throw<InvalidOperationException>();
+
+            var doc = new CultGeometryDomainDocument { RootKey = "diamond21", SourceRuntime = "test", Root = diamond };
+            Action diamondKey = () => _ = CultGeometryDomainDocument.CreateRecordKey(doc);
+            diamondKey.Should().Throw<InvalidOperationException>();
+        }
+
+        [Test]
+        public void GeometryDomainNode_StableFingerprintRejectsHugeNameAndHugeClaimsBeforeAllocating()
+        {
+            var hugeNameNode = new CultGeometryDomainNode
+            {
+                Name = new string('n', 17 * 1024 * 1024),
+                Translation = new float[2_000_000],
+            };
+
+            var claimWithHugeName = new CultGeometryFeatureClaim
+            {
+                Name = new string('c', 17 * 1024 * 1024),
+            };
+            var hugeSingleClaimNode = new CultGeometryDomainNode
+            {
+                Claims = [claimWithHugeName],
+            };
+
+            var mediumClaim = new CultGeometryFeatureClaim { Name = new string('m', 1024) };
+            var manyClaims = new CultGeometryFeatureClaim[20_000];
+            Array.Fill(manyClaims, mediumClaim);
+            var manyClaimsNode = new CultGeometryDomainNode
+            {
+                Claims = manyClaims,
+            };
+
+            foreach (var node in new[] { hugeNameNode, hugeSingleClaimNode, manyClaimsNode })
+            {
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                Action act = () => _ = node.StableFingerprint();
+                act.Should().Throw<InvalidOperationException>();
+                var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                allocated.Should().BeLessThan(256 * 1024);
+
+                var doc = new CultGeometryDomainDocument { RootKey = "huge", SourceRuntime = "test", Root = node };
+                var beforeKey = GC.GetAllocatedBytesForCurrentThread();
+                Action keyAct = () => _ = CultGeometryDomainDocument.CreateRecordKey(doc);
+                keyAct.Should().Throw<InvalidOperationException>();
+                var allocatedKey = GC.GetAllocatedBytesForCurrentThread() - beforeKey;
+                allocatedKey.Should().BeLessThan(256 * 1024);
+            }
+        }
+
+        [Test]
         public void GeometryDocuments_HandleNullArraysAndNormalizeNegativeZero()
         {
             var domain = new CultGeometryDomainDocument

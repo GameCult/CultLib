@@ -83,7 +83,7 @@ shader semantics.
   and the noise ball is consulted only near the surface. See `docs/design.md`,
   "Intervals".
 - `shaders/CultMath.glsl` (MIT), the same `cultmath_*` library in GLSL ES 3.00
-  for WebGL2, generated from `CultMath.hlsl` (never edited by hand), and
+  for WebGL2 (including `cultmath_iv_*` and `cultmath_af_*`), generated from `CultMath.hlsl` (never edited by hand), and
   `shaders/CultMath.Phacelle.glsl` (MPL-2.0), generated from
   `CultMath.Phacelle.hlsl`, which holds `cultmath_phacelle` alone, and
   `shaders/CultMath.Cycles.glsl` (Apache-2.0), generated from
@@ -147,6 +147,8 @@ literature from Inigo Quilez's noise and mini-spline articles, expressed in
 CultMath names with tests instead of copied project-local helper drift.
 
 ## Build
+
+Prerequisites: `.NET 10` SDK (`CultMath.Tests.csproj` targets `net10.0`; `CultMath.csproj` targets `net8.0;netstandard2.1`), Rust toolchain for `cultmath-core`, and `node` (`scripts/check-changelog-semver.mjs`) for `build-unity-package.ps1`.
 
 ```powershell
 dotnet build packages/cultmath/src/CultMath/CultMath.csproj

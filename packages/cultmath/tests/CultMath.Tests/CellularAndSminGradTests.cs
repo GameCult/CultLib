@@ -181,15 +181,32 @@ public sealed class CellularAndSminGradTests
         }
     }
 
-    [Theory]
-    [InlineData(float.NaN)]
-    [InlineData(float.PositiveInfinity)]
-    public void SminGradWithNaNOrPositiveInfinityKReturnsAllNaN(float k)
+    [Fact]
+    public void SminGradWithNaNKReturnsAllNaN()
     {
         var a = new float4(1.0f, 0.0f, 0.0f, 1.0f);
         var b = new float4(0.0f, 1.0f, 0.0f, 2.0f);
-        var r = math.smin_grad(a, b, k);
-        Assert.True(float.IsNaN(r.x) && float.IsNaN(r.y) && float.IsNaN(r.z) && float.IsNaN(r.w), $"expected all-NaN for k={k}, got {r}");
+        var r = math.smin_grad(a, b, float.NaN);
+        Assert.True(float.IsNaN(r.x) && float.IsNaN(r.y) && float.IsNaN(r.z) && float.IsNaN(r.w), $"expected all-NaN for k=NaN, got {r}");
+    }
+
+    [Theory]
+    [InlineData(float.PositiveInfinity)]
+    [InlineData(float.NegativeInfinity)]
+    public void SminGradWithInfiniteKReturnsHardMinInCSharpAndHlsl(float k)
+    {
+        var (assembly, errors) = HlslSourceCompatibilityTests.CompileShaderMirror();
+        Assert.True(assembly is not null, string.Join(Environment.NewLine, errors));
+        var shaderType = assembly!.GetType("CultMathHlsl.HlslShader")!;
+        var shader = Activator.CreateInstance(shaderType);
+        var hlslSminGrad = shaderType.GetMethod("cultmath_smin_grad", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        var a = new float4(1.0f, 0.0f, 0.0f, 1.0f);
+        var b = new float4(0.0f, 1.0f, 0.0f, 2.0f);
+        Assert.Equal(a, math.smin_grad(a, b, k));
+        Assert.Equal(a, math.smin_grad(b, a, k));
+        Assert.Equal(a, (float4)hlslSminGrad.Invoke(shader, new object[] { a, b, k })!);
+        Assert.Equal(a, (float4)hlslSminGrad.Invoke(shader, new object[] { b, a, k })!);
     }
 
     [Fact]

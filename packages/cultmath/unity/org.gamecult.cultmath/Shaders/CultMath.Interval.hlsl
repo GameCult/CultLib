@@ -75,7 +75,7 @@ float2 cultmath_iv_exp(float2 a)
     float lo = exp(a.x);
     float hi = exp(a.y);
     return float2(
-        (asuint(lo) & 0x7fffffffu) > 0x7f800000u ? lo : (lo > 0.0 ? asfloat(asuint(lo) - 1u) : 0.0),
+        (asuint(lo) & 0x7fffffffu) >= 0x7f800000u ? lo : (lo > 0.0 ? asfloat(asuint(lo) - 1u) : 0.0),
         (asuint(hi) & 0x7fffffffu) >= 0x7f800000u ? hi : asfloat(asuint(hi) + 1u));
 }
 
@@ -153,7 +153,7 @@ float4 cultmath_iv_frustum_ball(float2 centreSlope, float z0, float z1, float fo
     float axis = sqrt(centreSlope.x * centreSlope.x + centreSlope.y * centreSlope.y + 1.0);
     float cx = centreSlope.x * zm;
     float cy = centreSlope.y * zm;
-    float radius = (z1 - z0) * 0.5 * axis + z1 * footprintPerDepth + warp;
+    float radius = abs(z1 - z0) * 0.5 * axis + max(z0, z1) * footprintPerDepth + warp;
     if (radius < 0.0)
     {
         radius = 0.0;
