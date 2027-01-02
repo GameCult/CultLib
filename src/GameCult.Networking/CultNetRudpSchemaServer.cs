@@ -112,7 +112,7 @@ namespace GameCult.Networking
         public EndPoint RemoteEndPoint => TransportPeer.RemoteEndPoint;
 
         /// <inheritdoc />
-        public string PeerKey => $"rudp:{RuntimeHelpers.GetHashCode(TransportPeer)}";
+        public string PeerKey => $"rudp:{TransportPeer.PeerId}";
 
         /// <inheritdoc />
         public bool IsConnected => TransportPeer.Connected;
@@ -364,9 +364,12 @@ namespace GameCult.Networking
         {
             if (!string.Equals(delivered.Frame.ChannelId, "schema", StringComparison.Ordinal))
                 return false;
-            // The capped frame was answered: nothing after it is served while the answer is delivered.
-            if (delivered.Peer.EndingReason != null)
-                return false;
+            // The capped frame was answered or the session ended: nothing after it is served.
+            lock (delivered.Peer.SessionGate)
+            {
+                if (delivered.Peer.EndingReason != null || delivered.Peer.Session.Ended)
+                    return false;
+            }
 
             // A peer's message that cannot be decoded (malformed bytes, an unknown schemaVersion) or
             // handled ends that peer's session, never the poll: the drain goes on serving every other
@@ -411,7 +414,9 @@ namespace GameCult.Networking
             }
             _undecodableFramesInARow.GetOrCreateValue(delivered.Peer).Value = 0;
 
-            if (GetReceiptChannel(delivered.Peer).RefuseUnreliableWrite(message, delivered.Frame.Reliable))
+            if (GetReceiptChannel(delivered.Peer).RefuseUnreliableWrite(
+                message,
+                delivered.Frame.Reliable && !delivered.Frame.Sequenced))
             {
                 return false;
             }

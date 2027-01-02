@@ -78,6 +78,10 @@ namespace GameCult.Networking
         /// Gets or sets whether the frame arrived on a reliable delivery channel.
         /// </summary>
         public bool Reliable { get; set; } = true;
+        /// <summary>
+        /// Gets or sets whether the frame arrived on a sequenced delivery channel.
+        /// </summary>
+        public bool Sequenced { get; set; }
     }
 
     /// <summary>
@@ -760,6 +764,10 @@ namespace GameCult.Networking
         /// Gets or sets whether the packet or fragment set was sent reliably.
         /// </summary>
         public bool Reliable { get; set; } = true;
+        /// <summary>
+        /// Gets or sets whether the packet or fragment set was sent sequenced.
+        /// </summary>
+        public bool Sequenced { get; set; }
     }
 
     /// <summary>
@@ -1004,7 +1012,7 @@ namespace GameCult.Networking
         private long _generation;
         // True from the end of a generation until the next Connect or Accept begins one. A flush started
         // in that interval has no live generation to wait on.
-        private bool _ended;
+        private volatile bool _ended;
         // The sequence of the Connect that started the current generation: sent by this side, or
         // accepted from the peer. A Connect repeats exactly when the session is connected and the
         // Connect carries this sequence.
@@ -2043,7 +2051,8 @@ namespace GameCult.Networking
                         ChannelId = packet.ChannelId,
                         Payload = packet.Payload ?? Array.Empty<byte>(),
                         Sequence = packet.Sequence,
-                        Reliable = packet.Reliable
+                        Reliable = packet.Reliable,
+                        Sequenced = packet.Sequenced
                     },
                     Ordered = packet.Ordered,
                     NextSequence = unchecked(packet.Sequence + 1)
@@ -2149,7 +2158,8 @@ namespace GameCult.Networking
                     ChannelId = buffer.ChannelId,
                     Payload = payload,
                     Sequence = minSeq,
-                    Reliable = buffer.Reliable
+                    Reliable = buffer.Reliable,
+                    Sequenced = buffer.Sequenced
                 },
                 Ordered = buffer.Ordered,
                 NextSequence = unchecked(maxSeq + 1)
@@ -2850,7 +2860,9 @@ namespace GameCult.Networking
                 _deliveredFrames.Enqueue(new CultNetTransportFrame
                 {
                     ChannelId = frame.ChannelId,
-                    Payload = frame.Payload
+                    Payload = frame.Payload,
+                    Reliable = frame.Reliable,
+                    Sequenced = frame.Sequenced
                 });
                 _stats.FramesReceived++;
             }
@@ -3001,13 +3013,17 @@ namespace GameCult.Networking
     /// </summary>
     public sealed class CultNetRudpSocketServerPeer
     {
+        private static long s_nextPeerId;
+
         internal CultNetRudpSocketServerPeer(EndPoint remoteEndPoint, byte[] connectPayload, CultNetRudpSession session)
         {
+            PeerId = Interlocked.Increment(ref s_nextPeerId);
             RemoteEndPoint = remoteEndPoint;
             ConnectPayload = connectPayload;
             Session = session;
         }
 
+        internal long PeerId { get; }
         internal byte[] ConnectPayload { get; }
         internal CultNetRudpSession Session { get; }
         internal object SessionGate { get; } = new object();
@@ -3435,7 +3451,8 @@ namespace GameCult.Networking
                     {
                         ChannelId = frame.ChannelId,
                         Payload = frame.Payload,
-                        Reliable = frame.Reliable
+                        Reliable = frame.Reliable,
+                        Sequenced = frame.Sequenced
                     }
                 });
                 _stats.FramesReceived++;
@@ -3584,10 +3601,7 @@ namespace GameCult.Networking
                 SendPacket(peer.RemoteEndPoint, peer.Session.EndWith(reason));
             }
 
-            var kept = _deliveredFrames.Where(frame => !ReferenceEquals(frame.Peer, peer)).ToArray();
-            _deliveredFrames.Clear();
-            foreach (var frame in kept)
-                _deliveredFrames.Enqueue(frame);
+            DropDeliveredFrames(peer);
 
             var key = RemoteKey(peer.RemoteEndPoint);
             if (!_peers.TryGetValue(key, out var current) || !ReferenceEquals(current, peer))
@@ -3612,10 +3626,7 @@ namespace GameCult.Networking
                 peer.EndingReason = reason;
                 peer.EndingDeadlineMs = NowMs() + graceMs;
             }
-            var kept = _deliveredFrames.Where(frame => !ReferenceEquals(frame.Peer, peer)).ToArray();
-            _deliveredFrames.Clear();
-            foreach (var frame in kept)
-                _deliveredFrames.Enqueue(frame);
+            DropDeliveredFrames(peer);
         }
 
         // Polling thread only.
@@ -3646,11 +3657,12 @@ namespace GameCult.Networking
         }
 
         // Polling thread only. A peer a new Connect already replaced was reported then, and its key now
-        // names the peer that replaced it.
+        // names the peer that replaced it. Any frames queued for the retired peer are dropped regardless.
         private void RetireUnsendablePeers()
         {
             while (_unsendablePeers.TryDequeue(out var peer))
             {
+                DropDeliveredFrames(peer);
                 var key = RemoteKey(peer.RemoteEndPoint);
                 if (!_peers.TryGetValue(key, out var current) || !ReferenceEquals(current, peer))
                     continue;
@@ -3658,6 +3670,19 @@ namespace GameCult.Networking
                 peer.DisconnectReason = peer.UnsendableReason;
                 PeerDisconnected?.Invoke(peer);
             }
+        }
+
+        private void DropDeliveredFrames(CultNetRudpSocketServerPeer peer)
+        {
+            if (_deliveredFrames.Count == 0)
+            {
+                return;
+            }
+
+            var kept = _deliveredFrames.Where(frame => !ReferenceEquals(frame.Peer, peer)).ToArray();
+            _deliveredFrames.Clear();
+            foreach (var frame in kept)
+                _deliveredFrames.Enqueue(frame);
         }
 
         /// <inheritdoc />

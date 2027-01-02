@@ -1558,6 +1558,25 @@ namespace GameCult.Networking.Tests
             Assert.That(unreliableErr.Details!.Field, Is.EqualTo("channel"));
             Assert.That(cache.Get<NetworkSchemaNote>(KeyA)?.Text, Is.EqualTo("from-rudp"));
 
+            // 4b. Reliable+Sequenced schema write is also refused with error.v1(channel) and not applied.
+            var seqPkt = clientSession.Send(
+                "schema",
+                CultNetSchemaMessageSerialization.Serialize(MakePut("rudp-sequenced-1", KeyA, "should-not-overwrite-seq")),
+                new CultNetRudpSendOptions { Reliable = true, Sequenced = true });
+            clientSocket.SendTo(CultNetRudpPacketCodec.Encode(seqPkt), server.LocalEndPoint);
+            await server.PollAvailableAsync(16);
+            var seqMessages = new List<ICultNetSchemaMessage>();
+            foreach (var packet in DrainClient())
+            {
+                foreach (var frame in clientSession.Receive(packet, 1).Delivered)
+                {
+                    seqMessages.Add(CultNetSchemaMessageSerialization.Deserialize(frame.Payload));
+                }
+            }
+            var seqErr = AssertRefused(seqMessages.Single(), "rudp-sequenced-1", "message_invalid");
+            Assert.That(seqErr.Details!.Field, Is.EqualTo("channel"));
+            Assert.That(cache.Get<NetworkSchemaNote>(KeyA)?.Text, Is.EqualTo("from-rudp"));
+
             // 5. One unreadable schema frame with messageId is answered ONCE with error.v1 and session stays alive.
             var badWithId = MessagePackSerializer.Serialize(new Dictionary<string, object>
             {
@@ -1588,6 +1607,81 @@ namespace GameCult.Networking.Tests
             clientSocket.SendTo(CultNetRudpPacketCodec.Encode(clientSession.CreateAck()), server.LocalEndPoint);
             await server.PollAvailableAsync(16);
             Assert.That(disconnected, Is.EqualTo(new[] { clientSocket.LocalEndPoint! }));
+        }
+
+        private sealed class PrefixPeer : ICultNetSchemaServerPeer, ICultNetSchemaServerPeerIdentity
+        {
+            public PrefixPeer(string peerKey) => PeerKey = peerKey;
+            public string PeerKey { get; }
+            public bool IsConnected { get; set; } = true;
+            public void End() => IsConnected = false;
+            public List<ICultNetSchemaMessage> Sent { get; } = new();
+            public void SendCultNet<TMessage>(TMessage message) where TMessage : ICultNetSchemaMessage => Sent.Add(message);
+        }
+
+        private sealed class StubSchemaServer : ICultNetSchemaServer, ICultNetSchemaServerPeerLifecycle
+        {
+            private readonly Dictionary<Type, Delegate> _handlers = new();
+            public event Action<ICultNetSchemaServerPeer>? PeerDisconnected;
+
+            public void OnCultNet<TMessage>(Func<TMessage, ICultNetSchemaServerPeer, Task> callback) where TMessage : ICultNetSchemaMessage =>
+                _handlers[typeof(TMessage)] = callback;
+
+            public void RemoveCultNetMessageListener<TMessage>(Delegate callback) where TMessage : ICultNetSchemaMessage =>
+                _handlers.Remove(typeof(TMessage));
+
+            public Task DispatchAsync<TMessage>(TMessage message, ICultNetSchemaServerPeer peer) where TMessage : ICultNetSchemaMessage =>
+                ((Func<TMessage, ICultNetSchemaServerPeer, Task>)_handlers[typeof(TMessage)])(message, peer);
+
+            public void Disconnect(ICultNetSchemaServerPeer peer) => PeerDisconnected?.Invoke(peer);
+        }
+
+        [Test]
+        public async Task CultNetDatabaseServer_PrefixOverlappingPeerKeys_DoNotCollideOnSubscribeQuotaUnsubscribeOrDisconnect()
+        {
+            var cache = new CultCache();
+            var schemaId = cache.Registry.GetRequired<NetworkSchemaNote>().SchemaId;
+            var database = new CultNetDatabase(cache, new CultNetDatabaseOptions
+            {
+                Shards = [new CultNetShardDescriptor(ShardId, "primary", epoch: 1, isPrimary: true, schemaIds: [schemaId])]
+            });
+            var stub = new StubSchemaServer();
+            using var dbServer = new CultNetDatabaseServer(stub, database, new CultNetDatabaseServerOptions
+            {
+                MaxSubscriptionsPerPeer = 1
+            });
+
+            var peerShort = new PrefixPeer("peer:1");
+            var peerLong = new PrefixPeer("peer:1:extra");
+
+            // Both subscribe with the same subscriptionId "sub": quota=1 on peerShort must not block peerLong, and keys must not collide.
+            await stub.DispatchAsync(new CultNetDatabaseSubscribeMessage { MessageId = "s1", SubscriptionId = "sub", IncludeSnapshot = false }, peerShort);
+            await stub.DispatchAsync(new CultNetDatabaseSubscribeMessage { MessageId = "s2", SubscriptionId = "sub", IncludeSnapshot = false }, peerLong);
+            Assert.That(peerShort.Sent.Last(), Is.InstanceOf<CultNetSnapshotResponseRawMessage>());
+            Assert.That(peerLong.Sent.Last(), Is.InstanceOf<CultNetSnapshotResponseRawMessage>());
+
+            // Second distinct subscription on peerShort hits its own quota=1.
+            await stub.DispatchAsync(new CultNetDatabaseSubscribeMessage { MessageId = "s3", SubscriptionId = "other", IncludeSnapshot = false }, peerShort);
+            Assert.That(((CultNetErrorMessage)peerShort.Sent.Last()).Error, Does.Contain("subscription limit"));
+
+            // Also ensure unsubscribing peerShort + subscriptionId "extra:sub" doesn't collide with peerLong + "sub".
+            await stub.DispatchAsync(new CultNetDatabaseUnsubscribeMessage { MessageId = "u-cross", SubscriptionId = "extra:sub" }, peerShort);
+
+            // Disconnecting peerShort drops peerShort's subscription without touching peerLong's.
+            peerShort.IsConnected = false;
+            stub.Disconnect(peerShort);
+            peerShort.Sent.Clear();
+            peerLong.Sent.Clear();
+
+            await database.PutAsync(KeyA, new NetworkSchemaNote { Schema = "tests.networking_note.v1", Text = "live" });
+            Assert.That(peerShort.Sent, Is.Empty);
+            Assert.That(peerLong.Sent.OfType<CultNetDatabaseChangeRawMessage>().Count(), Is.EqualTo(1));
+
+            // Unsubscribing peerLong cleanly stops further delivery.
+            peerLong.Sent.Clear();
+            await stub.DispatchAsync(new CultNetDatabaseUnsubscribeMessage { MessageId = "u1", SubscriptionId = "sub" }, peerLong);
+            await database.PutAsync(KeyB, new NetworkSchemaNote { Schema = "tests.networking_note.v1", Text = "after-unsub" });
+            Assert.That(peerLong.Sent, Is.Empty);
         }
     }
 }

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using GameCult.Caching;
 using GameCult.Logging;
@@ -17,6 +18,8 @@ namespace GameCult.Networking
     public sealed class CultNetDatabaseServer : IDisposable
     {
         private static readonly ILogger DefaultLogger = new NullLogger();
+        private static readonly ConditionalWeakTable<ICultNetSchemaServerPeer, StrongBox<long>> FallbackPeerIds = new();
+        private static long s_nextFallbackPeerId;
         private readonly ICultNetSchemaServer _server;
         private readonly ICultNetSchemaServerPeerLifecycle? _lifecycle;
         private readonly CultNetDatabase _database;
@@ -432,12 +435,13 @@ namespace GameCult.Networking
 
         private void OnPeerDisconnected(ICultNetSchemaServerPeer disconnectedPeer)
         {
-            var prefix = $"{PeerKey(disconnectedPeer)}:";
+            var peerKey = PeerKey(disconnectedPeer);
             List<IDisposable> removed;
             lock (_subscriptionGate)
             {
-                var keys = _subscriptions.Keys
-                    .Where(key => key.StartsWith(prefix, StringComparison.Ordinal))
+                var keys = _subscriptions
+                    .Where(entry => entry.Value is SubscriptionEntry sub && string.Equals(sub.PeerKey, peerKey, StringComparison.Ordinal))
+                    .Select(entry => entry.Key)
                     .ToArray();
                 if (keys.Length == 0)
                 {
@@ -1000,8 +1004,24 @@ namespace GameCult.Networking
             removed?.Dispose();
         }
 
+        private sealed class SubscriptionEntry : IDisposable
+        {
+            private readonly IDisposable _inner;
+
+            public SubscriptionEntry(string peerKey, IDisposable inner)
+            {
+                PeerKey = peerKey;
+                _inner = inner;
+            }
+
+            public string PeerKey { get; }
+
+            public void Dispose() => _inner.Dispose();
+        }
+
         private bool TryRegisterSubscription(ICultNetSchemaServerPeer peer, string key, Func<IDisposable> createSubscription)
         {
+            var peerKey = PeerKey(peer);
             IDisposable? replaced = null;
             lock (_subscriptionGate)
             {
@@ -1012,8 +1032,8 @@ namespace GameCult.Networking
 
                 if (!_subscriptions.ContainsKey(key))
                 {
-                    var prefix = $"{PeerKey(peer)}:";
-                    var currentCount = _subscriptions.Keys.Count(existingKey => existingKey.StartsWith(prefix, StringComparison.Ordinal));
+                    var currentCount = _subscriptions.Values.Count(
+                        existing => existing is SubscriptionEntry sub && string.Equals(sub.PeerKey, peerKey, StringComparison.Ordinal));
                     if (currentCount >= _options.MaxSubscriptionsPerPeer)
                     {
                         return false;
@@ -1024,7 +1044,7 @@ namespace GameCult.Networking
                     replaced = existing;
                 }
 
-                _subscriptions[key] = createSubscription();
+                _subscriptions[key] = new SubscriptionEntry(peerKey, createSubscription());
             }
 
             replaced?.Dispose();
@@ -1217,10 +1237,16 @@ namespace GameCult.Networking
             };
         }
 
-        private static string PeerKey(ICultNetSchemaServerPeer peer) =>
-            peer is ICultNetSchemaServerPeerIdentity identity
-                ? identity.PeerKey
-                : $"peer:{RuntimeHelpers.GetHashCode(peer)}";
+        private static string PeerKey(ICultNetSchemaServerPeer peer)
+        {
+            if (peer is ICultNetSchemaServerPeerIdentity identity)
+            {
+                return identity.PeerKey;
+            }
+
+            var id = FallbackPeerIds.GetValue(peer, _ => new StrongBox<long>(Interlocked.Increment(ref s_nextFallbackPeerId)));
+            return $"peer:{id.Value}";
+        }
 
         private static bool IsPeerConnected(ICultNetSchemaServerPeer peer) =>
             peer is not ICultNetSchemaServerPeerIdentity identity || identity.IsConnected;
@@ -1239,7 +1265,8 @@ namespace GameCult.Networking
 
         private static string SubscriptionKey(ICultNetSchemaServerPeer peer, string subscriptionId)
         {
-            return $"{PeerKey(peer)}:{subscriptionId}";
+            var peerKey = PeerKey(peer);
+            return $"{peerKey.Length}:{peerKey}:{subscriptionId}";
         }
 
         private static string RequestMessageId(string messageId)

@@ -403,6 +403,7 @@ namespace GameCult.Networking
         private readonly Action? _end;
         private readonly object _writeFramingGate = new();
         private bool _writeFramingSettled;
+        private volatile CultNetWriteReceiptSession? _writeReceipts;
 
         public CultNetWriteReceiptChannel(Action<CultNetErrorV1Message> sendErrorV1, Action? end = null)
         {
@@ -414,7 +415,7 @@ namespace GameCult.Networking
         /// The write-receipt state of a connection that opted in (write-receipt.md); null for every other connection, which is
         /// answered exactly as before.
         /// </summary>
-        public CultNetWriteReceiptSession? WriteReceipts { get; private set; }
+        public CultNetWriteReceiptSession? WriteReceipts => _writeReceipts;
 
         /// <summary>
         /// Ends the connection. A write that can be neither answered nor refused is answered by this goodbye: the peer sees
@@ -434,7 +435,7 @@ namespace GameCult.Networking
                 if (_writeFramingSettled) return false;
                 _writeFramingSettled = true;
                 if (hello == null || !CultNetWriteReceiptCapability.Declares(hello)) return false;
-                WriteReceipts = new CultNetWriteReceiptSession();
+                _writeReceipts = new CultNetWriteReceiptSession();
                 return true;
             }
         }
