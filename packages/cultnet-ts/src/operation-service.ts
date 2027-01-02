@@ -105,16 +105,26 @@ export async function startCultNetOperationServer(
     // What a datagram carries is the sender's business: a rejection here must
     // drop and count the packet, never become an unhandled rejection that ends
     // the process.
-    handleServerDatagram(sessions, connectionId, options, wire, remote, socket, sendPacket).then(
-      admitted => { if (!admitted) packetsDropped += 1; },
-      () => { packetsDropped += 1; },
-    );
+    handleServerDatagram(sessions, connectionId, options, wire, remote, socket, sendPacket)
+      .then((admitted) => {
+        if (!admitted) packetsDropped += 1;
+      })
+      .catch(() => {
+        packetsDropped += 1;
+      });
   });
   await bindSocket(socket, options.port ?? 0, options.host ?? "127.0.0.1");
+  socket.on("error", () => {
+    sendFailures += 1;
+  });
   const idleTimeoutMs = options.sessionIdleTimeoutMs ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS;
   const resendTimer = setInterval(() => {
     const now = Date.now();
     for (const [key, peer] of sessions) {
+      if (!peer.session.connected || peer.unsendable) {
+        sessions.delete(key);
+        continue;
+      }
       // An abandoned client must not hold a slot forever, or the cap locks
       // every new client out.
       if (peer.handling > 0 || now - peer.lastHandledAtMs < idleTimeoutMs) continue;
@@ -133,6 +143,7 @@ export async function startCultNetOperationServer(
     get sendFailures() { return sendFailures; },
     close: async () => {
       clearInterval(resendTimer);
+      sessions.clear();
       await closeSocket(socket);
     },
   };
@@ -158,6 +169,7 @@ export async function invokeCultNetOperation(
     maxFragmentBytes: options.maxFragmentBytes ?? 2048,
   });
   const peer = new CultNetPeer(transport, { wireContract: "cultnet.schema.v0" });
+  transport.on("error", () => {});
   const timeoutMs = options.timeoutMs ?? 10_000;
   try {
     transport.connect();
