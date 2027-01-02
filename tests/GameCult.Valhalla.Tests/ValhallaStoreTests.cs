@@ -64,9 +64,17 @@ namespace GameCult.Valhalla.Tests
             string botA = "a",
             string botB = "b",
             string? ontologyDigest = null,
-            BenchmarkTrack track = BenchmarkTrack.Eval)
+            BenchmarkTrack track = BenchmarkTrack.Eval,
+            SubmissionKind botAKind = SubmissionKind.BuiltIn,
+            string? botASha = null,
+            HostDeterminismClass? hostClass = null,
+            CpuBudgetPolicy cpuPolicy = CpuBudgetPolicy.ForfeitSide,
+            double cpuBudgetMs = 10.0)
         {
-            var hc = HostDeterminismClass.Parse("net10-win-x64");
+            HostDeterminismClass hc = hostClass ?? HostDeterminismClass.Parse("net10-win-x64");
+            string shaA = botASha ?? Sha(botA);
+            string shaB = Sha(botB);
+            string ont = ontologyDigest ?? Sha("ont");
             var roster = VerseRosterSpec.Symmetric(2);
             var fixture = new MatchFixture(0, "scen", 7, "std", roster.Sides.ToArray(), new[] { botA, botB });
             var metricsA = new Dictionary<string, double>(StringComparer.Ordinal) { ["z_metric"] = 2.0, ["a_metric"] = 1.0 };
@@ -75,8 +83,8 @@ namespace GameCult.Valhalla.Tests
 
             var lb = new[]
             {
-                new LeaderboardEntry(botA, "arch", "strat", SubmissionKind.BuiltIn, Sha(botA), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 2, 0.1, 0.2, 3.0, 1250.0, 26.0, 7.5, roleA, metricsA),
-                new LeaderboardEntry(botB, "arch", "strat", SubmissionKind.BuiltIn, Sha(botB), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 2, 0.1, 0.2, 1.0, 1150.0, 24.0, 7.5, roleA, metricsB)
+                new LeaderboardEntry(botA, "arch", "strat", botAKind, shaA, CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 2, 0.1, 0.2, 3.5, 1250.0, 26.0, 7.5, roleA, metricsA, botAKind == SubmissionKind.PolicyDsl ? ont : null),
+                new LeaderboardEntry(botB, "arch", "strat", SubmissionKind.BuiltIn, shaB, CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 2, 0.1, 0.2, 1.5, 1150.0, 24.0, 7.5, roleA, metricsB)
             };
             var sideRes = new[]
             {
@@ -85,10 +93,10 @@ namespace GameCult.Valhalla.Tests
             };
             ValhallaReplayEnvelope? replay = withReplay ? CreateSampleReplay(verseId, leagueId, 7) : null;
             return new BenchmarkRunResult(
-                new BenchmarkRunMetadata(runId, ts, track, verseId, leagueId, 1, "c1", "k1", ontologyDigest ?? Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1),
+                new BenchmarkRunMetadata(runId, ts, track, verseId, leagueId, 1, "c1", "k1", ont, hc, cpuBudgetMs, cpuPolicy, roster, null, 1, 1, 1),
                 lb,
                 new[] { new MatchFixtureResult(fixture, MatchEndReason.Completed, 0.2, 2, 99UL, null, sideRes, replay) },
-                new Dictionary<string, string>(StringComparer.Ordinal) { [botA] = Sha(botA), [botB] = Sha(botB) },
+                new Dictionary<string, string>(StringComparer.Ordinal) { [botA] = shaA, [botB] = shaB },
                 new[] { "warn0" });
         }
 
@@ -153,15 +161,15 @@ namespace GameCult.Valhalla.Tests
                 store.SaveRun(CreateSampleRun("v1", "duelist", "run-3", ts, withReplay: false, botA: "bot_a", botB: "bot_b"));
 
                 var hyp1 = new HypothesisRecord("h1", "v1", "duelist", ts, "promote A", "sum", "bot_a", "seed_bot", "run-1", true, "ok");
-                var champA1 = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_a", hc, 1, "c1", "k1", Sha("ont"), Sha("bot_a"), ts.AddMinutes(1), "run-1", 4.0, 1260.0, 27.0, 6.0);
+                var champA1 = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_a", hc, 1, "c1", "k1", Sha("ont"), Sha("bot_a"), ts.AddMinutes(1), "run-1", 3.5, 1250.0, 26.0, 7.5);
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", champA1, "seed_bot", hyp1).Should().BeTrue();
 
                 var hyp2 = new HypothesisRecord("h2", "v1", "duelist", ts, "promote B", "sum", "bot_b", "bot_a", "run-2", true, "ok");
-                var champB = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_b", hc, 1, "c1", "k1", Sha("ont"), Sha("bot_b"), ts.AddMinutes(2), "run-2", 5.0, 1290.0, 28.0, 5.5);
+                var champB = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_b", hc, 1, "c1", "k1", Sha("ont"), Sha("bot_b"), ts.AddMinutes(2), "run-2", 3.5, 1250.0, 26.0, 7.5);
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", champB, "bot_a", hyp2).Should().BeTrue();
 
                 var hyp3 = new HypothesisRecord("h3", "v1", "duelist", ts, "repromote A", "sum", "bot_a", "bot_b", "run-3", true, "ok");
-                var champA2 = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_a", hc, 1, "c1", "k1", Sha("ont"), Sha("bot_a"), ts.AddMinutes(3), "run-3", 6.0, 1320.0, 29.0, 5.0);
+                var champA2 = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_a", hc, 1, "c1", "k1", Sha("ont"), Sha("bot_a"), ts.AddMinutes(3), "run-3", 3.5, 1250.0, 26.0, 7.5);
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", champA2, "bot_b", hyp3).Should().BeTrue();
 
                 // SaveRun + inline replay + GetRun(includeReplays) + ListRunSummaries
@@ -203,16 +211,17 @@ namespace GameCult.Valhalla.Tests
                 using var s = new CultCacheValhallaStore(path, readOnly: false, clock: () => pinned);
                 var hc = HostDeterminismClass.Parse("net10-win-x64");
                 string dsl = "rule a:\n  hold()\n";
+                string dslSha = BotEntryMeta.ComputePolicyDslHash(dsl);
                 s.SeedChampion(new ChampionSlot("v1", "duelist", "arch", "strat", "b0", hc, 1, "c1", "k1", Sha("ont"), Sha("b0"), pinned, "", 0.0, 1200.0, 25.0, 8.0));
-                s.SaveCandidate(new BotCandidateSpec("c1", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, BotEntryMeta.ComputePolicyDslHash(dsl), pinned, dsl, "note", ontologyDigest: Sha("ont")));
+                s.SaveCandidate(new BotCandidateSpec("c1", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, dslSha, pinned, dsl, "note", ontologyDigest: Sha("ont")));
                 s.AppendHypothesis(new HypothesisRecord("h0", "v1", "duelist", pinned, "init", "sum", "c1"));
-                BenchmarkRunResult run = CreateSampleRun("v1", "duelist", "run-det", pinned, withReplay: true, botA: "c1", botB: "b0");
+                BenchmarkRunResult run = CreateSampleRun("v1", "duelist", "run-det", pinned, withReplay: true, botA: "c1", botB: "b0", botAKind: SubmissionKind.PolicyDsl, botASha: dslSha);
                 s.SaveRun(run);
-                var promoChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), pinned, "run-det", 5.0, 1300.0, 28.0, 6.0);
+                var promoChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), dslSha, pinned, "run-det", 3.5, 1250.0, 26.0, 7.5);
                 s.TryPromoteChampion("v1", "duelist", "arch", "strat", promoChamp, "b0",
                     new HypothesisRecord("h-promo", "v1", "duelist", pinned, "promo", "sum", "c1", "b0", "run-det", true, "lift"));
                 s.SaveSubmission(new BenchmarkSubmissionReport("sub-det", "run-det", pinned, BenchmarkTrack.Eval, "v1", "duelist", hc,
-                    "c1", "b0", Sha("c1"), Sha("b0"), new PromotionVerdict(true, Array.Empty<string>(), 5.0, run.Leaderboard[0], run.Leaderboard[1], "c1", "b0"), "# ok"));
+                    "c1", "b0", dslSha, Sha("b0"), new PromotionVerdict(true, Array.Empty<string>(), 2.0, run.Leaderboard[0], run.Leaderboard[1], "c1", "b0"), "# ok"));
             }
 
             Populate(d1);
@@ -254,7 +263,7 @@ namespace GameCult.Valhalla.Tests
                 store.AppendHypothesis(new HypothesisRecord($"hyp-{i}", "v1", "duelist", ts.AddSeconds(i), $"t{i}", "s", "target_cand"));
                 store.SaveReplay("v1", "duelist", "shared-run", i, CreateSampleReplay("v1", "duelist", i));
 
-                var nextChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "target_cand", hc, 1, "c1", "k1", Sha("ont"), Sha("target_cand"), ts.AddSeconds(i), "eval-shared", 5.0, 1300.0, 28.0, 6.0);
+                var nextChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "target_cand", hc, 1, "c1", "k1", Sha("ont"), Sha("target_cand"), ts.AddSeconds(i), "eval-shared", 3.5, 1250.0, 26.0, 7.5);
                 var hyp = new HypothesisRecord($"promo-{i}", "v1", "duelist", ts.AddSeconds(i), "promo", "s", "target_cand", "b0", "eval-shared", true, "lift");
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", nextChamp, "b0", hyp);
             });
@@ -339,11 +348,11 @@ namespace GameCult.Valhalla.Tests
             var seed = new ChampionSlot("v1", "l1", "arch", "strat", "b0", hc, 1, "c1", "k1", Sha("ont"), Sha("b0"), ts, "", 0.0, 1200.0, 25.0, 8.0);
             store.SeedChampion(seed).Should().BeTrue();
             var h1 = new HypothesisRecord("hyp-dup", "v1", "l1", ts, "first", "orig", "b1", "b0", "r1", true, "ok");
-            var c1 = new ChampionSlot("v1", "l1", "arch", "strat", "b1", hc, 1, "c1", "k1", Sha("ont"), Sha("b1"), ts.AddMinutes(1), "r1", 2.0, 1250.0, 26.0, 7.0);
+            var c1 = new ChampionSlot("v1", "l1", "arch", "strat", "b1", hc, 1, "c1", "k1", Sha("ont"), Sha("b1"), ts.AddMinutes(1), "r1", 3.5, 1250.0, 26.0, 7.5);
             store.TryPromoteChampion("v1", "l1", "arch", "strat", c1, "b0", h1).Should().BeTrue();
 
             var hOverwrite = new HypothesisRecord("hyp-dup", "v1", "l1", ts.AddMinutes(2), "tampered", "tampered", "b2", "b1", "r2", false, "tampered");
-            var c2 = new ChampionSlot("v1", "l1", "arch", "strat", "b2", hc, 1, "c1", "k1", Sha("ont"), Sha("b2"), ts.AddMinutes(2), "r2", 3.0, 1280.0, 27.0, 6.5);
+            var c2 = new ChampionSlot("v1", "l1", "arch", "strat", "b2", hc, 1, "c1", "k1", Sha("ont"), Sha("b2"), ts.AddMinutes(2), "r2", 3.5, 1250.0, 26.0, 7.5);
             Assert.Throws<InvalidOperationException>(() => store.TryPromoteChampion("v1", "l1", "arch", "strat", c2, "b1", hOverwrite));
             LeagueRosterState afterRefused = store.GetRoster("v1", "l1");
             afterRefused.Champions[0].BotId.Should().Be("b1");
@@ -357,7 +366,7 @@ namespace GameCult.Valhalla.Tests
                 new ChampionHistoryEntry(3, ts, ts.AddSeconds(3), "fake3", "r0", Sha("f3"), 0.0, 1200.0, 25.0, 8.0),
                 new ChampionHistoryEntry(4, ts, null, "fake4", "r0", Sha("f4"), 0.0, 1200.0, 25.0, 8.0)
             };
-            var c2Fabricated = new ChampionSlot("v1", "l1", "arch", "strat", "b2", hc, 1, "c1", "k1", Sha("ont"), Sha("b2"), ts.AddMinutes(3), "r3", 4.0, 1300.0, 28.0, 6.0, fabricatedHistory);
+            var c2Fabricated = new ChampionSlot("v1", "l1", "arch", "strat", "b2", hc, 1, "c1", "k1", Sha("ont"), Sha("b2"), ts.AddMinutes(3), "r3", 3.5, 1250.0, 26.0, 7.5, fabricatedHistory);
             var h3 = new HypothesisRecord("hyp-3", "v1", "l1", ts.AddMinutes(3), "promote b2", "sum", "b2", "b1", "r3", true, "ok");
             store.TryPromoteChampion("v1", "l1", "arch", "strat", c2Fabricated, "b1", h3).Should().BeTrue();
             ChampionSlot promoted = store.GetRoster("v1", "l1").Champions[0];
@@ -450,13 +459,13 @@ namespace GameCult.Valhalla.Tests
             BenchmarkRunResult evalRun = CreateSampleRun("v1", "duelist", "run-ont-check", ts, withReplay: false);
             store.SaveRun(evalRun);
 
-            var champEmpty = new ChampionSlot("v1", "duelist", "arch", "strat", "c_empty", hc, 1, "c1", "k1", evalRun.Metadata.OntologyDigest, dslHash, ts, "run-ont-check", 5.0, 1300.0, 28.0, 6.0);
+            var champEmpty = new ChampionSlot("v1", "duelist", "arch", "strat", "c_empty", hc, 1, "c1", "k1", evalRun.Metadata.OntologyDigest, dslHash, ts, "run-ont-check", 3.5, 1250.0, 26.0, 7.5);
             Assert.Throws<InvalidOperationException>(() =>
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", champEmpty, "b0",
                     new HypothesisRecord("h-empty", "v1", "duelist", ts, "t", "s", "c_empty", "b0", "run-ont-check", true, "ok")));
 
             // Mismatched PolicyDsl BotCandidateSpec.OntologyDigest vs ChampionSlot/evalRun rejected
-            var champMismatch = new ChampionSlot("v1", "duelist", "arch", "strat", "c_mismatch", hc, 1, "c1", "k1", evalRun.Metadata.OntologyDigest, dslHash, ts, "run-ont-check", 5.0, 1300.0, 28.0, 6.0);
+            var champMismatch = new ChampionSlot("v1", "duelist", "arch", "strat", "c_mismatch", hc, 1, "c1", "k1", evalRun.Metadata.OntologyDigest, dslHash, ts, "run-ont-check", 3.5, 1250.0, 26.0, 7.5);
             Assert.Throws<InvalidOperationException>(() =>
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", champMismatch, "b0",
                     new HypothesisRecord("h-mis", "v1", "duelist", ts, "t", "s", "c_mismatch", "b0", "run-ont-check", true, "ok")));
@@ -503,8 +512,8 @@ namespace GameCult.Valhalla.Tests
                 new BenchmarkRunMetadata("eval-1", ts, BenchmarkTrack.Eval, "v1", "duelist", 1, "c1", "k1", ontX, hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1),
                 new[]
                 {
-                    new LeaderboardEntry("bot_v1", "arch", "strat", SubmissionKind.BuiltIn, Sha("bot_v1"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 2, 0.1, 0.2, 3.0, 1250.0, 26.0, 7.5, roleA, emptyM),
-                    new LeaderboardEntry("b0", "arch", "strat", SubmissionKind.BuiltIn, Sha("b0"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 2, 0.1, 0.2, 1.0, 1150.0, 24.0, 7.5, roleA, emptyM)
+                    new LeaderboardEntry("bot_v1", "arch", "strat", SubmissionKind.BuiltIn, Sha("bot_v1"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 2, 0.1, 0.2, 3.5, 1250.0, 26.0, 7.5, roleA, emptyM),
+                    new LeaderboardEntry("b0", "arch", "strat", SubmissionKind.BuiltIn, Sha("b0"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 2, 0.1, 0.2, 1.5, 1150.0, 24.0, 7.5, roleA, emptyM)
                 },
                 new[]
                 {
@@ -519,7 +528,7 @@ namespace GameCult.Valhalla.Tests
             storeA.SaveRun(evalRun);
 
             // Process B (stale cache, never called Refresh()) attempts TryPromoteChampion with EvalRunId = "eval-1" and OntologyDigest = Y -> MUST reject!
-            var badOntChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_v1", hc, 1, "c1", "k1", ontY, Sha("bot_v1"), ts.AddMinutes(1), "eval-1", 3.0, 1250.0, 26.0, 7.5);
+            var badOntChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_v1", hc, 1, "c1", "k1", ontY, Sha("bot_v1"), ts.AddMinutes(1), "eval-1", 3.5, 1250.0, 26.0, 7.5);
             var badOntEx = Assert.Throws<InvalidOperationException>(() =>
                 storeB.TryPromoteChampion(
                     "v1",
@@ -532,8 +541,8 @@ namespace GameCult.Valhalla.Tests
             badOntEx!.Message.Should().Contain("eval-1").And.Contain("OntologyDigest");
 
             // Process A saves eval-2 (for bot_v2) and promotes bot_v1 (EvalRunId = "eval-1", OntologyDigest = X)
-            storeA.SaveRun(CreateSampleRun("v1", "duelist", "eval-2", ts, withReplay: false, botA: "bot_v2", botB: "bot_v1", ontologyDigest: ontX));
-            var champV1 = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_v1", hc, 1, "c1", "k1", ontX, Sha("bot_v1"), ts.AddMinutes(1), "eval-1", 3.0, 1250.0, 26.0, 7.5);
+            storeA.SaveRun(CreateSampleRun("v1", "duelist", "eval-2", ts, withReplay: false, botA: "bot_v2", botB: "bot_v1", ontologyDigest: ontX, hostClass: hc));
+            var champV1 = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_v1", hc, 1, "c1", "k1", ontX, Sha("bot_v1"), ts.AddMinutes(1), "eval-1", 3.5, 1250.0, 26.0, 7.5);
             storeA.TryPromoteChampion(
                     "v1",
                     "duelist",
@@ -545,7 +554,7 @@ namespace GameCult.Valhalla.Tests
                 .Should().BeTrue();
 
             // Process C (stale cache, never called Refresh()) promotes bot_v2 expecting incumbent "bot_v1" and eval-2 -> MUST succeed cleanly!
-            var champV2 = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_v2", hc, 1, "c1", "k1", ontX, Sha("bot_v2"), ts.AddMinutes(2), "eval-2", 4.0, 1280.0, 27.0, 6.5);
+            var champV2 = new ChampionSlot("v1", "duelist", "arch", "strat", "bot_v2", hc, 1, "c1", "k1", ontX, Sha("bot_v2"), ts.AddMinutes(2), "eval-2", 3.5, 1250.0, 26.0, 7.5);
             storeC.TryPromoteChampion(
                     "v1",
                     "duelist",
@@ -607,19 +616,19 @@ namespace GameCult.Valhalla.Tests
             store.GetSubmission("v1", "duelist", "sub-1")!.Verdict.Accepted.Should().BeFalse();
 
             // 4. TryPromoteChampion enforces referenced EvalRun existence, Track == Eval, BotId membership, and OntologyDigest
-            var candChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "missing-run", 4.0, 1280.0, 27.0, 6.5);
+            var candChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "missing-run", 3.5, 1250.0, 26.0, 7.5);
             Assert.Throws<InvalidOperationException>(() =>
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", candChamp, "b0",
                     new HypothesisRecord("h-missing-run", "v1", "duelist", ts, "t", "s", "c1", "b0", "missing-run", true, "ok")));
 
             store.SaveRun(CreateSampleRun("v1", "duelist", "dev-run", ts, withReplay: false, botA: "c1", botB: "b0", track: BenchmarkTrack.Dev));
-            var devChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "dev-run", 4.0, 1280.0, 27.0, 6.5);
+            var devChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "dev-run", 3.5, 1250.0, 26.0, 7.5);
             Assert.Throws<InvalidOperationException>(() =>
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", devChamp, "b0",
                     new HypothesisRecord("h-dev-run", "v1", "duelist", ts, "t", "s", "c1", "b0", "dev-run", true, "ok")));
 
             store.SaveRun(CreateSampleRun("v1", "duelist", "eval-other-bots", ts, withReplay: false, botA: "other1", botB: "other2", track: BenchmarkTrack.Eval));
-            var absentBotChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "eval-other-bots", 4.0, 1280.0, 27.0, 6.5);
+            var absentBotChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "eval-other-bots", 3.5, 1250.0, 26.0, 7.5);
             Assert.Throws<InvalidOperationException>(() =>
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", absentBotChamp, "b0",
                     new HypothesisRecord("h-absent-bot", "v1", "duelist", ts, "t", "s", "c1", "b0", "eval-other-bots", true, "ok")));
@@ -627,7 +636,7 @@ namespace GameCult.Valhalla.Tests
             // Empty/whitespace EvalRunId rejected immediately (even on unseeded lineage) and never bricks GetRoster
             foreach (string badEvalRunId in new[] { "", "   " })
             {
-                var emptyRunChamp = new ChampionSlot("v1", "duelist", "arch2", "strat2", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), badEvalRunId, 4.0, 1280.0, 27.0, 6.5);
+                var emptyRunChamp = new ChampionSlot("v1", "duelist", "arch2", "strat2", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), badEvalRunId, 3.5, 1250.0, 26.0, 7.5);
                 Assert.Throws<ArgumentException>(() =>
                     store.TryPromoteChampion("v1", "duelist", "arch2", "strat2", emptyRunChamp, expectedIncumbentBotId: null,
                         new HypothesisRecord("h-empty-eval-id", "v1", "duelist", ts, "t", "s", "c1", null, null, true, "ok")));
@@ -648,19 +657,19 @@ namespace GameCult.Valhalla.Tests
                 new BenchmarkRunMetadata("eval-faulted-cand", ts, BenchmarkTrack.Eval, "v1", "duelist", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1),
                 new[]
                 {
-                    new LeaderboardEntry("c1", "arch", "strat", SubmissionKind.BuiltIn, Sha("c1"), CompetitorStatus.Faulted, 1, 1, 0, 0, 0, 1, 2, 0.1, 0.2, 3.0, 1250.0, 26.0, 7.5, roleA, emptyM),
-                    new LeaderboardEntry("b0", "arch", "strat", SubmissionKind.BuiltIn, Sha("b0"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 2, 0.1, 0.2, 1.0, 1150.0, 24.0, 7.5, roleA, emptyM)
+                    new LeaderboardEntry("c1", "arch", "strat", SubmissionKind.BuiltIn, Sha("c1"), CompetitorStatus.Faulted, 1, 1, 0, 0, 0, 1, 2, 0.1, 0.2, 3.5, 1250.0, 26.0, 7.5, roleA, emptyM),
+                    new LeaderboardEntry("b0", "arch", "strat", SubmissionKind.BuiltIn, Sha("b0"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 2, 0.1, 0.2, 1.5, 1150.0, 24.0, 7.5, roleA, emptyM)
                 },
                 new[] { new MatchFixtureResult(fx, MatchEndReason.Faulted, 0.2, 2, 99UL, "boom", sideRes, null) },
                 new Dictionary<string, string>(StringComparer.Ordinal) { ["c1"] = Sha("c1"), ["b0"] = Sha("b0") },
                 Array.Empty<string>()));
-            var faultedCandChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "eval-faulted-cand", 4.0, 1280.0, 27.0, 6.5);
+            var faultedCandChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "eval-faulted-cand", 3.5, 1250.0, 26.0, 7.5);
             Assert.Throws<InvalidOperationException>(() =>
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", faultedCandChamp, "b0",
                     new HypothesisRecord("h-faulted-cand", "v1", "duelist", ts, "t", "s", "c1", "b0", "eval-faulted-cand", true, "ok")));
 
             store.SaveRun(CreateSampleRun("v1", "duelist", "eval-ok-c1", ts, withReplay: false, botA: "c1", botB: "b0", track: BenchmarkTrack.Eval));
-            var wrongShaChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("other-sha"), ts.AddMinutes(1), "eval-ok-c1", 4.0, 1280.0, 27.0, 6.5);
+            var wrongShaChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("other-sha"), ts.AddMinutes(1), "eval-ok-c1", 3.5, 1250.0, 26.0, 7.5);
             Assert.Throws<InvalidOperationException>(() =>
                 store.TryPromoteChampion("v1", "duelist", "arch", "strat", wrongShaChamp, "b0",
                     new HypothesisRecord("h-wrong-sha", "v1", "duelist", ts, "t", "s", "c1", "b0", "eval-ok-c1", true, "ok")));
@@ -702,7 +711,7 @@ namespace GameCult.Valhalla.Tests
             }
             using (var dupStore = new CultCacheValhallaStore(dupDir, readOnly: false, clock: () => ts))
             {
-                var dupBotChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "eval-dup-bot", 4.0, 1280.0, 27.0, 6.5);
+                var dupBotChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "c1", hc, 1, "c1", "k1", Sha("ont"), Sha("c1"), ts.AddMinutes(1), "eval-dup-bot", 3.5, 1250.0, 26.0, 7.5);
                 Assert.Throws<InvalidOperationException>(() =>
                     dupStore.TryPromoteChampion("v1", "duelist", "arch", "strat", dupBotChamp, expectedIncumbentBotId: null,
                         new HypothesisRecord("h-dup-bot", "v1", "duelist", ts, "t", "s", "c1", null, "eval-dup-bot", true, "ok")));
@@ -736,6 +745,145 @@ namespace GameCult.Valhalla.Tests
 
             using var legacyStore = new CultCacheValhallaStore(legacyDir, readOnly: true);
             Assert.Throws<InvalidDataException>(() => legacyStore.GetCandidate("v1", "duelist", "legacy_dll_bot"));
+        }
+
+        [Test]
+        public void R4_TryPromoteChampion_ClosesSplitAuthority_EmptySlotHistory_AndProvenanceScoreParity()
+        {
+            string dir = NewStoreDir("r4-promote-guards");
+            var ts = new DateTimeOffset(2027, 1, 2, 1, 0, 0, TimeSpan.Zero);
+            var hc = HostDeterminismClass.Parse("net10-win-x64");
+            using var store = new CultCacheValhallaStore(dir, readOnly: false, clock: () => ts);
+
+            store.SaveRun(CreateSampleRun("v1", "duelist", "eval-ok", ts, withReplay: false, botA: "cand", botB: "inc"));
+            store.SaveRun(CreateSampleRun("v1", "duelist", "eval-adv", ts, withReplay: false, botA: "cand", botB: "inc", cpuPolicy: CpuBudgetPolicy.Advisory));
+            store.SaveRun(CreateSampleRun("v1", "duelist", "eval-zero-cpu", ts, withReplay: false, botA: "cand", botB: "inc", cpuBudgetMs: 0.0));
+            store.SaveRun(CreateSampleRun("v1", "duelist", "eval-loser", ts, withReplay: false, botA: "inc", botB: "cand"));
+
+            // 1. Self-promotion rejected
+            var selfChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "inc", hc, 1, "c1", "k1", Sha("ont"), Sha("inc"), ts, "eval-loser", 3.5, 1250.0, 26.0, 7.5);
+            Assert.Throws<ArgumentException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", selfChamp, "inc",
+                    new HypothesisRecord("h-self", "v1", "duelist", ts, "self", "s", "inc", "inc", "eval-loser", true, "ok")));
+
+            // 2. ConservativeScore != Mu - 3 * Sigma on nextChampion rejected
+            var badSelfScore = new ChampionSlot("v1", "duelist", "arch", "strat", "cand", hc, 1, "c1", "k1", Sha("ont"), Sha("cand"), ts, "eval-ok", 99.0, 1250.0, 26.0, 7.5);
+            Assert.Throws<ArgumentException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", badSelfScore, null,
+                    new HypothesisRecord("h-bad-self-score", "v1", "duelist", ts, "t", "s", "cand", null, "eval-ok", true, "ok")));
+
+            // 3. Mismatched HostClass, VerseRev, CodeRev, CatalogRev rejected
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "cand", HostDeterminismClass.Parse("net10-linux-x64"), 1, "c1", "k1", Sha("ont"), Sha("cand"), ts, "eval-ok", 3.5, 1250.0, 26.0, 7.5),
+                    null, new HypothesisRecord("h-hc", "v1", "duelist", ts, "t", "s", "cand", null, "eval-ok", true, "ok")));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "cand", hc, 99, "c1", "k1", Sha("ont"), Sha("cand"), ts, "eval-ok", 3.5, 1250.0, 26.0, 7.5),
+                    null, new HypothesisRecord("h-vrev", "v1", "duelist", ts, "t", "s", "cand", null, "eval-ok", true, "ok")));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "cand", hc, 1, "other-code", "k1", Sha("ont"), Sha("cand"), ts, "eval-ok", 3.5, 1250.0, 26.0, 7.5),
+                    null, new HypothesisRecord("h-crev", "v1", "duelist", ts, "t", "s", "cand", null, "eval-ok", true, "ok")));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "cand", hc, 1, "c1", "other-cat", Sha("ont"), Sha("cand"), ts, "eval-ok", 3.5, 1250.0, 26.0, 7.5),
+                    null, new HypothesisRecord("h-krev", "v1", "duelist", ts, "t", "s", "cand", null, "eval-ok", true, "ok")));
+
+            // 4. Advisory / unbounded CPU run rejected
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "cand", hc, 1, "c1", "k1", Sha("ont"), Sha("cand"), ts, "eval-adv", 3.5, 1250.0, 26.0, 7.5),
+                    null, new HypothesisRecord("h-adv", "v1", "duelist", ts, "t", "s", "cand", null, "eval-adv", true, "ok")));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "cand", hc, 1, "c1", "k1", Sha("ont"), Sha("cand"), ts, "eval-zero-cpu", 3.5, 1250.0, 26.0, 7.5),
+                    null, new HypothesisRecord("h-zcpu", "v1", "duelist", ts, "t", "s", "cand", null, "eval-zero-cpu", true, "ok")));
+
+            // 5. Mismatched ratings vs evalEntry rejected (Elo, Mu, Sigma, ConservativeScore)
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "cand", hc, 1, "c1", "k1", Sha("ont"), Sha("cand"), ts, "eval-ok", 3.5, 9999.0, 26.0, 7.5),
+                    null, new HypothesisRecord("h-elo", "v1", "duelist", ts, "t", "s", "cand", null, "eval-ok", true, "ok")));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "cand", hc, 1, "c1", "k1", Sha("ont"), Sha("cand"), ts, "eval-ok", 5.0, 1250.0, 29.0, 8.0),
+                    null, new HypothesisRecord("h-mu", "v1", "duelist", ts, "t", "s", "cand", null, "eval-ok", true, "ok")));
+
+            // 6. Mismatched ArchitectureId/StrategyId vs evalEntry rejected
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "other-arch", "strat",
+                    new ChampionSlot("v1", "duelist", "other-arch", "strat", "cand", hc, 1, "c1", "k1", Sha("ont"), Sha("cand"), ts, "eval-ok", 3.5, 1250.0, 26.0, 7.5),
+                    null, new HypothesisRecord("h-arch", "v1", "duelist", ts, "t", "s", "cand", null, "eval-ok", true, "ok")));
+
+            // 7. Hypothesis invariants: Accepted != true, CandidateBotId mismatch, IncumbentBotId mismatch, EvalRunId mismatch
+            var okCandSlot = new ChampionSlot("v1", "duelist", "arch", "strat", "cand", hc, 1, "c1", "k1", Sha("ont"), Sha("cand"), ts, "eval-ok", 3.5, 1250.0, 26.0, 7.5);
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", okCandSlot, null,
+                    new HypothesisRecord("h-unacc", "v1", "duelist", ts, "t", "s", "cand", null, "eval-ok", false, "rejected")));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", okCandSlot, null,
+                    new HypothesisRecord("h-nullacc", "v1", "duelist", ts, "t", "s", "cand", null, "eval-ok", null, "pending")));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", okCandSlot, null,
+                    new HypothesisRecord("h-badcand", "v1", "duelist", ts, "t", "s", "someone-else", null, "eval-ok", true, "ok")));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", okCandSlot, null,
+                    new HypothesisRecord("h-badinc", "v1", "duelist", ts, "t", "s", "cand", "inc", "eval-ok", true, "ok")));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat", okCandSlot, null,
+                    new HypothesisRecord("h-badrun", "v1", "duelist", ts, "t", "s", "cand", null, "other-run", true, "ok")));
+
+            // 8. Candidate spec mismatch (SourceSha256, SourceKind, ArchitectureId/StrategyId) rejected
+            string dsl = "rule a:\n  hold()\n";
+            store.SaveCandidate(new BotCandidateSpec("cand_dsl_mismatch", "v1", "duelist", "arch", "strat", SubmissionKind.PolicyDsl, BotEntryMeta.ComputePolicyDslHash(dsl), ts, dsl, "notes", Sha("ont")));
+            store.SaveRun(CreateSampleRun("v1", "duelist", "eval-builtin-for-dsl-cand", ts, withReplay: false, botA: "cand_dsl_mismatch", botB: "inc"));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "cand_dsl_mismatch", hc, 1, "c1", "k1", Sha("ont"), Sha("cand_dsl_mismatch"), ts, "eval-builtin-for-dsl-cand", 3.5, 1250.0, 26.0, 7.5),
+                    null, new HypothesisRecord("h-cand-kind", "v1", "duelist", ts, "t", "s", "cand_dsl_mismatch", null, "eval-builtin-for-dsl-cand", true, "ok")));
+
+            // 9. Empty-slot history fabrication is ignored: fresh empty slot records ONLY 1 history entry from nextChampion
+            var fabricatedEmptySlotHistory = new[]
+            {
+                new ChampionHistoryEntry(1, ts.AddMinutes(-10), ts.AddMinutes(-5), "ghost1", "fake-run-1", Sha("g1"), 1.0, 1200.0, 25.0, 8.0),
+                new ChampionHistoryEntry(2, ts.AddMinutes(-5), null, "ghost2", "fake-run-2", Sha("g2"), 2.0, 1220.0, 25.5, 7.8)
+            };
+            var emptySlotChamp = new ChampionSlot("v1", "duelist", "arch", "strat", "cand", hc, 1, "c1", "k1", Sha("ont"), Sha("cand"), ts, "eval-ok", 3.5, 1250.0, 26.0, 7.5, fabricatedEmptySlotHistory);
+            store.TryPromoteChampion("v1", "duelist", "arch", "strat", emptySlotChamp, null,
+                new HypothesisRecord("h-empty-ok", "v1", "duelist", ts, "t", "s", "cand", null, "eval-ok", true, "ok")).Should().BeTrue();
+            ChampionSlot storedFirst = store.GetRoster("v1", "duelist").Champions.Single();
+            storedFirst.History.Should().HaveCount(1);
+            storedFirst.History[0].Sequence.Should().Be(1);
+            storedFirst.History[0].BotId.Should().Be("cand");
+            storedFirst.History[0].EvalRunId.Should().Be("eval-ok");
+            storedFirst.History[0].ReplacedUtc.Should().BeNull();
+
+            // 10. Incumbent participation & score comparison when expectedIncumbentBotId != null
+            store.SaveRun(CreateSampleRun("v1", "duelist", "eval-no-cand-vs-inc", ts, withReplay: false, botA: "challenger2", botB: "other_bot"));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "challenger2", hc, 1, "c1", "k1", Sha("ont"), Sha("challenger2"), ts.AddMinutes(1), "eval-no-cand-vs-inc", 3.5, 1250.0, 26.0, 7.5),
+                    "cand", new HypothesisRecord("h-no-inc", "v1", "duelist", ts, "t", "s", "challenger2", "cand", "eval-no-cand-vs-inc", true, "ok")));
+
+            store.SaveRun(CreateSampleRun("v1", "duelist", "eval-cand-beats-chal2", ts, withReplay: false, botA: "cand", botB: "challenger2"));
+            Assert.Throws<InvalidOperationException>(() =>
+                store.TryPromoteChampion("v1", "duelist", "arch", "strat",
+                    new ChampionSlot("v1", "duelist", "arch", "strat", "challenger2", hc, 1, "c1", "k1", Sha("ont"), Sha("challenger2"), ts.AddMinutes(1), "eval-cand-beats-chal2", 1.5, 1150.0, 24.0, 7.5),
+                    "cand", new HypothesisRecord("h-lower-score", "v1", "duelist", ts, "t", "s", "challenger2", "cand", "eval-cand-beats-chal2", true, "ok")));
+
+            // 11. Custom OpenSkillConfig round-trips through CultCacheValhallaStore
+            var customOs = new OpenSkillConfig(initialMu: 40.0, initialSigma: 9.0, beta: 4.5, tau: 0.02, kappa: 0.005, eloScale: 25.0, baselineElo: 1500.0);
+            BenchmarkRunResult baseRun = CreateSampleRun("v1", "duelist", "eval-custom-os", ts, withReplay: false, botA: "cand", botB: "inc");
+            var customOsRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata(
+                    "eval-custom-os", ts, BenchmarkTrack.Eval, "v1", "duelist", 1, "c1", "k1", Sha("ont"), hc,
+                    10.0, CpuBudgetPolicy.ForfeitSide, baseRun.Metadata.Roster, null, 1, 1, 1, openSkillConfig: customOs),
+                baseRun.Leaderboard, baseRun.Fixtures, baseRun.SubmissionHashesByBotId, baseRun.Warnings);
+            store.SaveRun(customOsRun);
+            BenchmarkRunResult? loadedCustomOs = store.GetRun("v1", "duelist", "eval-custom-os");
+            loadedCustomOs.Should().NotBeNull();
+            loadedCustomOs!.Metadata.OpenSkillConfig.Should().Be(customOs);
         }
     }
 }

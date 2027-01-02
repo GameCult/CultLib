@@ -573,6 +573,31 @@ namespace GameCult.Valhalla.Caching
         public string VerdictReason { get; set; } = string.Empty;
     }
 
+    [MessagePackObject]
+    public sealed class ValhallaOpenSkillConfigDto
+    {
+        [Key(0)]
+        public double InitialMu { get; set; }
+
+        [Key(1)]
+        public double InitialSigma { get; set; }
+
+        [Key(2)]
+        public double Beta { get; set; }
+
+        [Key(3)]
+        public double Tau { get; set; }
+
+        [Key(4)]
+        public double Kappa { get; set; }
+
+        [Key(5)]
+        public double EloScale { get; set; }
+
+        [Key(6)]
+        public double BaselineElo { get; set; }
+    }
+
     [CultDocument("valhalla.run_summary", "v1")]
     [MessagePackObject]
     public sealed class ValhallaRunSummaryDocument
@@ -645,6 +670,9 @@ namespace GameCult.Valhalla.Caching
 
         [Key(22)]
         public int? CpuConsecutiveViolationsToForfeit { get; set; }
+
+        [Key(23)]
+        public ValhallaOpenSkillConfigDto? OpenSkillConfig { get; set; }
     }
 
     [CultDocument("valhalla.run_telemetry", "v1")]
