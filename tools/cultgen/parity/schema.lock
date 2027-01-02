@@ -7,13 +7,148 @@
       "schema": "parity.command_result.v1",
       "schema_version": "parity.command_result.v1",
       "cs_type_name": "CommandResult",
+      "global": false,
+      "constructor": {
+        "FactoryOnly": {
+          "key_helper": "result_key",
+          "cs_keys_class": null,
+          "factories": [
+            {
+              "name": "pending",
+              "cs_name": "Pending",
+              "params": [
+                {
+                  "name": "invocation",
+                  "ty": {
+                    "Ref": "CommandInvocation"
+                  },
+                  "copy_to": [
+                    {
+                      "slot": 0,
+                      "field": "invocation_id"
+                    }
+                  ]
+                },
+                {
+                  "name": "seq",
+                  "ty": {
+                    "Named": "Seq"
+                  },
+                  "copy_to": []
+                },
+                {
+                  "name": "message",
+                  "ty": "String",
+                  "copy_to": []
+                }
+              ],
+              "arm": {
+                "slot": 2,
+                "union": "Outcome",
+                "variant": "Pending",
+                "args": [
+                  "message"
+                ]
+              },
+              "doc": "Build a Pending CommandResult"
+            },
+            {
+              "name": "completed",
+              "cs_name": "Completed",
+              "params": [
+                {
+                  "name": "invocation",
+                  "ty": {
+                    "Ref": "CommandInvocation"
+                  },
+                  "copy_to": [
+                    {
+                      "slot": 0,
+                      "field": "invocation_id"
+                    }
+                  ]
+                },
+                {
+                  "name": "seq",
+                  "ty": {
+                    "Named": "Seq"
+                  },
+                  "copy_to": []
+                },
+                {
+                  "name": "source_version",
+                  "ty": {
+                    "Option": {
+                      "Named": "NonNegCount"
+                    }
+                  },
+                  "copy_to": []
+                },
+                {
+                  "name": "clear_drafts",
+                  "ty": "Bool",
+                  "copy_to": []
+                }
+              ],
+              "arm": {
+                "slot": 2,
+                "union": "Outcome",
+                "variant": "Completed",
+                "args": [
+                  "source_version",
+                  "clear_drafts"
+                ]
+              },
+              "doc": "Build a Completed CommandResult"
+            },
+            {
+              "name": "cancelled",
+              "cs_name": "Cancelled",
+              "params": [
+                {
+                  "name": "invocation",
+                  "ty": {
+                    "Ref": "CommandInvocation"
+                  },
+                  "copy_to": [
+                    {
+                      "slot": 0,
+                      "field": "invocation_id"
+                    }
+                  ]
+                },
+                {
+                  "name": "seq",
+                  "ty": {
+                    "Named": "Seq"
+                  },
+                  "copy_to": []
+                }
+              ],
+              "arm": {
+                "slot": 2,
+                "union": "Outcome",
+                "variant": "Cancelled",
+                "args": []
+              },
+              "doc": "Build a Cancelled CommandResult"
+            }
+          ]
+        }
+      },
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "invocation_id",
           "wire_type": "string",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": null
         },
@@ -22,6 +157,7 @@
           "wire_type": "i32",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Int32",
           "domain": {
             "name": "Seq",
@@ -38,6 +174,7 @@
           "wire_type": "ref:Outcome",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "CultgenParity.Contract.Outcome",
           "domain": null
         }
@@ -51,7 +188,14 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "ArgValue",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {},
       "arms": {
         "0": {
@@ -65,6 +209,7 @@
                   "wire_type": "string",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.String",
                   "domain": null
                 }
@@ -84,6 +229,7 @@
                   "wire_type": "string",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.String",
                   "domain": null
                 }
@@ -101,13 +247,21 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "AxisTag",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "tag",
           "wire_type": "string",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": {
             "name": "PrintableTag",
@@ -132,13 +286,21 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "Bind",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "path",
           "wire_type": "string",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": null
         }
@@ -152,13 +314,21 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "BytesBatch",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "chunks",
           "wire_type": "list<bytes>",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Collections.Generic.List<System.ReadOnlyMemory<System.Byte>>",
           "domain": null
         }
@@ -172,13 +342,21 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "CommandInvocation",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "invocation_id",
           "wire_type": "string",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": null
         },
@@ -187,6 +365,7 @@
           "wire_type": "i32",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Int32",
           "domain": {
             "name": "Seq",
@@ -208,7 +387,14 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "CursorIcon",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {},
       "arms": {
         "0": {
@@ -230,13 +416,21 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "DefaultProbe",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "tag",
           "wire_type": "string",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": null
         },
@@ -245,6 +439,7 @@
           "wire_type": "option<i32>",
           "nullable": true,
           "default": "Null",
+          "convenience_default": null,
           "catalog_type_name": "System.Nullable<System.Int32>",
           "domain": null
         }
@@ -258,7 +453,14 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "FloatVal",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {},
       "arms": {
         "-1": {
@@ -277,6 +479,7 @@
                   "wire_type": "f64",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.Double",
                   "domain": {
                     "name": "FiniteWeight",
@@ -302,6 +505,7 @@
                   "wire_type": "string",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.String",
                   "domain": null
                 }
@@ -319,7 +523,14 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "LabelVal",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {},
       "arms": {
         "-1": {
@@ -338,6 +549,7 @@
                   "wire_type": "string",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.String",
                   "domain": {
                     "name": "Segment",
@@ -367,6 +579,7 @@
                   "wire_type": "string",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.String",
                   "domain": null
                 }
@@ -384,13 +597,21 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "OptImmBatch",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "opt_tags",
           "wire_type": "option<immutable_array<string>>",
           "nullable": true,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Nullable<System.Collections.Immutable.ImmutableArray<System.String>>",
           "domain": null
         },
@@ -399,6 +620,7 @@
           "wire_type": "option<immutable_array<bytes>>",
           "nullable": true,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Nullable<System.Collections.Immutable.ImmutableArray<System.ReadOnlyMemory<System.Byte>>>",
           "domain": null
         },
@@ -407,6 +629,7 @@
           "wire_type": "option<immutable_array<i32>>",
           "nullable": true,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Nullable<System.Collections.Immutable.ImmutableArray<System.Int32>>",
           "domain": {
             "name": "Seq",
@@ -428,7 +651,14 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "Outcome",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {},
       "arms": {
         "-1": {
@@ -447,6 +677,7 @@
                   "wire_type": "string",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.String",
                   "domain": null
                 }
@@ -466,6 +697,7 @@
                   "wire_type": "option<i64>",
                   "nullable": true,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.Nullable<System.Int64>",
                   "domain": {
                     "name": "NonNegCount",
@@ -480,6 +712,7 @@
                   "wire_type": "bool",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.Boolean",
                   "domain": null
                 }
@@ -497,13 +730,21 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "OutcomeBatch",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "outcomes",
           "wire_type": "list<ref:Outcome>",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Collections.Generic.List<CultgenParity.Contract.Outcome>",
           "domain": null
         }
@@ -517,7 +758,14 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "PaintStop",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {},
       "arms": {
         "-1": {
@@ -536,6 +784,7 @@
                   "wire_type": "ref:Rgba",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "CultgenParity.Contract.Rgba",
                   "domain": null
                 },
@@ -544,6 +793,7 @@
                   "wire_type": "ref:AxisTag",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "CultgenParity.Contract.AxisTag",
                   "domain": null
                 },
@@ -552,6 +802,7 @@
                   "wire_type": "ref:FloatVal",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "CultgenParity.Contract.FloatVal",
                   "domain": null
                 }
@@ -569,7 +820,14 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "ParityNode",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {},
       "arms": {
         "0": {
@@ -583,6 +841,7 @@
                   "wire_type": "string",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.String",
                   "domain": null
                 }
@@ -602,6 +861,7 @@
                   "wire_type": "option<ref:ParityNode>",
                   "nullable": true,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "CultgenParity.Contract.ParityNode",
                   "domain": null
                 },
@@ -610,6 +870,7 @@
                   "wire_type": "immutable_array<ref:ParityNode>",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.Collections.Immutable.ImmutableArray<CultgenParity.Contract.ParityNode>",
                   "domain": null
                 }
@@ -627,13 +888,21 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "Rgba",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "r",
           "wire_type": "u8",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Byte",
           "domain": {
             "name": "ChannelByte",
@@ -646,6 +915,7 @@
           "wire_type": "u8",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Byte",
           "domain": {
             "name": "ChannelByte",
@@ -658,6 +928,7 @@
           "wire_type": "u8",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Byte",
           "domain": {
             "name": "ChannelByte",
@@ -670,6 +941,7 @@
           "wire_type": "u8",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Byte",
           "domain": {
             "name": "ChannelByte",
@@ -687,7 +959,14 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "RgbaVal",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {},
       "arms": {
         "-1": {
@@ -706,6 +985,7 @@
                   "wire_type": "ref:Rgba",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "CultgenParity.Contract.Rgba",
                   "domain": null
                 }
@@ -725,6 +1005,7 @@
                   "wire_type": "string",
                   "nullable": false,
                   "default": null,
+                  "convenience_default": null,
                   "catalog_type_name": "System.String",
                   "domain": null
                 }
@@ -742,13 +1023,21 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "SelectNode",
+      "global": false,
+      "constructor": null,
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "bind",
           "wire_type": "ref:Bind",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "CultgenParity.Contract.Bind",
           "domain": null
         }
@@ -762,13 +1051,21 @@
       "schema": null,
       "schema_version": null,
       "cs_type_name": "ValidatedPayload",
+      "global": false,
+      "constructor": null,
       "validate": true,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "label",
           "wire_type": "string",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": null
         },
@@ -777,6 +1074,7 @@
           "wire_type": "bytes",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.ReadOnlyMemory<System.Byte>",
           "domain": null
         },
@@ -785,6 +1083,7 @@
           "wire_type": "option<bytes>",
           "nullable": true,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Nullable<System.ReadOnlyMemory<System.Byte>>",
           "domain": null
         }
@@ -798,13 +1097,21 @@
       "schema": "parity.document.v1",
       "schema_version": "parity.document.v1",
       "cs_type_name": "ParityDocument",
+      "global": false,
+      "constructor": "Standard",
       "validate": false,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "id",
           "wire_type": "string",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": {
             "name": "Segment",
@@ -823,6 +1130,7 @@
           "wire_type": "i32",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Int32",
           "domain": {
             "name": "Seq",
@@ -839,6 +1147,7 @@
           "wire_type": "i32",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Int32",
           "domain": {
             "name": "BoundedPct",
@@ -858,6 +1167,7 @@
           "wire_type": "i32",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Int32",
           "domain": {
             "name": "CapMax",
@@ -874,6 +1184,7 @@
           "wire_type": "i64",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Int64",
           "domain": {
             "name": "NonNegCount",
@@ -888,6 +1199,7 @@
           "wire_type": "f64",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Double",
           "domain": {
             "name": "FiniteWeight",
@@ -902,6 +1214,7 @@
           "wire_type": "string",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": {
             "name": "FontTag",
@@ -921,6 +1234,7 @@
           "wire_type": "string",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": {
             "name": "CharKey",
@@ -935,6 +1249,7 @@
           "wire_type": "u8",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Byte",
           "domain": {
             "name": "ChannelByte",
@@ -947,6 +1262,7 @@
           "wire_type": "bytes",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.ReadOnlyMemory<System.Byte>",
           "domain": null
         },
@@ -955,6 +1271,7 @@
           "wire_type": "option<bytes>",
           "nullable": true,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Nullable<System.ReadOnlyMemory<System.Byte>>",
           "domain": null
         },
@@ -963,6 +1280,7 @@
           "wire_type": "ref:SelectNode",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "CultgenParity.Contract.SelectNode",
           "domain": null
         },
@@ -971,6 +1289,7 @@
           "wire_type": "ref:ArgValue",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "CultgenParity.Contract.ArgValue",
           "domain": null
         },
@@ -979,6 +1298,7 @@
           "wire_type": "ref:FloatVal",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "CultgenParity.Contract.FloatVal",
           "domain": null
         },
@@ -987,6 +1307,7 @@
           "wire_type": "ref:LabelVal",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "CultgenParity.Contract.LabelVal",
           "domain": null
         },
@@ -995,6 +1316,7 @@
           "wire_type": "option<ref:ParityNode>",
           "nullable": true,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "CultgenParity.Contract.ParityNode",
           "domain": null
         },
@@ -1003,6 +1325,7 @@
           "wire_type": "list<string>",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Collections.Generic.List<System.String>",
           "domain": null
         },
@@ -1011,6 +1334,7 @@
           "wire_type": "immutable_array<ref:Outcome>",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Collections.Immutable.ImmutableArray<CultgenParity.Contract.Outcome>",
           "domain": null
         },
@@ -1019,6 +1343,7 @@
           "wire_type": "option<list<string>>",
           "nullable": true,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Collections.Generic.List<System.String>",
           "domain": null
         },
@@ -1027,6 +1352,7 @@
           "wire_type": "immutable_array<string>",
           "nullable": false,
           "default": null,
+          "convenience_default": "EmptyList",
           "catalog_type_name": "System.Collections.Immutable.ImmutableArray<System.String>",
           "domain": null
         },
@@ -1037,6 +1363,7 @@
           "default": {
             "Int": 42
           },
+          "convenience_default": null,
           "catalog_type_name": "System.Int32",
           "domain": null
         },
@@ -1047,6 +1374,7 @@
           "default": {
             "String": "anon"
           },
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": null
         },
@@ -1055,6 +1383,7 @@
           "wire_type": "option<string>",
           "nullable": true,
           "default": "Null",
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": null
         }
@@ -1068,13 +1397,21 @@
       "schema": "parity.validated_doc.v1",
       "schema_version": "parity.validated_doc.v1",
       "cs_type_name": "ValidatedDoc",
+      "global": false,
+      "constructor": "Standard",
       "validate": true,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "title",
           "wire_type": "string",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": null
         },
@@ -1083,6 +1420,7 @@
           "wire_type": "bytes",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.ReadOnlyMemory<System.Byte>",
           "domain": null
         },
@@ -1091,6 +1429,7 @@
           "wire_type": "option<bytes>",
           "nullable": true,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Nullable<System.ReadOnlyMemory<System.Byte>>",
           "domain": null
         }
@@ -1104,13 +1443,99 @@
       "schema": "parity.validated_result.v1",
       "schema_version": "parity.validated_result.v1",
       "cs_type_name": "ValidatedResult",
+      "global": false,
+      "constructor": {
+        "FactoryOnly": {
+          "key_helper": "result_key",
+          "cs_keys_class": null,
+          "factories": [
+            {
+              "name": "ok",
+              "cs_name": "Ok",
+              "params": [
+                {
+                  "name": "invocation",
+                  "ty": {
+                    "Ref": "CommandInvocation"
+                  },
+                  "copy_to": [
+                    {
+                      "slot": 0,
+                      "field": "invocation_id"
+                    }
+                  ]
+                },
+                {
+                  "name": "seq",
+                  "ty": {
+                    "Named": "Seq"
+                  },
+                  "copy_to": []
+                },
+                {
+                  "name": "message",
+                  "ty": "String",
+                  "copy_to": []
+                }
+              ],
+              "arm": {
+                "slot": 2,
+                "union": "Outcome",
+                "variant": "Pending",
+                "args": [
+                  "message"
+                ]
+              },
+              "doc": "Build a validated Ok ValidatedResult"
+            },
+            {
+              "name": "cancelled",
+              "cs_name": "Cancelled",
+              "params": [
+                {
+                  "name": "invocation",
+                  "ty": {
+                    "Ref": "CommandInvocation"
+                  },
+                  "copy_to": [
+                    {
+                      "slot": 0,
+                      "field": "invocation_id"
+                    }
+                  ]
+                },
+                {
+                  "name": "seq",
+                  "ty": {
+                    "Named": "Seq"
+                  },
+                  "copy_to": []
+                }
+              ],
+              "arm": {
+                "slot": 2,
+                "union": "Outcome",
+                "variant": "Cancelled",
+                "args": []
+              },
+              "doc": "Build a validated Cancelled ValidatedResult"
+            }
+          ]
+        }
+      },
       "validate": true,
+      "validate_fn": null,
+      "union_tag": "kind",
+      "cs_namespace": "CultgenParity.Contract",
+      "domain_exception": "CultgenParity.Contract.ParityDomainException",
+      "rust_error_type": "ParityDomainError",
       "slots": {
         "0": {
           "name": "invocation_id",
           "wire_type": "string",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.String",
           "domain": null
         },
@@ -1119,6 +1544,7 @@
           "wire_type": "i32",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "System.Int32",
           "domain": {
             "name": "Seq",
@@ -1135,6 +1561,7 @@
           "wire_type": "ref:Outcome",
           "nullable": false,
           "default": null,
+          "convenience_default": null,
           "catalog_type_name": "CultgenParity.Contract.Outcome",
           "domain": null
         }

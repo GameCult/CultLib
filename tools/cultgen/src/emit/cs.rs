@@ -316,75 +316,31 @@ fn emit_domain_cs(ir: &NormalizedIr) -> String {
     normalize_lf(buf)
 }
 
-#[derive(Default)]
-struct StrictBytesFormatters {
-    bytes: bool,
-    nullable_bytes: bool,
-    bytes_list: bool,
-    nullable_bytes_elem_list: bool,
-    nullable_bytes_elem_nullable_list: bool,
-    bytes_imm_arr: bool,
-    nullable_bytes_elem_imm_arr: bool,
-    nullable_bytes_elem_nullable_imm_arr: bool,
-    nullable_bytes_list: bool,
-    nullable_bytes_imm_arr: bool,
-}
-
-impl StrictBytesFormatters {
-    fn record(&mut self, ty: &TypeRef) {
-        match cs_strict_bytes_formatter(ty) {
-            Some("__CultgenStrictBytesFormatter") => self.bytes = true,
-            Some("__CultgenStrictNullableBytesFormatter") => {
-                self.bytes = true;
-                self.nullable_bytes = true;
-            }
-            Some("__CultgenStrictBytesListFormatter") => {
-                self.bytes = true;
-                self.bytes_list = true;
-            }
-            Some("__CultgenStrictNullableBytesElemListFormatter") => {
-                self.bytes = true;
-                self.nullable_bytes = true;
-                self.nullable_bytes_elem_list = true;
-            }
-            Some("__CultgenStrictNullableBytesElemNullableListFormatter") => {
-                self.bytes = true;
-                self.nullable_bytes = true;
-                self.nullable_bytes_elem_list = true;
-                self.nullable_bytes_elem_nullable_list = true;
-            }
-            Some("__CultgenStrictBytesImmutableArrayFormatter") => {
-                self.bytes = true;
-                self.bytes_imm_arr = true;
-            }
-            Some("__CultgenStrictNullableBytesElemImmutableArrayFormatter") => {
-                self.bytes = true;
-                self.nullable_bytes = true;
-                self.nullable_bytes_elem_imm_arr = true;
-            }
-            Some("__CultgenStrictNullableBytesElemNullableImmutableArrayFormatter") => {
-                self.bytes = true;
-                self.nullable_bytes = true;
-                self.nullable_bytes_elem_imm_arr = true;
-                self.nullable_bytes_elem_nullable_imm_arr = true;
-            }
-            Some("__CultgenStrictNullableBytesListFormatter") => {
-                self.bytes = true;
-                self.bytes_list = true;
-                self.nullable_bytes_list = true;
-            }
-            Some("__CultgenStrictNullableBytesImmutableArrayFormatter") => {
-                self.bytes = true;
-                self.bytes_imm_arr = true;
-                self.nullable_bytes_imm_arr = true;
-            }
-            _ => {}
+fn contains_bytes(ty: &TypeRef) -> bool {
+    match ty {
+        TypeRef::Bytes => true,
+        TypeRef::Option(inner) | TypeRef::List(inner) | TypeRef::ImmutableArray(inner) => {
+            contains_bytes(inner)
         }
+        _ => false,
     }
 }
 
-fn cs_strict_bytes_formatter(ty: &TypeRef) -> Option<&'static str> {
+fn strict_bytes_type_key(ty: &TypeRef) -> String {
     match ty {
+        TypeRef::Bytes => "Bytes".to_string(),
+        TypeRef::Option(inner) => format!("Opt_{}", strict_bytes_type_key(inner)),
+        TypeRef::List(inner) => format!("List_{}", strict_bytes_type_key(inner)),
+        TypeRef::ImmutableArray(inner) => format!("Imm_{}", strict_bytes_type_key(inner)),
+        _ => "Other".to_string(),
+    }
+}
+
+fn cs_strict_bytes_formatter(ty: &TypeRef) -> Option<String> {
+    if !contains_bytes(ty) {
+        return None;
+    }
+    let legacy = match ty {
         TypeRef::Bytes => Some("__CultgenStrictBytesFormatter"),
         TypeRef::List(inner) if matches!(inner.as_ref(), TypeRef::Bytes) => {
             Some("__CultgenStrictBytesListFormatter")
@@ -423,428 +379,243 @@ fn cs_strict_bytes_formatter(ty: &TypeRef) -> Option<&'static str> {
             _ => None,
         },
         _ => None,
+    };
+    Some(
+        legacy
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("__CultgenStrict_{}_Formatter", strict_bytes_type_key(ty))),
+    )
+}
+
+fn collect_strict_bytes_types(ty: &TypeRef, out: &mut BTreeSet<TypeRef>) {
+    if !contains_bytes(ty) {
+        return;
+    }
+    if !out.insert(ty.clone()) {
+        return;
+    }
+    match ty {
+        TypeRef::Option(inner) | TypeRef::List(inner) | TypeRef::ImmutableArray(inner) => {
+            collect_strict_bytes_types(inner, out);
+        }
+        _ => {}
     }
 }
 
 fn emit_cs_strict_bytes_formatters(buf: &mut String, ir: &NormalizedIr) {
-    let mut set = StrictBytesFormatters::default();
+    let mut types = BTreeSet::new();
     for rec in &ir.records {
         if !rec.used_standalone {
             continue;
         }
         for slot in &rec.slots {
-            set.record(&slot.ty);
+            collect_strict_bytes_types(&slot.ty, &mut types);
         }
     }
     for union in &ir.unions {
         for arm in &union.arms {
             for slot in &arm.flattened_slots {
-                set.record(&slot.ty);
+                collect_strict_bytes_types(&slot.ty, &mut types);
             }
         }
     }
     for doc in &ir.documents {
         for slot in &doc.slots {
-            set.record(&slot.ty);
+            collect_strict_bytes_types(&slot.ty, &mut types);
         }
     }
 
-    if !set.bytes {
+    if types.is_empty() {
         return;
     }
 
+    let empty_domains = BTreeMap::new();
     buf.push_str("\n#pragma warning disable MsgPack009\n");
 
-    if set.bytes {
-        buf.push_str(
-            "\n    internal sealed class __CultgenStrictBytesFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ReadOnlyMemory<byte>>\n\
-             \x20   {\n\
-             \x20       internal static ReadOnlyMemory<byte> ReadStrict(ref global::MessagePack.MessagePackReader reader)\n\
-             \x20       {\n\
-             \x20           if (reader.TryReadNil())\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional Bytes.\");\n\
-             \x20           }\n\
-             \x20           var seq = reader.ReadBytes();\n\
-             \x20           if (!seq.HasValue)\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional Bytes.\");\n\
-             \x20           }\n\
-             \x20           if (seq.Value.Length == 0)\n\
-             \x20           {\n\
-             \x20               return ReadOnlyMemory<byte>.Empty;\n\
-             \x20           }\n\
-             \x20           return global::System.Buffers.BuffersExtensions.ToArray(seq.Value);\n\
-             \x20       }\n\
-             \n\
-             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, ReadOnlyMemory<byte> value, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           writer.Write(value.Span);\n\
-             \x20       }\n\
-             \n\
-             \x20       public ReadOnlyMemory<byte> Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           return ReadStrict(ref reader);\n\
-             \x20       }\n\
-             \x20   }\n",
-        );
-    }
-
-    if set.bytes_list {
-        buf.push_str(
-            "\n    internal sealed class __CultgenStrictBytesListFormatter : global::MessagePack.Formatters.IMessagePackFormatter<List<ReadOnlyMemory<byte>>>\n\
-             \x20   {\n\
-             \x20       internal static List<ReadOnlyMemory<byte>> ReadStrictList(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           var count = reader.ReadArrayHeader();\n\
-             \x20           options.Security.DepthStep(ref reader);\n\
-             \x20           try\n\
-             \x20           {\n\
-             \x20               var list = new List<ReadOnlyMemory<byte>>(Math.Min(count, 4096));\n\
-             \x20               for (var i = 0; i < count; i++)\n\
-             \x20               {\n\
-             \x20                   list.Add(__CultgenStrictBytesFormatter.ReadStrict(ref reader));\n\
-             \x20               }\n\
-             \x20               return list;\n\
-             \x20           }\n\
-             \x20           finally\n\
-             \x20           {\n\
-             \x20               reader.Depth--;\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, List<ReadOnlyMemory<byte>> value, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (value is null)\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Non-optional List<Bytes> cannot be null.\");\n\
-             \x20           }\n\
-             \x20           writer.WriteArrayHeader(value.Count);\n\
-             \x20           for (var i = 0; i < value.Count; i++)\n\
-             \x20           {\n\
-             \x20               writer.Write(value[i].Span);\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public List<ReadOnlyMemory<byte>> Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (reader.TryReadNil())\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional List<Bytes>.\");\n\
-             \x20           }\n\
-             \x20           return ReadStrictList(ref reader, options);\n\
-             \x20       }\n\
-             \x20   }\n",
-        );
-    }
-
-    if set.nullable_bytes_list {
-        buf.push_str(
-            "\n    internal sealed class __CultgenStrictNullableBytesListFormatter : global::MessagePack.Formatters.IMessagePackFormatter<List<ReadOnlyMemory<byte>>?>\n\
-             \x20   {\n\
-             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, List<ReadOnlyMemory<byte>>? value, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (value is null)\n\
-             \x20           {\n\
-             \x20               writer.WriteNil();\n\
-             \x20               return;\n\
-             \x20           }\n\
-             \x20           writer.WriteArrayHeader(value.Count);\n\
-             \x20           for (var i = 0; i < value.Count; i++)\n\
-             \x20           {\n\
-             \x20               writer.Write(value[i].Span);\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public List<ReadOnlyMemory<byte>>? Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (reader.TryReadNil())\n\
-             \x20           {\n\
-             \x20               return null;\n\
-             \x20           }\n\
-             \x20           return __CultgenStrictBytesListFormatter.ReadStrictList(ref reader, options);\n\
-             \x20       }\n\
-             \x20   }\n",
-        );
-    }
-
-    if set.bytes_imm_arr {
-        buf.push_str(
-            "\n    internal sealed class __CultgenStrictBytesImmutableArrayFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>>>\n\
-             \x20   {\n\
-             \x20       internal static ImmutableArray<ReadOnlyMemory<byte>> ReadStrictImmutableArray(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           var count = reader.ReadArrayHeader();\n\
-             \x20           options.Security.DepthStep(ref reader);\n\
-             \x20           try\n\
-             \x20           {\n\
-             \x20               var builder = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>(Math.Min(count, 4096));\n\
-             \x20               for (var i = 0; i < count; i++)\n\
-             \x20               {\n\
-             \x20                   builder.Add(__CultgenStrictBytesFormatter.ReadStrict(ref reader));\n\
-             \x20               }\n\
-             \x20               return builder.Count == builder.Capacity ? builder.MoveToImmutable() : builder.ToImmutable();\n\
-             \x20           }\n\
-             \x20           finally\n\
-             \x20           {\n\
-             \x20               reader.Depth--;\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, ImmutableArray<ReadOnlyMemory<byte>> value, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (value.IsDefault)\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Non-optional ImmutableArray<Bytes> cannot be default.\");\n\
-             \x20           }\n\
-             \x20           writer.WriteArrayHeader(value.Length);\n\
-             \x20           for (var i = 0; i < value.Length; i++)\n\
-             \x20           {\n\
-             \x20               writer.Write(value[i].Span);\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public ImmutableArray<ReadOnlyMemory<byte>> Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (reader.TryReadNil())\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional ImmutableArray<Bytes>.\");\n\
-             \x20           }\n\
-             \x20           return ReadStrictImmutableArray(ref reader, options);\n\
-             \x20       }\n\
-             \x20   }\n",
-        );
-    }
-
-    if set.nullable_bytes_imm_arr {
-        buf.push_str(
-            "\n    internal sealed class __CultgenStrictNullableBytesImmutableArrayFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>>?>\n\
-             \x20   {\n\
-             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, ImmutableArray<ReadOnlyMemory<byte>>? value, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (!value.HasValue)\n\
-             \x20           {\n\
-             \x20               writer.WriteNil();\n\
-             \x20               return;\n\
-             \x20           }\n\
-             \x20           var arr = value.Value;\n\
-             \x20           if (arr.IsDefault)\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Non-optional ImmutableArray<Bytes> cannot be default.\");\n\
-             \x20           }\n\
-             \x20           writer.WriteArrayHeader(arr.Length);\n\
-             \x20           for (var i = 0; i < arr.Length; i++)\n\
-             \x20           {\n\
-             \x20               writer.Write(arr[i].Span);\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public ImmutableArray<ReadOnlyMemory<byte>>? Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (reader.TryReadNil())\n\
-             \x20           {\n\
-             \x20               return null;\n\
-             \x20           }\n\
-             \x20           return __CultgenStrictBytesImmutableArrayFormatter.ReadStrictImmutableArray(ref reader, options);\n\
-             \x20       }\n\
-             \x20   }\n",
-        );
-    }
-
-    if set.nullable_bytes {
-        buf.push_str(
-            "\n    internal sealed class __CultgenStrictNullableBytesFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ReadOnlyMemory<byte>?>\n\
-             \x20   {\n\
-             \x20       internal static ReadOnlyMemory<byte>? ReadStrictNullable(ref global::MessagePack.MessagePackReader reader)\n\
-             \x20       {\n\
-             \x20           if (reader.TryReadNil())\n\
-             \x20           {\n\
-             \x20               return null;\n\
-             \x20           }\n\
-             \x20           return __CultgenStrictBytesFormatter.ReadStrict(ref reader);\n\
-             \x20       }\n\
-             \n\
-             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, ReadOnlyMemory<byte>? value, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (!value.HasValue)\n\
-             \x20           {\n\
-             \x20               writer.WriteNil();\n\
-             \x20               return;\n\
-             \x20           }\n\
-             \x20           writer.Write(value.Value.Span);\n\
-             \x20       }\n\
-             \n\
-             \x20       public ReadOnlyMemory<byte>? Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           return ReadStrictNullable(ref reader);\n\
-             \x20       }\n\
-             \x20   }\n",
-        );
-    }
-
-    if set.nullable_bytes_elem_list {
-        buf.push_str(
-            "\n    internal sealed class __CultgenStrictNullableBytesElemListFormatter : global::MessagePack.Formatters.IMessagePackFormatter<List<ReadOnlyMemory<byte>?>>\n\
-             \x20   {\n\
-             \x20       internal static List<ReadOnlyMemory<byte>?> ReadStrictNullableList(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           var count = reader.ReadArrayHeader();\n\
-             \x20           options.Security.DepthStep(ref reader);\n\
-             \x20           try\n\
-             \x20           {\n\
-             \x20               var list = new List<ReadOnlyMemory<byte>?>(Math.Min(count, 4096));\n\
-             \x20               for (var i = 0; i < count; i++)\n\
-             \x20               {\n\
-             \x20                   list.Add(__CultgenStrictNullableBytesFormatter.ReadStrictNullable(ref reader));\n\
-             \x20               }\n\
-             \x20               return list;\n\
-             \x20           }\n\
-             \x20           finally\n\
-             \x20           {\n\
-             \x20               reader.Depth--;\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, List<ReadOnlyMemory<byte>?> value, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (value is null)\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Non-optional List<Option<Bytes>> cannot be null.\");\n\
-             \x20           }\n\
-             \x20           writer.WriteArrayHeader(value.Count);\n\
-             \x20           for (var i = 0; i < value.Count; i++)\n\
-             \x20           {\n\
-             \x20               var item = value[i];\n\
-             \x20               if (!item.HasValue) writer.WriteNil(); else writer.Write(item.Value.Span);\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public List<ReadOnlyMemory<byte>?> Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (reader.TryReadNil())\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional List<Option<Bytes>>.\");\n\
-             \x20           }\n\
-             \x20           return ReadStrictNullableList(ref reader, options);\n\
-             \x20       }\n\
-             \x20   }\n",
-        );
-    }
-
-    if set.nullable_bytes_elem_nullable_list {
-        buf.push_str(
-            "\n    internal sealed class __CultgenStrictNullableBytesElemNullableListFormatter : global::MessagePack.Formatters.IMessagePackFormatter<List<ReadOnlyMemory<byte>?>?>\n\
-             \x20   {\n\
-             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, List<ReadOnlyMemory<byte>?>? value, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (value is null)\n\
-             \x20           {\n\
-             \x20               writer.WriteNil();\n\
-             \x20               return;\n\
-             \x20           }\n\
-             \x20           writer.WriteArrayHeader(value.Count);\n\
-             \x20           for (var i = 0; i < value.Count; i++)\n\
-             \x20           {\n\
-             \x20               var item = value[i];\n\
-             \x20               if (!item.HasValue) writer.WriteNil(); else writer.Write(item.Value.Span);\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public List<ReadOnlyMemory<byte>?>? Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (reader.TryReadNil())\n\
-             \x20           {\n\
-             \x20               return null;\n\
-             \x20           }\n\
-             \x20           return __CultgenStrictNullableBytesElemListFormatter.ReadStrictNullableList(ref reader, options);\n\
-             \x20       }\n\
-             \x20   }\n",
-        );
-    }
-
-    if set.nullable_bytes_elem_imm_arr {
-        buf.push_str(
-            "\n    internal sealed class __CultgenStrictNullableBytesElemImmutableArrayFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>?>>\n\
-             \x20   {\n\
-             \x20       internal static ImmutableArray<ReadOnlyMemory<byte>?> ReadStrictNullableImmutableArray(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           var count = reader.ReadArrayHeader();\n\
-             \x20           options.Security.DepthStep(ref reader);\n\
-             \x20           try\n\
-             \x20           {\n\
-             \x20               var builder = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>?>(Math.Min(count, 4096));\n\
-             \x20               for (var i = 0; i < count; i++)\n\
-             \x20               {\n\
-             \x20                   builder.Add(__CultgenStrictNullableBytesFormatter.ReadStrictNullable(ref reader));\n\
-             \x20               }\n\
-             \x20               return builder.Count == builder.Capacity ? builder.MoveToImmutable() : builder.ToImmutable();\n\
-             \x20           }\n\
-             \x20           finally\n\
-             \x20           {\n\
-             \x20               reader.Depth--;\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, ImmutableArray<ReadOnlyMemory<byte>?> value, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (value.IsDefault)\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Non-optional ImmutableArray<Option<Bytes>> cannot be default.\");\n\
-             \x20           }\n\
-             \x20           writer.WriteArrayHeader(value.Length);\n\
-             \x20           for (var i = 0; i < value.Length; i++)\n\
-             \x20           {\n\
-             \x20               var item = value[i];\n\
-             \x20               if (!item.HasValue) writer.WriteNil(); else writer.Write(item.Value.Span);\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public ImmutableArray<ReadOnlyMemory<byte>?> Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (reader.TryReadNil())\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional ImmutableArray<Option<Bytes>>.\");\n\
-             \x20           }\n\
-             \x20           return ReadStrictNullableImmutableArray(ref reader, options);\n\
-             \x20       }\n\
-             \x20   }\n",
-        );
-    }
-
-    if set.nullable_bytes_elem_nullable_imm_arr {
-        buf.push_str(
-            "\n    internal sealed class __CultgenStrictNullableBytesElemNullableImmutableArrayFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>?>?>\n\
-             \x20   {\n\
-             \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, ImmutableArray<ReadOnlyMemory<byte>?>? value, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (!value.HasValue)\n\
-             \x20           {\n\
-             \x20               writer.WriteNil();\n\
-             \x20               return;\n\
-             \x20           }\n\
-             \x20           var arr = value.Value;\n\
-             \x20           if (arr.IsDefault)\n\
-             \x20           {\n\
-             \x20               throw new global::MessagePack.MessagePackSerializationException(\"Non-optional ImmutableArray<Option<Bytes>> cannot be default.\");\n\
-             \x20           }\n\
-             \x20           writer.WriteArrayHeader(arr.Length);\n\
-             \x20           for (var i = 0; i < arr.Length; i++)\n\
-             \x20           {\n\
-             \x20               var item = arr[i];\n\
-             \x20               if (!item.HasValue) writer.WriteNil(); else writer.Write(item.Value.Span);\n\
-             \x20           }\n\
-             \x20       }\n\
-             \n\
-             \x20       public ImmutableArray<ReadOnlyMemory<byte>?>? Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
-             \x20       {\n\
-             \x20           if (reader.TryReadNil())\n\
-             \x20           {\n\
-             \x20               return null;\n\
-             \x20           }\n\
-             \x20           return __CultgenStrictNullableBytesElemImmutableArrayFormatter.ReadStrictNullableImmutableArray(ref reader, options);\n\
-             \x20       }\n\
-             \x20   }\n",
-        );
+    for ty in &types {
+        let cls = cs_strict_bytes_formatter(ty).expect("contains_bytes type has formatter");
+        let cty = cs_type(ty, &empty_domains);
+        match ty {
+            TypeRef::Bytes => {
+                buf.push_str(
+                    "\n    internal sealed class __CultgenStrictBytesFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ReadOnlyMemory<byte>>\n\
+                     \x20   {\n\
+                     \x20       internal static readonly __CultgenStrictBytesFormatter Instance = new __CultgenStrictBytesFormatter();\n\
+                     \n\
+                     \x20       internal static ReadOnlyMemory<byte> ReadStrict(ref global::MessagePack.MessagePackReader reader)\n\
+                     \x20       {\n\
+                     \x20           if (reader.TryReadNil())\n\
+                     \x20           {\n\
+                     \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional Bytes.\");\n\
+                     \x20           }\n\
+                     \x20           var seq = reader.ReadBytes();\n\
+                     \x20           if (!seq.HasValue)\n\
+                     \x20           {\n\
+                     \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional Bytes.\");\n\
+                     \x20           }\n\
+                     \x20           if (seq.Value.Length == 0)\n\
+                     \x20           {\n\
+                     \x20               return ReadOnlyMemory<byte>.Empty;\n\
+                     \x20           }\n\
+                     \x20           return global::System.Buffers.BuffersExtensions.ToArray(seq.Value);\n\
+                     \x20       }\n\
+                     \n\
+                     \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, ReadOnlyMemory<byte> value, global::MessagePack.MessagePackSerializerOptions options)\n\
+                     \x20       {\n\
+                     \x20           writer.Write(value.Span);\n\
+                     \x20       }\n\
+                     \n\
+                     \x20       public ReadOnlyMemory<byte> Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
+                     \x20       {\n\
+                     \x20           return ReadStrict(ref reader);\n\
+                     \x20       }\n\
+                     \x20   }\n",
+                );
+            }
+            TypeRef::Option(inner) => {
+                let inner_cls = cs_strict_bytes_formatter(inner).expect("inner formatter");
+                let is_val = cs_is_value_type(inner, &empty_domains);
+                let _ = writeln!(
+                    buf,
+                    "\n    internal sealed class {cls} : global::MessagePack.Formatters.IMessagePackFormatter<{cty}>\n\
+                     \x20   {{\n\
+                     \x20       internal static readonly {cls} Instance = new {cls}();\n\
+                     \n\
+                     \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, {cty} value, global::MessagePack.MessagePackSerializerOptions options)\n\
+                     \x20       {{"
+                );
+                if is_val {
+                    let _ = writeln!(
+                        buf,
+                        "            if (!value.HasValue)\n\
+                         \x20           {{\n\
+                         \x20               writer.WriteNil();\n\
+                         \x20               return;\n\
+                         \x20           }}\n\
+                         \x20           {inner_cls}.Instance.Serialize(ref writer, value.Value, options);"
+                    );
+                } else {
+                    let _ = writeln!(
+                        buf,
+                        "            if (value is null)\n\
+                         \x20           {{\n\
+                         \x20               writer.WriteNil();\n\
+                         \x20               return;\n\
+                         \x20           }}\n\
+                         \x20           {inner_cls}.Instance.Serialize(ref writer, value, options);"
+                    );
+                }
+                let _ = writeln!(
+                    buf,
+                    "        }}\n\
+                     \n\
+                     \x20       public {cty} Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
+                     \x20       {{\n\
+                     \x20           if (reader.TryReadNil())\n\
+                     \x20           {{\n\
+                     \x20               return null;\n\
+                     \x20           }}\n\
+                     \x20           return {inner_cls}.Instance.Deserialize(ref reader, options);\n\
+                     \x20       }}\n\
+                     \x20   }}"
+                );
+            }
+            TypeRef::List(elem) => {
+                let elem_cls = cs_strict_bytes_formatter(elem).expect("elem formatter");
+                let elem_cs = cs_type(elem, &empty_domains);
+                let _ = writeln!(
+                    buf,
+                    "\n    internal sealed class {cls} : global::MessagePack.Formatters.IMessagePackFormatter<{cty}>\n\
+                     \x20   {{\n\
+                     \x20       internal static readonly {cls} Instance = new {cls}();\n\
+                     \n\
+                     \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, {cty} value, global::MessagePack.MessagePackSerializerOptions options)\n\
+                     \x20       {{\n\
+                     \x20           if (value is null)\n\
+                     \x20           {{\n\
+                     \x20               throw new global::MessagePack.MessagePackSerializationException(\"Non-optional List<...> cannot be null.\");\n\
+                     \x20           }}\n\
+                     \x20           writer.WriteArrayHeader(value.Count);\n\
+                     \x20           for (var i = 0; i < value.Count; i++)\n\
+                     \x20           {{\n\
+                     \x20               {elem_cls}.Instance.Serialize(ref writer, value[i], options);\n\
+                     \x20           }}\n\
+                     \x20       }}\n\
+                     \n\
+                     \x20       public {cty} Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
+                     \x20       {{\n\
+                     \x20           if (reader.TryReadNil())\n\
+                     \x20           {{\n\
+                     \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional List<...>.\");\n\
+                     \x20           }}\n\
+                     \x20           var count = reader.ReadArrayHeader();\n\
+                     \x20           options.Security.DepthStep(ref reader);\n\
+                     \x20           try\n\
+                     \x20           {{\n\
+                     \x20               var list = new List<{elem_cs}>(Math.Min(count, 4096));\n\
+                     \x20               for (var i = 0; i < count; i++)\n\
+                     \x20               {{\n\
+                     \x20                   list.Add({elem_cls}.Instance.Deserialize(ref reader, options));\n\
+                     \x20               }}\n\
+                     \x20               return list;\n\
+                     \x20           }}\n\
+                     \x20           finally\n\
+                     \x20           {{\n\
+                     \x20               reader.Depth--;\n\
+                     \x20           }}\n\
+                     \x20       }}\n\
+                     \x20   }}"
+                );
+            }
+            TypeRef::ImmutableArray(elem) => {
+                let elem_cls = cs_strict_bytes_formatter(elem).expect("elem formatter");
+                let elem_cs = cs_type(elem, &empty_domains);
+                let _ = writeln!(
+                    buf,
+                    "\n    internal sealed class {cls} : global::MessagePack.Formatters.IMessagePackFormatter<{cty}>\n\
+                     \x20   {{\n\
+                     \x20       internal static readonly {cls} Instance = new {cls}();\n\
+                     \n\
+                     \x20       public void Serialize(ref global::MessagePack.MessagePackWriter writer, {cty} value, global::MessagePack.MessagePackSerializerOptions options)\n\
+                     \x20       {{\n\
+                     \x20           if (value.IsDefault)\n\
+                     \x20           {{\n\
+                     \x20               throw new global::MessagePack.MessagePackSerializationException(\"Non-optional ImmutableArray<...> cannot be default.\");\n\
+                     \x20           }}\n\
+                     \x20           writer.WriteArrayHeader(value.Length);\n\
+                     \x20           for (var i = 0; i < value.Length; i++)\n\
+                     \x20           {{\n\
+                     \x20               {elem_cls}.Instance.Serialize(ref writer, value[i], options);\n\
+                     \x20           }}\n\
+                     \x20       }}\n\
+                     \n\
+                     \x20       public {cty} Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)\n\
+                     \x20       {{\n\
+                     \x20           if (reader.TryReadNil())\n\
+                     \x20           {{\n\
+                     \x20               throw new global::MessagePack.MessagePackSerializationException(\"Unexpected nil for non-optional ImmutableArray<...>.\");\n\
+                     \x20           }}\n\
+                     \x20           var count = reader.ReadArrayHeader();\n\
+                     \x20           options.Security.DepthStep(ref reader);\n\
+                     \x20           try\n\
+                     \x20           {{\n\
+                     \x20               var builder = ImmutableArray.CreateBuilder<{elem_cs}>(Math.Min(count, 4096));\n\
+                     \x20               for (var i = 0; i < count; i++)\n\
+                     \x20               {{\n\
+                     \x20                   builder.Add({elem_cls}.Instance.Deserialize(ref reader, options));\n\
+                     \x20               }}\n\
+                     \x20               return builder.Count == builder.Capacity ? builder.MoveToImmutable() : builder.ToImmutable();\n\
+                     \x20           }}\n\
+                     \x20           finally\n\
+                     \x20           {{\n\
+                     \x20               reader.Depth--;\n\
+                     \x20           }}\n\
+                     \x20       }}\n\
+                     \x20   }}"
+                );
+            }
+            _ => {}
+        }
     }
 
     buf.push_str("#pragma warning restore MsgPack009\n");
@@ -1184,88 +955,129 @@ fn emit_list_items_check(
     pascal_slot: &str,
     elem: &TypeRef,
     domains: &BTreeMap<&str, &DomainDef>,
-    is_immutable: bool,
+    _is_immutable: bool,
 ) -> String {
-    if let TypeRef::Option(_) = elem {
-        // Nullable items allowed; if domain inner, check non-null items via helper?
-        // For Option<Domain> in list, handle if needed:
-        if let TypeRef::Option(inner) = elem
-            && let TypeRef::Named(n) = inner.as_ref()
-            && domains.contains_key(n.as_str())
-        {
-            // Keep simple inline validation via helper not needed if loop; wait: expression context!
-            return list_expr.to_string();
-        }
+    if matches!(elem, TypeRef::Option(_) | TypeRef::Bytes) {
         return list_expr.to_string();
     }
-    if matches!(elem, TypeRef::Bytes) {
-        return list_expr.to_string();
+    if !cs_is_value_type(elem, domains) {
+        return format!("__CultgenDomain.NonNullItems({list_expr}, \"{pascal_slot}\")");
     }
-    if matches!(elem, TypeRef::Named(n) if domains.contains_key(n.as_str()))
-        || !cs_is_value_type(elem, domains)
-    {
-        if !cs_is_value_type(elem, domains) {
-            return format!("__CultgenDomain.NonNullItems({list_expr}, \"{pascal_slot}\")");
-        }
-    }
-    let _ = is_immutable;
     list_expr.to_string()
+}
+
+fn needs_collection_element_walk(
+    ty: &TypeRef,
+    domains: &BTreeMap<&str, &DomainDef>,
+    depth: usize,
+) -> bool {
+    match ty {
+        TypeRef::Option(inner) => needs_collection_element_walk(inner, domains, depth),
+        TypeRef::List(elem) | TypeRef::ImmutableArray(elem) => {
+            if depth > 0 {
+                true
+            } else {
+                needs_collection_element_walk(elem, domains, 1)
+            }
+        }
+        TypeRef::Named(dname) if depth > 0 && domains.contains_key(dname.as_str()) => true,
+        _ => false,
+    }
+}
+
+fn emit_collection_element_validation(
+    buf: &mut String,
+    indent: &str,
+    expr: &str,
+    pascal_slot: &str,
+    ty: &TypeRef,
+    domains: &BTreeMap<&str, &DomainDef>,
+    depth: usize,
+    seq: &mut usize,
+) {
+    match ty {
+        TypeRef::Option(inner) => {
+            if !needs_collection_element_walk(inner, domains, depth) {
+                return;
+            }
+            *seq += 1;
+            let opt_var = format!("__opt_{}", *seq);
+            let _ = writeln!(buf, "{indent}if ({expr} is {{ }} {opt_var})");
+            let _ = writeln!(buf, "{indent}{{");
+            let inner_indent = format!("{indent}    ");
+            emit_collection_element_validation(
+                buf,
+                &inner_indent,
+                &opt_var,
+                pascal_slot,
+                inner,
+                domains,
+                depth,
+                seq,
+            );
+            let _ = writeln!(buf, "{indent}}}");
+        }
+        TypeRef::List(elem) | TypeRef::ImmutableArray(elem) => {
+            let is_imm = matches!(ty, TypeRef::ImmutableArray(_));
+            let len_prop = if is_imm { "Length" } else { "Count" };
+            if depth > 0 {
+                if is_imm {
+                    let _ = writeln!(
+                        buf,
+                        "{indent}__CultgenDomain.PresentImmutableArray({expr}, \"{pascal_slot}\");"
+                    );
+                }
+                if !matches!(elem.as_ref(), TypeRef::Option(_)) && !cs_is_value_type(elem, domains) {
+                    let _ = writeln!(
+                        buf,
+                        "{indent}__CultgenDomain.NonNullItems({expr}, \"{pascal_slot}\");"
+                    );
+                }
+            }
+            if !needs_collection_element_walk(elem, domains, depth + 1) {
+                return;
+            }
+            *seq += 1;
+            let idx_var = format!("__i{}", *seq);
+            let elem_expr = format!("{expr}[{idx_var}]");
+            let _ = writeln!(
+                buf,
+                "{indent}for (var {idx_var} = 0; {idx_var} < {expr}.{len_prop}; {idx_var}++)"
+            );
+            let _ = writeln!(buf, "{indent}{{");
+            let inner_indent = format!("{indent}    ");
+            emit_collection_element_validation(
+                buf,
+                &inner_indent,
+                &elem_expr,
+                pascal_slot,
+                elem,
+                domains,
+                depth + 1,
+                seq,
+            );
+            let _ = writeln!(buf, "{indent}}}");
+        }
+        TypeRef::Named(dname) if depth > 0 && domains.contains_key(dname.as_str()) => {
+            let _ = writeln!(buf, "{indent}__CultgenDomain.Validate{dname}({expr});");
+        }
+        _ => {}
+    }
 }
 
 fn emit_list_domain_loop(
     buf: &mut String,
     indent: &str,
     prop_expr: &str,
+    pascal_slot: &str,
     ty: &TypeRef,
     domains: &BTreeMap<&str, &DomainDef>,
 ) {
-    let (elem, is_imm, is_opt) = match ty {
-        TypeRef::List(e) => (e.as_ref(), false, false),
-        TypeRef::ImmutableArray(e) => (e.as_ref(), true, false),
-        TypeRef::Option(inner) => match inner.as_ref() {
-            TypeRef::List(e) => (e.as_ref(), false, true),
-            TypeRef::ImmutableArray(e) => (e.as_ref(), true, true),
-            _ => return,
-        },
-        _ => return,
-    };
-
-    let (inner_elem, elem_opt) = match elem {
-        TypeRef::Option(e) => (e.as_ref(), true),
-        other => (other, false),
-    };
-
-    let TypeRef::Named(dname) = inner_elem else {
-        return;
-    };
-    if !domains.contains_key(dname.as_str()) {
+    if !needs_collection_element_walk(ty, domains, 0) {
         return;
     }
-
-    let len_prop = if is_imm { "Length" } else { "Count" };
-    let raw_prop = prop_expr.strip_prefix('@').unwrap_or(prop_expr);
-    if is_opt {
-        let _ = writeln!(buf, "{indent}if ({prop_expr} is {{ }} __arr_{raw_prop})");
-        let _ = writeln!(buf, "{indent}{{");
-        let _ = writeln!(buf, "{indent}    for (var i = 0; i < __arr_{raw_prop}.{len_prop}; i++)");
-        let _ = writeln!(buf, "{indent}    {{");
-        if elem_opt {
-            let _ = writeln!(buf, "{indent}        if (__arr_{raw_prop}[i] is {{ }} __item) __CultgenDomain.Validate{dname}(__item);");
-        } else {
-            let _ = writeln!(buf, "{indent}        __CultgenDomain.Validate{dname}(__arr_{raw_prop}[i]);");
-        }
-        let _ = writeln!(buf, "{indent}    }}");
-        let _ = writeln!(buf, "{indent}}}");
-    } else {
-        let _ = writeln!(buf, "{indent}for (var i = 0; i < {prop_expr}.{len_prop}; i++)");
-        let _ = writeln!(buf, "{indent}{{");
-        if elem_opt {
-            let _ = writeln!(buf, "{indent}    if ({prop_expr}[i] is {{ }} __item) __CultgenDomain.Validate{dname}(__item);");
-        } else {
-            let _ = writeln!(buf, "{indent}    __CultgenDomain.Validate{dname}({prop_expr}[i]);");
-        }
-        let _ = writeln!(buf, "{indent}}}");
-    }
+    let mut seq = 0usize;
+    emit_collection_element_validation(buf, indent, prop_expr, pascal_slot, ty, domains, 0, &mut seq);
 }
 
 fn cs_default_expr(
@@ -1450,7 +1262,7 @@ fn emit_cs_class(
             buf.push_str("            {\n");
             let expr = emit_slot_validation_expr("value", &prop, &slot.ty, domains);
             let _ = writeln!(buf, "                _{camel} = {expr};");
-            emit_list_domain_loop(buf, "                ", &format!("_{camel}"), &slot.ty, domains);
+            emit_list_domain_loop(buf, "                ", &format!("_{camel}"), &prop, &slot.ty, domains);
             buf.push_str("            }\n");
             buf.push_str("        }\n");
         } else {
@@ -1530,7 +1342,7 @@ fn emit_cs_class(
             } else {
                 let expr = emit_slot_validation_expr(&pname, &prop, &slot.ty, domains);
                 let _ = writeln!(buf, "            {prop} = {expr};");
-                emit_list_domain_loop(buf, "            ", &prop, &slot.ty, domains);
+                emit_list_domain_loop(buf, "            ", &prop, &prop, &slot.ty, domains);
             }
         }
         // Only call Validate() in [SerializationConstructor] when it takes all slots (no wire defaults),
@@ -1575,7 +1387,7 @@ fn emit_cs_class(
                 } else {
                     let expr = emit_slot_validation_expr(&pname, &prop, &slot.ty, domains);
                     let _ = writeln!(buf, "            {prop} = {expr};");
-                    emit_list_domain_loop(buf, "            ", &prop, &slot.ty, domains);
+                    emit_list_domain_loop(buf, "            ", &prop, &prop, &slot.ty, domains);
                 }
             }
             if spec.validate {
@@ -1622,7 +1434,7 @@ fn emit_cs_class(
                 } else {
                     let expr = emit_slot_validation_expr(&pname, &prop, &slot.ty, domains);
                     let _ = writeln!(buf, "            {prop} = {expr};");
-                    emit_list_domain_loop(buf, "            ", &prop, &slot.ty, domains);
+                    emit_list_domain_loop(buf, "            ", &prop, &prop, &slot.ty, domains);
                 }
             }
             buf.push_str("            Validate();\n");

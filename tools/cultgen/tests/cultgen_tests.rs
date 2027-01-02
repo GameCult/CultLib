@@ -2588,6 +2588,218 @@ fn r3_cultgen_hardening_checks() {
     assert!(!ts_files["codecs.ts"].contains("  idCodec\n"));
 }
 
+#[test]
+fn r5_lock_drift_version_nested_cs_bytes_validation_and_ts_uint8array_clone() {
+    // 1. lock_version != 1 is refused by read_lock_file and check_and_update_lock.
+    let dir = tempfile_dir("cultgen_r5_lock");
+    let schema_ron = dir.join("schema.cult.ron");
+    std::fs::write(
+        &schema_ron,
+        r#"Schema(
+  package: "r5.pkg",
+  cs_namespace: "GameCult.R5",
+  domain_exception: "GameCult.R5.R5DomainException",
+  rust_error_type: "R5DomainError",
+  union_tag: "kind",
+  domains: [
+    (name: "Seq", base: I32, rules: [Min(1.0)]),
+  ],
+  records: [
+    (
+      name: "NestedBox",
+      slots: [
+        (key: 0, name: "byte_matrix", ty: List(List(Bytes))),
+        (key: 1, name: "imm_matrix", ty: ImmutableArray(ImmutableArray(Bytes))),
+        (key: 2, name: "mixed_matrix", ty: List(ImmutableArray(Bytes))),
+        (key: 3, name: "opt_matrix", ty: Option(List(List(Bytes)))),
+        (key: 4, name: "seq_matrix", ty: List(List(Option(Named("Seq"))))),
+        (key: 5, name: "str_imm_matrix", ty: List(ImmutableArray(String))),
+      ],
+    ),
+  ],
+  documents: [
+    (
+      name: "Note",
+      type_id: "r5.note",
+      schema: "r5.note.v1",
+      version: "r5.note.v1",
+      global: true,
+      slots: [
+        (key: 0, name: "title", ty: String, convenience_default: Some(String("untitled"))),
+        (key: 1, name: "box_val", ty: Ref("NestedBox")),
+      ],
+    ),
+  ],
+)
+"#,
+    )
+    .unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_cultgen");
+    let lock_path = dir.join("schema.lock");
+    let out = Command::new(exe)
+        .args(["lock", schema_ron.to_str().unwrap(), "--lock", lock_path.to_str().unwrap(), "--update"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Verify new metadata fields were written into schema.lock
+    let lock_parsed = cultgen::lock::read_lock_file(&lock_path).unwrap();
+    let note_fam = &lock_parsed.families["r5.note"];
+    assert!(note_fam.global);
+    assert_eq!(note_fam.union_tag.as_deref(), Some("kind"));
+    assert_eq!(note_fam.cs_namespace.as_deref(), Some("GameCult.R5"));
+    assert_eq!(note_fam.domain_exception.as_deref(), Some("GameCult.R5.R5DomainException"));
+    assert_eq!(note_fam.rust_error_type.as_deref(), Some("R5DomainError"));
+    assert!(note_fam.constructor.is_some());
+    assert_eq!(
+        note_fam.slots[&0].convenience_default,
+        Some(DefaultValue::String("untitled".to_string()))
+    );
+
+    // Unrecorded drift (compatible change without --update) must fail both `cultgen lock` and `cultgen check`
+    let orig_schema = std::fs::read_to_string(&schema_ron).unwrap();
+    let drifted = orig_schema.replace(
+        "version: \"r5.note.v1\"",
+        "version: \"r5.note.v2\"",
+    );
+    assert_ne!(orig_schema, drifted);
+    std::fs::write(&schema_ron, drifted).unwrap();
+
+    let lock_drift = Command::new(exe)
+        .args(["lock", schema_ron.to_str().unwrap(), "--lock", lock_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!lock_drift.status.success());
+    let lock_stderr = String::from_utf8_lossy(&lock_drift.stderr);
+    assert!(lock_stderr.contains("--update"), "expected --update hint in: {lock_stderr}");
+
+    let check_drift = Command::new(exe)
+        .args(["check", schema_ron.to_str().unwrap(), "--lock", lock_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!check_drift.status.success());
+    let check_stderr = String::from_utf8_lossy(&check_drift.stderr);
+    assert!(check_stderr.contains("--update"), "expected --update hint in: {check_stderr}");
+
+    // Changing any of the 8 locked metadata fields without breaking_version = true must be rejected by check_and_update_lock
+    let base_evol = normalize_schema(&base_schema()).unwrap();
+    let base_evol_lock = initial_lock(&base_evol);
+    let assert_evol_err = |mutated: Schema, needle: &str| {
+        let ir = normalize_schema(&mutated).unwrap();
+        let errs = check_and_update_lock(&ir, &base_evol_lock)
+            .expect_err("expected evolution failure without breaking_version = true");
+        let joined = errs.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains(needle), "expected `{needle}` in:\n{joined}");
+    };
+
+    let mut ch_global = base_schema();
+    ch_global.documents[1].global = true;
+    assert_evol_err(ch_global, "global changed");
+
+    let mut ch_ctor = base_schema();
+    ch_ctor.documents[0].constructor = ConstructorMode::Standard;
+    assert_evol_err(ch_ctor, "constructor changed");
+
+    let mut ch_vfn = base_schema();
+    ch_vfn.documents[1].validate_fn = Some("ValidateSurface".to_string());
+    assert_evol_err(ch_vfn, "validate_fn changed");
+
+    let mut ch_utag = base_schema();
+    ch_utag.union_tag = "type".to_string();
+    assert_evol_err(ch_utag, "union_tag changed");
+
+    let mut ch_ns = base_schema();
+    ch_ns.cs_namespace = "Other.Namespace".to_string();
+    assert_evol_err(ch_ns, "cs_namespace changed");
+
+    let mut ch_dex = base_schema();
+    ch_dex.domain_exception = "OtherDomainException".to_string();
+    assert_evol_err(ch_dex, "domain_exception changed");
+
+    let mut ch_rerr = base_schema();
+    ch_rerr.rust_error_type = "OtherError".to_string();
+    assert_evol_err(ch_rerr, "rust_error_type changed");
+
+    let mut ch_conv = base_schema();
+    ch_conv.documents[1].slots[0].convenience_default = Some(DefaultValue::String("x".to_string()));
+    assert_evol_err(ch_conv, "convenience_default changed");
+
+    // With breaking_version = true (and bumped version/schema on documents), metadata changes succeed.
+    let mut allowed_breaking = base_schema();
+    allowed_breaking.documents[0].constructor = ConstructorMode::Standard;
+    allowed_breaking.documents[0].breaking_version = true;
+    allowed_breaking.documents[0].version = format!("{}.breaking", allowed_breaking.documents[0].version);
+    allowed_breaking.documents[0].schema = format!("{}.breaking", allowed_breaking.documents[0].schema);
+    allowed_breaking.documents[1].global = true;
+    allowed_breaking.documents[1].validate_fn = Some("ValidateSurface".to_string());
+    allowed_breaking.documents[1].slots[0].convenience_default = Some(DefaultValue::String("x".to_string()));
+    allowed_breaking.documents[1].breaking_version = true;
+    allowed_breaking.documents[1].version = format!("{}.breaking", allowed_breaking.documents[1].version);
+    allowed_breaking.documents[1].schema = format!("{}.breaking", allowed_breaking.documents[1].schema);
+    let allowed_ir = normalize_schema(&allowed_breaking).unwrap();
+    check_and_update_lock(&allowed_ir, &base_evol_lock)
+        .expect("document metadata changes allowed with breaking_version = true");
+
+    // Bad lock_version != 1 must be refused
+    let bad_lock_path = dir.join("bad.lock");
+    let bad_json = std::fs::read_to_string(&lock_path)
+        .unwrap()
+        .replace("\"lock_version\": 1", "\"lock_version\": 99");
+    std::fs::write(&bad_lock_path, bad_json).unwrap();
+    let bad_err = cultgen::lock::read_lock_file(&bad_lock_path).unwrap_err();
+    assert!(bad_err.contains("99"), "unexpected error: {bad_err}");
+
+    // 2. Nested C# strict bytes formatters & nested domain/ImmutableArray validation
+    let ir = cultgen::load_and_normalize(&schema_ron).unwrap();
+    let cs_files: BTreeMap<String, String> = cultgen::emit::cs::emit_cs(&ir)
+        .into_iter()
+        .map(|f| (f.rel_path, f.content))
+        .collect();
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrict_List_List_Bytes_Formatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrict_Imm_Imm_Bytes_Formatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrict_List_Imm_Bytes_Formatter"));
+    assert!(cs_files["Domain.g.cs"].contains("__CultgenStrict_Opt_List_List_Bytes_Formatter"));
+    assert!(cs_files["Types.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrict_List_List_Bytes_Formatter))]"));
+    assert!(cs_files["Types.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrict_Imm_Imm_Bytes_Formatter))]"));
+    assert!(cs_files["Types.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrict_List_Imm_Bytes_Formatter))]"));
+    assert!(cs_files["Types.g.cs"].contains("[MessagePackFormatter(typeof(__CultgenStrict_Opt_List_List_Bytes_Formatter))]"));
+    assert!(cs_files["Types.g.cs"].contains("ValidateSeq("));
+    assert!(cs_files["Types.g.cs"].contains("PresentImmutableArray(StrImmMatrix["));
+
+    // 3. TS FactoryOnly freezeDeep copies Uint8Array buffers
+    let mut ts_schema = base_schema();
+    ts_schema.documents[0].slots.push(SlotDef {
+        key: 3,
+        name: "blob".to_string(),
+        ty: TypeRef::Bytes,
+        default: None,
+        convenience_default: None,
+        type_name: None,
+        doc: None,
+    });
+    if let ConstructorMode::FactoryOnly(ref mut fo) = ts_schema.documents[0].constructor {
+        for factory in &mut fo.factories {
+            factory.params.push(FactoryParamDef {
+                name: "blob".to_string(),
+                ty: TypeRef::Bytes,
+                copy_to: vec![],
+            });
+        }
+    }
+    let ts_ir = normalize_schema(&ts_schema).unwrap();
+    let ts_files: BTreeMap<String, String> =
+        cultgen::emit::ts::emit_ts(&ts_ir, &cultgen::emit::EmitConfig::default())
+            .into_iter()
+            .map(|f| (f.rel_path, f.content))
+            .collect();
+    let cmd_ts = &ts_files["command_result.ts"];
+    assert!(cmd_ts.contains("if (value instanceof Uint8Array)"), "{cmd_ts}");
+    assert!(cmd_ts.contains("return new Uint8Array(value)"), "{cmd_ts}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

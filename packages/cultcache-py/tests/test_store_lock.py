@@ -273,6 +273,29 @@ class StagedWriteTests(unittest.TestCase):
         self.assertTrue(calls[0][1] & 0x00200000)
         self.assertEqual(closed, [1234])
 
+    def test_json_lines_store_takes_sidecar_write_lock_and_times_out_when_contended(self) -> None:
+        from cultcache_py import CultCacheEnvelope, JsonLinesBackingStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cache.jsonl"
+            store = JsonLinesBackingStore(path, lock_timeout=0.1)
+            env = CultCacheEnvelope(key="a", type="t", payload=b"\x90", stored_at="2026-09-30T00:00:00Z")
+            with store_write_lock(path, timeout=1.0):
+                with self.assertRaises(TimeoutError):
+                    store.push(env)
+                with self.assertRaises(TimeoutError):
+                    store.delete("t", "a")
+            store.push(env)
+            self.assertEqual([item.key for item in store.pull_all()], ["a"])
+
+    def test_judge_stamp_before_unpack_bounds_huge_slot_zero_containers(self) -> None:
+        # Outer array header 3, slot 0 claims an array of 1_000_000_000 items or huge string.
+        huge_array = b"\x93\xdd\x3b\x9a\xca\x00\xc0\xc0"
+        stores._judge_stamp_before_unpack(huge_array)
+
+        huge_str = b"\x93\xdb\x3b\x9a\xca\x00\xc0\xc0"
+        stores._judge_stamp_before_unpack(huge_str)
+
 
 if __name__ == "__main__":
     unittest.main()

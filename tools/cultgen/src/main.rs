@@ -189,10 +189,19 @@ fn validate_schema_and_lock(
         eprintln!("{err}");
         1
     })?;
-    check_and_update_lock(&ir, &prev).map_err(|diags| {
+    let next = check_and_update_lock(&ir, &prev).map_err(|diags| {
         report_diagnostics(&diags);
         1
     })?;
+    if next != prev {
+        eprintln!(
+            "lockfile {} has unrecorded schema drift; run `cultgen lock {} --lock {} --update`",
+            lock_path.display(),
+            schema_path.display(),
+            lock_path.display()
+        );
+        return Err(1);
+    }
     Ok(ir)
 }
 
@@ -246,6 +255,14 @@ fn run() -> Result<(), i32> {
                         eprintln!("{err}");
                         1
                     })?;
+                } else if next != prev {
+                    eprintln!(
+                        "lockfile {} has unrecorded schema drift; run `cultgen lock {} --lock {} --update`",
+                        lock_path.display(),
+                        schema_path.display(),
+                        lock_path.display()
+                    );
+                    return Err(1);
                 }
             } else if update {
                 let next = initial_lock(&ir);

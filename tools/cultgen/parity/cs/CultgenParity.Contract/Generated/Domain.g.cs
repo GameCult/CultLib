@@ -214,6 +214,8 @@ namespace CultgenParity.Contract
 
     internal sealed class __CultgenStrictBytesFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ReadOnlyMemory<byte>>
     {
+        internal static readonly __CultgenStrictBytesFormatter Instance = new __CultgenStrictBytesFormatter();
+
         internal static ReadOnlyMemory<byte> ReadStrict(ref global::MessagePack.MessagePackReader reader)
         {
             if (reader.TryReadNil())
@@ -243,135 +245,9 @@ namespace CultgenParity.Contract
         }
     }
 
-    internal sealed class __CultgenStrictBytesListFormatter : global::MessagePack.Formatters.IMessagePackFormatter<List<ReadOnlyMemory<byte>>>
-    {
-        internal static List<ReadOnlyMemory<byte>> ReadStrictList(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)
-        {
-            var count = reader.ReadArrayHeader();
-            options.Security.DepthStep(ref reader);
-            try
-            {
-                var list = new List<ReadOnlyMemory<byte>>(Math.Min(count, 4096));
-                for (var i = 0; i < count; i++)
-                {
-                    list.Add(__CultgenStrictBytesFormatter.ReadStrict(ref reader));
-                }
-                return list;
-            }
-            finally
-            {
-                reader.Depth--;
-            }
-        }
-
-        public void Serialize(ref global::MessagePack.MessagePackWriter writer, List<ReadOnlyMemory<byte>> value, global::MessagePack.MessagePackSerializerOptions options)
-        {
-            if (value is null)
-            {
-                throw new global::MessagePack.MessagePackSerializationException("Non-optional List<Bytes> cannot be null.");
-            }
-            writer.WriteArrayHeader(value.Count);
-            for (var i = 0; i < value.Count; i++)
-            {
-                writer.Write(value[i].Span);
-            }
-        }
-
-        public List<ReadOnlyMemory<byte>> Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)
-        {
-            if (reader.TryReadNil())
-            {
-                throw new global::MessagePack.MessagePackSerializationException("Unexpected nil for non-optional List<Bytes>.");
-            }
-            return ReadStrictList(ref reader, options);
-        }
-    }
-
-    internal sealed class __CultgenStrictBytesImmutableArrayFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>>>
-    {
-        internal static ImmutableArray<ReadOnlyMemory<byte>> ReadStrictImmutableArray(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)
-        {
-            var count = reader.ReadArrayHeader();
-            options.Security.DepthStep(ref reader);
-            try
-            {
-                var builder = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>(Math.Min(count, 4096));
-                for (var i = 0; i < count; i++)
-                {
-                    builder.Add(__CultgenStrictBytesFormatter.ReadStrict(ref reader));
-                }
-                return builder.Count == builder.Capacity ? builder.MoveToImmutable() : builder.ToImmutable();
-            }
-            finally
-            {
-                reader.Depth--;
-            }
-        }
-
-        public void Serialize(ref global::MessagePack.MessagePackWriter writer, ImmutableArray<ReadOnlyMemory<byte>> value, global::MessagePack.MessagePackSerializerOptions options)
-        {
-            if (value.IsDefault)
-            {
-                throw new global::MessagePack.MessagePackSerializationException("Non-optional ImmutableArray<Bytes> cannot be default.");
-            }
-            writer.WriteArrayHeader(value.Length);
-            for (var i = 0; i < value.Length; i++)
-            {
-                writer.Write(value[i].Span);
-            }
-        }
-
-        public ImmutableArray<ReadOnlyMemory<byte>> Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)
-        {
-            if (reader.TryReadNil())
-            {
-                throw new global::MessagePack.MessagePackSerializationException("Unexpected nil for non-optional ImmutableArray<Bytes>.");
-            }
-            return ReadStrictImmutableArray(ref reader, options);
-        }
-    }
-
-    internal sealed class __CultgenStrictNullableBytesImmutableArrayFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>>?>
-    {
-        public void Serialize(ref global::MessagePack.MessagePackWriter writer, ImmutableArray<ReadOnlyMemory<byte>>? value, global::MessagePack.MessagePackSerializerOptions options)
-        {
-            if (!value.HasValue)
-            {
-                writer.WriteNil();
-                return;
-            }
-            var arr = value.Value;
-            if (arr.IsDefault)
-            {
-                throw new global::MessagePack.MessagePackSerializationException("Non-optional ImmutableArray<Bytes> cannot be default.");
-            }
-            writer.WriteArrayHeader(arr.Length);
-            for (var i = 0; i < arr.Length; i++)
-            {
-                writer.Write(arr[i].Span);
-            }
-        }
-
-        public ImmutableArray<ReadOnlyMemory<byte>>? Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)
-        {
-            if (reader.TryReadNil())
-            {
-                return null;
-            }
-            return __CultgenStrictBytesImmutableArrayFormatter.ReadStrictImmutableArray(ref reader, options);
-        }
-    }
-
     internal sealed class __CultgenStrictNullableBytesFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ReadOnlyMemory<byte>?>
     {
-        internal static ReadOnlyMemory<byte>? ReadStrictNullable(ref global::MessagePack.MessagePackReader reader)
-        {
-            if (reader.TryReadNil())
-            {
-                return null;
-            }
-            return __CultgenStrictBytesFormatter.ReadStrict(ref reader);
-        }
+        internal static readonly __CultgenStrictNullableBytesFormatter Instance = new __CultgenStrictNullableBytesFormatter();
 
         public void Serialize(ref global::MessagePack.MessagePackWriter writer, ReadOnlyMemory<byte>? value, global::MessagePack.MessagePackSerializerOptions options)
         {
@@ -380,12 +256,122 @@ namespace CultgenParity.Contract
                 writer.WriteNil();
                 return;
             }
-            writer.Write(value.Value.Span);
+            __CultgenStrictBytesFormatter.Instance.Serialize(ref writer, value.Value, options);
         }
 
         public ReadOnlyMemory<byte>? Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)
         {
-            return ReadStrictNullable(ref reader);
+            if (reader.TryReadNil())
+            {
+                return null;
+            }
+            return __CultgenStrictBytesFormatter.Instance.Deserialize(ref reader, options);
+        }
+    }
+
+    internal sealed class __CultgenStrictNullableBytesImmutableArrayFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>>?>
+    {
+        internal static readonly __CultgenStrictNullableBytesImmutableArrayFormatter Instance = new __CultgenStrictNullableBytesImmutableArrayFormatter();
+
+        public void Serialize(ref global::MessagePack.MessagePackWriter writer, ImmutableArray<ReadOnlyMemory<byte>>? value, global::MessagePack.MessagePackSerializerOptions options)
+        {
+            if (!value.HasValue)
+            {
+                writer.WriteNil();
+                return;
+            }
+            __CultgenStrictBytesImmutableArrayFormatter.Instance.Serialize(ref writer, value.Value, options);
+        }
+
+        public ImmutableArray<ReadOnlyMemory<byte>>? Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)
+        {
+            if (reader.TryReadNil())
+            {
+                return null;
+            }
+            return __CultgenStrictBytesImmutableArrayFormatter.Instance.Deserialize(ref reader, options);
+        }
+    }
+
+    internal sealed class __CultgenStrictBytesListFormatter : global::MessagePack.Formatters.IMessagePackFormatter<List<ReadOnlyMemory<byte>>>
+    {
+        internal static readonly __CultgenStrictBytesListFormatter Instance = new __CultgenStrictBytesListFormatter();
+
+        public void Serialize(ref global::MessagePack.MessagePackWriter writer, List<ReadOnlyMemory<byte>> value, global::MessagePack.MessagePackSerializerOptions options)
+        {
+            if (value is null)
+            {
+                throw new global::MessagePack.MessagePackSerializationException("Non-optional List<...> cannot be null.");
+            }
+            writer.WriteArrayHeader(value.Count);
+            for (var i = 0; i < value.Count; i++)
+            {
+                __CultgenStrictBytesFormatter.Instance.Serialize(ref writer, value[i], options);
+            }
+        }
+
+        public List<ReadOnlyMemory<byte>> Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)
+        {
+            if (reader.TryReadNil())
+            {
+                throw new global::MessagePack.MessagePackSerializationException("Unexpected nil for non-optional List<...>.");
+            }
+            var count = reader.ReadArrayHeader();
+            options.Security.DepthStep(ref reader);
+            try
+            {
+                var list = new List<ReadOnlyMemory<byte>>(Math.Min(count, 4096));
+                for (var i = 0; i < count; i++)
+                {
+                    list.Add(__CultgenStrictBytesFormatter.Instance.Deserialize(ref reader, options));
+                }
+                return list;
+            }
+            finally
+            {
+                reader.Depth--;
+            }
+        }
+    }
+
+    internal sealed class __CultgenStrictBytesImmutableArrayFormatter : global::MessagePack.Formatters.IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>>>
+    {
+        internal static readonly __CultgenStrictBytesImmutableArrayFormatter Instance = new __CultgenStrictBytesImmutableArrayFormatter();
+
+        public void Serialize(ref global::MessagePack.MessagePackWriter writer, ImmutableArray<ReadOnlyMemory<byte>> value, global::MessagePack.MessagePackSerializerOptions options)
+        {
+            if (value.IsDefault)
+            {
+                throw new global::MessagePack.MessagePackSerializationException("Non-optional ImmutableArray<...> cannot be default.");
+            }
+            writer.WriteArrayHeader(value.Length);
+            for (var i = 0; i < value.Length; i++)
+            {
+                __CultgenStrictBytesFormatter.Instance.Serialize(ref writer, value[i], options);
+            }
+        }
+
+        public ImmutableArray<ReadOnlyMemory<byte>> Deserialize(ref global::MessagePack.MessagePackReader reader, global::MessagePack.MessagePackSerializerOptions options)
+        {
+            if (reader.TryReadNil())
+            {
+                throw new global::MessagePack.MessagePackSerializationException("Unexpected nil for non-optional ImmutableArray<...>.");
+            }
+            var count = reader.ReadArrayHeader();
+            options.Security.DepthStep(ref reader);
+            try
+            {
+                var builder = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>(Math.Min(count, 4096));
+                for (var i = 0; i < count; i++)
+                {
+                    builder.Add(__CultgenStrictBytesFormatter.Instance.Deserialize(ref reader, options));
+                }
+                return builder.Count == builder.Capacity ? builder.MoveToImmutable() : builder.ToImmutable();
+            }
+            finally
+            {
+                reader.Depth--;
+            }
         }
     }
 #pragma warning restore MsgPack009

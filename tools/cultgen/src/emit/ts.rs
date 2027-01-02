@@ -1474,17 +1474,20 @@ fn emit_factory_doc_ts(
     );
     body.push_str(
         "function freezeDeep<T>(value: T): T {\n\
+           if (value instanceof Uint8Array) {\n\
+             return new Uint8Array(value) as unknown as T;\n\
+           }\n\
            if (value === null || typeof value !== \"object\" || ArrayBuffer.isView(value)) {\n\
              return value;\n\
            }\n\
            if (Array.isArray(value)) {\n\
-             for (const item of value) {\n\
-               freezeDeep(item);\n\
+             for (let i = 0; i < value.length; i++) {\n\
+               value[i] = freezeDeep(value[i]);\n\
              }\n\
              return Object.freeze(value);\n\
            }\n\
            for (const key of Object.keys(value)) {\n\
-             freezeDeep((value as Record<string, unknown>)[key]);\n\
+             (value as Record<string, unknown>)[key] = freezeDeep((value as Record<string, unknown>)[key]);\n\
            }\n\
            return Object.freeze(value);\n\
          }\n\n",

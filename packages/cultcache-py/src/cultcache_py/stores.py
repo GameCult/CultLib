@@ -77,8 +77,9 @@ class SchemaConflictError(ValueError):
 
 
 class JsonLinesBackingStore:
-    def __init__(self, path: str | os.PathLike[str]) -> None:
+    def __init__(self, path: str | os.PathLike[str], lock_timeout: float = LOCK_TIMEOUT_SECONDS) -> None:
         self.path = Path(path)
+        self.lock_timeout = lock_timeout
         self._lock = threading.RLock()
 
     def pull_all(self) -> list[CultCacheEnvelope]:
@@ -135,16 +136,18 @@ class JsonLinesBackingStore:
         self._rewrite(lambda existing: existing.pop((type, key), None))
 
     def _rewrite(self, change: Callable[[dict[tuple[str, str], CultCacheEnvelope]], object], soft: bool = False) -> None:
-        """The one entry of every write: refuses a link at the path, then reads the file (a soft write stops here when the
-        reader read it), applies the change and replaces it."""
+        """The one entry of every write: refuses a link at the path, takes the cross-process lock on `<path>.lock`,
+        then reads the file (a soft write stops here when the reader read it), applies the change and replaces it."""
         with self._lock:
             _refuse_linked(self.path)
-            arrived = self._pull()
-            if soft and arrived is not None:
-                return
-            existing = {(item.type, item.key): item for item in arrived or []}
-            change(existing)
-            self._replace_all(list(existing.values()))
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with store_write_lock(self.path, self.lock_timeout):
+                arrived = self._pull()
+                if soft and arrived is not None:
+                    return
+                existing = {(item.type, item.key): item for item in arrived or []}
+                change(existing)
+                self._replace_all(list(existing.values()))
 
     @staticmethod
     def _file_bytes(envelopes: list[CultCacheEnvelope]) -> bytes:
@@ -781,7 +784,16 @@ def _judge_stamp_before_unpack(data: bytes) -> None:
     """Judges slot 0 of a store header before unpacking the body, so an unsupported format stamp is refused as such
     even when the body uses features or encodings this runtime cannot unpack."""
     try:
-        unpacker = msgpack.Unpacker(io.BytesIO(data), raw=False, strict_map_key=False)
+        unpacker = msgpack.Unpacker(
+            io.BytesIO(data),
+            raw=False,
+            strict_map_key=False,
+            max_str_len=min(len(data), 65536),
+            max_bin_len=1024,
+            max_array_len=16,
+            max_map_len=16,
+            max_ext_len=1024,
+        )
         count = unpacker.read_array_header()
         if count <= 0:
             return

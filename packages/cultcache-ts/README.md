@@ -382,8 +382,9 @@ const sceneDocument = defineDocumentType({
 - A refusal names the union, the field and the slot; it never echoes the value it refused.
 - The leaves are `string`, `boolean`, `bytes`, `int32`, `int64`, `float32` and `float64`, each writing the MessagePack the
   C# type writes and refusing what C# refuses (a float in an int slot, an `int` outside Int32). `int64` reads a number
-  when the value is a safe integer and a bigint beyond 2^53, and refuses a number beyond 2^53 on write. `list`, `array`
-  and `nullable` wrap a leaf, a union or a record. A `float32` slot rounds an integer once, as the reference's cast does.
+  when the value is a safe integer and a bigint beyond 2^53, and refuses a number beyond 2^53 on write. `list`, `array`,
+  `nullable`, and `present` wrap a leaf, a union or a record (`present(codec)` refuses `null`/`undefined` on encode and decode).
+  A `float32` slot rounds an integer once, as the reference's cast does.
 - Every codec carries the reference's type name, and a store's schema catalog is derived from those names, because the
   reference refuses a store whose slot names another type. The leaves know theirs; give a union or a record its C# name
   as the last argument of `union(name, arms, typeName)` or `slots(spec, typeName)`. A codec with a slot it cannot name

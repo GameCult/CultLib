@@ -414,11 +414,11 @@ namespace CultgenParity.Contract
             OptTags = optTags is { } __l_optTags ? __CultgenDomain.NonNullItems(__CultgenDomain.PresentImmutableArray(__l_optTags, "OptTags"), "OptTags") : (ImmutableArray<string>?)null;
             OptChunks = optChunks is { } __l_optChunks ? __CultgenDomain.PresentImmutableArray(__l_optChunks, "OptChunks") : (ImmutableArray<ReadOnlyMemory<byte>>?)null;
             OptSeqs = optSeqs is { } __l_optSeqs ? __CultgenDomain.PresentImmutableArray(__l_optSeqs, "OptSeqs") : (ImmutableArray<int>?)null;
-            if (OptSeqs is { } __arr_OptSeqs)
+            if (OptSeqs is { } __opt_1)
             {
-                for (var i = 0; i < __arr_OptSeqs.Length; i++)
+                for (var __i2 = 0; __i2 < __opt_1.Length; __i2++)
                 {
-                    __CultgenDomain.ValidateSeq(__arr_OptSeqs[i]);
+                    __CultgenDomain.ValidateSeq(__opt_1[__i2]);
                 }
             }
         }

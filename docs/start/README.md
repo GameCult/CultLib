@@ -201,7 +201,7 @@ fn first_call() -> anyhow::Result<()> {
 
     let mut cache = CultCache::new();
     cache.register_entry_type::<Item>()?;
-    cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path));
+    cache.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))?;
     cache.pull_all_backing_stores()?;
     cache.put("item:potion", &Item {
         name: "Potion".to_string(),
@@ -211,7 +211,7 @@ fn first_call() -> anyhow::Result<()> {
 
     let mut reopened = CultCache::new();
     reopened.register_entry_type::<Item>()?;
-    reopened.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path));
+    reopened.add_generic_backing_store(SingleFileMessagePackBackingStore::new(&path))?;
     reopened.pull_all_backing_stores()?; // read it back
     let potion = reopened.get_required::<Item>("item:potion")?;
     assert_eq!(potion.name, "Potion");

@@ -12,6 +12,8 @@ using MessagePack.Formatters;
 [assembly: CultCacheFormatterResolver(typeof(UnionArmGuardTests.FbLaterClaimResolver))]
 [assembly: CultCacheFormatterResolver(typeof(SlotReadOnlyTests.ResolvedBagResolver))]
 [assembly: CultCacheFormatterResolver(typeof(SlotReadOnlyTests.RelayResolver))]
+[assembly: CultCacheFormatterResolver(typeof(SlotReadOnlyTests.SimulatedGeneratedResolver))]
+[assembly: global::MessagePack.Internal.GeneratedAssemblyMessagePackResolver(typeof(SlotReadOnlyTests.SimulatedGeneratedResolver), 3, 1)]
 
 namespace GameCult.Caching.Tests
 {

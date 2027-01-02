@@ -327,9 +327,12 @@ another writer put there survives; a key both staged holds the last write
 give is cross-key or cross-store atomicity, a lock that binds a program that
 ignores it, or protection on a filesystem without working `flock`. A second
 writer waits (30 seconds, then `IOException`; `TryCommit` reports `Contended`
-instead of waiting); readers take no lock and always see one complete file. The
-operator procedures for a leftover temp file and for backing up two stores are
-in the same contract document, "Operating a single-file store".
+instead of waiting); single-file readers take no lock and always see one complete
+file, while `DirectoryMessagePackBackingStore` readers lease
+`<manifest>.records/.commit.lock` in shared mode when present (retrying unleased
+reads if the manifest moves mid-load). The operator procedures for a leftover temp
+file and for backing up two stores are in the same contract document, "Operating
+a single-file store".
 
 ## Schema migration diagnostics
 

@@ -21,17 +21,20 @@ const door: unique symbol = Symbol("CommandResult.door");
 let makeInstance: (fields: CommandResultFields) => CommandResult;
 
 function freezeDeep<T>(value: T): T {
+if (value instanceof Uint8Array) {
+return new Uint8Array(value) as unknown as T;
+}
 if (value === null || typeof value !== "object" || ArrayBuffer.isView(value)) {
 return value;
 }
 if (Array.isArray(value)) {
-for (const item of value) {
-freezeDeep(item);
+for (let i = 0; i < value.length; i++) {
+value[i] = freezeDeep(value[i]);
 }
 return Object.freeze(value);
 }
 for (const key of Object.keys(value)) {
-freezeDeep((value as Record<string, unknown>)[key]);
+(value as Record<string, unknown>)[key] = freezeDeep((value as Record<string, unknown>)[key]);
 }
 return Object.freeze(value);
 }

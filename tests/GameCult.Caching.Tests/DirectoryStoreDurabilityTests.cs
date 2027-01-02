@@ -274,6 +274,155 @@ namespace GameCult.Caching.Tests
             Assert.That(store.IsDirty, Is.True);
         }
 
+        [Test]
+        [Platform("Win", Reason = "Holds an open FileShare.Read handle on manifest; Linux rename ignores open handles.")]
+        public void FailedPushAllAndCommitBatchDoNotMutateInMemoryStoredMetadata()
+        {
+            using var cache = Open(out var store);
+            var key = new CultRecordKey("page");
+            var descriptor = Registry.GetRequired<Page>();
+            var initial = new CultStoredDocument(key, FixedStoredAt, descriptor, new Page { Name = "p", Text = "one" });
+            store.Push(initial);
+            store.PushAll();
+
+            var committedAt = initial.StoredAt;
+            var committedVersion = initial.StoredVersion;
+            var committedSchema = initial.StoredSchemaId;
+
+            var stagedDoc = new CultStoredDocument(key, FixedStoredAt, descriptor, new Page { Name = "p", Text = "two" });
+            store.Push(stagedDoc);
+            using (new FileStream(_manifest, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.That(() => store.PushAll(), Throws.InstanceOf<IOException>().Or.InstanceOf<UnauthorizedAccessException>());
+            }
+
+            Assert.That(stagedDoc.StoredAt, Is.EqualTo(FixedStoredAt), "PushAll failure mutated StoredAt in place");
+            Assert.That(stagedDoc.StoredVersion, Does.StartWith("unstored:"), "PushAll failure mutated StoredVersion in place");
+            Assert.That(stagedDoc.StoredSchemaId, Is.EqualTo(committedSchema));
+
+            // CommitBatch rollback also leaves the prior entry's metadata intact.
+            using var cache2 = Open(out _);
+            var beforeCommit = cache2.GetStored(key)!;
+            var priorAt = beforeCommit.StoredAt;
+            var priorVersion = beforeCommit.StoredVersion;
+            var priorSchema = beforeCommit.StoredSchemaId;
+            using (new FileStream(_manifest, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.That(() => cache2.Commit(batch => batch.Upsert(
+                        new Page { Name = "p", Text = "three" },
+                        new CultRecordHandle<Page>(key))),
+                    Throws.InstanceOf<IOException>().Or.InstanceOf<UnauthorizedAccessException>());
+            }
+
+            var afterFailedBatch = cache2.GetStored(key)!;
+            Assert.That(afterFailedBatch.StoredAt, Is.EqualTo(priorAt));
+            Assert.That(afterFailedBatch.StoredVersion, Is.EqualTo(priorVersion));
+            Assert.That(afterFailedBatch.StoredSchemaId, Is.EqualTo(priorSchema));
+            Assert.That(committedAt, Is.EqualTo(FixedStoredAt));
+            Assert.That(committedVersion, Is.Not.Empty);
+        }
+
+        [Test]
+        public void ForeignOwnerMarkerProtectsSharedRecordsDirectoryFromDeletion()
+        {
+            var sharedRecords = Path.Combine(_directory, "shared.records");
+            Directory.CreateDirectory(sharedRecords);
+            var foreignManifest = Path.Combine(_directory, "foreign.cc");
+            var foreignPage = Path.Combine(sharedRecords, new string('b', 64) + ".msgpack");
+            File.WriteAllBytes(foreignPage, new byte[] { 0x91, 0xA1, 0x79 });
+
+            using (var foreignCache = new CultCache(Registry))
+            {
+                var foreignStore = new DirectoryMessagePackBackingStore(foreignManifest, sharedRecords);
+                foreignCache.AddBackingStore(foreignStore);
+                foreignCache.UpsertAsync(typeof(Page), new Page { Name = "f", Text = "foreign" }).GetAwaiter().GetResult();
+                foreignCache.FlushAllBackingStores();
+            }
+
+            Assert.That(File.Exists(foreignPage), Is.False, "owner deletes its own unreferenced page");
+            File.WriteAllBytes(foreignPage, new byte[] { 0x91, 0xA1, 0x79 });
+
+            using var secondCache = new CultCache(Registry);
+            var secondStore = new DirectoryMessagePackBackingStore(_manifest, sharedRecords);
+            secondCache.AddBackingStore(secondStore);
+            secondCache.UpsertAsync(typeof(Page), new Page { Name = "s", Text = "second" }).GetAwaiter().GetResult();
+            secondCache.FlushAllBackingStores();
+
+            Assert.That(File.Exists(foreignPage), Is.True, "second manifest must not delete pages in a directory owned by foreign.cc");
+        }
+
+        [Test]
+        public void UnacquiredLeaseDoesNotCreateStoreOwnerMarkerBeforeLockIsHeld()
+        {
+            var sharedRecords = Path.Combine(_directory, "prelock.records");
+            Directory.CreateDirectory(Path.Combine(sharedRecords, ".commit.lock"));
+            using var cache = new CultCache(Registry);
+            cache.AddBackingStore(new DirectoryMessagePackBackingStore(_manifest, sharedRecords));
+            cache.UpsertAsync(typeof(Page), new Page { Name = "s", Text = "second" }).GetAwaiter().GetResult();
+
+            Assert.That(() => cache.FlushAllBackingStores(),
+                Throws.InstanceOf<UnauthorizedAccessException>().Or.InstanceOf<IOException>());
+            Assert.That(File.Exists(Path.Combine(sharedRecords, ".store-owner")), Is.False);
+        }
+
+        [Test]
+        public void SymlinkedRecordsDirectoryIsRefusedOnWrite()
+        {
+            var realRecords = Path.Combine(_directory, "real.records");
+            Directory.CreateDirectory(realRecords);
+            try
+            {
+                Directory.CreateSymbolicLink(_records, realRecords);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Assert.Ignore("Directory symlink requires privilege: " + ex.Message);
+            }
+
+            using var cache = Open(out _);
+            cache.UpsertAsync(typeof(Page), new Page { Name = "a", Text = "one" }).GetAwaiter().GetResult();
+            var exThrown = Assert.Throws<CultStoreLinkedException>(() => cache.FlushAllBackingStores());
+            Assert.That(exThrown!.Path, Is.EqualTo(_records));
+        }
+
+        [Test]
+        public void DeleteUnreferencedRecordPagesRefusesSymlinkedOrphanAndDoesNotSwallowLinkException()
+        {
+            var realTarget = Path.Combine(_directory, "real-page.msgpack");
+            File.WriteAllBytes(realTarget, new byte[] { 0x91, 0xA1, 0x78 });
+            Directory.CreateDirectory(_records);
+            var orphanLink = Path.Combine(_records, new string('c', 64) + ".msgpack");
+            try
+            {
+                File.CreateSymbolicLink(orphanLink, realTarget);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Assert.Ignore("File symlink requires privilege: " + ex.Message);
+            }
+
+            using var cache = Open(out _);
+            cache.UpsertAsync(typeof(Page), new Page { Name = "a", Text = "one" }).GetAwaiter().GetResult();
+            var exThrown = Assert.Throws<CultStoreLinkedException>(() => cache.FlushAllBackingStores());
+            Assert.That(exThrown!.Path, Is.EqualTo(orphanLink));
+            Assert.That(File.Exists(realTarget), Is.True);
+        }
+
+        [Test]
+        public void DirectoryAtLockPathFailsFastWithoutLockTimeoutWait()
+        {
+            var singlePath = Path.Combine(_directory, "single.cc");
+            Directory.CreateDirectory(singlePath + ".lock");
+            using var cache = new CultCache(Registry);
+            cache.AddBackingStore(new SingleFileMessagePackBackingStore(singlePath));
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Assert.That(() => cache.Commit(batch => batch.Upsert(new Page { Name = "a" })),
+                Throws.InstanceOf<UnauthorizedAccessException>().Or.InstanceOf<IOException>());
+            sw.Stop();
+            Assert.That(sw.Elapsed, Is.LessThan(TimeSpan.FromSeconds(5)));
+        }
+
         private CultCache Open(out DirectoryMessagePackBackingStore store)
         {
             var cache = new CultCache(Registry);

@@ -378,12 +378,54 @@ namespace GameCult.Caching.Tests
             }
         }
 
-        // A [MessagePackObject] type an assembly resolver formats as [count, items...], with no [MessagePackFormatter] attribute: the
-        // resolver owns its layout.
+        // A [MessagePackObject] type an assembly resolver claims with its own custom formatter: not measured by [Key] slots.
         [MessagePackObject]
         public sealed class ResolvedBag
         {
             [Key(0)] public List<string> Items = new();
+        }
+
+        // A [MessagePackObject] type formatted by a source-generated resolver (SimulatedGeneratedResolver carries GeneratedAssemblyMessagePackResolverAttribute).
+        [MessagePackObject]
+        public sealed class SimulatedGeneratedInner
+        {
+            [Key(0)] public string Label = string.Empty;
+        }
+
+        public sealed class SimulatedGeneratedResolver : IFormatterResolver
+        {
+            public static readonly IFormatterResolver Instance = new SimulatedGeneratedResolver();
+            private static readonly IMessagePackFormatter<SimulatedGeneratedInner?> Formatter = new SimulatedFormatter();
+
+            public IMessagePackFormatter<T>? GetFormatter<T>() =>
+                typeof(T) == typeof(SimulatedGeneratedInner) ? (IMessagePackFormatter<T>)Formatter : null;
+
+            private sealed class SimulatedFormatter : IMessagePackFormatter<SimulatedGeneratedInner?>
+            {
+                public void Serialize(ref MessagePackWriter writer, SimulatedGeneratedInner? value, MessagePackSerializerOptions options)
+                {
+                    if (value == null) { writer.WriteNil(); return; }
+                    writer.WriteArrayHeader(1);
+                    writer.Write(value.Label);
+                }
+
+                public SimulatedGeneratedInner? Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options)
+                {
+                    if (reader.TryReadNil()) return null;
+                    var count = reader.ReadArrayHeader();
+                    var label = count > 0 ? reader.ReadString() ?? string.Empty : string.Empty;
+                    for (var i = 1; i < count; i++) reader.Skip();
+                    return new SimulatedGeneratedInner { Label = label };
+                }
+            }
+        }
+
+        [CultDocument("tests.sim_generated_doc", "tests.sim_generated_doc.v1")]
+        [MessagePackObject]
+        public sealed class SimulatedGeneratedDoc
+        {
+            [Key(0)] [CultName] public string Name = string.Empty;
+            [Key(1)] public SimulatedGeneratedInner? Inner;
         }
 
         public sealed class ResolvedBagResolver : IFormatterResolver
@@ -511,6 +553,134 @@ namespace GameCult.Caching.Tests
             path = Seed(MeasuredRegistry, typeof(MeasuredDoc), () => new MeasuredDoc { Name = "c" }, relayedPayload, "relayed.cc");
             using (var cache = Open(path, MeasuredRegistry))
                 AssertSlotRefusal(() => cache.Commit(batch => batch.Remove(Marked)), "relayed by a consumer resolver", nameof(Relayed), 2, 1);
+        }
+
+        [MessagePackObject]
+        public sealed class PrivateStringKeyInner
+        {
+            [Key(0)] public string Label = string.Empty;
+
+            // Unserialized non-public member without AllowPrivate must not disable integer-slot guarding.
+            [Key("private_unserialized")]
+            private string PrivateUnserialized = string.Empty;
+        }
+
+        [CultDocument("tests.ignore_string_key_doc", "tests.ignore_string_key_doc.v1")]
+        [MessagePackObject]
+        public sealed class IgnoredStringKeyDoc
+        {
+            [Key(0)] [CultName] public string Name = string.Empty;
+
+            [Key(1)] public PrivateStringKeyInner? Inner;
+
+            // [IgnoreMember] with string key must not disable integer-slot guarding.
+            [IgnoreMember]
+            [Key("ignored_prop")]
+            public string IgnoredProp { get; set; } = string.Empty;
+        }
+
+        [Test]
+        public void NonStandardResolverFormatterWithKeySlotsPopulatesUnreadSlotsAndBlocksWrites()
+        {
+            var registry = CultDocumentRegistry.ForTypes(new[] { typeof(SimulatedGeneratedDoc) });
+            var extraInnerPayload = Emit((ref MessagePackWriter w) =>
+            {
+                w.WriteArrayHeader(2);
+                w.Write("doc");
+                w.WriteArrayHeader(2);
+                w.Write("ok");
+                w.Write(Extra);
+            });
+            var path = Seed(
+                registry,
+                typeof(SimulatedGeneratedDoc),
+                () => new SimulatedGeneratedDoc { Name = "clean", Inner = new SimulatedGeneratedInner { Label = "ok" } },
+                extraInnerPayload,
+                "sim-generated.cc");
+            using var cache = Open(path, registry);
+            var unread = Stored(cache, Marked).UnreadSlots;
+            Assert.That(unread, Is.Not.Null);
+            Assert.That(unread!.TypeName, Is.EqualTo(nameof(SimulatedGeneratedInner)));
+            Assert.That(unread.SlotCount, Is.EqualTo(2));
+            Assert.That(unread.DeclaredCount, Is.EqualTo(1));
+            Assert.That(cache.IsWritable(Marked), Is.False);
+            AssertSlotRefusal(
+                () => cache.Commit(batch => batch.Upsert(new SimulatedGeneratedDoc { Name = "updated" }, new CultRecordHandle<SimulatedGeneratedDoc>(Marked))),
+                "custom non-StandardResolver formatter",
+                nameof(SimulatedGeneratedInner),
+                2,
+                1);
+            AssertSlotRefusal(
+                () => cache.Commit(batch => batch.Remove(Marked)),
+                "custom non-StandardResolver formatter remove",
+                nameof(SimulatedGeneratedInner),
+                2,
+                1);
+        }
+
+        [Test]
+        public void IgnoredOrPrivateStringKeyMembersDoNotDisableIntSlotGuarding()
+        {
+            var registry = CultDocumentRegistry.ForTypes(new[] { typeof(IgnoredStringKeyDoc) });
+            var extraDocPayload = Emit((ref MessagePackWriter w) =>
+            {
+                w.WriteArrayHeader(3);
+                w.Write("doc");
+                w.WriteArrayHeader(1);
+                w.Write("ok");
+                w.Write(Extra);
+            });
+            var path = Seed(
+                registry,
+                typeof(IgnoredStringKeyDoc),
+                () => new IgnoredStringKeyDoc { Name = "clean", Inner = new PrivateStringKeyInner { Label = "ok" } },
+                extraDocPayload,
+                "ignored-string-key-doc.cc");
+            using (var cache = Open(path, registry))
+            {
+                var unread = Stored(cache, Marked).UnreadSlots;
+                Assert.That(unread, Is.Not.Null);
+                Assert.That(unread!.TypeName, Is.EqualTo(nameof(IgnoredStringKeyDoc)));
+                Assert.That(unread.SlotCount, Is.EqualTo(3));
+                Assert.That(unread.DeclaredCount, Is.EqualTo(2));
+                Assert.That(cache.IsWritable(Marked), Is.False);
+                AssertSlotRefusal(
+                    () => cache.Commit(batch => batch.Remove(Marked)),
+                    "IgnoredStringKeyDoc with [IgnoreMember] string key",
+                    nameof(IgnoredStringKeyDoc),
+                    3,
+                    2);
+            }
+
+            var extraInnerPayload = Emit((ref MessagePackWriter w) =>
+            {
+                w.WriteArrayHeader(2);
+                w.Write("doc");
+                w.WriteArrayHeader(2);
+                w.Write("ok");
+                w.Write(Extra);
+            });
+            var innerPath = Seed(
+                registry,
+                typeof(IgnoredStringKeyDoc),
+                () => new IgnoredStringKeyDoc { Name = "clean", Inner = new PrivateStringKeyInner { Label = "ok" } },
+                extraInnerPayload,
+                "private-string-key-inner.cc");
+            using (var cache = Open(innerPath, registry))
+            {
+                var unread = Stored(cache, Marked).UnreadSlots;
+                Assert.That(unread, Is.Not.Null);
+                Assert.That(unread!.TypeName, Is.EqualTo(nameof(PrivateStringKeyInner)));
+                Assert.That(unread.SlotCount, Is.EqualTo(2));
+                Assert.That(unread.DeclaredCount, Is.EqualTo(1));
+                Assert.That(cache.IsWritable(Marked), Is.False);
+                AssertSlotRefusal(
+                    () => cache.Commit(batch => batch.Remove(Marked)),
+                    "PrivateStringKeyInner with private string key",
+                    nameof(PrivateStringKeyInner),
+                    2,
+                    1);
+            }
         }
 
         public sealed class StrictBytesImmArrayFormatter : IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>>>
