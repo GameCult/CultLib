@@ -259,16 +259,16 @@ if (EinherjarPolicyCompiler.TryCompile(spec, out CompiledPolicy compiled, out Po
 }
 
 // Or author policies in the indentation-scoped Pythonic DSL via PythonicPolicyParser:
-const string policySource = """
-    policy "boss_escort":
-        danger = threats_within(60) + (1 - self.health)
-        if self.health < 0.25:
-            retreat_and_repair((0, 0, 0))
-        elif danger > 0.2:
-            orbit_or_flank(nearest_hostile, desired_range=45)
-        else:
-            move_to((0, 0, 120))
-    """;
+const string policySource = @"
+policy ""boss_escort"":
+    danger = threats_within(60) + (1 - self.health)
+    if self.health < 0.25:
+        retreat_and_repair((0, 0, 0))
+    elif danger > 0.2:
+        orbit_or_flank(nearest_hostile, desired_range=45)
+    else:
+        move_to((0, 0, 120))
+";
 if (PythonicPolicyParser.TryCompile(policySource, out CompiledPolicy pyCompiled, out PolicyCompileError pyErr, ontology))
 {
     var pyBrain = new EinherjarPolicyBrain(pyCompiled);

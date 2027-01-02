@@ -878,7 +878,11 @@ namespace GameCult.Einherjar.Tests
                 "0.0 <= self.heat <= 1.0",
                 "self.health == 0.5 == 1.0",
                 "self.health != 0.5 != 1.0",
-                "self.health == 0.5 != 0.0"
+                "self.health == 0.5 != 0.0",
+                "self.health == 0.5 < 1.0",
+                "self.health < 0.5 == 1.0",
+                "self.health != 0.5 >= 0.2",
+                "self.health > 0.2 != 0.5"
             };
             foreach (string expr in chained)
             {
