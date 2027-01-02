@@ -63,9 +63,16 @@ public static partial class math
     /// </summary>
     public static float3 af_from_iv(float2 interval)
     {
-        if (float.IsNegativeInfinity(interval.x) && float.IsPositiveInfinity(interval.y))
+        if (float.IsNaN(interval.x) || float.IsNaN(interval.y))
         {
-            return new float3(0.0f, 0.0f, float.PositiveInfinity);
+            return new float3(float.NaN, 0.0f, float.NaN);
+        }
+
+        if (float.IsInfinity(interval.x) || float.IsInfinity(interval.y))
+        {
+            return interval.x == interval.y
+                ? new float3(interval.x, 0.0f, 0.0f)
+                : new float3(0.0f, 0.0f, float.PositiveInfinity);
         }
 
         var x0 = interval.x * 0.5f + interval.y * 0.5f;

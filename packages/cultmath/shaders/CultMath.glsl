@@ -1077,9 +1077,19 @@ vec3 cultmath_af_symbol(float x0, float a) { return vec3(x0, a, 0.0); }
 
 vec3 cultmath_af_from_iv(vec2 interval)
 {
-    if (floatBitsToUint(interval.x) == 0xff800000u && floatBitsToUint(interval.y) == 0x7f800000u)
+    uint ax = floatBitsToUint(interval.x) & 0x7fffffffu;
+    uint ay = floatBitsToUint(interval.y) & 0x7fffffffu;
+    if (ax > 0x7f800000u || ay > 0x7f800000u)
     {
-        return vec3(0.0, 0.0, uintBitsToFloat(0x7f800000u));
+        float qnan = uintBitsToFloat(0x7fc00000u);
+        return vec3(qnan, 0.0, qnan);
+    }
+
+    if (ax == 0x7f800000u || ay == 0x7f800000u)
+    {
+        return interval.x == interval.y
+            ? vec3(interval.x, 0.0, 0.0)
+            : vec3(0.0, 0.0, uintBitsToFloat(0x7f800000u));
     }
 
     float x0 = interval.x * 0.5 + interval.y * 0.5;

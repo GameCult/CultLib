@@ -27,9 +27,19 @@ float3 cultmath_af_symbol(float x0, float a) { return float3(x0, a, 0.0); }
 
 float3 cultmath_af_from_iv(float2 interval)
 {
-    if (asuint(interval.x) == 0xff800000u && asuint(interval.y) == 0x7f800000u)
+    uint ax = asuint(interval.x) & 0x7fffffffu;
+    uint ay = asuint(interval.y) & 0x7fffffffu;
+    if (ax > 0x7f800000u || ay > 0x7f800000u)
     {
-        return float3(0.0, 0.0, asfloat(0x7f800000u));
+        float qnan = asfloat(0x7fc00000u);
+        return float3(qnan, 0.0, qnan);
+    }
+
+    if (ax == 0x7f800000u || ay == 0x7f800000u)
+    {
+        return interval.x == interval.y
+            ? float3(interval.x, 0.0, 0.0)
+            : float3(0.0, 0.0, asfloat(0x7f800000u));
     }
 
     float x0 = interval.x * 0.5 + interval.y * 0.5;

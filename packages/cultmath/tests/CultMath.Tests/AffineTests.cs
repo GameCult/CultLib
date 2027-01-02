@@ -773,6 +773,29 @@ public sealed class AffineTests
         Assert.Equal(new float3(0.0f, 0.0f, float.PositiveInfinity), csFromInf);
         Assert.Equal(csFromInf, mirrorFromInf);
 
+        foreach (var (interval, expected) in new[]
+        {
+            (new float2(float.PositiveInfinity, float.PositiveInfinity), new float3(float.PositiveInfinity, 0.0f, 0.0f)),
+            (new float2(float.NegativeInfinity, float.NegativeInfinity), new float3(float.NegativeInfinity, 0.0f, 0.0f)),
+            (new float2(float.PositiveInfinity, float.NegativeInfinity), new float3(0.0f, 0.0f, float.PositiveInfinity)),
+            (new float2(float.NegativeInfinity, 1.0f), new float3(0.0f, 0.0f, float.PositiveInfinity)),
+            (new float2(1.0f, float.PositiveInfinity), new float3(0.0f, 0.0f, float.PositiveInfinity)),
+        })
+        {
+            var cs = af_from_iv(interval);
+            var mirror = (float3)hlslFromIv.Invoke(shader, new object[] { interval })!;
+            Assert.Equal(expected, cs);
+            Assert.Equal(expected, mirror);
+        }
+
+        foreach (var nanInterval in new[] { new float2(float.NaN, 1.0f), new float2(1.0f, float.NaN), new float2(float.NaN, float.PositiveInfinity) })
+        {
+            var cs = af_from_iv(nanInterval);
+            var mirror = (float3)hlslFromIv.Invoke(shader, new object[] { nanInterval })!;
+            Assert.True(float.IsNaN(cs.x) && float.IsNaN(cs.z));
+            Assert.True(float.IsNaN(mirror.x) && float.IsNaN(mirror.z));
+        }
+
         var invertedIv = new float2(3.0f, 1.0f);
         var csInv = af_from_iv(invertedIv);
         var mirrorInv = (float3)hlslFromIv.Invoke(shader, new object[] { invertedIv })!;
