@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using GameCult.Einherjar;
 using GameCult.Einherjar.Policy;
+using Microsoft.Win32.SafeHandles;
 
 namespace GameCult.Hamr
 {
@@ -163,6 +165,11 @@ namespace GameCult.Hamr
         /// </summary>
         public const int MaxConsecutivePolicyCompileErrors = 15;
 
+        /// <summary>
+        /// Maximum number of window events recorded per seat per step before truncating.
+        /// </summary>
+        public const int MaxWindowEventsPerStep = 256;
+
         private double _windowDurationSimSec;
         private double _windowSimElapsedSec;
         private long _windowWallStartTicks;
@@ -287,6 +294,8 @@ namespace GameCult.Hamr
 
             public readonly List<HamrCollisionEvent> WindowCollisions = new List<HamrCollisionEvent>(32);
             public readonly List<string> WindowEvents = new List<string>(16);
+            public bool WindowEventsTruncated;
+            public readonly List<string> DrainEventsScratch = new List<string>(16);
 
             public readonly List<HamrCameraRigDto> WindowExtraCameras = new List<HamrCameraRigDto>();
             public readonly List<ExtraCameraRuntime> WindowExtraCameraStates = new List<ExtraCameraRuntime>();
@@ -355,8 +364,40 @@ namespace GameCult.Hamr
                 InterruptBranch = null;
                 AlertTriggered = null;
                 WindowCollisions.Clear();
-                WindowEvents.Clear();
+                ClearWindowEvents();
                 WindowAccumulator.Reset();
+            }
+
+            public void ClearWindowEvents()
+            {
+                WindowEvents.Clear();
+                WindowEventsTruncated = false;
+            }
+
+            public void AddWindowEvent(string? message)
+            {
+                if (string.IsNullOrEmpty(message) || WindowEventsTruncated)
+                {
+                    return;
+                }
+                if (WindowEvents.Count < MaxWindowEventsPerStep)
+                {
+                    WindowEvents.Add(message!);
+                    return;
+                }
+                WindowEvents[MaxWindowEventsPerStep - 1] = "... (truncated)";
+                WindowEventsTruncated = true;
+            }
+
+            public void DrainHostEvents()
+            {
+                DrainEventsScratch.Clear();
+                HostSeat.DrainEvents(DrainEventsScratch);
+                for (int i = 0; i < DrainEventsScratch.Count; i++)
+                {
+                    AddWindowEvent(DrainEventsScratch[i]);
+                }
+                DrainEventsScratch.Clear();
             }
 
             public void ResetActiveExecutionState()
@@ -456,7 +497,8 @@ namespace GameCult.Hamr
         }
 
         /// <summary>
-        /// Validates that <paramref name="seatId"/> matches <c>^[A-Za-z0-9_-]{1,32}$</c>.
+        /// Validates that <paramref name="seatId"/> matches <c>^[A-Za-z0-9_-]{1,32}$</c>
+        /// and is not a Windows reserved device name.
         /// </summary>
         public static bool IsValidSeatId(string? seatId)
         {
@@ -477,7 +519,28 @@ namespace GameCult.Hamr
                     return false;
                 }
             }
-            return true;
+            return !IsWindowsReservedDeviceName(seatId);
+        }
+
+        private static bool IsWindowsReservedDeviceName(string name)
+        {
+            if (name.Length == 3)
+            {
+                return string.Equals(name, "CON", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(name, "PRN", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(name, "AUX", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(name, "NUL", StringComparison.OrdinalIgnoreCase);
+            }
+            if (name.Length == 4)
+            {
+                char d = name[3];
+                if (d >= '1' && d <= '9')
+                {
+                    return name.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+                           name.StartsWith("LPT", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            return false;
         }
 
         /// <summary>
@@ -668,7 +731,7 @@ namespace GameCult.Hamr
                     {
                         for (int i = 0; i < _seats.Count; i++)
                         {
-                            _seats[i].WindowEvents.Add($"Idle timeout ({_options.IdleTimeoutSec:F0}s) reached; exiting cleanly.");
+                            _seats[i].AddWindowEvent($"Idle timeout ({_options.IdleTimeoutSec:F0}s) reached; exiting cleanly.");
                         }
                         Phase = HamrSessionPhase.Done;
                         _host.RequestQuit(0);
@@ -984,7 +1047,7 @@ namespace GameCult.Hamr
                 }
 
                 seat.HostSeat.DrainCollisions(seat.WindowCollisions);
-                seat.HostSeat.DrainEvents(seat.WindowEvents);
+                seat.DrainHostEvents();
 
                 EinheriObservation postObs = seat.HostSeat.Actor.Observe();
                 RefreshObservationMetadata(seat, in postObs);
@@ -1081,7 +1144,7 @@ namespace GameCult.Hamr
                     }
                     else
                     {
-                        seat.WindowEvents.Add($"host_alert:{normalizedAlert}");
+                        seat.AddWindowEvent($"host_alert:{normalizedAlert}");
                     }
                 }
             }
@@ -1219,7 +1282,7 @@ namespace GameCult.Hamr
                 EinheriObservation obs = seat.HostSeat.Actor.Observe();
                 RefreshObservationMetadata(seat, in obs);
                 seat.HostSeat.DrainCollisions(seat.WindowCollisions);
-                seat.HostSeat.DrainEvents(seat.WindowEvents);
+                seat.DrainHostEvents();
 
                 string? savedFrame = null;
                 if (initialMode != HamrCaptureMode.None)
@@ -1287,7 +1350,7 @@ namespace GameCult.Hamr
                 }
 
                 seat.WindowCollisions.Clear();
-                seat.WindowEvents.Clear();
+                seat.ClearWindowEvents();
             }
 
             if (_isMultiSeat)
@@ -1415,10 +1478,27 @@ namespace GameCult.Hamr
             commandLoadFailed = false;
             try
             {
-                string raw;
-                using (var fs = new FileStream(cmdPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                FileAttributes attrs = File.GetAttributes(cmdPath);
+                if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
                 {
-                    if (fs.CanSeek && fs.Length > MaxCommandFileBytes)
+                    loadError = $"Failed reading '{cmdPath}': command path cannot be a reparse point, symlink, or directory.";
+                    cmd = null;
+                    commandLoadFailed = true;
+                    return true;
+                }
+
+                if (!TryOpenRegularCommandStream(cmdPath, out FileStream? fs, out string? nonRegularError))
+                {
+                    loadError = nonRegularError;
+                    cmd = null;
+                    commandLoadFailed = true;
+                    return true;
+                }
+
+                string raw;
+                using (fs!)
+                {
+                    if (fs!.CanSeek && fs.Length > MaxCommandFileBytes)
                     {
                         loadError = $"Failed reading '{cmdPath}': command file exceeds maximum size of {MaxCommandFileBytes} bytes.";
                         cmd = null;
@@ -1504,6 +1584,190 @@ namespace GameCult.Hamr
             }
         }
 
+        private static bool TryOpenRegularCommandStream(
+            string cmdPath,
+            out FileStream? stream,
+            out string? nonRegularError)
+        {
+            stream = null;
+            nonRegularError = null;
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                var fs = new FileStream(cmdPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                try
+                {
+                    SafeFileHandle handle = fs.SafeFileHandle;
+                    uint fileType = NativeMethods.GetFileType(handle);
+                    if (fileType != NativeMethods.FileTypeDisk)
+                    {
+                        nonRegularError = $"Failed reading '{cmdPath}': command file must be a regular disk file (type 0x{fileType:X}).";
+                        fs.Dispose();
+                        return false;
+                    }
+
+                    if (!NativeMethods.GetFileInformationByHandle(handle, out NativeMethods.ByHandleFileInformation info))
+                    {
+                        nonRegularError = $"Failed reading '{cmdPath}': unable to verify command file handle attributes.";
+                        fs.Dispose();
+                        return false;
+                    }
+
+                    if ((info.FileAttributes & (NativeMethods.FileAttributeReparsePoint | NativeMethods.FileAttributeDirectory)) != 0)
+                    {
+                        nonRegularError = $"Failed reading '{cmdPath}': command path cannot be a reparse point or directory.";
+                        fs.Dispose();
+                        return false;
+                    }
+
+                    FileAttributes postAttrs = File.GetAttributes(cmdPath);
+                    if ((postAttrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                    {
+                        nonRegularError = $"Failed reading '{cmdPath}': command path cannot be a reparse point or directory.";
+                        fs.Dispose();
+                        return false;
+                    }
+
+                    stream = fs;
+                    return true;
+                }
+                catch
+                {
+                    fs.Dispose();
+                    throw;
+                }
+            }
+
+            int flags = GetUnixSafeReadOpenFlags();
+            int fd = NativeMethods.UnixOpen(cmdPath, flags, 0);
+            if (fd < 0)
+            {
+                int errno = Marshal.GetLastWin32Error();
+                if (IsUnixNonRegularOrSymlinkOpenErrno(errno))
+                {
+                    nonRegularError = $"Failed reading '{cmdPath}': command path is not a regular non-symlink file (errno {errno}).";
+                    return false;
+                }
+                if (errno == 13 || errno == 1) // EACCES / EPERM
+                {
+                    throw new UnauthorizedAccessException($"Access denied opening '{cmdPath}' (errno {errno}).");
+                }
+                throw new IOException($"Failed opening '{cmdPath}' (errno {errno}).");
+            }
+
+            var safeHandle = new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
+            try
+            {
+                if (!TryVerifyUnixRegularFile(fd, out uint stMode))
+                {
+                    nonRegularError = $"Failed reading '{cmdPath}': command file must be a regular file (st_mode=0x{stMode:X}).";
+                    safeHandle.Dispose();
+                    return false;
+                }
+
+                stream = new FileStream(safeHandle, FileAccess.Read, bufferSize: 4096, isAsync: false);
+                return true;
+            }
+            catch
+            {
+                safeHandle.Dispose();
+                throw;
+            }
+        }
+
+        private static int GetUnixSafeReadOpenFlags()
+        {
+            const int oRdOnly = 0;
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                const int darwinNoFollow = 0x00000100;
+                const int darwinNonBlock = 0x00000004;
+                const int darwinCloExec = 0x01000000;
+                return oRdOnly | darwinNoFollow | darwinNonBlock | darwinCloExec;
+            }
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                const int linuxNonBlock = 0x00000800; // octal 00004000 (x86_64 & arm64)
+                const int linuxCloExec = 0x00080000;  // octal 02000000 (x86_64 & arm64)
+                Architecture arch = RuntimeInformation.ProcessArchitecture;
+                int linuxNoFollow = (arch == Architecture.Arm64 || arch == Architecture.Arm)
+                    ? 0x00008000  // octal 0100000 (arm/arm64)
+                    : ((arch == Architecture.X64 || arch == Architecture.X86)
+                        ? 0x00020000 // octal 0400000 (x86/x86_64)
+                        : 0);
+                return oRdOnly | linuxNoFollow | linuxNonBlock | linuxCloExec;
+            }
+
+            // FreeBSD / generic BSD fallback
+            return oRdOnly | 0x00000100 | 0x00000004 | 0x00100000;
+        }
+
+        private static bool IsUnixNonRegularOrSymlinkOpenErrno(int errno)
+        {
+            if (errno == 6 || errno == 20 || errno == 21) // ENXIO, ENOTDIR, EISDIR
+            {
+                return true;
+            }
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                return errno == 40; // ELOOP on Linux
+            }
+            return errno == 62; // ELOOP on macOS / BSD
+        }
+
+        private static bool TryVerifyUnixRegularFile(int fd, out uint stMode)
+        {
+            stMode = 0;
+            byte[] statBuf = new byte[256];
+            Architecture arch = RuntimeInformation.ProcessArchitecture;
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                int rc = arch == Architecture.X64
+                    ? NativeMethods.UnixFstatInode64(fd, statBuf)
+                    : NativeMethods.UnixFstat(fd, statBuf);
+                if (rc != 0)
+                {
+                    return false;
+                }
+                stMode = BitConverter.ToUInt16(statBuf, 4);
+                return (stMode & NativeMethods.UnixModeTypeMask) == NativeMethods.UnixModeRegularFile;
+            }
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                int rc;
+                try
+                {
+                    rc = NativeMethods.UnixFstat(fd, statBuf);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    int statVer = arch == Architecture.Arm64 ? 0 : 1;
+                    rc = NativeMethods.UnixFxstat(statVer, fd, statBuf);
+                }
+                if (rc != 0)
+                {
+                    return false;
+                }
+
+                if (arch == Architecture.X64)
+                {
+                    stMode = BitConverter.ToUInt32(statBuf, 24);
+                    return (stMode & NativeMethods.UnixModeTypeMask) == NativeMethods.UnixModeRegularFile;
+                }
+                if (arch == Architecture.Arm64)
+                {
+                    stMode = BitConverter.ToUInt32(statBuf, 16);
+                    return (stMode & NativeMethods.UnixModeTypeMask) == NativeMethods.UnixModeRegularFile;
+                }
+                return true;
+            }
+
+            return true;
+        }
+
         private void FinalizePendingTerminalSnapshots()
         {
             for (int i = 0; i < _seats.Count; i++)
@@ -1515,14 +1779,14 @@ namespace GameCult.Hamr
                 }
 
                 seat.WindowCollisions.Clear();
-                seat.WindowEvents.Clear();
+                seat.ClearWindowEvents();
                 if (!string.IsNullOrEmpty(seat.PendingLoadError))
                 {
-                    seat.WindowEvents.Add(seat.PendingLoadError!);
+                    seat.AddWindowEvent(seat.PendingLoadError!);
                 }
                 if (!string.IsNullOrEmpty(seat.PendingTimeoutMessage))
                 {
-                    seat.WindowEvents.Add(seat.PendingTimeoutMessage!);
+                    seat.AddWindowEvent(seat.PendingTimeoutMessage!);
                 }
                 seat.WindowEndReason = HamrWindowEndReason.ZeroDuration;
                 seat.BreakRuleTriggered = null;
@@ -1547,18 +1811,18 @@ namespace GameCult.Hamr
                 if (!seat.IsHoldingCadence)
                 {
                     seat.WindowCollisions.Clear();
-                    seat.WindowEvents.Clear();
+                    seat.ClearWindowEvents();
                     seat.BreakRuleTriggered = null;
                     seat.InterruptBranch = null;
                     seat.AlertTriggered = null;
                 }
                 if (!string.IsNullOrEmpty(seat.PendingLoadError))
                 {
-                    seat.WindowEvents.Add(seat.PendingLoadError!);
+                    seat.AddWindowEvent(seat.PendingLoadError!);
                 }
                 if (!string.IsNullOrEmpty(seat.PendingTimeoutMessage))
                 {
-                    seat.WindowEvents.Add(seat.PendingTimeoutMessage!);
+                    seat.AddWindowEvent(seat.PendingTimeoutMessage!);
                 }
             }
 
@@ -1792,7 +2056,7 @@ namespace GameCult.Hamr
                         string? err = compileErrors[i];
                         if (err != null)
                         {
-                            seat.WindowEvents.Add($"Policy compile error: {err}");
+                            seat.AddWindowEvent($"Policy compile error: {err}");
                             seat.WindowEndReason = HamrWindowEndReason.PolicyCompileError;
                         }
                         else
@@ -1854,7 +2118,7 @@ namespace GameCult.Hamr
                         // The window was rejected transactionally before running; restore TimedOutHold to Active
                         // so the seat is not stranded in idle polling.
                         seat.Status = HamrSeatStatus.Active;
-                        seat.WindowEvents.Clear();
+                        seat.ClearWindowEvents();
                         seat.ClearBarrierSubmissionState();
                         continue;
                     }
@@ -1867,10 +2131,10 @@ namespace GameCult.Hamr
                     string? err = compileErrors[i];
                     if (err != null)
                     {
-                        seat.WindowEvents.Add($"Policy compile error: {err}");
+                        seat.AddWindowEvent($"Policy compile error: {err}");
                         if (seat.Status == HamrSeatStatus.Forfeited)
                         {
-                            seat.WindowEvents.Add(
+                            seat.AddWindowEvent(
                                 $"Seat '{seat.SeatId}' exceeded {MaxConsecutivePolicyCompileErrors} consecutive policy compile errors; forfeited.");
                         }
                         seat.WindowEndReason = HamrWindowEndReason.PolicyCompileError;
@@ -1950,26 +2214,24 @@ namespace GameCult.Hamr
                     string? pathErr = null;
                     if (!seat.IsPrivileged)
                     {
-                        seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'scenario'.");
+                        seat.AddWindowEvent($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'scenario'.");
                     }
                     else if (_directorHost == null)
                     {
-                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrDirectorHost for 'scenario'.");
+                        seat.AddWindowEvent("Unsupported: host does not implement IHamrDirectorHost for 'scenario'.");
                     }
                     else if (hasScenarioPath &&
                              !TryValidateScenarioPath(cmd.ScenarioPath, _options.ScenarioBaseDir, out safeScenarioPath, out pathErr))
                     {
-                        seat.WindowEvents.Add($"Invalid scenario_path: {pathErr}");
+                        seat.AddWindowEvent($"Invalid scenario_path: {pathErr}");
                     }
                     else
                     {
-                        string? resolvedPath = hasScenarioPath
-                            ? (string.IsNullOrWhiteSpace(_options.ScenarioBaseDir) ? cmd.ScenarioPath : safeScenarioPath)
-                            : cmd.ScenarioPath;
+                        string? resolvedPath = hasScenarioPath ? safeScenarioPath : null;
                         HamrDirectorResult res = _directorHost.ApplyScenario(resolvedPath, cmd.Scenario);
                         if (!res.Succeeded)
                         {
-                            seat.WindowEvents.Add($"ApplyScenario failed: {res.Error ?? "unknown error"}");
+                            seat.AddWindowEvent($"ApplyScenario failed: {res.Error ?? "unknown error"}");
                         }
                         else
                         {
@@ -1982,18 +2244,18 @@ namespace GameCult.Hamr
                 {
                     if (!seat.IsPrivileged)
                     {
-                        seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'rewind'.");
+                        seat.AddWindowEvent($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'rewind'.");
                     }
                     else if (_rewindHost == null)
                     {
-                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrRewindHost for 'rewind'.");
+                        seat.AddWindowEvent("Unsupported: host does not implement IHamrRewindHost for 'rewind'.");
                     }
                     else
                     {
                         HamrRewindResult res = _rewindHost.Rewind(cmd.Rewind);
                         if (!res.Succeeded)
                         {
-                            seat.WindowEvents.Add($"Rewind failed: {res.Error ?? "unknown error"}");
+                            seat.AddWindowEvent($"Rewind failed: {res.Error ?? "unknown error"}");
                         }
                         else
                         {
@@ -2006,18 +2268,18 @@ namespace GameCult.Hamr
                 {
                     if (!seat.IsPrivileged)
                     {
-                        seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'cues'.");
+                        seat.AddWindowEvent($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'cues'.");
                     }
                     else if (_directorHost == null)
                     {
-                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrDirectorHost for 'cues'.");
+                        seat.AddWindowEvent("Unsupported: host does not implement IHamrDirectorHost for 'cues'.");
                     }
                     else
                     {
                         HamrDirectorResult res = _directorHost.ScheduleCues(cmd.Cues);
                         if (!res.Succeeded)
                         {
-                            seat.WindowEvents.Add($"ScheduleCues failed: {res.Error ?? "unknown error"}");
+                            seat.AddWindowEvent($"ScheduleCues failed: {res.Error ?? "unknown error"}");
                         }
                     }
                 }
@@ -2047,21 +2309,67 @@ namespace GameCult.Hamr
                     continue;
                 }
                 List<HamrDevOp> devOps = seat.PendingCommand.DevOps;
+                if (!seat.IsPrivileged)
+                {
+                    bool anyNonNull = false;
+                    bool sawReset = false;
+                    bool sawTeleport = false;
+                    bool sawSwap = false;
+                    bool sawCustom = false;
+                    for (int d = 0; d < devOps.Count; d++)
+                    {
+                        HamrDevOp op = devOps[d];
+                        if (op == null)
+                        {
+                            continue;
+                        }
+                        anyNonNull = true;
+                        if (op.Reset)
+                        {
+                            sawReset = true;
+                        }
+                        else if (op.Teleport != null)
+                        {
+                            sawTeleport = true;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(op.SwapArchetype))
+                        {
+                            sawSwap = true;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(op.CustomOp))
+                        {
+                            sawCustom = true;
+                        }
+                        if (sawReset && sawTeleport && sawSwap && sawCustom)
+                        {
+                            break;
+                        }
+                    }
+                    if (anyNonNull)
+                    {
+                        if (sawReset || sawTeleport || sawSwap || sawCustom)
+                        {
+                            var kinds = new List<string>(4);
+                            if (sawReset) kinds.Add("reset");
+                            if (sawTeleport) kinds.Add("teleport");
+                            if (sawSwap) kinds.Add("swap_archetype");
+                            if (sawCustom) kinds.Add("custom_op");
+                            seat.AddWindowEvent(
+                                $"Unauthorized: seat '{seat.SeatId}' lacks director privilege for dev_ops ({string.Join(", ", kinds)}).");
+                        }
+                        else
+                        {
+                            seat.AddWindowEvent(
+                                $"Unauthorized: seat '{seat.SeatId}' lacks director privilege for dev_ops.");
+                        }
+                    }
+                    continue;
+                }
                 for (int d = 0; d < devOps.Count; d++)
                 {
                     HamrDevOp op = devOps[d];
                     if (op == null)
                     {
-                        continue;
-                    }
-                    if (!seat.IsPrivileged)
-                    {
-                        string opKind = op.Reset
-                            ? "reset"
-                            : (op.Teleport != null ? "teleport"
-                                : (!string.IsNullOrWhiteSpace(op.SwapArchetype) ? "swap_archetype"
-                                    : (!string.IsNullOrWhiteSpace(op.CustomOp) ? "custom_op" : "dev_ops")));
-                        seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for dev_op '{opKind}'.");
                         continue;
                     }
                     seat.HostSeat.ApplyDevOp(op);
@@ -2132,7 +2440,7 @@ namespace GameCult.Hamr
                         }
                         else
                         {
-                            seat.WindowEvents.Add("Ignored non-finite look_yaw_deg.");
+                            seat.AddWindowEvent("Ignored non-finite look_yaw_deg.");
                         }
                     }
 
@@ -2145,7 +2453,7 @@ namespace GameCult.Hamr
                         }
                         else
                         {
-                            seat.WindowEvents.Add("Ignored non-finite look_pitch_deg.");
+                            seat.AddWindowEvent("Ignored non-finite look_pitch_deg.");
                         }
                     }
 
@@ -2159,11 +2467,11 @@ namespace GameCult.Hamr
                 {
                     if (!seat.IsPrivileged)
                     {
-                        seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'camera_rig'.");
+                        seat.AddWindowEvent($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'camera_rig'.");
                     }
                     else if (_cameraHost == null)
                     {
-                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrCameraHost for 'camera_rig'.");
+                        seat.AddWindowEvent("Unsupported: host does not implement IHamrCameraHost for 'camera_rig'.");
                     }
                     else
                     {
@@ -2175,11 +2483,11 @@ namespace GameCult.Hamr
                 {
                     if (!seat.IsPrivileged)
                     {
-                        seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'reshoot'.");
+                        seat.AddWindowEvent($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'reshoot'.");
                     }
                     else if (_cameraHost == null)
                     {
-                        seat.WindowEvents.Add("Unsupported: host does not implement IHamrCameraHost for 'reshoot'.");
+                        seat.AddWindowEvent("Unsupported: host does not implement IHamrCameraHost for 'reshoot'.");
                     }
                     else
                     {
@@ -2187,7 +2495,7 @@ namespace GameCult.Hamr
                         HamrReshootResult res = _cameraHost.Reshoot(cmd.Reshoot, reshootDir);
                         if (!res.Succeeded)
                         {
-                            seat.WindowEvents.Add($"Reshoot failed: {res.Error ?? "unknown error"}");
+                            seat.AddWindowEvent($"Reshoot failed: {res.Error ?? "unknown error"}");
                         }
                         if (res.Outputs != null && res.Outputs.Count > 0)
                         {
@@ -2205,11 +2513,11 @@ namespace GameCult.Hamr
                     {
                         if (!seat.IsPrivileged)
                         {
-                            seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'extra_cameras'.");
+                            seat.AddWindowEvent($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'extra_cameras'.");
                         }
                         else if (_cameraHost == null)
                         {
-                            seat.WindowEvents.Add("Unsupported: host does not implement IHamrCameraHost for 'extra_cameras'.");
+                            seat.AddWindowEvent("Unsupported: host does not implement IHamrCameraHost for 'extra_cameras'.");
                         }
                         else if (seat.ActiveCaptureMode != HamrCaptureMode.None)
                         {
@@ -2541,7 +2849,7 @@ namespace GameCult.Hamr
                     }
                     else
                     {
-                        seat.WindowEvents.Add($"Unknown brain_id '{requestedBrain}'; falling back to Hold.");
+                        seat.AddWindowEvent($"Unknown brain_id '{requestedBrain}'; falling back to Hold.");
                         seat.ActiveBrain = null;
                         seat.ActiveBrainId = requestedBrain;
                         seat.ActiveIntentKind = TacticalIntentKind.Hold;
@@ -2571,7 +2879,7 @@ namespace GameCult.Hamr
                             out string? unresolvedAffordance);
                         if (unresolvedAffordance != null)
                         {
-                            seat.WindowEvents.Add($"Unresolved affordance '{unresolvedAffordance}'.");
+                            seat.AddWindowEvent($"Unresolved affordance '{unresolvedAffordance}'.");
                         }
                     }
                     else
@@ -2636,7 +2944,7 @@ namespace GameCult.Hamr
                     }
                     else if (!string.IsNullOrEmpty(error))
                     {
-                        seat.WindowEvents.Add(error!);
+                        seat.AddWindowEvent(error!);
                     }
                 }
                 if (!_options.KeepFramePngs &&
@@ -2662,7 +2970,7 @@ namespace GameCult.Hamr
             if (drainTrailingEvents)
             {
                 seat.HostSeat.DrainCollisions(seat.WindowCollisions);
-                seat.HostSeat.DrainEvents(seat.WindowEvents);
+                seat.DrainHostEvents();
             }
 
             if (seat.RequestedQuitThisStep && seat.Status != HamrSeatStatus.Forfeited)
@@ -2675,7 +2983,7 @@ namespace GameCult.Hamr
             {
                 if (!seat.IsPrivileged)
                 {
-                    seat.WindowEvents.Add($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'bookmark'.");
+                    seat.AddWindowEvent($"Unauthorized: seat '{seat.SeatId}' lacks director privilege for 'bookmark'.");
                 }
                 else if (_rewindHost != null)
                 {
@@ -2723,7 +3031,7 @@ namespace GameCult.Hamr
                     if (!seat.WakeAtWindowEnd)
                     {
                         seat.HostSeat.DrainCollisions(seat.WindowCollisions);
-                        seat.HostSeat.DrainEvents(seat.WindowEvents);
+                        seat.DrainHostEvents();
                         seat.ClearBarrierSubmissionState();
                         continue;
                     }
@@ -2971,7 +3279,7 @@ namespace GameCult.Hamr
                     }
                     else if (!string.IsNullOrEmpty(error))
                     {
-                        seat.WindowEvents.Add($"Extra camera '{cam.Name}': {error}");
+                        seat.AddWindowEvent($"Extra camera '{cam.Name}': {error}");
                     }
                 }
                 if (!_options.KeepFramePngs && Directory.Exists(cam.FramesDir))
@@ -3022,6 +3330,10 @@ namespace GameCult.Hamr
             }
 
             string baseName = len > 0 ? new string(buffer, 0, len) : $"cam_{index}";
+            if (IsWindowsReservedDeviceName(baseName))
+            {
+                baseName = $"cam_{baseName}";
+            }
             string candidate = baseName;
             int suffix = 2;
             while (!seenNames.Add(candidate))
@@ -3228,6 +3540,62 @@ namespace GameCult.Hamr
                     throw;
                 }
             }
+        }
+
+        private static class NativeMethods
+        {
+            public const uint FileTypeDisk = 0x0001;
+            public const uint FileAttributeDirectory = 0x00000010;
+            public const uint FileAttributeReparsePoint = 0x00000400;
+
+            public const uint UnixModeTypeMask = 0xF000;
+            public const uint UnixModeRegularFile = 0x8000;
+
+            [StructLayout(LayoutKind.Sequential)]
+            public struct FileTime
+            {
+                public uint LowDateTime;
+                public uint HighDateTime;
+            }
+
+            [StructLayout(LayoutKind.Sequential, Pack = 4)]
+            public struct ByHandleFileInformation
+            {
+                public uint FileAttributes;
+                public FileTime CreationTime;
+                public FileTime LastAccessTime;
+                public FileTime LastWriteTime;
+                public uint VolumeSerialNumber;
+                public uint FileSizeHigh;
+                public uint FileSizeLow;
+                public uint NumberOfLinks;
+                public uint FileIndexHigh;
+                public uint FileIndexLow;
+            }
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern uint GetFileType(SafeFileHandle hFile);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            public static extern bool GetFileInformationByHandle(
+                SafeFileHandle hFile,
+                out ByHandleFileInformation lpFileInformation);
+
+            [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+            public static extern int UnixOpen(
+                [MarshalAs(UnmanagedType.LPUTF8Str)] string pathname,
+                int flags,
+                int mode);
+
+            [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
+            public static extern int UnixFstat(int fd, [Out] byte[] buf);
+
+            [DllImport("libc", EntryPoint = "fstat$INODE64", SetLastError = true)]
+            public static extern int UnixFstatInode64(int fd, [Out] byte[] buf);
+
+            [DllImport("libc", EntryPoint = "__fxstat", SetLastError = true)]
+            public static extern int UnixFxstat(int ver, int fd, [Out] byte[] buf);
         }
     }
 }

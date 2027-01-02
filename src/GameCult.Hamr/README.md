@@ -163,8 +163,8 @@ Useful CLI flags on `hamr_step.py`:
   - `SeatQuitPolicy` (`SeatDisconnect` disconnects only the quitting seat after its final snapshot and exits when the last active seat quits; `TerminateSession` exits immediately for all seats when any seat sends `quit: true`). A seat's malformed JSON or sustained read lock forfeits only that offending seat without triggering `TerminateSession` on healthy peers.
 - **Privilege isolation & path/artifact options (`HamrSessionOptions`):**
   - `PrivilegedSeatIds` & `IHamrPrivilegedSeat` (`AllowDirectorOps`): In single-seat mode the sole seat defaults to privileged. In multi-seat mode, seats default to **non-privileged** unless listed in `PrivilegedSeatIds` or implementing `IHamrPrivilegedSeat` with `AllowDirectorOps == true`. Unprivileged seats are rejected (`Unauthorized:`) from `scenario`, `rewind`, `cues`, `camera_rig`, `reshoot`, `extra_cameras`, `bookmark`, and all `dev_ops` (`teleport`, `swap_archetype`, `reset`, `custom_op`, `custom_payload`), and global `take_id` / `bookmarks` are omitted from unprivileged `state_NNNN.json` snapshots.
-  - `ScenarioBaseDir`: When set, `scenario_path` must be relative and resolve inside `ScenarioBaseDir`; `..` traversal, drive-relative paths, and NUL bytes are always rejected.
-  - `KeepFramePngs`: When `false` (default), raw `frames_NNNN/` PNG directories are deleted after successful MP4 muxing; set `true` to retain raw frames alongside `clip_NNNN.mp4`.
+  - `ScenarioBaseDir`: When set, `scenario_path` must be relative and resolve inside `ScenarioBaseDir` (rejecting reparse points inside it); `..` traversal, drive-relative paths, NTFS alternate data streams (`:`), and NUL bytes are always rejected.
+  - `KeepFramePngs`: When `false` (default), raw `frames_NNNN/` PNG directories are cleaned up at window end (after MP4 muxing or when video encoding is disabled); set `true` to retain raw frames alongside `clip_NNNN.mp4`.
 
 ```bash
 # List seats from a multi-seat session root

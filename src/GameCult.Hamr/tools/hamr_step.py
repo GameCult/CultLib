@@ -25,11 +25,15 @@ INTENT_CHOICES = (
 
 
 _SEAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_WINDOWS_RESERVED_DEVICE_RE = re.compile(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", re.IGNORECASE)
+_MAX_SCHEMA_BYTES = 4 * 1024 * 1024
 
 
 def _validate_seat_id(seat_id: str) -> str:
-    if not _SEAT_ID_RE.fullmatch(seat_id):
-        raise ValueError(f"Invalid --seat '{seat_id}'; must match ^[A-Za-z0-9_-]{{1,32}}$")
+    if not _SEAT_ID_RE.fullmatch(seat_id) or _WINDOWS_RESERVED_DEVICE_RE.fullmatch(seat_id):
+        raise ValueError(
+            f"Invalid --seat '{seat_id}'; must match ^[A-Za-z0-9_-]{{1,32}}$ and not be a Windows reserved device name"
+        )
     return seat_id
 
 
@@ -78,19 +82,36 @@ def _check_prior_terminal_state(state_path: Path) -> str | None:
     return None
 
 
-def _wait_json(path: Path, timeout_s: float) -> dict:
+def _read_bounded_json(path: Path, max_bytes: int | None) -> dict:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink JSON path: {path}")
+    if max_bytes is not None:
+        if not path.is_file():
+            raise ValueError(f"Expected regular file for JSON path: {path}")
+        with path.open("rb") as f:
+            raw_bytes = f.read(max_bytes + 1)
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"JSON file '{path}' exceeds maximum size of {max_bytes} bytes")
+        parsed = json.loads(raw_bytes.decode("utf-8-sig"))
+    else:
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+    if isinstance(parsed, dict):
+        return parsed
+    raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
+
+
+def _wait_json(path: Path, timeout_s: float, max_bytes: int | None = None) -> dict:
     deadline = time.monotonic() + timeout_s
     bad_since: float | None = None
     bad_count = 0
     last_err = ""
     while True:
-        if path.exists():
+        if path.is_symlink():
+            raise ValueError(f"Refusing symlink JSON path: {path}")
+        if path.is_file():
             try:
-                parsed = json.loads(path.read_text(encoding="utf-8-sig"))
-                if isinstance(parsed, dict):
-                    return parsed
-                last_err = f"Expected JSON object, got {type(parsed).__name__}"
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                return _read_bounded_json(path, max_bytes)
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
                 last_err = str(exc)
             now = time.monotonic()
             if bad_since is None:
@@ -98,6 +119,8 @@ def _wait_json(path: Path, timeout_s: float) -> dict:
             bad_count += 1
             if bad_count >= 10 and (now - bad_since) >= min(0.5, max(0.0, timeout_s)):
                 raise ValueError(f"Persistent invalid JSON in {path}: {last_err}")
+        elif path.exists():
+            raise ValueError(f"Expected regular file for JSON path: {path}")
         else:
             bad_since = None
             bad_count = 0
@@ -297,19 +320,31 @@ def main() -> int:
         local_schema = target_dir / "schema.json"
         schema_path = local_schema
         if isinstance(schema_path_raw, str) and schema_path_raw:
-            resolved_root = target_dir.resolve()
-            raw_candidate = Path(schema_path_raw)
-            if not raw_candidate.is_absolute():
-                raw_candidate = target_dir / raw_candidate
-            try:
-                candidate = raw_candidate.resolve()
-                candidate.relative_to(resolved_root)
-                is_contained = candidate != resolved_root
-            except (OSError, ValueError):
-                is_contained = False
-            if is_contained and candidate.exists():
-                schema_path = candidate
-        schema = _wait_json(schema_path, args.timeout)
+            has_drive = (
+                len(schema_path_raw) >= 2
+                and schema_path_raw[0].isalpha()
+                and schema_path_raw[1] == ":"
+            )
+            raw_no_drive = schema_path_raw[2:] if has_drive else schema_path_raw
+            if ":" not in raw_no_drive and "\0" not in schema_path_raw:
+                resolved_root = target_dir.resolve()
+                raw_candidate = Path(schema_path_raw)
+                if not raw_candidate.is_absolute():
+                    raw_candidate = target_dir / raw_candidate
+                try:
+                    candidate = raw_candidate.resolve()
+                    candidate.relative_to(resolved_root)
+                    is_contained = candidate != resolved_root
+                except (OSError, ValueError):
+                    is_contained = False
+                if (
+                    is_contained
+                    and not raw_candidate.is_symlink()
+                    and not candidate.is_symlink()
+                    and candidate.is_file()
+                ):
+                    schema_path = candidate
+        schema = _wait_json(schema_path, args.timeout, max_bytes=_MAX_SCHEMA_BYTES)
         print(json.dumps(schema, indent=2))
         return 0
 

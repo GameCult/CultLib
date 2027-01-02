@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Numerics;
 using System.Text.Json;
 using System.Threading;
@@ -2823,6 +2824,152 @@ namespace GameCult.Hamr.Tests
                 relRes.ExitCode.Should().Be(0, relRes.StdErr);
                 relRes.StdOut.Should().Contain("\"local\": true");
                 relRes.StdOut.Should().NotContain("DO_NOT_LEAK");
+            }
+        }
+
+        [Test]
+        public void Round5_DevOpsDeduplication_WindowEventsCap_ReservedNames_TrimmedScenario_CommandSymlink_AndStepPyGuards()
+        {
+            // 1. Unprivileged dev_ops amplification DoS (100k empty objects < 2 MiB) emits 1 event,
+            //    host DrainEvents > MaxWindowEventsPerStep is capped with single "... (truncated)",
+            //    and trimmed safeScenarioPath is passed to ApplyScenario.
+            {
+                string dir = Path.Combine(_tempDir, "r5_devops_and_cap");
+                var director = new FakePrivilegedHamrSeat("director", actorId: 1u, teamId: 1u, allowDirectorOps: true);
+                var player = new FakeHamrSeat("player", actorId: 2u, teamId: 2u);
+                var host = new FakeFullMultiSeatHost(new[] { director, player });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.FrameOnly,
+                        WindowEndSettleFrames = 0,
+                        EnableVideoEncoding = false
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+                while (session.Phase == HamrSessionPhase.SettlingInitial)
+                {
+                    session.StepProcessFrame(1.0 / 60.0);
+                }
+
+                // Flood player's pending events on step 1 to verify MaxWindowEventsPerStep cap.
+                for (int i = 0; i < HamrSession.MaxWindowEventsPerStep + 50; i++)
+                {
+                    player.PendingEvents.Add($"flood_event_{i}");
+                }
+
+                WriteSeatCmd(session, "director", 1, new HamrStepCommand
+                {
+                    DurationS = 0.05,
+                    ScenarioPath = "  scenarios/trimmed.json  ",
+                    ExtraCameras = new List<HamrCameraRigDto> { new HamrCameraRigDto { Name = "CON" } }
+                });
+
+                string hugeDevOpsJson = "{\"duration_s\":0.05,\"dev_ops\":[" +
+                                        string.Join(",", System.Linq.Enumerable.Repeat("{}", 100_000)) +
+                                        "]}";
+                File.WriteAllText(Path.Combine(session.GetSeatDir("player"), "cmd_0001.json"), hugeDevOpsJson);
+
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                host.LastScenarioPath.Should().Be("scenarios/trimmed.json");
+
+                HamrStepState dir1 = ReadSeatState(session, "director", 1);
+                dir1.ExtraCameraClips.Should().ContainSingle();
+                dir1.ExtraCameraClips![0].Camera.Should().Be("cam_CON");
+
+                HamrStepState player1 = ReadSeatState(session, "player", 1);
+                player.DevOpsApplied.Should().BeEmpty();
+                player1.Events.Count.Should().Be(HamrSession.MaxWindowEventsPerStep);
+                player1.Events[^1].Should().Be("... (truncated)");
+                player1.Events.Count(e => e.Contains("Unauthorized:") && e.Contains("dev_ops")).Should().Be(1);
+            }
+
+            // 2. Reserved Windows device names rejected in IsValidSeatId and hamr_step.py --seat.
+            {
+                foreach (string reserved in new[] { "CON", "con", "PRN", "aux", "NUL", "COM1", "com9", "LPT1", "lpt9" })
+                {
+                    HamrSession.IsValidSeatId(reserved).Should().BeFalse($"reserved device '{reserved}' must be rejected");
+                }
+                HamrSession.IsValidSeatId("com0").Should().BeTrue();
+                HamrSession.IsValidSeatId("com10").Should().BeTrue();
+                HamrSession.IsValidSeatId("con_1").Should().BeTrue();
+
+                string scriptPath = LocateHamrStepPy();
+                string pyDir = Path.Combine(_tempDir, "r5_reserved_seat");
+                Directory.CreateDirectory(pyDir);
+                var pyRes = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --seat NUL --mode intent --intent hold --duration 0 --timeout 1");
+                pyRes.ExitCode.Should().NotBe(0);
+            }
+
+            // 3. TryLoadCommand rejects symlink / reparse-point cmd_0001.json without escaping seatDir.
+            {
+                string dir = Path.Combine(_tempDir, "r5_cmd_symlink");
+                var host = CreateTwoSeatHost();
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+                while (session.Phase == HamrSessionPhase.SettlingInitial)
+                {
+                    session.StepProcessFrame(1.0 / 60.0);
+                }
+
+                string outsideCmd = Path.Combine(_tempDir, "r5_outside_cmd.json");
+                File.WriteAllText(outsideCmd, "{\"duration_s\":0.1,\"quit\":true}");
+                string betaCmd = Path.Combine(session.GetSeatDir("beta"), "cmd_0001.json");
+                bool createdSymlink = false;
+                try
+                {
+                    File.CreateSymbolicLink(betaCmd, outsideCmd);
+                    createdSymlink = File.Exists(betaCmd);
+                }
+                catch
+                {
+                }
+
+                if (createdSymlink)
+                {
+                    session.StepProcessFrame(0.01);
+                    host.StatusChanges.Should().ContainSingle(x => x.SeatId == "beta" && x.Status == HamrSeatStatus.Forfeited);
+                    HamrStepState betaTerm = ReadSeatState(session, "beta", 1);
+                    betaTerm.SeatStatus.Should().Be(HamrSeatStatus.Forfeited);
+                    betaTerm.Events.Should().Contain(e => e.Contains("reparse") || e.Contains("symlink"));
+                }
+            }
+
+            // 4. hamr_step.py --schema rejects NTFS ADS, directory targets, and > 4 MiB schema.json.
+            {
+                string scriptPath = LocateHamrStepPy();
+                string pyDir = Path.Combine(_tempDir, "r5_schema_guards");
+                Directory.CreateDirectory(pyDir);
+                Directory.CreateDirectory(Path.Combine(pyDir, "schema_dir"));
+                File.WriteAllText(Path.Combine(pyDir, "schema.json"), "{\"schema_version\":1,\"safe_local\":true}");
+
+                File.WriteAllText(Path.Combine(pyDir, "ready.json"), "{\"step\":0,\"schema_path\":\"schema.json:ads\"}");
+                var adsRes = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --schema --timeout 2");
+                adsRes.ExitCode.Should().Be(0, adsRes.StdErr);
+                adsRes.StdOut.Should().Contain("\"safe_local\": true");
+
+                File.WriteAllText(Path.Combine(pyDir, "ready.json"), "{\"step\":0,\"schema_path\":\"schema_dir\"}");
+                var dirRes = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --schema --timeout 2");
+                dirRes.ExitCode.Should().Be(0, dirRes.StdErr);
+                dirRes.StdOut.Should().Contain("\"safe_local\": true");
+
+                // Oversized schema.json (> 4 MiB) is refused.
+                string hugeSchema = "{\"pad\":\"" + new string('a', (4 * 1024 * 1024) + 64) + "\"}";
+                File.WriteAllText(Path.Combine(pyDir, "schema.json"), hugeSchema);
+                File.WriteAllText(Path.Combine(pyDir, "ready.json"), "{\"step\":0}");
+                var hugeRes = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --schema --timeout 1");
+                hugeRes.ExitCode.Should().NotBe(0);
             }
         }
 
