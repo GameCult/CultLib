@@ -613,6 +613,10 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentOutOfRangeException(nameof(cpuConsecutiveViolationsToForfeit), "CpuConsecutiveViolationsToForfeit must be >= 1.");
             }
+            if (!string.IsNullOrEmpty(ontologyDigest) && !ValhallaReplayEnvelope.IsValidSha256Hex(ontologyDigest))
+            {
+                throw new ArgumentException("OntologyDigest must be null/empty or a 64-character lowercase SHA-256 hex digest.", nameof(ontologyDigest));
+            }
 
             VerseId = verseId;
             Revision = revision;

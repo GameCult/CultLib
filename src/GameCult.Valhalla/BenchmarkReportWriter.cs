@@ -431,7 +431,8 @@ namespace GameCult.Valhalla
                     SeedCount = m.SeedCount,
                     Mirrors = m.Mirrors,
                     CpuWarmupCalls = m.CpuWarmupCalls,
-                    CpuConsecutiveViolationsToForfeit = m.CpuConsecutiveViolationsToForfeit
+                    CpuConsecutiveViolationsToForfeit = m.CpuConsecutiveViolationsToForfeit,
+                    OpenSkillConfig = m.OpenSkillConfig
                 },
                 Leaderboard = lb,
                 SubmissionHashesByBotId = sortedHashes,
@@ -468,6 +469,7 @@ namespace GameCult.Valhalla
             public int Mirrors { get; set; }
             public int CpuWarmupCalls { get; set; }
             public int CpuConsecutiveViolationsToForfeit { get; set; }
+            public OpenSkillConfig? OpenSkillConfig { get; set; }
         }
 
         private sealed class RosterDto

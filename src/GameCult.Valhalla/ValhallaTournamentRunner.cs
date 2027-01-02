@@ -335,7 +335,8 @@ namespace GameCult.Valhalla
                 seedCount: seeds.Count,
                 mirrors: actualMirrors,
                 cpuWarmupCalls: config.CpuWarmupCalls,
-                cpuConsecutiveViolationsToForfeit: config.CpuConsecutiveViolationsToForfeit);
+                cpuConsecutiveViolationsToForfeit: config.CpuConsecutiveViolationsToForfeit,
+                openSkillConfig: openSkillConfig);
 
             return new BenchmarkRunResult(
                 metadata: metadata,
