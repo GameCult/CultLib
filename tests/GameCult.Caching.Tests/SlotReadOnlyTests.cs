@@ -2,6 +2,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using GameCult.Caching.MessagePack;
@@ -510,6 +511,74 @@ namespace GameCult.Caching.Tests
             path = Seed(MeasuredRegistry, typeof(MeasuredDoc), () => new MeasuredDoc { Name = "c" }, relayedPayload, "relayed.cc");
             using (var cache = Open(path, MeasuredRegistry))
                 AssertSlotRefusal(() => cache.Commit(batch => batch.Remove(Marked)), "relayed by a consumer resolver", nameof(Relayed), 2, 1);
+        }
+
+        public sealed class StrictBytesImmArrayFormatter : IMessagePackFormatter<ImmutableArray<ReadOnlyMemory<byte>>>
+        {
+            public void Serialize(ref MessagePackWriter writer, ImmutableArray<ReadOnlyMemory<byte>> value, MessagePackSerializerOptions options)
+            {
+                if (value.IsDefault)
+                    throw new MessagePackSerializationException("Non-optional ImmutableArray<Bytes> cannot be default.");
+                writer.WriteArrayHeader(value.Length);
+                foreach (var item in value) writer.Write(item.Span);
+            }
+
+            public ImmutableArray<ReadOnlyMemory<byte>> Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options)
+            {
+                if (reader.TryReadNil())
+                    throw new MessagePackSerializationException("Unexpected nil for non-optional ImmutableArray<Bytes>.");
+                var count = reader.ReadArrayHeader();
+                var builder = ImmutableArray.CreateBuilder<ReadOnlyMemory<byte>>(count);
+                for (var i = 0; i < count; i++)
+                {
+                    var seq = reader.ReadBytes();
+                    builder.Add(seq.HasValue ? seq.Value.ToArray() : ReadOnlyMemory<byte>.Empty);
+                }
+                return builder.ToImmutable();
+            }
+        }
+
+        [CultDocument("tests.strict_imm_bytes", "tests.strict_imm_bytes.v1")]
+        [MessagePackObject]
+        public sealed class StrictImmBytesDoc
+        {
+            [Key(0)] [CultName] public string Name { get; }
+            [Key(1)] [MessagePackFormatter(typeof(StrictBytesImmArrayFormatter))] public ImmutableArray<ReadOnlyMemory<byte>> Chunks { get; }
+
+            [SerializationConstructor]
+            public StrictImmBytesDoc(string name, ImmutableArray<ReadOnlyMemory<byte>> chunks)
+            {
+                Name = name;
+                Chunks = chunks;
+            }
+        }
+
+        [Test]
+        public void CultgenStyleStrictImmutableBytesTypeDetectsTrailingSlotWithoutThrowingInMeasure()
+        {
+            var registry = CultDocumentRegistry.ForTypes(new[] { typeof(StrictImmBytesDoc) });
+            var extraPayload = Emit((ref MessagePackWriter w) =>
+            {
+                w.WriteArrayHeader(3);
+                w.Write("doc");
+                w.WriteArrayHeader(1);
+                w.Write(new byte[] { 0x01, 0x02 });
+                w.Write(Extra);
+            });
+            var path = Seed(
+                registry,
+                typeof(StrictImmBytesDoc),
+                () => new StrictImmBytesDoc("seed", ImmutableArray.Create<ReadOnlyMemory<byte>>(new byte[] { 0x01 })),
+                extraPayload,
+                "strict-imm-bytes.cc");
+            using var cache = Open(path, registry);
+            Assert.That(cache.IsWritable(Marked), Is.False);
+            AssertSlotRefusal(
+                () => cache.Commit(batch => batch.Remove(Marked)),
+                "cultgen-style non-optional ImmutableArray<ReadOnlyMemory<byte>>",
+                nameof(StrictImmBytesDoc),
+                3,
+                2);
         }
 
         // ---- a flatten writes its base chain's decoded view: refused when a record on the chain is not owned ----

@@ -91,16 +91,9 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
                 var expectedSlots = Volatile.Read(ref declared);
                 if (expectedSlots == NotMeasured)
                 {
-                    if (Measure(options) is { } measured)
-                    {
-                        Interlocked.CompareExchange(ref declared, measured, NotMeasured);
-                        expectedSlots = Volatile.Read(ref declared);
-                    }
-                    else
-                    {
-                        // A single construction failure must not disable slot guarding globally.
-                        expectedSlots = Unguarded;
-                    }
+                    var measured = Measure(options) ?? Unguarded;
+                    Interlocked.CompareExchange(ref declared, measured, NotMeasured);
+                    expectedSlots = Volatile.Read(ref declared);
                 }
                 if (count > expectedSlots) scope.Note(typeof(T).Name, count, expectedSlots);
             }
@@ -116,9 +109,32 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
             }
         }
 
-        // The uninitialized instance, else one from a parameterless constructor (public or not) when that write throws.
+        // Declared slots are max [Key(int)] + 1 across public/non-public properties and fields; falls back to writing
+        // an instance only when no [Key(int)] attributes exist.
         private int? Measure(MessagePackSerializerOptions options)
         {
+            int? maxKey = null;
+            for (var type = typeof(T); type != null && type != typeof(object); type = type.BaseType)
+            {
+                const BindingFlags Flags = BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                foreach (var property in type.GetProperties(Flags))
+                {
+                    if (property.IsDefined(typeof(IgnoreMemberAttribute), inherit: true) || property.GetIndexParameters().Length != 0)
+                        continue;
+                    if (property.GetCustomAttribute<KeyAttribute>(inherit: true)?.IntKey is { } key && (maxKey == null || key > maxKey.Value))
+                        maxKey = key;
+                }
+                foreach (var field in type.GetFields(Flags))
+                {
+                    if (field.IsDefined(typeof(IgnoreMemberAttribute), inherit: true) || field.IsLiteral)
+                        continue;
+                    if (field.GetCustomAttribute<KeyAttribute>(inherit: true)?.IntKey is { } key && (maxKey == null || key > maxKey.Value))
+                        maxKey = key;
+                }
+            }
+            if (maxKey is { } max && max >= 0)
+                return max + 1;
+
             if (Written(() => (T)RuntimeHelpers.GetUninitializedObject(typeof(T)), options) is { } slots) return slots;
             var constructor = typeof(T).GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
             return constructor != null && Written(() => (T)constructor.Invoke(null), options) is { } constructed ? constructed : null;
