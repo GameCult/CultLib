@@ -1219,6 +1219,7 @@ namespace GameCult.Hamr.Tests
                     session.IsSeatHolding("strategic").Should().BeTrue();
                     session.GetSeatNextStepIndex("strategic").Should().Be(1);
                     File.Exists(Path.Combine(session.GetSeatDir("strategic"), "state_0001.json")).Should().BeFalse();
+                    Directory.Exists(Path.Combine(session.GetSeatDir("strategic"), "frames_0001")).Should().BeTrue();
                 }
             }
 
@@ -1238,9 +1239,10 @@ namespace GameCult.Hamr.Tests
             stratState.WindowDigest.PathDistanceM.Should().BeGreaterThan(250f);
             stratState.LastFramePath.Should().NotBeNullOrEmpty();
 
-            // Blocker 5c: continuous capture pacing across sub-windows (60s at 1fps = ~60 sequence frames + 1 final frame).
+            // Blocker 5c: continuous capture pacing across sub-windows (60s at 1fps = ~60 sequence frames + 1 final frame),
+            // and KeepFramePngs == false cleans up frames_0001/ after finalization even when mux fails / ffmpeg is absent.
             string framesDir = Path.Combine(session.GetSeatDir("strategic"), "frames_0001");
-            Directory.Exists(framesDir).Should().BeTrue();
+            Directory.Exists(framesDir).Should().BeFalse();
             strategic.CaptureFrameCount.Should().BeGreaterThanOrEqualTo(60);
         }
 
@@ -2542,6 +2544,285 @@ namespace GameCult.Hamr.Tests
                 sw.Stop();
                 badJsonRes.ExitCode.Should().NotBe(0);
                 sw.Elapsed.TotalSeconds.Should().BeLessThan(3.0, "persistent invalid JSON must fail fast");
+            }
+        }
+
+        [Test]
+        public void MultiSeat_Round4_PolicyCompileErrorTimeoutBypass_AndConsecutiveCompileErrorForfeit()
+        {
+            // 1. Repeated policy_compile_error from one seat must NOT reset IdleTimeoutSec or SeatCommandTimeoutSec.
+            {
+                string dir = Path.Combine(_tempDir, "r4_compile_err_timeout");
+                var host = CreateTwoSeatHost();
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false,
+                        IdleTimeoutSec = 2.0,
+                        SeatCommandTimeoutSec = 0.5,
+                        SeatTimeoutPolicy = HamrSeatTimeoutPolicy.Forfeit
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                // Alpha submits a valid command; barrier wait advances to 0.25s (< 0.5s).
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand { Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }, DurationS = 0.1 });
+                session.StepProcessFrame(0.25);
+
+                // Beta spams two invalid policies -> rejected immediately without resetting _barrierWaitElapsedSec (0.25s)!
+                WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 0.1, PolicySource = "invalid syntax @@@" });
+                session.StepProcessFrame(0.05);
+                HamrStepState beta1 = ReadSeatState(session, "beta", 1);
+                beta1.WindowEndReason.Should().Be(HamrWindowEndReason.PolicyCompileError);
+                beta1.SeatStatus.Should().Be(HamrSeatStatus.Active);
+                host.StatusChanges.Should().BeEmpty();
+
+                WriteSeatCmd(session, "beta", 2, new HamrStepCommand { DurationS = 0.1, PolicySource = "still invalid @@@" });
+                session.StepProcessFrame(0.05);
+                ReadSeatState(session, "beta", 2).WindowEndReason.Should().Be(HamrWindowEndReason.PolicyCompileError);
+
+                // Advancing 0.30s brings barrier wait to 0.25 + 0.30 = 0.55s >= 0.5s (would have been 0.30s < 0.5s if compile errors reset it!).
+                session.StepProcessFrame(0.30);
+                host.StatusChanges.Should().Contain(("beta", HamrSeatStatus.Forfeited));
+                HamrStepState beta3 = ReadSeatState(session, "beta", 3);
+                beta3.SeatStatus.Should().Be(HamrSeatStatus.Forfeited);
+                beta3.Events.Should().Contain(e => e.Contains("command timeout") && e.Contains("forfeited"));
+            }
+
+            // 2. IdleTimeoutSec is also preserved when a seat spams compile errors before any peer submits.
+            {
+                string dir = Path.Combine(_tempDir, "r4_compile_err_idle_timeout");
+                var host = CreateTwoSeatHost();
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false,
+                        IdleTimeoutSec = 0.6,
+                        SeatCommandTimeoutSec = 0.0
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                session.StepProcessFrame(0.25);
+                WriteSeatCmd(session, "beta", 1, new HamrStepCommand { DurationS = 0.1, PolicySource = "invalid @@@" });
+                session.StepProcessFrame(0.25);
+                session.Phase.Should().Be(HamrSessionPhase.IdleWaitingForCommand);
+
+                // 0.25 + 0.25 + 0.15 = 0.65s >= IdleTimeoutSec (0.6s) -> session exits cleanly despite compile error!
+                session.StepProcessFrame(0.15);
+                session.Phase.Should().Be(HamrSessionPhase.Done);
+                host.QuitRequested.Should().BeTrue();
+            }
+
+            // 3. MaxConsecutivePolicyCompileErrors forfeits offending seat cleanly (single terminal Forfeited snapshot),
+            // resets consecutive count on a valid compiled command, and unblocks healthy peers.
+            {
+                string dir = Path.Combine(_tempDir, "r4_compile_err_forfeit");
+                var host = CreateTwoSeatHost();
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                // Alpha submits step 1 and waits at the barrier while beta fails 14 times (< MaxConsecutivePolicyCompileErrors),
+                // then beta succeeds once (resetting beta's consecutive compile-error counter to 0).
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand { Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }, DurationS = 0.05 });
+                session.StepProcessFrame(0.01);
+
+                for (int k = 1; k < HamrSession.MaxConsecutivePolicyCompileErrors; k++)
+                {
+                    WriteSeatCmd(session, "beta", k, new HamrStepCommand { DurationS = 0.0, PolicySource = "bad syntax @@@" });
+                    session.StepProcessFrame(0.01);
+                    ReadSeatState(session, "beta", k).SeatStatus.Should().Be(HamrSeatStatus.Active);
+                }
+                host.StatusChanges.Should().BeEmpty();
+                session.GetSeatNextStepIndex("alpha").Should().Be(1, "alpha's valid staged command must not be consumed by beta's compile errors");
+
+                WriteSeatCmd(session, "beta", HamrSession.MaxConsecutivePolicyCompileErrors, new HamrStepCommand { Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }, DurationS = 0.05 });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+                host.StatusChanges.Should().BeEmpty();
+                HamrStepState betaValid = ReadSeatState(session, "beta", HamrSession.MaxConsecutivePolicyCompileErrors);
+                betaValid.SeatStatus.Should().Be(HamrSeatStatus.Active);
+                betaValid.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+                ReadSeatState(session, "alpha", 1).WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+
+                // Now alpha queues a valid step 2 and waits at the barrier, while beta fails MaxConsecutivePolicyCompileErrors (15) consecutive times!
+                WriteSeatCmd(session, "alpha", 2, new HamrStepCommand { Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }, DurationS = 0.05 });
+                session.StepProcessFrame(0.01);
+                int betaBase = session.GetSeatNextStepIndex("beta");
+                for (int k = 0; k < HamrSession.MaxConsecutivePolicyCompileErrors; k++)
+                {
+                    int step = betaBase + k;
+                    WriteSeatCmd(session, "beta", step, new HamrStepCommand { DurationS = 0.05, PolicySource = "bad syntax @@@" });
+                    session.StepProcessFrame(0.01);
+                    if (k + 1 < HamrSession.MaxConsecutivePolicyCompileErrors)
+                    {
+                        ReadSeatState(session, "beta", step).SeatStatus.Should().Be(HamrSeatStatus.Active);
+                    }
+                    else
+                    {
+                        host.StatusChanges.Should().ContainSingle(c => c.SeatId == "beta" && c.Status == HamrSeatStatus.Forfeited);
+                        HamrStepState term = ReadSeatState(session, "beta", step);
+                        term.SeatStatus.Should().Be(HamrSeatStatus.Forfeited);
+                        term.WindowEndReason.Should().Be(HamrWindowEndReason.PolicyCompileError);
+                        term.PolicyTelemetry?.CompileError.Should().NotBeNullOrEmpty();
+                    }
+                }
+
+                // Healthy peer alpha's queued step 2 now runs without starvation!
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+                ReadSeatState(session, "alpha", 2).WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+
+                // Further commands from forfeited beta are ignored (no disk flood).
+                int forbiddenStep = betaBase + HamrSession.MaxConsecutivePolicyCompileErrors;
+                WriteSeatCmd(session, "beta", forbiddenStep, new HamrStepCommand { DurationS = 0.05, PolicySource = "bad syntax @@@" });
+                session.StepProcessFrame(0.01);
+                File.Exists(Path.Combine(session.GetSeatDir("beta"), $"state_{forbiddenStep:D4}.json")).Should().BeFalse();
+            }
+        }
+
+        [Test]
+        public void Round4_HugeSimDtCaptureJump_FrameCleanupWithoutFfmpeg_ScenarioPathGuards_AndSchemaContainment()
+        {
+            // 1. O(1) capture catch-up jump completes instantaneously for huge simDt (1e16 and 3600s at 120fps) and cleans up frames when KeepFramePngs == false.
+            {
+                string dir = Path.Combine(_tempDir, "r4_huge_simdt");
+                var host = CreateTwoSeatHost();
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.VideoAndFrame,
+                        DefaultCaptureFps = 120.0,
+                        EnableVideoEncoding = false,
+                        KeepFramePngs = false,
+                        WindowEndSettleFrames = 0
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+                while (session.Phase == HamrSessionPhase.SettlingInitial)
+                {
+                    session.StepProcessFrame(1.0 / 60.0);
+                }
+                session.Phase.Should().Be(HamrSessionPhase.IdleWaitingForCommand);
+
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand { Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }, DurationS = 2e16, CaptureFps = 120.0 });
+                WriteSeatCmd(session, "beta", 1, new HamrStepCommand { Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }, DurationS = 2e16, CaptureFps = 120.0 });
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                session.StepProcessFrame(1.0 / 60.0);
+                session.Phase.Should().Be(HamrSessionPhase.RunningWindow);
+
+                // First huge tick: 3600s at 120fps -> hits O(1) arithmetic jump inside RunningWindow!
+                session.StepSimulationTick(3600.0);
+                session.StepProcessFrame(1.0 / 60.0);
+                session.Phase.Should().Be(HamrSessionPhase.RunningWindow);
+
+                // Second huge tick: 1e16s -> hits IEEE-754 ULP guard and clamps cleanly without stalling!
+                session.StepSimulationTick(1e16);
+                session.StepProcessFrame(1.0 / 60.0);
+                session.Phase.Should().Be(HamrSessionPhase.RunningWindow);
+
+                // Finish the 2e16 window cleanly.
+                session.StepSimulationTick(1e16);
+                session.StepProcessFrame(1.0 / 60.0);
+                sw.Stop();
+
+                sw.Elapsed.TotalSeconds.Should().BeLessThan(2.0, "O(1) capture catch-up jump must not spin on huge simDt");
+                session.Phase.Should().Be(HamrSessionPhase.IdleWaitingForCommand);
+                ReadSeatState(session, "alpha", 1).WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+                ReadSeatState(session, "beta", 1).WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+                Directory.Exists(Path.Combine(session.GetSeatDir("alpha"), "frames_0001")).Should().BeFalse("KeepFramePngs=false must clean frames_0001 even without ffmpeg");
+                Directory.Exists(Path.Combine(session.GetSeatDir("beta"), "frames_0001")).Should().BeFalse("KeepFramePngs=false must clean frames_0001 even without ffmpeg");
+            }
+
+            // 2. TryValidateScenarioPath rejects NTFS ADS ':' and reparse points inside ScenarioBaseDir.
+            {
+                HamrSession.TryValidateScenarioPath("arena.json:ads", null, out _, out string? adsErr1).Should().BeFalse();
+                adsErr1.Should().Contain(":");
+                HamrSession.TryValidateScenarioPath("sub/arena.json:$DATA", null, out _, out _).Should().BeFalse();
+                HamrSession.TryValidateScenarioPath(@"C:\scenarios\arena.json:ads", null, out _, out _).Should().BeFalse();
+
+                string baseDir = Path.Combine(_tempDir, "r4_scenario_base");
+                string outsideDir = Path.Combine(_tempDir, "r4_scenario_outside");
+                Directory.CreateDirectory(baseDir);
+                Directory.CreateDirectory(outsideDir);
+                File.WriteAllText(Path.Combine(outsideDir, "secret.json"), "{}");
+
+                string junctionPath = Path.Combine(baseDir, "linked_out");
+                bool createdReparse = false;
+                if (OperatingSystem.IsWindows())
+                {
+                    using var mk = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = $"/c mklink /J \"{junctionPath}\" \"{outsideDir}\"",
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    });
+                    mk?.WaitForExit(5000);
+                    createdReparse = mk?.ExitCode == 0 && Directory.Exists(junctionPath);
+                }
+                else
+                {
+                    try
+                    {
+                        Directory.CreateSymbolicLink(junctionPath, outsideDir);
+                        createdReparse = Directory.Exists(junctionPath);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (createdReparse)
+                {
+                    HamrSession.TryValidateScenarioPath("linked_out/secret.json", baseDir, out _, out string? linkErr)
+                        .Should().BeFalse("reparse points inside ScenarioBaseDir must be rejected");
+                    linkErr.Should().Contain("reparse");
+                }
+                HamrSession.TryValidateScenarioPath("arena/level1.json", baseDir, out string? okPath, out _).Should().BeTrue();
+                okPath.Should().Be(Path.GetFullPath(Path.Combine(baseDir, "arena/level1.json")));
+            }
+
+            // 3. hamr_step.py --schema rejects schema_path outside target_dir and falls back to local schema.json.
+            {
+                string scriptPath = LocateHamrStepPy();
+                string outsideSecret = Path.Combine(_tempDir, "r4_outside_secret.json");
+                File.WriteAllText(outsideSecret, "{\"secret\":\"DO_NOT_LEAK\"}");
+
+                string pyDir = Path.Combine(_tempDir, "r4_schema_contain");
+                Directory.CreateDirectory(pyDir);
+                File.WriteAllText(Path.Combine(pyDir, "schema.json"), "{\"schema_version\":1,\"local\":true}");
+
+                // Absolute external path -> falls back to local schema.json
+                File.WriteAllText(Path.Combine(pyDir, "ready.json"), JsonSerializer.Serialize(new { step = 0, schema_path = outsideSecret }));
+                var absRes = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --schema --timeout 5");
+                absRes.ExitCode.Should().Be(0, absRes.StdErr);
+                absRes.StdOut.Should().Contain("\"local\": true");
+                absRes.StdOut.Should().NotContain("DO_NOT_LEAK");
+
+                // Relative traversal path -> falls back to local schema.json
+                File.WriteAllText(Path.Combine(pyDir, "ready.json"), "{\"step\":0,\"schema_path\":\"../r4_outside_secret.json\"}");
+                var relRes = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --schema --timeout 5");
+                relRes.ExitCode.Should().Be(0, relRes.StdErr);
+                relRes.StdOut.Should().Contain("\"local\": true");
+                relRes.StdOut.Should().NotContain("DO_NOT_LEAK");
             }
         }
 
