@@ -2959,6 +2959,11 @@ namespace GameCult.Hamr.Tests
                 adsRes.ExitCode.Should().Be(0, adsRes.StdErr);
                 adsRes.StdOut.Should().Contain("\"safe_local\": true");
 
+                File.WriteAllText(Path.Combine(pyDir, "ready.json"), "{\"step\":0,\"schema_path\":\"\\u00e9:ads\"}");
+                var nonAsciiAdsRes = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --schema --timeout 2");
+                nonAsciiAdsRes.ExitCode.Should().Be(0, nonAsciiAdsRes.StdErr);
+                nonAsciiAdsRes.StdOut.Should().Contain("\"safe_local\": true");
+
                 File.WriteAllText(Path.Combine(pyDir, "ready.json"), "{\"step\":0,\"schema_path\":\"schema_dir\"}");
                 var dirRes = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --schema --timeout 2");
                 dirRes.ExitCode.Should().Be(0, dirRes.StdErr);

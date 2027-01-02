@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -114,7 +115,8 @@ namespace GameCult.Hamr
         public string? ScenarioBaseDir { get; set; }
 
         /// <summary>
-        /// When true, retains raw <c>frames_NNNN/</c> PNG sequences after successful MP4 muxing. Defaults to false.
+        /// When true, retains raw <c>frames_NNNN/</c> PNG sequences at window end (alongside <c>clip_NNNN.mp4</c>);
+        /// when false (default), cleans them up at window end (after MP4 muxing or when video encoding is disabled).
         /// </summary>
         public bool KeepFramePngs { get; set; } = false;
 
@@ -625,7 +627,7 @@ namespace GameCult.Hamr
                 if (!IsValidSeatId(seat.SeatId))
                 {
                     throw new ArgumentException(
-                        $"Seat ID '{seat.SeatId}' is invalid; must match ^[A-Za-z0-9_-]{{1,32}}$.",
+                        $"Seat ID '{seat.SeatId}' is invalid; must match ^[A-Za-z0-9_-]{{1,32}}$ and must not be a Windows reserved device name.",
                         nameof(host));
                 }
                 if (!seenSeatIds.Add(seat.SeatId))
@@ -1594,51 +1596,62 @@ namespace GameCult.Hamr
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
-                var fs = new FileStream(cmdPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                string extPath = WindowsExtendedPath(cmdPath);
+                IntPtr rawHandle = NativeMethods.CreateFileW(
+                    extPath,
+                    NativeMethods.GenericRead,
+                    NativeMethods.FileShareAll,
+                    IntPtr.Zero,
+                    NativeMethods.OpenExisting,
+                    NativeMethods.FileAttributeNormal | NativeMethods.FileFlagOpenReparsePoint,
+                    IntPtr.Zero);
+                if (rawHandle == new IntPtr(-1))
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    throw MapWin32OpenError(err, cmdPath);
+                }
+
+                var safeHandle = new SafeFileHandle(rawHandle, ownsHandle: true);
                 try
                 {
-                    SafeFileHandle handle = fs.SafeFileHandle;
-                    uint fileType = NativeMethods.GetFileType(handle);
-                    if (fileType != NativeMethods.FileTypeDisk)
-                    {
-                        nonRegularError = $"Failed reading '{cmdPath}': command file must be a regular disk file (type 0x{fileType:X}).";
-                        fs.Dispose();
-                        return false;
-                    }
-
-                    if (!NativeMethods.GetFileInformationByHandle(handle, out NativeMethods.ByHandleFileInformation info))
+                    if (!NativeMethods.GetFileInformationByHandle(safeHandle, out NativeMethods.ByHandleFileInformation info))
                     {
                         nonRegularError = $"Failed reading '{cmdPath}': unable to verify command file handle attributes.";
-                        fs.Dispose();
+                        safeHandle.Dispose();
                         return false;
                     }
 
                     if ((info.FileAttributes & (NativeMethods.FileAttributeReparsePoint | NativeMethods.FileAttributeDirectory)) != 0)
                     {
                         nonRegularError = $"Failed reading '{cmdPath}': command path cannot be a reparse point or directory.";
-                        fs.Dispose();
+                        safeHandle.Dispose();
                         return false;
                     }
 
-                    FileAttributes postAttrs = File.GetAttributes(cmdPath);
-                    if ((postAttrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+                    uint fileType = NativeMethods.GetFileType(safeHandle);
+                    if (fileType != NativeMethods.FileTypeDisk)
                     {
-                        nonRegularError = $"Failed reading '{cmdPath}': command path cannot be a reparse point or directory.";
-                        fs.Dispose();
+                        nonRegularError = $"Failed reading '{cmdPath}': command file must be a regular disk file (type 0x{fileType:X}).";
+                        safeHandle.Dispose();
                         return false;
                     }
 
-                    stream = fs;
+                    stream = new FileStream(safeHandle, FileAccess.Read, bufferSize: 4096, isAsync: false);
                     return true;
                 }
                 catch
                 {
-                    fs.Dispose();
+                    safeHandle.Dispose();
                     throw;
                 }
             }
 
-            int flags = GetUnixSafeReadOpenFlags();
+            if (!TryGetUnixSafeReadOpenFlags(out int flags))
+            {
+                nonRegularError = $"Failed reading '{cmdPath}': unsupported Unix platform/architecture for safe command open.";
+                return false;
+            }
+
             int fd = NativeMethods.UnixOpen(cmdPath, flags, 0);
             if (fd < 0)
             {
@@ -1655,27 +1668,57 @@ namespace GameCult.Hamr
                 throw new IOException($"Failed opening '{cmdPath}' (errno {errno}).");
             }
 
-            var safeHandle = new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
+            var unixHandle = new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
             try
             {
                 if (!TryVerifyUnixRegularFile(fd, out uint stMode))
                 {
                     nonRegularError = $"Failed reading '{cmdPath}': command file must be a regular file (st_mode=0x{stMode:X}).";
-                    safeHandle.Dispose();
+                    unixHandle.Dispose();
                     return false;
                 }
 
-                stream = new FileStream(safeHandle, FileAccess.Read, bufferSize: 4096, isAsync: false);
+                stream = new FileStream(unixHandle, FileAccess.Read, bufferSize: 4096, isAsync: false);
                 return true;
             }
             catch
             {
-                safeHandle.Dispose();
+                unixHandle.Dispose();
                 throw;
             }
         }
 
-        private static int GetUnixSafeReadOpenFlags()
+        private static string WindowsExtendedPath(string path)
+        {
+            string full = Path.GetFullPath(path);
+            if (full.StartsWith(@"\\?\", StringComparison.Ordinal) || full.StartsWith(@"\\.\", StringComparison.Ordinal))
+            {
+                return full;
+            }
+            if (full.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                return string.Concat(@"\\?\UNC\", full.Substring(2));
+            }
+            return string.Concat(@"\\?\", full);
+        }
+
+        private static Exception MapWin32OpenError(int err, string path)
+        {
+            string message = new Win32Exception(err).Message;
+            switch (err)
+            {
+                case NativeMethods.ErrorFileNotFound:
+                    return new FileNotFoundException(message, path);
+                case NativeMethods.ErrorPathNotFound:
+                    return new DirectoryNotFoundException(message);
+                case NativeMethods.ErrorAccessDenied:
+                    return new UnauthorizedAccessException(message);
+                default:
+                    return new IOException(message, unchecked((int)(0x80070000 | (uint)err)));
+            }
+        }
+
+        private static bool TryGetUnixSafeReadOpenFlags(out int flags)
         {
             const int oRdOnly = 0;
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
@@ -1683,24 +1726,43 @@ namespace GameCult.Hamr
                 const int darwinNoFollow = 0x00000100;
                 const int darwinNonBlock = 0x00000004;
                 const int darwinCloExec = 0x01000000;
-                return oRdOnly | darwinNoFollow | darwinNonBlock | darwinCloExec;
+                flags = oRdOnly | darwinNoFollow | darwinNonBlock | darwinCloExec;
+                return true;
             }
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
-                const int linuxNonBlock = 0x00000800; // octal 00004000 (x86_64 & arm64)
-                const int linuxCloExec = 0x00080000;  // octal 02000000 (x86_64 & arm64)
+                const int linuxNonBlock = 0x00000800; // octal 00004000
+                const int linuxCloExec = 0x00080000;  // octal 02000000
                 Architecture arch = RuntimeInformation.ProcessArchitecture;
-                int linuxNoFollow = (arch == Architecture.Arm64 || arch == Architecture.Arm)
-                    ? 0x00008000  // octal 0100000 (arm/arm64)
-                    : ((arch == Architecture.X64 || arch == Architecture.X86)
-                        ? 0x00020000 // octal 0400000 (x86/x86_64)
-                        : 0);
-                return oRdOnly | linuxNoFollow | linuxNonBlock | linuxCloExec;
+                int linuxNoFollow;
+                if (arch == Architecture.Arm64 ||
+                    arch == Architecture.Arm ||
+                    arch == (Architecture)7 || // Armv6
+                    arch == (Architecture)8)   // Ppc64le
+                {
+                    linuxNoFollow = 0x00008000; // octal 0100000
+                }
+                else if (arch == Architecture.X64 ||
+                         arch == Architecture.X86 ||
+                         arch == (Architecture)5 || // S390x
+                         arch == (Architecture)6 || // LoongArch64
+                         arch == (Architecture)9)   // RiscV64
+                {
+                    linuxNoFollow = 0x00020000; // octal 0400000
+                }
+                else
+                {
+                    flags = 0;
+                    return false;
+                }
+
+                flags = oRdOnly | linuxNoFollow | linuxNonBlock | linuxCloExec;
+                return true;
             }
 
-            // FreeBSD / generic BSD fallback
-            return oRdOnly | 0x00000100 | 0x00000004 | 0x00100000;
+            flags = 0;
+            return false;
         }
 
         private static bool IsUnixNonRegularOrSymlinkOpenErrno(int errno)
@@ -1713,7 +1775,7 @@ namespace GameCult.Hamr
             {
                 return errno == 40; // ELOOP on Linux
             }
-            return errno == 62; // ELOOP on macOS / BSD
+            return errno == 62 || errno == 31; // ELOOP or EMLINK on macOS / BSD
         }
 
         private static bool TryVerifyUnixRegularFile(int fd, out uint stMode)
@@ -1724,6 +1786,10 @@ namespace GameCult.Hamr
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
             {
+                if (arch != Architecture.X64 && arch != Architecture.Arm64)
+                {
+                    return false;
+                }
                 int rc = arch == Architecture.X64
                     ? NativeMethods.UnixFstatInode64(fd, statBuf)
                     : NativeMethods.UnixFstat(fd, statBuf);
@@ -1737,6 +1803,14 @@ namespace GameCult.Hamr
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
+                bool isAsmGeneric64 = arch == Architecture.Arm64 ||
+                                      arch == (Architecture)6 || // LoongArch64
+                                      arch == (Architecture)9;   // RiscV64
+                if (arch != Architecture.X64 && !isAsmGeneric64)
+                {
+                    return false;
+                }
+
                 int rc;
                 try
                 {
@@ -1744,7 +1818,7 @@ namespace GameCult.Hamr
                 }
                 catch (EntryPointNotFoundException)
                 {
-                    int statVer = arch == Architecture.Arm64 ? 0 : 1;
+                    int statVer = isAsmGeneric64 ? 0 : 1;
                     rc = NativeMethods.UnixFxstat(statVer, fd, statBuf);
                 }
                 if (rc != 0)
@@ -1752,20 +1826,13 @@ namespace GameCult.Hamr
                     return false;
                 }
 
-                if (arch == Architecture.X64)
-                {
-                    stMode = BitConverter.ToUInt32(statBuf, 24);
-                    return (stMode & NativeMethods.UnixModeTypeMask) == NativeMethods.UnixModeRegularFile;
-                }
-                if (arch == Architecture.Arm64)
-                {
-                    stMode = BitConverter.ToUInt32(statBuf, 16);
-                    return (stMode & NativeMethods.UnixModeTypeMask) == NativeMethods.UnixModeRegularFile;
-                }
-                return true;
+                stMode = arch == Architecture.X64
+                    ? BitConverter.ToUInt32(statBuf, 24)
+                    : BitConverter.ToUInt32(statBuf, 16);
+                return (stMode & NativeMethods.UnixModeTypeMask) == NativeMethods.UnixModeRegularFile;
             }
 
-            return true;
+            return false;
         }
 
         private void FinalizePendingTerminalSnapshots()
@@ -3544,6 +3611,16 @@ namespace GameCult.Hamr
 
         private static class NativeMethods
         {
+            public const uint GenericRead = 0x80000000;
+            public const uint FileShareAll = 0x00000007;
+            public const uint OpenExisting = 3;
+            public const uint FileAttributeNormal = 0x00000080;
+            public const uint FileFlagOpenReparsePoint = 0x00200000;
+
+            public const int ErrorFileNotFound = 2;
+            public const int ErrorPathNotFound = 3;
+            public const int ErrorAccessDenied = 5;
+
             public const uint FileTypeDisk = 0x0001;
             public const uint FileAttributeDirectory = 0x00000010;
             public const uint FileAttributeReparsePoint = 0x00000400;
@@ -3572,6 +3649,16 @@ namespace GameCult.Hamr
                 public uint FileIndexHigh;
                 public uint FileIndexLow;
             }
+
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr CreateFileW(
+                string lpFileName,
+                uint dwDesiredAccess,
+                uint dwShareMode,
+                IntPtr lpSecurityAttributes,
+                uint dwCreationDisposition,
+                uint dwFlagsAndAttributes,
+                IntPtr hTemplateFile);
 
             [DllImport("kernel32.dll", SetLastError = true)]
             public static extern uint GetFileType(SafeFileHandle hFile);

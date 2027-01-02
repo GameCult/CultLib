@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import time
 from pathlib import Path
@@ -88,7 +89,21 @@ def _read_bounded_json(path: Path, max_bytes: int | None) -> dict:
     if max_bytes is not None:
         if not path.is_file():
             raise ValueError(f"Expected regular file for JSON path: {path}")
-        with path.open("rb") as f:
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(os.fspath(path), open_flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Expected regular file for JSON path: {path}")
+        except BaseException:
+            os.close(fd)
+            raise
+        with os.fdopen(fd, "rb") as f:
             raw_bytes = f.read(max_bytes + 1)
         if len(raw_bytes) > max_bytes:
             raise ValueError(f"JSON file '{path}' exceeds maximum size of {max_bytes} bytes")
@@ -322,6 +337,7 @@ def main() -> int:
         if isinstance(schema_path_raw, str) and schema_path_raw:
             has_drive = (
                 len(schema_path_raw) >= 2
+                and schema_path_raw[0].isascii()
                 and schema_path_raw[0].isalpha()
                 and schema_path_raw[1] == ":"
             )
