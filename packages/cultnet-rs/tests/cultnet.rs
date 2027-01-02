@@ -8,6 +8,7 @@ use cultcache_rs::SingleFileMessagePackBackingStore;
 use cultnet_rs::CULTNET_RUDP_RELIABLE_SEND_WINDOW_PACKETS;
 use cultnet_rs::CultMesh;
 use cultnet_rs::CultMeshAuthorityLease;
+use cultnet_rs::CultMeshHmacAuthorityLeaseVerifier;
 use cultnet_rs::CultMeshPeerCard;
 use cultnet_rs::CultMeshRudpClientOptions;
 use cultnet_rs::CultMeshRudpSocketOptions;
@@ -1433,7 +1434,8 @@ fn cultmesh_facade_creates_rudp_client_from_peer_endpoint() -> Result<()> {
     peers.upsert(peer.clone())?;
     assert_eq!(peers.find("local", Some("schema")), vec![peer.clone()]);
     let now = Utc::now();
-    let mut leases = CultMesh::create_authority_lease_catalog();
+    let verifier = CultMeshHmacAuthorityLeaseVerifier::new([("odin", "test-rudp-lease-key")])?;
+    let mut leases = CultMesh::create_verified_authority_lease_catalog(verifier.clone());
     assert!(
         CultMesh::create_rudp_client_for_authorized_peer(
             "rust-cultmesh-client",
@@ -1448,7 +1450,7 @@ fn cultmesh_facade_creates_rudp_client_from_peer_endpoint() -> Result<()> {
         )
         .is_err()
     );
-    leases.upsert(CultMeshAuthorityLease {
+    leases.upsert(verifier.issue(CultMeshAuthorityLease {
         lease_id: "lease:rust-cultmesh-server".to_string(),
         verse_id: "local".to_string(),
         peer_id: "rust-cultmesh-server".to_string(),
@@ -1457,7 +1459,10 @@ fn cultmesh_facade_creates_rudp_client_from_peer_endpoint() -> Result<()> {
         issuer_runtime_id: Some("odin".to_string()),
         valid_from: now - Duration::minutes(1),
         expires_at: now + Duration::minutes(1),
-    })?;
+        authority_epoch: Some(1),
+        signature: None,
+        revoked: false,
+    })?)?;
 
     let mut client = CultMesh::create_rudp_client_for_authorized_peer(
         "rust-cultmesh-client",
@@ -1508,8 +1513,9 @@ fn cultmesh_facade_connects_authorized_rudp_client_for_schema_messages() -> Resu
     let mut peers = CultMesh::create_peer_catalog();
     peers.upsert(peer)?;
     let now = Utc::now();
-    let mut leases = CultMesh::create_authority_lease_catalog();
-    leases.upsert(CultMeshAuthorityLease {
+    let verifier = CultMeshHmacAuthorityLeaseVerifier::new([("odin", "test-rudp-lease-key")])?;
+    let mut leases = CultMesh::create_verified_authority_lease_catalog(verifier.clone());
+    leases.upsert(verifier.issue(CultMeshAuthorityLease {
         lease_id: "lease:rust-cultmesh-connected-server".to_string(),
         verse_id: "local".to_string(),
         peer_id: "rust-cultmesh-connected-server".to_string(),
@@ -1518,7 +1524,10 @@ fn cultmesh_facade_connects_authorized_rudp_client_for_schema_messages() -> Resu
         issuer_runtime_id: Some("odin".to_string()),
         valid_from: now - Duration::minutes(1),
         expires_at: now + Duration::minutes(1),
-    })?;
+        authority_epoch: Some(1),
+        signature: None,
+        revoked: false,
+    })?)?;
 
     let done = Arc::new(AtomicBool::new(false));
     let pump = pump_rudp_server_until_connected(server.clone(), done.clone());
@@ -1641,7 +1650,8 @@ fn cultmesh_authority_leases_gate_peer_contact_hints() -> Result<()> {
     let peer = CultMeshPeerCard::new("rust-peer", "public", ["rudp://127.0.0.1:4100"])
         .with_roles(["shard-primary"])
         .with_authority_lease_id("lease:rust-peer");
-    let mut leases = CultMesh::create_authority_lease_catalog();
+    let verifier = CultMeshHmacAuthorityLeaseVerifier::new([("odin", "test-lease-key")])?;
+    let mut leases = CultMesh::create_verified_authority_lease_catalog(verifier.clone());
     let mut peers = CultMesh::create_peer_catalog();
     peers.upsert(peer.clone())?;
 
@@ -1651,7 +1661,7 @@ fn cultmesh_authority_leases_gate_peer_contact_hints() -> Result<()> {
             .find_authorized("public", "shard-primary", &leases, Some("players"), now)
             .is_empty()
     );
-    leases.upsert(CultMeshAuthorityLease {
+    let unsigned = CultMeshAuthorityLease {
         lease_id: "lease:rust-peer".to_string(),
         verse_id: "public".to_string(),
         peer_id: "rust-peer".to_string(),
@@ -1660,7 +1670,14 @@ fn cultmesh_authority_leases_gate_peer_contact_hints() -> Result<()> {
         issuer_runtime_id: Some("odin".to_string()),
         valid_from: now - Duration::minutes(1),
         expires_at: now + Duration::minutes(1),
-    })?;
+        authority_epoch: Some(1),
+        signature: None,
+        revoked: false,
+    };
+    assert!(leases.upsert(unsigned.clone()).is_err());
+
+    let signed = verifier.issue(unsigned)?;
+    leases.upsert(signed)?;
 
     assert!(leases.is_authorized(&peer, "shard-primary", Some("players"), now));
     assert_eq!(
@@ -1684,6 +1701,14 @@ fn cultmesh_authority_leases_gate_peer_contact_hints() -> Result<()> {
         Some("players"),
         now + Duration::minutes(1)
     ));
+
+    assert!(leases.revoke("lease:rust-peer")?);
+    assert!(!leases.is_authorized(&peer, "shard-primary", Some("players"), now));
+    assert!(
+        peers
+            .find_authorized("public", "shard-primary", &leases, Some("players"), now)
+            .is_empty()
+    );
     Ok(())
 }
 
