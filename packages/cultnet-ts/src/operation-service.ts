@@ -70,7 +70,7 @@ interface RemoteSession {
   unsendable: boolean;
 }
 
-type SendPacket = (key: string, peer: RemoteSession, packet: CultNetRudpPacket) => void;
+type SendPacket = (key: string, peer: RemoteSession, packet: CultNetRudpPacket) => boolean;
 
 export async function startCultNetOperationServer(
   options: CultNetOperationServerOptions,
@@ -82,17 +82,16 @@ export async function startCultNetOperationServer(
   const sessions = new Map<string, RemoteSession>();
   let packetsDropped = 0;
   let sendFailures = 0;
+  let closed = false;
   const sendPacket: SendPacket = (key, peer, packet) => {
+    if (closed || peer.unsendable || !peer.session.connected) return false;
     const generation = peer.session.generation;
     sendRudpDatagram(socket, encodeRudpPacket(packet), peer.remote.port, peer.remote.address, (error) => {
       if (!isPermanentSendError(error)) {
         sendFailures += 1;
         return;
       }
-      // A failure reported after the generation that sent the datagram ended is owed by
-      // nothing: that generation's end already told the peer, and a client that connected
-      // again from the endpoint owns it now. A live generation is the one in `sessions`.
-      if (peer.session.generation !== generation) return;
+      if (closed || peer.unsendable || peer.session.generation !== generation) return;
       // The datagram can never be sent as built: the session that owes it ends, never
       // the server, and the peer is told.
       peer.unsendable = true;
@@ -100,6 +99,7 @@ export async function startCultNetOperationServer(
       const goodbye = encodeRudpPacket(peer.session.endUnsendableSession(error));
       sendRudpDatagram(socket, goodbye, peer.remote.port, peer.remote.address, () => {});
     });
+    return !closed && !peer.unsendable && peer.session.connected && peer.session.generation === generation;
   };
   socket.on("message", (wire, remote) => {
     // What a datagram carries is the sender's business: a rejection here must
@@ -131,7 +131,11 @@ export async function startCultNetOperationServer(
       if (peer.session.checkTimeout(now, idleTimeoutMs)) sessions.delete(key);
     }
     for (const [key, peer] of sessions) {
-      for (const packet of peer.session.dueResends(Date.now())) sendPacket(key, peer, packet);
+      const generation = peer.session.generation;
+      for (const packet of peer.session.dueResends(Date.now())) {
+        if (!sendPacket(key, peer, packet)) break;
+        if (peer.unsendable || !peer.session.connected || peer.session.generation !== generation) break;
+      }
     }
   }, 25);
   resendTimer.unref?.();
@@ -142,7 +146,12 @@ export async function startCultNetOperationServer(
     get packetsDropped() { return packetsDropped; },
     get sendFailures() { return sendFailures; },
     close: async () => {
+      closed = true;
       clearInterval(resendTimer);
+      for (const peer of sessions.values()) {
+        peer.unsendable = true;
+        peer.session.resetPeerState();
+      }
       sessions.clear();
       await closeSocket(socket);
     },
@@ -263,7 +272,7 @@ async function handleServerDatagram(
         peer.handling -= 1;
         peer.lastHandledAtMs = Date.now();
       }
-      if (peer.session.generation !== generation) return true;
+      if (peer.unsendable || !peer.session.connected || peer.session.generation !== generation) return true;
       const payload = encode(encodeCultNetMessageForWire(response, "cultnet.schema.v0"));
       for (const responsePacket of peer.session.sendMany("schema", payload, {
         reliable: true,
@@ -272,7 +281,7 @@ async function handleServerDatagram(
         maxFragmentBytes: options.maxFragmentBytes ?? 2048,
       })) sendPacket(key, peer, responsePacket);
     } catch {
-      if (peer.session.generation !== generation) return true;
+      if (peer.unsendable || !peer.session.connected || peer.session.generation !== generation) return true;
       // The session recorded this request's sequence, so keeping it would
       // acknowledge the retransmit of a request that was never handled.
       endSession(sessions, key, peer, socket);

@@ -160,3 +160,59 @@ test("operation service evicts disconnected and timed-out sessions cleanly", asy
     await server.close();
   }
 });
+
+test("operation service close() fences in-flight handlers and permanent send error stops resend loop", async () => {
+  let handlerStarted!: () => void;
+  let releaseHandler!: () => void;
+  const startedPromise = new Promise<void>((resolve) => { handlerStarted = resolve; });
+  const gatePromise = new Promise<void>((resolve) => { releaseHandler = resolve; });
+
+  const server = await startCultNetOperationServer({
+    runtimeId: "inflight-close-sidecar",
+    handler: async (request) => {
+      handlerStarted();
+      await gatePromise;
+      return makeResponse(request);
+    },
+  });
+
+  const clientPromise = invokeCultNetOperation(server.endpoint, makeRequest("in-flight"), {
+    runtimeId: "inflight-close-client",
+    timeoutMs: 300,
+  }).catch(() => null);
+
+  await startedPromise;
+  await server.close();
+  releaseHandler();
+  await clientPromise;
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  // Verify permanent send error (EMSGSIZE via >65,507-byte datagram) marks peer unsendable,
+  // stops resends, evicts the session, and keeps the server healthy for subsequent clients.
+  let largeOnce = true;
+  const emsgServer = await startCultNetOperationServer({
+    runtimeId: "unsendable-sidecar",
+    maxFragmentBytes: 70_000,
+    sessionIdleTimeoutMs: 60_000,
+    handler: (request) => ({
+      ...makeResponse(request),
+      payload: largeOnce ? Buffer.alloc(66_000, 0x61).toString("base64") : request.payload,
+    }),
+  });
+  try {
+    await assert.rejects(
+      invokeCultNetOperation(emsgServer.endpoint, makeRequest("too-big-response"), {
+        runtimeId: "emsg-client",
+        timeoutMs: 300,
+      }),
+    );
+    largeOnce = false;
+    const ok = await invokeCultNetOperation(emsgServer.endpoint, makeRequest("after-unsendable"), {
+      runtimeId: "healthy-client",
+      timeoutMs: 2_000,
+    });
+    assert.equal(ok.messageId, "after-unsendable");
+  } finally {
+    await emsgServer.close();
+  }
+});

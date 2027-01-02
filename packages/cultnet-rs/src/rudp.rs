@@ -474,8 +474,17 @@ impl CultNetRudpSession {
         self.max_payload_bytes = max_payload_bytes;
     }
 
-    pub fn set_max_pending_reliable_packets(&mut self, max_pending_reliable_packets: Option<usize>) {
+    pub fn set_max_pending_reliable_packets(
+        &mut self,
+        max_pending_reliable_packets: Option<usize>,
+    ) -> Result<()> {
+        if max_pending_reliable_packets == Some(0) {
+            return Err(anyhow!(
+                "RUDP max_pending_reliable_packets must be greater than zero"
+            ));
+        }
         self.max_pending_reliable_packets = max_pending_reliable_packets;
+        Ok(())
     }
 
     pub fn set_max_pending_fragment_sets(

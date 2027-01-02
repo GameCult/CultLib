@@ -165,8 +165,8 @@ class CultNetSecret:
         *,
         session_version: int = 0,
     ) -> str:
-        if isinstance(session_version, bool) or int(session_version) < 0:
-            raise ValueError("Session version must be non-negative.")
+        if isinstance(session_version, bool) or not isinstance(session_version, int) or session_version < 0:
+            raise ValueError("Session version must be a non-negative integer.")
         parsed_user_id = _parse_user_id(user_id)
         expires_at_seconds = _expires_at_seconds(expires_at_utc)
         payload = f"{parsed_user_id.hex}|{expires_at_seconds}|{int(session_version)}".encode("utf-8")

@@ -2356,6 +2356,32 @@ fn ffi_stream_open_caps_at_512_and_stream_send_sets_last_error_on_backpressure()
         }
         assert!(saw_backpressure, "expected stream_send to hit outbound queue backpressure");
 
+        let closed_target = opened.pop().unwrap();
+        cultnet_quic_stream_close(rt, closed_target, 1);
+        let close_deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_stream_closed = false;
+        while Instant::now() < close_deadline && !saw_stream_closed {
+            let rc = cultnet_quic_next_event(rt, 25, &mut evt, buf.as_mut_ptr(), buf.len() as i32, &mut req);
+            if rc == CULTNET_QUIC_BUFFER_TOO_SMALL {
+                buf.resize(req as usize, 0);
+                continue;
+            }
+            if rc == CULTNET_QUIC_EVENT_DELIVERED
+                && evt.event_type == CULTNET_QUIC_EVENT_STREAM_CLOSED
+                && evt.stream_id == closed_target
+            {
+                saw_stream_closed = true;
+            }
+        }
+        assert!(saw_stream_closed, "closed stream must emit STREAM_CLOSED");
+
+        let mut reopened_sid = 0u64;
+        assert_eq!(
+            cultnet_quic_stream_open(rt, conn_id, 1, &mut reopened_sid),
+            CULTNET_QUIC_OK
+        );
+        opened.push(reopened_sid);
+
         for sid in opened {
             cultnet_quic_stream_close(rt, sid, 0);
         }

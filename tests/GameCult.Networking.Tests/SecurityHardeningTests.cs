@@ -1222,6 +1222,69 @@ namespace GameCult.Networking.Tests
                 Assert.That(store.GetCompactedThrough(shardId), Is.EqualTo(1));
                 Assert.That(store.Read(shardId), Has.Count.EqualTo(1));
                 Assert.That(System.IO.Directory.GetFiles(dir, "*.tmp"), Is.Empty);
+
+                // Throwing subscriber in WatchCommits must not abort commit delivery to remaining subscribers.
+                using var broadcastServer = new Server(cache, ServerSecurityOptions.Development())
+                {
+                    Port = 0,
+                    AllowUnauthenticatedDatabaseMessages = true
+                };
+                using var broadcastDbServer = new CultNetDatabaseServer(broadcastServer, database);
+                broadcastServer.Start();
+                var rawA = StartRawClient(broadcastServer.Port, ServerSecurityOptions.Development().ConnectionKey, out var peerA, out _);
+                var rawB = StartRawClient(broadcastServer.Port, ServerSecurityOptions.Development().ConnectionKey, out var peerB, out var receivedB);
+                try
+                {
+                    var subscriptionsField = typeof(CultNetDatabaseServer).GetField("_subscriptions", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    var subscriptions = (ConcurrentDictionary<string, IDisposable>)subscriptionsField.GetValue(broadcastDbServer)!;
+
+                    peerA.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                    {
+                        MessageId = "sub-a",
+                        SubscriptionId = "sub-a",
+                        IncludeSnapshot = false
+                    }), DeliveryMethod.ReliableOrdered);
+                    peerB.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                    {
+                        MessageId = "sub-b",
+                        SubscriptionId = "sub-b",
+                        IncludeSnapshot = false
+                    }), DeliveryMethod.ReliableOrdered);
+                    await WaitUntilAsync(() => subscriptions.Count == 2);
+
+                    var usersField = typeof(Server).GetField("_users", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    var users = (ConcurrentDictionary<long, User>)usersField.GetValue(broadcastServer)!;
+                    var serverUserA = users.Values.Single(u => u.Peer.Port == rawA.LocalPort);
+                    var deliverField = typeof(LiteNetLibTransportConnection).GetField("_deliver", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    deliverField.SetValue(serverUserA.Transport!, new Action<byte[]>(_ => throw new InvalidOperationException("simulated broken peer")));
+
+                    await database.PutAsync(new CultRecordKey("note:broadcast"), new NetworkingTests.NetworkSchemaNote
+                    {
+                        Schema = "tests.networking_note.v1",
+                        Text = "broadcast-ok",
+                        Revision = 3
+                    });
+
+                    CultNetDatabaseChangeRawMessage? changeB = null;
+                    await WaitUntilAsync(() =>
+                    {
+                        while (receivedB.TryTake(out var msg))
+                        {
+                            if (msg is CultNetDatabaseChangeRawMessage change && change.Document?.RecordKey == "note:broadcast")
+                            {
+                                changeB = change;
+                                return true;
+                            }
+                        }
+                        return false;
+                    });
+                    Assert.That(changeB, Is.Not.Null);
+                }
+                finally
+                {
+                    rawA.Stop();
+                    rawB.Stop();
+                }
             }
             finally
             {
@@ -1316,8 +1379,12 @@ namespace GameCult.Networking.Tests
             serverUser.TokenExpiresAt = DateTimeOffset.UtcNow.AddSeconds(30);
 
             var refreshMethod = typeof(Server).GetMethod("RefreshSessionIfNeededAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            await (Task)refreshMethod.Invoke(server, new object[] { serverUser.Peer, serverUser })!;
+            await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
+                (Task)refreshMethod.Invoke(server, new object[] { serverUser.Peer, serverUser })!));
             Assert.That(serverUser.SessionVersion, Is.EqualTo(initialVersion + 1));
+            await Task.Delay(50);
+            Assert.That(errors.ToArray(), Does.Not.Contain("Session Superseded"));
+            Assert.That(client.Verified, Is.True);
 
             // Simulate receiving "Session Superseded" on the client -> Verified must reset to false.
             var sessionTokenField = typeof(Client).GetField("_sessionToken", BindingFlags.Instance | BindingFlags.NonPublic)!;

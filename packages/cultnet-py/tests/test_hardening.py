@@ -314,8 +314,9 @@ class HardeningTests(unittest.TestCase):
             CultNetSecret.from_base64url("ab+c")
         with self.assertRaises(ValueError):
             CultNetSecret.from_base64url("ab==")
-        with self.assertRaises(ValueError):
-            CultNetSecret.create_session_token(uid, future, sec, session_version=-1)
+        for bad_version in (-1, -0.5, 1.9, True, False):
+            with self.assertRaises(ValueError):
+                CultNetSecret.create_session_token(uid, future, sec, session_version=bad_version)  # type: ignore[arg-type]
 
     def test_rudp_ordered_hold_4mib_and_fragment_flag_mismatch(self) -> None:
         sender = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=606, initial_sequence=1))

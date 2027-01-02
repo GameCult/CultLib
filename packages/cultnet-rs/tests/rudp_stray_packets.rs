@@ -977,6 +977,9 @@ fn accept_resends_are_capped_at_8_and_defaults_match_cross_runtime_contract() ->
     assert_eq!(hub_opts.max_pending_reliable_packets, Some(256));
     assert_eq!(hub_opts.peer_timeout, Some(Duration::from_secs(60)));
     assert_eq!(CultNetRudpSessionOptions::default().max_pending_reliable_packets, Some(256));
+    let mut setter_session = raw_session(CONNECTION_ID);
+    assert!(setter_session.set_max_pending_reliable_packets(Some(0)).is_err());
+    assert!(setter_session.set_max_pending_reliable_packets(Some(10)).is_ok());
 
     let mut client = raw_session(CONNECTION_ID);
     let mut server = raw_session(CONNECTION_ID);

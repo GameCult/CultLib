@@ -404,7 +404,11 @@ test("CultNetSecret.tryValidateSessionToken rejects non-digit expiry, NaN Date o
   }
   assert.throws(() => CultNetSecret.fromBase64Url("ab+c"));
   assert.throws(() => CultNetSecret.fromBase64Url("ab=="));
-  assert.throws(() => CultNetSecret.createSessionToken("112233445566778899aabbccddeeff00", new Date(Date.now() + 60_000), sec, -1));
+  for (const badVersion of [-1, -0.5, 1.9, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() =>
+      CultNetSecret.createSessionToken("112233445566778899aabbccddeeff00", new Date(Date.now() + 60_000), sec, badVersion),
+    );
+  }
 });
 
 test("CultNetRudpSession accepts 4 MiB ordered hold behind gap and rejects fragment reliable/sequenced mismatch", () => {

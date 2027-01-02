@@ -181,7 +181,7 @@ export const CultNetSecret = {
     options: CultNetServerSecurityOptions,
     sessionVersion?: number,
   ): string {
-    if (sessionVersion !== undefined && (!Number.isFinite(sessionVersion) || Math.trunc(sessionVersion) < 0)) {
+    if (sessionVersion !== undefined && (!Number.isInteger(sessionVersion) || sessionVersion < 0)) {
       throw new Error("Session version must be a non-negative integer.");
     }
     const payload = sessionVersion === undefined
