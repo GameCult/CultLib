@@ -19,8 +19,10 @@ Update the tracked plugin DLL from source with:
 .\scripts\build-unity-package.ps1 -Package einherjar -UpdateTemplate
 ```
 
-Install version `0.3.0` through Unity Package Manager with:
+Install version `0.4.0` through Unity Package Manager with:
 
 ```text
-https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.3.0
+https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.4.0
 ```
+
+(Note: the `einherjar-unity-v0.4.0` release tag is published on merge.)
