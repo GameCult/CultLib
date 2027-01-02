@@ -5874,11 +5874,50 @@ fn apply_no_follow(opts: &mut OpenOptions) {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0x0100);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the link itself so GetFileInformationByHandle
+        // inspects the reparse attribute on the handle instead of following the target.
+        opts.custom_flags(0x0020_0000);
+    }
     let _ = opts;
+}
+
+#[cfg(all(windows, feature = "store"))]
+fn verify_not_reparse_point(file: File, lock_path: &Path) -> std::io::Result<File> {
+    use std::mem::zeroed;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    let success =
+        unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut information) };
+    if success == 0 {
+        let error = std::io::Error::last_os_error();
+        drop(file);
+        return Err(error);
+    }
+    if (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        drop(file);
+        return Err(std::io::Error::other(StoreLinkedError {
+            path: lock_path.to_path_buf(),
+        }));
+    }
+    Ok(file)
 }
 
 #[cfg(feature = "store")]
 fn map_lock_open_error(error: std::io::Error, lock_path: &Path) -> std::io::Error {
+    #[cfg(windows)]
+    {
+        if error.raw_os_error() == Some(5) && refuse_linked(lock_path).is_err() {
+            return std::io::Error::other(StoreLinkedError {
+                path: lock_path.to_path_buf(),
+            });
+        }
+    }
     #[cfg(unix)]
     {
         let is_eloop = {
@@ -5906,12 +5945,13 @@ fn map_lock_open_error(error: std::io::Error, lock_path: &Path) -> std::io::Erro
             { error.raw_os_error() == Some(40) }
             #[cfg(target_os = "freebsd")]
             { matches!(error.raw_os_error(), Some(62 | 31)) }
+            #[cfg(target_os = "netbsd")]
+            { matches!(error.raw_os_error(), Some(62 | 79)) }
             #[cfg(any(
                 target_os = "macos",
                 target_os = "ios",
                 target_os = "dragonfly",
-                target_os = "openbsd",
-                target_os = "netbsd"
+                target_os = "openbsd"
             ))]
             { error.raw_os_error() == Some(62) }
             #[cfg(not(any(
@@ -5941,7 +5981,10 @@ fn open_lock_once(lock_path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).truncate(false).write(true);
     apply_no_follow(&mut opts);
-    opts.open(lock_path).map_err(|error| map_lock_open_error(error, lock_path))
+    let file = opts.open(lock_path).map_err(|error| map_lock_open_error(error, lock_path))?;
+    #[cfg(windows)]
+    let file = verify_not_reparse_point(file, lock_path)?;
+    Ok(file)
 }
 
 #[cfg(feature = "store")]
@@ -5949,7 +5992,10 @@ fn open_lock_read_only_once(lock_path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     apply_no_follow(&mut opts);
-    opts.open(lock_path).map_err(|error| map_lock_open_error(error, lock_path))
+    let file = opts.open(lock_path).map_err(|error| map_lock_open_error(error, lock_path))?;
+    #[cfg(windows)]
+    let file = verify_not_reparse_point(file, lock_path)?;
+    Ok(file)
 }
 
 #[cfg(feature = "store")]
@@ -11140,6 +11186,53 @@ mod tests {
         assert!(store.open_lock_file_for_read()?.is_none());
         assert!(store.pull_all()?.is_empty());
         assert!(!missing_dir.exists(), "reading missing subdir must not create it");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_open_lock_once_refuses_reparse_point_directly() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target_dir = temp.path().join("target_dir");
+        fs::create_dir(&target_dir)?;
+        let junction_lock = temp.path().join("junction.lock");
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                junction_lock.to_string_lossy().as_ref(),
+                target_dir.to_string_lossy().as_ref(),
+            ])
+            .output()?;
+        if out.status.success() {
+            let err = open_lock_once(&junction_lock).unwrap_err();
+            assert!(
+                err.get_ref().and_then(|e| e.downcast_ref::<StoreLinkedError>()).is_some(),
+                "open_lock_once on junction must return StoreLinkedError, got: {err:#}"
+            );
+            let ro_err = open_lock_read_only_once(&junction_lock).unwrap_err();
+            assert!(
+                ro_err.get_ref().and_then(|e| e.downcast_ref::<StoreLinkedError>()).is_some(),
+                "open_lock_read_only_once on junction must return StoreLinkedError, got: {ro_err:#}"
+            );
+        }
+
+        let target_file = temp.path().join("target_file.lock");
+        fs::write(&target_file, b"")?;
+        let symlink_lock = temp.path().join("symlink.lock");
+        if std::os::windows::fs::symlink_file(&target_file, &symlink_lock).is_ok() {
+            let err = open_lock_once(&symlink_lock).unwrap_err();
+            assert!(
+                err.get_ref().and_then(|e| e.downcast_ref::<StoreLinkedError>()).is_some(),
+                "open_lock_once on file symlink must return StoreLinkedError, got: {err:#}"
+            );
+            let ro_err = open_lock_read_only_once(&symlink_lock).unwrap_err();
+            assert!(
+                ro_err.get_ref().and_then(|e| e.downcast_ref::<StoreLinkedError>()).is_some(),
+                "open_lock_read_only_once on file symlink must return StoreLinkedError, got: {ro_err:#}"
+            );
+        }
         Ok(())
     }
 }

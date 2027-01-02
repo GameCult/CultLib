@@ -26,7 +26,9 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
             return inner.GetFormatter<T>() is { } objectFormatter && TryGetKeyLayout(objectFormatter, out var allowPrivate)
                 ? new SlotFormatter<T>(objectFormatter, allowPrivate)
                 : null;
-        return inner.GetFormatter<T>() is not { } formatter ? null : new Formatter<T>(formatter, arms);
+        return inner.GetFormatter<T>() is not { } formatter
+            ? null
+            : formatter is IWrapper ? formatter : new Formatter<T>(formatter, arms);
     }
 
     // The formatter that writes and reads the bytes: the one a guard wrapper delegates to, else the formatter itself. A check that a
@@ -38,22 +40,48 @@ internal sealed class CultUnionGuard(IFormatterResolver inner) : IFormatterResol
         object Inner { get; }
     }
 
-    // The one decision of whether a type is measured: the formatter the chain hands out for an int-keyed [MessagePackObject] type is
-    // MessagePack's own [Key]-layout formatter, the very instance StandardResolver (or its AllowPrivate twin) builds for it. A formatter a
-    // consumer resolver or a [MessagePackFormatter] attribute supplies owns its layout and its tolerance, and a [MessagePackObject]
-    // collection is written as its items by the generic resolver: none of those is measured. Identity, as ResolverClaim asks it.
+    // The one decision of whether a type is measured: any concrete non-primitive, non-collection [MessagePackObject] type using
+    // integer [Key(int)] slots (whether built by StandardResolver, StandardResolverAllowPrivate, GeneratedMessagePackResolver, or
+    // another resolver) is guarded, except when [MessagePackFormatter] (AttributeFormatterResolver) or DynamicGenericResolver owns it,
+    // or it is already wrapped by CultUnionGuard.
     private static bool TryGetKeyLayout<T>(IMessagePackFormatter<T> formatter, out bool allowPrivate)
     {
         allowPrivate = false;
-        var objectAttr = typeof(T).GetCustomAttribute<MessagePackObjectAttribute>(inherit: true);
-        if (typeof(T).IsAbstract || typeof(T).IsInterface || objectAttr is not { KeyAsPropertyName: false })
+        if (formatter is IWrapper)
+            return false;
+        var type = typeof(T);
+        if (type.IsPrimitive || type.IsEnum || type.IsArray || type.IsAbstract || type.IsInterface)
+            return false;
+        if (typeof(System.Collections.IEnumerable).IsAssignableFrom(type))
+            return false;
+        var objectAttr = type.GetCustomAttribute<MessagePackObjectAttribute>(inherit: true);
+        if (objectAttr is not { KeyAsPropertyName: false })
             return false;
         if (ReferenceEquals(formatter, Of<T>(AttributeFormatterResolver.Instance)) || ReferenceEquals(formatter, Of<T>(DynamicGenericResolver.Instance)))
             return false;
-        var isAllowPrivateResolver = ReferenceEquals(formatter, Of<T>(StandardResolverAllowPrivate.Instance));
-        if (!isAllowPrivateResolver && !ReferenceEquals(formatter, Of<T>(StandardResolver.Instance)))
+        if (!UsesIntKeySlots(type))
             return false;
+        var isAllowPrivateResolver = ReferenceEquals(formatter, Of<T>(StandardResolverAllowPrivate.Instance));
         allowPrivate = isAllowPrivateResolver || objectAttr.AllowPrivate;
+        return true;
+    }
+
+    private static bool UsesIntKeySlots(Type rootType)
+    {
+        const BindingFlags flags = BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        for (var type = rootType; type != null && type != typeof(object); type = type.BaseType)
+        {
+            foreach (var property in type.GetProperties(flags))
+            {
+                if (property.GetCustomAttribute<KeyAttribute>(inherit: true) is { StringKey: not null })
+                    return false;
+            }
+            foreach (var field in type.GetFields(flags))
+            {
+                if (field.GetCustomAttribute<KeyAttribute>(inherit: true) is { StringKey: not null })
+                    return false;
+            }
+        }
         return true;
     }
 

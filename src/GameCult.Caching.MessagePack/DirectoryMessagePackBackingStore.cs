@@ -5,7 +5,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using MessagePack;
@@ -15,6 +17,9 @@ namespace GameCult.Caching.MessagePack;
 // A small hot manifest indexes the store; each record lives in one cold content-addressed page.
 public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
 {
+    private const string OwnerMarkerFileName = ".store-owner";
+    private static readonly StringComparison ManifestPathComparison =
+        RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
     // The two manifest headers; the shared header decision names them.
     private static readonly string IndexedFormatVersion = HeaderFor(holdsIds: false, existingHeader: null, wholeStore: true, directoryStore: true);
     private static readonly string IndexedFormatVersionWithIds = HeaderFor(holdsIds: true, existingHeader: null, wholeStore: true, directoryStore: true);
@@ -22,6 +27,7 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
     private const int UnleasedLoadAttempts = 5;
     private readonly FileInfo _manifestFile;
     private readonly DirectoryInfo _recordDirectory;
+    private readonly bool _hasCustomRecordDirectory;
     private readonly ConcurrentDictionary<string, bool> _dirtyKeys = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, bool> _deletedKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> _hydratedKeys = new(StringComparer.Ordinal);
@@ -35,7 +41,10 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
         }
 
         _manifestFile = new FileInfo(manifestPath);
-        _recordDirectory = new DirectoryInfo(recordDirectoryPath ?? DefaultRecordDirectoryPath(manifestPath));
+        var defaultRecordDirectory = Path.GetFullPath(DefaultRecordDirectoryPath(manifestPath));
+        var resolvedRecordDirectory = Path.GetFullPath(recordDirectoryPath ?? defaultRecordDirectory);
+        _recordDirectory = new DirectoryInfo(resolvedRecordDirectory);
+        _hasCustomRecordDirectory = !string.Equals(resolvedRecordDirectory, defaultRecordDirectory, ManifestPathComparison);
     }
 
     public static string DefaultRecordDirectoryPath(string manifestPath) => manifestPath + ".records";
@@ -408,7 +417,9 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
     // Runs under the commit lease: pages first, then the manifest that names them.
     private CultPersistedRecord[] WriteGeneration(CultPersistedStoreSnapshot currentManifest, IReadOnlyDictionary<CultSchemaCatalogEntry, byte[]> catalogBytes)
     {
+        CultStoreLinks.Refuse(_recordDirectory.FullName);
         Directory.CreateDirectory(_recordDirectory.FullName);
+        EnsureRecordDirectoryOwnership();
         var currentIndex = currentManifest.Records.ToDictionary(record => record.Key, record => record, StringComparer.Ordinal);
         var replaced = currentManifest.Records.ToDictionary(record => record.Key, record => record.StoredAt, StringComparer.Ordinal);
         foreach (var key in _deletedKeys.Keys)
@@ -422,6 +433,7 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
         var keysToWrite = _dirtyKeys.Keys
             .OrderBy(value => value, StringComparer.Ordinal)
             .ToArray();
+        var pendingUpdates = new List<(CultStoredDocument Stored, string StoredAt, string StoredVersion, string StoredSchemaId)>(keysToWrite.Length);
         foreach (var key in keysToWrite)
         {
             if (!Entries.TryGetValue(key, out var stored))
@@ -430,21 +442,25 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             }
 
             // A record this write replaces is stored later than it: the one re-mint every store kind shares (StoredAtOver).
-            if (replaced.TryGetValue(key, out var replacedAt))
-                stored.StoredAt = StoredAtOver(stored.StoredAt, replacedAt);
+            // Compute target metadata on a snapshot first and apply to Entries only after WriteManifest succeeds.
+            var targetStoredAt = replaced.TryGetValue(key, out var replacedAt)
+                ? StoredAtOver(stored.StoredAt, replacedAt)
+                : stored.StoredAt;
             var record = ToPersistedRecord(stored, document =>
                 CultDocumentMessagePackSerialization.SerializeUntyped(
                     document,
                     stored.Descriptor.DocumentType,
                     Registry));
+            record.StoredAt = targetStoredAt;
             var pagePayload = CultDocumentMessagePackSerialization.SerializePersistedRecord(record);
             var indexRecord = ToContentAddressedIndexRecord(record, pagePayload);
-            stored.StoredVersion = VersionOf(indexRecord.Payload);
-            stored.StoredSchemaId = stored.Descriptor.SchemaId;
+            var targetVersion = VersionOf(indexRecord.Payload);
+            var targetSchemaId = stored.Descriptor.SchemaId;
             currentIndex[key] = indexRecord;
             WriteFileAtomically(
                 ContentAddressedRecordPath(indexRecord),
                 pagePayload);
+            pendingUpdates.Add((stored, targetStoredAt, targetVersion, targetSchemaId));
         }
 
         // The catalog and the header follow the shared write rules: the registered entry publishes only the ids this write put a record
@@ -471,11 +487,16 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             .ToArray();
         WriteManifest(targetCatalog, catalogBytes, indexRecords, header);
 
-        // The manifest names what this store wrote now: that is what it last read of those keys.
+        // The manifest now holds the new generation; apply in-memory metadata updates only after it landed.
+        foreach (var (stored, targetStoredAt, targetVersion, targetSchemaId) in pendingUpdates)
+        {
+            stored.StoredAt = targetStoredAt;
+            stored.StoredVersion = targetVersion;
+            stored.StoredSchemaId = targetSchemaId;
+            Wrote(stored.Key.Value, targetVersion);
+        }
         foreach (var key in _deletedKeys.Keys)
             Forgot(key);
-        foreach (var key in written)
-            Wrote(key, Entries[key].StoredVersion);
         _dirtyKeys.Clear();
         _deletedKeys.Clear();
         MarkFlushSucceeded();
@@ -717,8 +738,39 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
         return sha256.ComputeHash(payload);
     }
 
+    private void EnsureRecordDirectoryOwnership()
+    {
+        var ownerPath = Path.Combine(_recordDirectory.FullName, OwnerMarkerFileName);
+        CultStoreLinks.Refuse(ownerPath);
+        if (_hasCustomRecordDirectory && !File.Exists(ownerPath))
+        {
+            WriteFileAtomically(ownerPath, Encoding.UTF8.GetBytes(_manifestFile.FullName));
+        }
+    }
+
     private void DeleteUnreferencedRecordPages(IEnumerable<CultPersistedRecord> durableRecords)
     {
+        CultStoreLinks.Refuse(_recordDirectory.FullName);
+        var ownerPath = Path.Combine(_recordDirectory.FullName, OwnerMarkerFileName);
+        CultStoreLinks.Refuse(ownerPath);
+        if (File.Exists(ownerPath))
+        {
+            try
+            {
+                var owner = File.ReadAllText(ownerPath, Encoding.UTF8).Trim();
+                if (!string.IsNullOrEmpty(owner) &&
+                    !string.Equals(owner, _manifestFile.FullName, ManifestPathComparison))
+                {
+                    // Foreign manifest owns this .records directory; refuse to delete its pages.
+                    return;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return;
+            }
+        }
+
         var referenced = durableRecords
             .Select(ContentAddressedRecordPath)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -739,6 +791,7 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             {
                 if (referenced.Contains(file.FullName))
                     continue;
+                CultStoreLinks.Refuse(file.FullName);
                 try
                 {
                     File.Delete(file.FullName);
@@ -800,6 +853,8 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
     private static void WriteFileAtomically(string path, byte[] payload)
     {
         var directory = Path.GetDirectoryName(path)!;
+        CultStoreLinks.Refuse(directory);
+        CultStoreLinks.Refuse(path);
         Directory.CreateDirectory(directory);
         var tempPath = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
 
@@ -817,6 +872,7 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
                 stream.Flush(true);
             }
 
+            CultStoreLinks.Refuse(path);
             StoreReplace.Replace(tempPath, path);
         }
         finally
@@ -846,7 +902,9 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
         if (create)
         {
             CultStoreLinks.Refuse(_manifestFile.FullName);
+            CultStoreLinks.Refuse(_recordDirectory.FullName);
             Directory.CreateDirectory(_recordDirectory.FullName);
+            EnsureRecordDirectoryOwnership();
         }
         var lockPath = Path.Combine(_recordDirectory.FullName, ".commit.lock");
         CultStoreLinks.Refuse(lockPath);
@@ -889,11 +947,11 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             {
                 throw;
             }
-            catch (IOException) when (!wait)
+            catch (IOException ex) when (!wait && CultStoreLinks.IsLockContention(ex))
             {
                 return null;
             }
-            catch (IOException) when (started.Elapsed < TimeSpan.FromSeconds(30))
+            catch (IOException ex) when (CultStoreLinks.IsLockContention(ex) && started.Elapsed < TimeSpan.FromSeconds(30))
             {
                 Thread.Sleep(10);
                 continue;

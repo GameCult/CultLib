@@ -4,8 +4,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{
-    DefaultValue, Diagnostic, DomainBase, DomainDef, DomainRule, NormalizedIr, NormalizedSlot,
-    TypeRef,
+    ConstructorMode, DefaultValue, Diagnostic, DomainBase, DomainDef, DomainRule, NormalizedIr,
+    NormalizedSlot, TypeRef,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +35,8 @@ pub struct LockedSlot {
     pub wire_type: String,
     pub nullable: bool,
     pub default: Option<DefaultValue>,
+    #[serde(default)]
+    pub convenience_default: Option<DefaultValue>,
     pub catalog_type_name: String,
     pub domain: Option<DomainSnapshot>,
 }
@@ -64,7 +66,21 @@ pub struct LockedFamily {
     pub schema_version: Option<String>,
     #[serde(default)]
     pub cs_type_name: Option<String>,
+    #[serde(default)]
+    pub global: bool,
+    #[serde(default)]
+    pub constructor: Option<ConstructorMode>,
     pub validate: bool,
+    #[serde(default)]
+    pub validate_fn: Option<String>,
+    #[serde(default)]
+    pub union_tag: Option<String>,
+    #[serde(default)]
+    pub cs_namespace: Option<String>,
+    #[serde(default)]
+    pub domain_exception: Option<String>,
+    #[serde(default)]
+    pub rust_error_type: Option<String>,
     pub slots: BTreeMap<u16, LockedSlot>,
     pub arms: BTreeMap<i32, LockedArm>,
     pub reserved_slots: BTreeSet<u16>,
@@ -188,6 +204,7 @@ fn snapshot_slot(
         wire_type: wire_type_of(&slot.ty, domains),
         nullable: matches!(slot.ty, TypeRef::Option(_)),
         default: slot.default.clone(),
+        convenience_default: slot.convenience_default.clone(),
         catalog_type_name: slot
             .type_name
             .clone()
@@ -224,7 +241,14 @@ fn build_candidates(ir: &NormalizedIr) -> BTreeMap<String, FamilyCandidate> {
                     schema: None,
                     schema_version: None,
                     cs_type_name: Some(rec.cs_type_name.clone()),
+                    global: false,
+                    constructor: None,
                     validate: rec.validate,
+                    validate_fn: rec.validate_fn.clone(),
+                    union_tag: Some(ir.union_tag.clone()),
+                    cs_namespace: Some(ir.cs_namespace.clone()),
+                    domain_exception: Some(ir.domain_exception.clone()),
+                    rust_error_type: Some(ir.rust_error_type.clone()),
                     slots,
                     arms: BTreeMap::new(),
                     reserved_slots: rec.reserved_slots.iter().copied().collect(),
@@ -273,7 +297,14 @@ fn build_candidates(ir: &NormalizedIr) -> BTreeMap<String, FamilyCandidate> {
                     schema: None,
                     schema_version: None,
                     cs_type_name: Some(union.name.clone()),
+                    global: false,
+                    constructor: None,
                     validate: false,
+                    validate_fn: None,
+                    union_tag: Some(ir.union_tag.clone()),
+                    cs_namespace: Some(ir.cs_namespace.clone()),
+                    domain_exception: Some(ir.domain_exception.clone()),
+                    rust_error_type: Some(ir.rust_error_type.clone()),
                     slots: BTreeMap::new(),
                     arms,
                     reserved_slots: BTreeSet::new(),
@@ -298,7 +329,14 @@ fn build_candidates(ir: &NormalizedIr) -> BTreeMap<String, FamilyCandidate> {
                     schema: Some(doc.schema.clone()),
                     schema_version: Some(doc.version.clone()),
                     cs_type_name: Some(doc.name.clone()),
+                    global: doc.global,
+                    constructor: Some(doc.constructor.clone()),
                     validate: doc.validate,
+                    validate_fn: doc.validate_fn.clone(),
+                    union_tag: Some(ir.union_tag.clone()),
+                    cs_namespace: Some(ir.cs_namespace.clone()),
+                    domain_exception: Some(ir.domain_exception.clone()),
+                    rust_error_type: Some(ir.rust_error_type.clone()),
                     slots,
                     arms: BTreeMap::new(),
                     reserved_slots: doc.reserved_slots.iter().copied().collect(),
@@ -327,8 +365,16 @@ pub fn initial_lock(ir: &NormalizedIr) -> LockFile {
 pub fn read_lock_file(path: &Path) -> Result<LockFile, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|err| format!("failed to read lockfile {}: {err}", path.display()))?;
-    serde_json::from_str::<LockFile>(&raw)
-        .map_err(|err| format!("failed to parse lockfile {}: {err}", path.display()))
+    let lock = serde_json::from_str::<LockFile>(&raw)
+        .map_err(|err| format!("failed to parse lockfile {}: {err}", path.display()))?;
+    if lock.lock_version != 1 {
+        return Err(format!(
+            "unsupported lockfile version {} in {} (expected 1)",
+            lock.lock_version,
+            path.display()
+        ));
+    }
+    Ok(lock)
 }
 
 pub fn write_lock_file(path: &Path, lock: &LockFile) -> Result<(), String> {
@@ -666,6 +712,15 @@ pub fn check_and_update_lock(
     prev: &LockFile,
 ) -> Result<LockFile, Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
+    if prev.lock_version != 1 {
+        diagnostics.push(Diagnostic {
+            path: "lock.lock_version".to_string(),
+            message: format!(
+                "unsupported lockfile version {} (expected 1)",
+                prev.lock_version
+            ),
+        });
+    }
     if prev.package != ir.package {
         diagnostics.push(Diagnostic {
             path: "lock.package".to_string(),

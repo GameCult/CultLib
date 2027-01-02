@@ -5484,11 +5484,11 @@ namespace GameCult.Caching
                 {
                     throw;
                 }
-                catch (IOException) when (!wait)
+                catch (IOException ex) when (!wait && CultStoreLinks.IsLockContention(ex))
                 {
                     return null;
                 }
-                catch (IOException) when (started.Elapsed < TimeSpan.FromSeconds(30))
+                catch (IOException ex) when (CultStoreLinks.IsLockContention(ex) && started.Elapsed < TimeSpan.FromSeconds(30))
                 {
                     Thread.Sleep(10);
                     continue;

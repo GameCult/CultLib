@@ -1463,6 +1463,7 @@ class CultCacheTests(unittest.TestCase):
             envelope = CultCacheEnvelope(key="a", type="t", payload=b"\x90", stored_at="2026-09-30T00:00:00Z")
             JsonLinesBackingStore(target).push(envelope)
             before = target.read_bytes()
+            volume_before = sorted(p.name for p in volume.iterdir())
             link = Path(tmp) / "link.jsonl"
             link.symlink_to(target)
             store = JsonLinesBackingStore(link)
@@ -1476,7 +1477,7 @@ class CultCacheTests(unittest.TestCase):
             self.assertTrue(link.is_symlink())
             self.assertEqual(target.read_bytes(), before)
             self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["link.jsonl", "volume"])
-            self.assertEqual(sorted(p.name for p in volume.iterdir()), ["store.jsonl"])
+            self.assertEqual(sorted(p.name for p in volume.iterdir()), volume_before)
 
     # The advisory query answers for the held record and the cache's judges; a link at the store path is the write's to refuse.
     @unittest.skipIf(os.name != "posix", "symbolic links need POSIX here")

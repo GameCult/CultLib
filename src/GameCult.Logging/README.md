@@ -23,8 +23,8 @@ It is designed for:
 ## Behavior Notes
 
 - `NullLogger` is the safe default used by other libraries when no logger is supplied.
-- `ConsoleLogger` colors warnings and errors.
-- `FileLogger` writes plain text entries with timestamps.
+- `ConsoleLogger(bool enableDebug = true)` colors warnings and errors; `enableDebug` defaults to `true`, and `LogDebug` is suppressed whenever the `NODEV` environment variable is set (non-empty).
+- `FileLogger(string logPath = "server.log", bool enableDebug = false)` writes plain text entries with timestamps; `enableDebug` defaults to `false` (and `FileLogger` does not check `NODEV`). Each log call opens a fresh `FileStream(..., FileMode.Append, ...)` under an in-process per-path gate (retrying transient `IOException` / `DirectoryNotFoundException` up to 10 attempts) instead of holding a persistent file handle open across calls.
 
 ## Typical Usage
 

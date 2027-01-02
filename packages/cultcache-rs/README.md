@@ -357,11 +357,17 @@ data.
 A store this cache writes carries a catalog row for every member of a type the cache has registered: the slot, the member name (the
 field's name in PascalCase, as C#, TypeScript and Python spell it) and a C# type name. `CultTypeName` supplies the type name of the
 std types (`i32` is `System.Int32`, `Vec<T>` is `System.Collections.Generic.List<T>`, an `Option` of a value type is
-`System.Nullable<T>`, a map is `System.Collections.Generic.Dictionary<K, V>`, `serde_bytes::ByteBuf` and a `bytes` field are
+`System.Nullable<T>`, a map is `System.Collections.Generic.Dictionary<K, V>`, `serde_bytes::ByteBuf` and `BinBytes` are
 `System.Byte[]`). Name your own type with `#[cultcache(type_name = "Ns.Type")]` on a `DatabaseEntry`, `CultSlots` or `CultUnion`, and
 override one member with `#[cultcache(key = N, type_name = "System.Guid")]` on a `DatabaseEntry` field. A field type that names
 nothing is written `System.Object`. `pull_schema_catalog` returns the rows as `SchemaCatalogEntry::members`. A C# reader refuses a
 store whose row differs from its own declaration in type name, name flag or index alias, so annotate the types a C# peer also reads.
+
+Additional derive attributes on `DatabaseEntry` / `CultSlots`:
+
+- `#[cultcache(version = "...")]` on `DatabaseEntry`: sets an explicit catalog `schemaVersion` (defaults to `"{type}.v1"`).
+- `#[cultcache(validate = "Self::validate")]` on `DatabaseEntry` or `CultSlots` (not `CultUnion`): runs `fn validate(self) -> Result<Self, E>` on decode and rejects invalid payloads.
+- `#[cultcache(key = N, bytes)]` (on `Vec<u8>`) or `BinBytes` / `Option<BinBytes>` (`cultcache_rs::bin_bytes`): strict MessagePack `bin`-only byte buffers that reject MessagePack integer arrays while preserving `System.Byte[]` catalog parity.
 
 The single-file MessagePack store rewrites an atomic snapshot. That is a sane
 starting point for small typed state surfaces, settings, Epiphany agent memory,
