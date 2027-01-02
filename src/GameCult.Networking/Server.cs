@@ -597,10 +597,9 @@ namespace GameCult.Networking
                     }
 
                     var bytes = reader.GetRemainingBytes();
-                    var user = _users.GetOrAdd(peer.Id, _ => new User { Peer = peer, Transport = new LiteNetLibTransportConnection(peer) });
-                    if (user.Disconnected || !ReferenceEquals(user.Peer, peer) || peer.ConnectionState != ConnectionState.Connected)
+                    var user = TryAdmitReceiveUser(peer);
+                    if (user == null)
                     {
-                        ((ICollection<KeyValuePair<long, User>>)_users).Remove(new KeyValuePair<long, User>(peer.Id, user));
                         return;
                     }
                     user.Transport ??= new LiteNetLibTransportConnection(peer);
@@ -969,6 +968,21 @@ namespace GameCult.Networking
 
             var player = _database.GetByIndex<PlayerData>("PlayerId", user.PlayerId.ToString("D"));
             return player != null && player.SessionVersion == user.SessionVersion ? player : null;
+        }
+
+        internal User? TryAdmitReceiveUser(NetPeer peer)
+        {
+            var user = _users.GetOrAdd(peer.Id, _ => new User { Peer = peer, Transport = new LiteNetLibTransportConnection(peer) });
+            if (!ReferenceEquals(user.Peer, peer))
+            {
+                return null;
+            }
+            if (user.Disconnected || peer.ConnectionState != ConnectionState.Connected)
+            {
+                ((ICollection<KeyValuePair<long, User>>)_users).Remove(new KeyValuePair<long, User>(peer.Id, user));
+                return null;
+            }
+            return user;
         }
 
         internal int AuthRateLimitBucketCount => _authLimiter.BucketCount;

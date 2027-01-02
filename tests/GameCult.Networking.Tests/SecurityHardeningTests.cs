@@ -988,6 +988,46 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
+        public async Task Server_TryAdmitReceiveUser_MismatchedPeerDoesNotEvictLiveUser()
+        {
+            var sec = ServerSecurityOptions.Development();
+            using var serverA = new Server(new CultCache(), sec) { Port = 0 };
+            using var serverB = new Server(new CultCache(), sec) { Port = 0 };
+            serverA.Start();
+            serverB.Start();
+
+            var usersField = typeof(Server).GetField("_users", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var usersA = (ConcurrentDictionary<long, User>)usersField.GetValue(serverA)!;
+            var usersB = (ConcurrentDictionary<long, User>)usersField.GetValue(serverB)!;
+
+            var clientA = StartRawClient(serverA.Port, sec.ConnectionKey, out _, out _);
+            var clientB = StartRawClient(serverB.Port, sec.ConnectionKey, out _, out _);
+            try
+            {
+                await WaitUntilAsync(() => usersA.Count == 1 && usersB.Count == 1);
+                var peerA = usersA.Values.Single().Peer;
+                var userB = usersB.Values.Single();
+                Assert.That(peerA.Id, Is.EqualTo(userB.Peer.Id));
+
+                // Delayed receive for a mismatched peer instance with the same reused Id must fail without evicting userB.
+                Assert.That(serverB.TryAdmitReceiveUser(peerA), Is.Null);
+                Assert.That(usersB.TryGetValue(userB.Peer.Id, out var stillLive), Is.True);
+                Assert.That(stillLive, Is.SameAs(userB));
+                Assert.That(serverB.TryAdmitReceiveUser(userB.Peer), Is.SameAs(userB));
+
+                // Same peer once marked disconnected IS evicted atomically.
+                userB.Disconnected = true;
+                Assert.That(serverB.TryAdmitReceiveUser(userB.Peer), Is.Null);
+                Assert.That(usersB.ContainsKey(userB.Peer.Id), Is.False);
+            }
+            finally
+            {
+                clientA.Stop();
+                clientB.Stop();
+            }
+        }
+
+        [Test]
         public void Secret_TryValidateSessionToken_RejectsNonBase64Url_NonAsciiDigits_AndOverflowExpiry()
         {
             var sec = ServerSecurityOptions.Development();
