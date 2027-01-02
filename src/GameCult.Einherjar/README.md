@@ -87,8 +87,9 @@ Einherjar is the minimum shared contract that eliminates those four failure mode
   Reference `src/GameCult.Einherjar/GameCult.Einherjar.csproj` (or pack with `dotnet pack`). Targets `netstandard2.1`, `LangVersion 9.0`.
 - **Unity (UPM):**
   ```text
-  https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.3.0
+  https://github.com/GameCult/CultLib.git?path=/unity/org.gamecult.einherjar#einherjar-unity-v0.4.0
   ```
+  (Note: the `einherjar-unity-v0.4.0` release tag is published on merge.)
   Ships a single precompiled `GameCult.Einherjar.dll` with zero third-party dependencies.
 
 ### 2. Implement `IEinheri` on your actor adapter
@@ -130,7 +131,8 @@ public sealed class ShipEinheriAdapter : IEinheri
             s.HealthRatio, s.ShieldRatio, s.HeatLoad,
             s.MaxSpeed, s.MaxAccel, s.TurnRateRadPerSec,
             s.MaxWeaponRange, s.PreferredRange, s.ProjectileSpeed,
-            is3D: true, canFire: s.WeaponsReady);
+            is3D: true, canFire: s.WeaponsReady,
+            capabilities: Capabilities);
 
         return new EinheriObservation(
             tick, self, _contacts.AsSpan(0, count),
@@ -259,13 +261,13 @@ if (EinherjarPolicyCompiler.TryCompile(spec, out CompiledPolicy compiled, out Po
 // Or author policies in the indentation-scoped Pythonic DSL via PythonicPolicyParser:
 const string policySource = """
     policy "boss_escort":
-        var danger = threats_within(60) + (1 - self.health)
+        danger = threats_within(60) + (1 - self.health)
         if self.health < 0.25:
-            retreat_and_repair(0, 0, 0)
+            retreat_and_repair((0, 0, 0))
         elif danger > 0.2:
-            orbit_or_flank(nearest_enemy, desired_range=45)
+            orbit_or_flank(nearest_hostile, desired_range=45)
         else:
-            move_to(0, 0, 120)
+            move_to((0, 0, 120))
     """;
 if (PythonicPolicyParser.TryCompile(policySource, out CompiledPolicy pyCompiled, out PolicyCompileError pyErr, ontology))
 {

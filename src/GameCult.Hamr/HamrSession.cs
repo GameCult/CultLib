@@ -155,6 +155,7 @@ namespace GameCult.Hamr
 
         private const double DurationEpsilon = 1e-6;
         private const double CmdIoErrorTimeoutSec = 2.0;
+        private const int MaxCommandFileBytes = 2 * 1024 * 1024;
 
         private double _windowDurationSimSec;
         private double _windowSimElapsedSec;
@@ -308,8 +309,23 @@ namespace GameCult.Hamr
                 WakeAtWindowEnd = false;
             }
 
-            public void ClearCompletedWindowState()
+            public void ClearCompletedWindowState(bool cleanupFrameDir = false)
             {
+                if (cleanupFrameDir)
+                {
+                    if (!string.IsNullOrEmpty(WindowFramesDir) && Directory.Exists(WindowFramesDir))
+                    {
+                        TryDeleteDirectory(WindowFramesDir);
+                    }
+                    for (int i = 0; i < WindowExtraCameraStates.Count; i++)
+                    {
+                        string extraDir = WindowExtraCameraStates[i].FramesDir;
+                        if (!string.IsNullOrEmpty(extraDir) && Directory.Exists(extraDir))
+                        {
+                            TryDeleteDirectory(extraDir);
+                        }
+                    }
+                }
                 WindowTargetDurationS = 0.0;
                 WindowSimElapsedSec = 0.0;
                 HoldAcrossPeerWindows = false;
@@ -1385,8 +1401,51 @@ namespace GameCult.Hamr
             {
                 string raw;
                 using (var fs = new FileStream(cmdPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                using (var sr = new StreamReader(fs, HamrJson.Utf8NoBom, detectEncodingFromByteOrderMarks: true))
                 {
+                    if (fs.CanSeek && fs.Length > MaxCommandFileBytes)
+                    {
+                        loadError = $"Failed reading '{cmdPath}': command file exceeds maximum size of {MaxCommandFileBytes} bytes.";
+                        cmd = null;
+                        commandLoadFailed = true;
+                        return true;
+                    }
+
+                    int initialCap = fs.CanSeek && fs.Length > 0 && fs.Length <= MaxCommandFileBytes
+                        ? (int)fs.Length
+                        : 4096;
+                    byte[] buffer = new byte[Math.Min(MaxCommandFileBytes + 1, Math.Max(initialCap, 1))];
+                    int totalRead = 0;
+                    while (true)
+                    {
+                        if (totalRead >= buffer.Length)
+                        {
+                            if (buffer.Length > MaxCommandFileBytes)
+                            {
+                                loadError = $"Failed reading '{cmdPath}': command file exceeds maximum size of {MaxCommandFileBytes} bytes.";
+                                cmd = null;
+                                commandLoadFailed = true;
+                                return true;
+                            }
+                            int nextSize = Math.Min(MaxCommandFileBytes + 1, buffer.Length * 2);
+                            Array.Resize(ref buffer, nextSize);
+                        }
+                        int n = fs.Read(buffer, totalRead, buffer.Length - totalRead);
+                        if (n <= 0)
+                        {
+                            break;
+                        }
+                        totalRead += n;
+                        if (totalRead > MaxCommandFileBytes)
+                        {
+                            loadError = $"Failed reading '{cmdPath}': command file exceeds maximum size of {MaxCommandFileBytes} bytes.";
+                            cmd = null;
+                            commandLoadFailed = true;
+                            return true;
+                        }
+                    }
+
+                    using var ms = new MemoryStream(buffer, 0, totalRead, writable: false);
+                    using var sr = new StreamReader(ms, HamrJson.Utf8NoBom, detectEncodingFromByteOrderMarks: true);
                     raw = sr.ReadToEnd();
                 }
                 cmd = JsonSerializer.Deserialize<HamrStepCommand>(raw, HamrJson.SerializerOptions)
@@ -1746,6 +1805,15 @@ namespace GameCult.Hamr
                 for (int i = 0; i < seatCount; i++)
                 {
                     SeatRuntime seat = _seats[i];
+                    if (seat.Status == HamrSeatStatus.TimedOutHold)
+                    {
+                        // The window was rejected transactionally before running; restore TimedOutHold to Active
+                        // so the seat is not stranded in idle polling.
+                        seat.Status = HamrSeatStatus.Active;
+                        seat.WindowEvents.Clear();
+                        seat.ClearBarrierSubmissionState();
+                        continue;
+                    }
                     if (seat.IsHoldingCadence)
                     {
                         seat.ClearBarrierSubmissionState();
@@ -1899,7 +1967,7 @@ namespace GameCult.Hamr
                 for (int s = 0; s < seatCount; s++)
                 {
                     _seats[s].ResetActiveExecutionState();
-                    _seats[s].ClearCompletedWindowState();
+                    _seats[s].ClearCompletedWindowState(cleanupFrameDir: !_options.KeepFramePngs);
                     _seats[s].ActiveCaptureMode = HamrCaptureMode.None;
                     HamrStepCommand? seatCmd = _seats[s].PendingCommand;
                     if (seatCmd != null && !HasExplicitModeOrPayload(seatCmd))
@@ -1944,7 +2012,7 @@ namespace GameCult.Hamr
                             _seats[s].ResetPolicyOnNextTick = true;
                             if (_seats[s].IsHoldingCadence)
                             {
-                                _seats[s].ClearCompletedWindowState();
+                                _seats[s].ClearCompletedWindowState(cleanupFrameDir: !_options.KeepFramePngs);
                                 _seats[s].ActiveCaptureMode = HamrCaptureMode.None;
                             }
                         }
@@ -1994,7 +2062,36 @@ namespace GameCult.Hamr
                 if (cmd != null &&
                     (cmd.LookYawDeg.HasValue || cmd.LookPitchDeg.HasValue || !string.IsNullOrWhiteSpace(cmd.CameraMode)))
                 {
-                    seat.HostSeat.SetCamera(cmd.LookYawDeg, cmd.LookPitchDeg, cmd.CameraMode);
+                    float? safeYaw = null;
+                    if (cmd.LookYawDeg.HasValue)
+                    {
+                        if (float.IsFinite(cmd.LookYawDeg.Value))
+                        {
+                            safeYaw = cmd.LookYawDeg.Value;
+                        }
+                        else
+                        {
+                            seat.WindowEvents.Add("Ignored non-finite look_yaw_deg.");
+                        }
+                    }
+
+                    float? safePitch = null;
+                    if (cmd.LookPitchDeg.HasValue)
+                    {
+                        if (float.IsFinite(cmd.LookPitchDeg.Value))
+                        {
+                            safePitch = cmd.LookPitchDeg.Value;
+                        }
+                        else
+                        {
+                            seat.WindowEvents.Add("Ignored non-finite look_pitch_deg.");
+                        }
+                    }
+
+                    if (safeYaw.HasValue || safePitch.HasValue || !string.IsNullOrWhiteSpace(cmd.CameraMode))
+                    {
+                        seat.HostSeat.SetCamera(safeYaw, safePitch, cmd.CameraMode);
+                    }
                 }
 
                 if (cmd?.CameraRig != null)
@@ -2436,7 +2533,7 @@ namespace GameCult.Hamr
             if ((seat.Status == HamrSeatStatus.Forfeited || seat.Status == HamrSeatStatus.Quit) &&
                 !seat.NeedsTerminalSnapshot)
             {
-                seat.ClearCompletedWindowState();
+                seat.ClearCompletedWindowState(cleanupFrameDir: !_options.KeepFramePngs);
                 seat.ClearBarrierSubmissionState();
                 return;
             }

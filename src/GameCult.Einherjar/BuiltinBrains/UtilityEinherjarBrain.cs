@@ -137,7 +137,7 @@ namespace GameCult.Einherjar.BuiltinBrains
             {
                 float repairBonus = sensed.HasRepair ? UtilityCurves.Inverse(sensed.RepairDist / 120f) * 0.25f : 0f;
                 ulong repairHandle = sensed.HasRepair ? sensed.Repair.HandleId : 0;
-                float score = MathF.Max(lowHull * 0.98f, highHeat * 0.75f) + repairBonus;
+                float score = MathF.Max(lowHull * 0.98f, highHeat * 0.85f) + repairBonus;
                 score += CommitmentBonus(ActionKind.RetreatAndRepair, repairHandle);
                 if (score > bestScore)
                 {
@@ -146,6 +146,13 @@ namespace GameCult.Einherjar.BuiltinBrains
                     bestHandle = repairHandle;
                 }
             }
+
+            float fireReadiness = obs.Self.CanFire ? 1f : 0.25f;
+            float hullReadiness = hasFiniteHealth
+                ? UtilityCurves.Clamp01(0.20f + 0.80f * UtilityCurves.Clamp01(obs.Self.HealthRatio / 0.45f))
+                : 1f;
+            float heatReadiness = 1f - 0.65f * highHeat;
+            float combatReadiness = fireReadiness * hullReadiness * heatReadiness;
 
             // 4. Engage or flank hostile combatant.
             if (sensed.HasEnemy)
@@ -159,7 +166,8 @@ namespace GameCult.Einherjar.BuiltinBrains
                 float raw = rangeFit * healthAdv * threat;
                 bool needFlank = !sensed.Enemy.HasLineOfSight || sensed.EnemyDist < obs.Self.PreferredRange * 0.65f;
                 ActionKind combatKind = needFlank ? ActionKind.OrbitFlank : ActionKind.EngageEnemy;
-                float combatScore = UtilityCurves.Compensate(raw, 3) * 0.95f + CommitmentBonus(combatKind, sensed.Enemy.HandleId);
+                float combatScore = UtilityCurves.Compensate(raw, 3) * 0.95f * combatReadiness
+                    + CommitmentBonus(combatKind, sensed.Enemy.HandleId);
 
                 if (combatScore > bestScore)
                 {
@@ -174,7 +182,7 @@ namespace GameCult.Einherjar.BuiltinBrains
             {
                 float maxRange = MathF.Max(10f, obs.Self.MaxWeaponRange);
                 float rangeFit = 1f - UtilityCurves.Normalize(sensed.StructureDist, 0f, maxRange * 1.6f);
-                float structScore = UtilityCurves.Compensate(rangeFit * MathF.Max(0.4f, sensed.Structure.ValueScore), 2) * 0.72f
+                float structScore = UtilityCurves.Compensate(rangeFit * MathF.Max(0.4f, sensed.Structure.ValueScore), 2) * 0.72f * combatReadiness
                     + CommitmentBonus(ActionKind.AttackStructure, sensed.Structure.HandleId);
                 if (structScore > bestScore)
                 {

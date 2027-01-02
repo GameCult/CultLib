@@ -2,25 +2,34 @@
 
 All notable changes to this package are documented in this file.
 
-## [0.3.0] - 2026-12-22
+## [0.4.0] - 2027-01-01
 
 ### Breaking
 
-- Extended `EinheriSelfState` and `TacticalIntent` constructors with trailing optional parameters (`projectilesInheritVelocity` on `EinheriSelfState`; `toleranceM`, `orbitArcRad`, `sideSign`, `altitudeHintM`, `preferCover`, and `allowSelfHeal` on `TacticalIntent`), changing their binary constructor signatures relative to `0.2.0` (source-compatible for callers using named/default arguments).
+- Extended `EinheriSelfState` and `TacticalIntent` constructors with trailing optional parameters (`projectilesInheritVelocity` on `EinheriSelfState`; `toleranceM`, `orbitArcRad`, `sideSign`, `altitudeHintM`, `preferCover`, and `allowSelfHeal` on `TacticalIntent`), changing their binary constructor signatures relative to `0.3.0` (source-compatible for callers using named/default arguments).
 
 ### Added
 
-- Added ad-hoc reactive policy / NPC & boss-fight behavior substrate in `GameCult.Einherjar.Policy`: `PolicyOp`, `PolicyOpCode`, `PolicySensorId`, `PolicyExpressionCompiler`, `PolicyExpressionVm`, `PolicySenseCache`, `PolicyEvalContext`, `EinherjarPolicySpec`, `EinherjarPolicyCompiler`, `CompiledPolicy`, `PythonicPolicyParser`, and zero-allocation `EinherjarPolicyBrain`.
-- Added `EinherjarBrainArchitecture.Policy` and `EinherjarBrains.Policy` (`einherjar.policy`) to `EinherjarRegistry`.
+- Added `PythonicPolicyParser` for indentation-scoped Pythonic policy DSL compilation (`policy`, `rule`, `if`/`elif`/`else`, expressions, and `raw_override` convenience parameters).
 - Added `EinheriSelfState.ProjectilesInheritVelocity` for velocity-inheriting projectile intercept prediction.
-- Eliminated per-tick `KinematicMotionModel.FromSelf` allocation inside `EinherjarSpatialTactics.TrySelectBestTacticalPosition`.
 
 ### Fixed
 
+- Propagated enclosing `PolicyBranchSpec.PinnedHandle` to nested child branches when unset, rejected chained relational and equality comparisons (`a < b < c`, `a == b == c`) at compile time with `PolicyCompileError`, and validated numeric `affordance=<ulong>` handles against `SmartObjectOntology` (rejecting `OntologyId == 0` and unknown handles).
+- Guarded vector normalization across `BuiltinBrainHelpers`, `GoapEinherjarBrain`, and `EinherjarPolicyBrain` against `LengthSquared()` overflow on large finite vectors; fixed `BuiltinBrainHelpers.Sense` `NaN` health handling via `UtilityCurves.Clamp01`; updated `UtilityCurves.Inverse(float.NaN)` to return `0f` and `UtilityCurves.Normalize` to compute in `double`.
+- Factored `CanFire`, low hull, and high heat readiness into `UtilityEinherjarBrain` combat scoring so critical-hull, overheated, or unarmed actors prefer `RetreatAndRepair` over `EngageEnemy`.
 - Required `FactHealthyHull` on `GoapEinherjarBrain` `ActLootNearest`, retreated away from nearest hostile threat (instead of `(0, 0, 0)` when no repair/zone is active), and forced `HoldFire` during high-heat retreat (`>= 0.85f` GOAP / `>= 0.90f` Behavior Tree).
 - Added non-finite/`NaN` guards across `UtilityEinherjarBrain` (`Zone.Urgency` / `SignedDistanceToEdge`), `KinematicMotionModel` (`currentVelocity` / `currentForward`), `EinheriAffordance.Estimate` (`MaxWeaponRange` / `RiskCost`, plus `UsesDiscontinuousJump` enforcement on `LootNearest` and `InteractObjective`), and `BtCooldown` (`bb.Dt`).
 - Keyed `SmartObjectOntology.TryPlanClearEffect` search states by `(StateBits, Depth)` so cheaper deeper detours do not block shallower valid plans within `maxDepth`.
 - Clamped `PythonicPolicyParser` `raw_override` `primary_fire` and `secondary_fire` outputs to `[0, 1]`.
+
+## [0.3.0] - 2026-12-22
+
+### Added
+
+- Added ad-hoc reactive policy / NPC & boss-fight behavior substrate in `GameCult.Einherjar.Policy`: `PolicyOp`, `PolicyOpCode`, `PolicySensorId`, `PolicyExpressionCompiler`, `PolicyExpressionVm`, `PolicySenseCache`, `PolicyEvalContext`, `EinherjarPolicySpec`, `EinherjarPolicyCompiler`, `CompiledPolicy`, and zero-allocation `EinherjarPolicyBrain`.
+- Added `EinherjarBrainArchitecture.Policy` and `EinherjarBrains.Policy` (`einherjar.policy`) to `EinherjarRegistry`.
+- Eliminated per-tick `KinematicMotionModel.FromSelf` allocation inside `EinherjarSpatialTactics.TrySelectBestTacticalPosition`.
 
 ## [0.2.0] - 2026-12-22
 

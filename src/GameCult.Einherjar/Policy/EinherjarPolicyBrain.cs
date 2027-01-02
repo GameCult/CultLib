@@ -615,8 +615,8 @@ namespace GameCult.Einherjar.Policy
                         {
                             away.Y = 0f;
                         }
-                        Vector3 dir = away.LengthSquared() > 1e-4f
-                            ? Vector3.Normalize(away)
+                        Vector3 dir = BuiltinBrainHelpers.TryNormalize(away, out Vector3 awayDir)
+                            ? awayDir
                             : new Vector3(1f, 0f, 0f);
                         float step = MathF.Max(45f, obs.Self.MaxSpeed * 3.0f);
                         safePos = obs.Self.Position + dir * step;
@@ -760,8 +760,8 @@ namespace GameCult.Einherjar.Policy
                     }
                     else
                     {
-                        Vector3 targetForward = slot.Velocity.LengthSquared() > 1e-4f
-                            ? Vector3.Normalize(slot.Velocity)
+                        Vector3 targetForward = BuiltinBrainHelpers.TryNormalize(slot.Velocity, out Vector3 slotFwd)
+                            ? slotFwd
                             : default;
                         var query = new EinheriTacticalQuery(
                             obs.Self.Position,

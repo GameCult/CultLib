@@ -934,11 +934,81 @@ namespace GameCult.Hamr.Tests
             }
         }
 
+        [Test]
+        public void Round3_OversizedCommand_NonFiniteCamera_AndNanContactSort_AreHandledSafely()
+        {
+            // 1. Nan-position contact must sort strictly AFTER finite-distance contacts in HamrObservationSummaryDto.
+            var self = new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX);
+            var contacts = new[]
+            {
+                new EinheriContact(101UL, EinheriContactKind.HostileCombatant, EinheriContactFlags.Visible | EinheriContactFlags.CanEngage, new Vector3(float.NaN, 0f, 0f), isLiveSensed: true),
+                new EinheriContact(102UL, EinheriContactKind.HostileCombatant, EinheriContactFlags.Visible | EinheriContactFlags.CanEngage, new Vector3(25f, 0f, 0f), isLiveSensed: true)
+            };
+            var obs = new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), self, contacts);
+            HamrObservationSummaryDto summary = HamrObservationSummaryDto.From(obs.ToSummary(), ontology: null, maxContacts: 1);
+            summary.Contacts.Should().HaveCount(1);
+            summary.Contacts[0].HandleId.Should().Be(102UL, "NaN-position contact must not evict finite nearby threat");
+
+            // 2. Non-finite LookYawDeg / LookPitchDeg are sanitized before SetCamera, and >2 MiB cmd file forfeits cleanly.
+            var ontBuilder = new SmartObjectOntologyBuilder();
+            SmartObjectOntology ont = ontBuilder.Build();
+            var actor = new FakeEinheriActor(ont, default, default, default);
+            var host = new FakeHamrHost(actor, ont);
+            var session = new HamrSession(
+                host,
+                new HamrSessionOptions(_tempDir) { DefaultCaptureMode = HamrCaptureMode.None, EnableVideoEncoding = false },
+                EinherjarRegistry.Default,
+                new FfmpegFrameRecorder(probeOnInit: false));
+            session.BeginSession();
+            while (session.Phase == HamrSessionPhase.SettlingInitial)
+            {
+                session.StepProcessFrame(1.0 / 60.0);
+            }
+
+            // Step 1: non-finite look_yaw_deg (1e40 -> +Infinity) + finite look_pitch_deg + camera_mode
+            File.WriteAllText(
+                Path.Combine(_tempDir, "cmd_0001.json"),
+                "{\"duration_s\":0.0,\"look_yaw_deg\":1e40,\"look_pitch_deg\":-15,\"camera_mode\":\"free\"}");
+            session.StepProcessFrame(1.0 / 60.0);
+            host.LastCameraYawDeg.Should().BeNull();
+            host.LastCameraPitchDeg.Should().Be(-15f);
+            host.LastCameraMode.Should().Be("free");
+            var state1 = JsonSerializer.Deserialize<HamrStepState>(
+                File.ReadAllText(Path.Combine(_tempDir, "state_0001.json")),
+                HamrJson.SerializerOptions)!;
+            state1.Events.Should().Contain(e => e.Contains("look_yaw_deg"));
+
+            // Step 2: >2 MiB cmd_0002.json forfeits cleanly without OOM.
+            string bigPath = Path.Combine(_tempDir, "cmd_0002.json");
+            using (var fs = new FileStream(bigPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                byte[] header = System.Text.Encoding.UTF8.GetBytes("{\"mode\":\"intent\",\"pad\":\"");
+                fs.Write(header, 0, header.Length);
+                byte[] chunk = new byte[64 * 1024];
+                Array.Fill(chunk, (byte)'a');
+                for (int i = 0; i < 34; i++)
+                {
+                    fs.Write(chunk, 0, chunk.Length);
+                }
+                byte[] trailer = System.Text.Encoding.UTF8.GetBytes("\"}");
+                fs.Write(trailer, 0, trailer.Length);
+            }
+            session.StepProcessFrame(1.0 / 60.0);
+            session.Phase.Should().Be(HamrSessionPhase.Done);
+            var state2 = JsonSerializer.Deserialize<HamrStepState>(
+                File.ReadAllText(Path.Combine(_tempDir, "state_0002.json")),
+                HamrJson.SerializerOptions)!;
+            state2.Quit.Should().BeTrue();
+            state2.Events.Should().Contain(e => e.Contains("maximum size"));
+        }
+
         private sealed class FakeHamrHost : IHamrHost
         {
             private readonly FakeEinheriActor _actor;
             public List<HamrDevOp> AppliedDevOps { get; } = new List<HamrDevOp>();
             public string? LastCameraMode { get; private set; }
+            public float? LastCameraYawDeg { get; private set; }
+            public float? LastCameraPitchDeg { get; private set; }
             public int? QuitExitCode { get; private set; }
             public bool IsPaused { get; private set; } = true;
 
@@ -963,6 +1033,8 @@ namespace GameCult.Hamr.Tests
 
             public void SetCamera(float? yawDeg, float? pitchDeg, string? mode)
             {
+                LastCameraYawDeg = yawDeg;
+                LastCameraPitchDeg = pitchDeg;
                 LastCameraMode = mode;
             }
 

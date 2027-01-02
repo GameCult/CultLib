@@ -2008,6 +2008,165 @@ namespace GameCult.Einherjar.Tests
             planBuf[1].Should().Be((AffordanceHandle)cToClear);
         }
 
+        [Test]
+        public void Round3_UtilityCurves_VectorNormalizeOverflow_NanContactHealth_AndUtilityReadiness()
+        {
+            // 1. UtilityCurves: Inverse(NaN) == 0f and wide-range Normalize computes in double without +Inf span overflow.
+            UtilityCurves.Inverse(float.NaN).Should().Be(0f);
+            UtilityCurves.Inverse(float.NaN, slope: 2f, offset: 0.5f).Should().Be(0f);
+            UtilityCurves.Normalize(0f, -1e38f, 1e38f).Should().BeApproximately(0.5f, 1e-5f);
+            UtilityCurves.Normalize(5e37f, -1e38f, 1e38f).Should().BeApproximately(0.75f, 1e-5f);
+
+            // 2. BuiltinBrainHelpers.Sense: NaN HealthRatio on a hostile contact must NOT drop the contact.
+            var nanEnemy = new EinheriContact(
+                701UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                new Vector3(40f, 0f, 0f),
+                healthRatio: float.NaN,
+                threatScore: 0.5f,
+                isLiveSensed: true);
+            var obsNanEnemy = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX),
+                new[] { nanEnemy });
+            var utility = new UtilityEinherjarBrain();
+            utility.Reset(1, 1, 1);
+            TacticalIntent nanEnemyIntent = utility.Decide(in obsNanEnemy);
+            nanEnemyIntent.Kind.Should().BeOneOf(TacticalIntentKind.EngageTarget, TacticalIntentKind.OrbitOrFlank);
+            nanEnemyIntent.TargetHandle.Should().Be(701UL);
+
+            // 3. Huge finite vectors (>= 1e19f) must not overflow LengthSquared() to +Inf and yield NaN.
+            // Zone escape with huge EscapeDirection:
+            var hugeZoneObs = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX),
+                ReadOnlySpan<EinheriContact>.Empty,
+                new EinheriZonePressure(
+                    hasActiveZone: true,
+                    safeCenter: Vector3.Zero,
+                    safeRadius: 500f,
+                    signedDistanceToEdge: -10f,
+                    urgency: 0.9f,
+                    escapeDirection: new Vector3(1e20f, 0f, 1e20f)));
+            utility.Reset(1, 1, 1);
+            TacticalIntent zoneEscape = utility.Decide(in hugeZoneObs);
+            float.IsFinite(zoneEscape.TargetPosition.X).Should().BeTrue();
+            float.IsFinite(zoneEscape.TargetPosition.Z).Should().BeTrue();
+            zoneEscape.TargetPosition.X.Should().BeGreaterThan(0f);
+
+            // Ordnance evade with huge position offset:
+            var hugeOrdObs = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                new EinheriSelfState(new Vector3(1e20f, 0f, 0f), Vector3.Zero, Vector3.UnitX),
+                new[]
+                {
+                    new EinheriContact(700UL, EinheriContactKind.OrdnanceThreat, EinheriContactFlags.Visible, new Vector3(-1e20f, 0f, 0f), isLiveSensed: true)
+                });
+            TacticalIntent ordRetreat = utility.Decide(in hugeOrdObs);
+            float.IsFinite(ordRetreat.TargetPosition.X).Should().BeTrue();
+            float.IsFinite(ordRetreat.TargetPosition.Z).Should().BeTrue();
+
+            var goap = new GoapEinherjarBrain();
+            goap.Reset(1, 1, 1);
+            var hugeBlockerFeedback = EinheriExecutionFeedback.Blocked(
+                TacticalIntentKind.MoveTo,
+                targetHandle: 10UL,
+                failureReason: EinheriFailureReason.Obstructed,
+                blockerDirection: new Vector3(1e20f, 0f, 1e20f),
+                blockerDistanceM: 5f,
+                isTerminal: false);
+            var hugeBlockerObs = new EinheriObservation(
+                new EinheriTickContext(2, 1f / 60f, 0.1f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX),
+                ReadOnlySpan<EinheriContact>.Empty,
+                lastFeedback: hugeBlockerFeedback);
+            TacticalIntent goapFallback = goap.Decide(in hugeBlockerObs);
+            float.IsFinite(goapFallback.TargetPosition.X).Should().BeTrue();
+            float.IsFinite(goapFallback.TargetPosition.Z).Should().BeTrue();
+
+            // PolicyBrain RetreatAndRepair away from huge-coordinate hostile must remain finite.
+            var policySpec = new GameCult.Einherjar.Policy.EinherjarPolicySpec
+            {
+                Branches = new[]
+                {
+                    new GameCult.Einherjar.Policy.PolicyBranchSpec
+                    {
+                        Name = "retreat",
+                        Action = GameCult.Einherjar.Policy.PolicyActionSpec.RetreatAndRepair()
+                    }
+                }
+            };
+            GameCult.Einherjar.Policy.EinherjarPolicyCompiler.TryCompile(policySpec, out var policyCompiled, out _).Should().BeTrue();
+            var policyBrain = new GameCult.Einherjar.Policy.EinherjarPolicyBrain(policyCompiled);
+            policyBrain.Reset(1, 1, 1);
+            var hugeHostile = new EinheriContact(
+                702UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.CanEngage,
+                new Vector3(1e20f, 0f, 0f),
+                isLiveSensed: true);
+            var policyHugeObs = new EinheriObservation(
+                new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX),
+                new[] { hugeHostile });
+            TacticalIntent policyRetreat = policyBrain.Decide(in policyHugeObs);
+            policyRetreat.Kind.Should().Be(TacticalIntentKind.RetreatAndRepair);
+            float.IsFinite(policyRetreat.TargetPosition.X).Should().BeTrue();
+            float.IsFinite(policyRetreat.TargetPosition.Z).Should().BeTrue();
+
+            // 4. UtilityEinherjarBrain: critical hull / max heat / !CanFire must not dive into EngageEnemy over RetreatAndRepair.
+            var engagedSelf = new EinheriSelfState(
+                Vector3.Zero, Vector3.Zero, Vector3.UnitX,
+                healthRatio: 1.0f, heatOrResourceLoad: 0f, maxWeaponRange: 120f, preferredRange: 60f, canFire: true);
+            var closeEnemy = new EinheriContact(
+                703UL,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                new Vector3(60f, 0f, 0f),
+                healthRatio: 0.4f,
+                threatScore: 1.0f,
+                isLiveSensed: true);
+
+            // Commit to combat on tick 1 so commitment hysteresis is active.
+            utility.Reset(1, 1, 1);
+            utility.Decide(new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), engagedSelf, new[] { closeEnemy }))
+                .Kind.Should().BeOneOf(TacticalIntentKind.EngageTarget, TacticalIntentKind.OrbitOrFlank);
+
+            // Drop hull to critical 0.15 -> must switch to RetreatAndRepair despite commitment hysteresis.
+            var critSelf = new EinheriSelfState(
+                Vector3.Zero, Vector3.Zero, Vector3.UnitX,
+                healthRatio: 0.15f, heatOrResourceLoad: 0f, maxWeaponRange: 120f, preferredRange: 60f, canFire: true);
+            utility.Decide(new EinheriObservation(new EinheriTickContext(2, 1f / 60f, 0.1f, 1, 1, 1), critSelf, new[] { closeEnemy }))
+                .Kind.Should().Be(TacticalIntentKind.RetreatAndRepair);
+
+            // Reset & re-commit, then overheat to 0.96 -> must switch to RetreatAndRepair.
+            utility.Reset(1, 1, 1);
+            utility.Decide(new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), engagedSelf, new[] { closeEnemy }))
+                .Kind.Should().BeOneOf(TacticalIntentKind.EngageTarget, TacticalIntentKind.OrbitOrFlank);
+            var hotSelf = new EinheriSelfState(
+                Vector3.Zero, Vector3.Zero, Vector3.UnitX,
+                healthRatio: 1.0f, heatOrResourceLoad: 0.96f, maxWeaponRange: 120f, preferredRange: 60f, canFire: false);
+            utility.Decide(new EinheriObservation(new EinheriTickContext(2, 1f / 60f, 0.1f, 1, 1, 1), hotSelf, new[] { closeEnemy }))
+                .Kind.Should().Be(TacticalIntentKind.RetreatAndRepair);
+
+            // With !CanFire and nearby loot, unarmed bot prefers LootNearest over diving into EngageEnemy.
+            utility.Reset(1, 1, 1);
+            var unarmedSelf = new EinheriSelfState(
+                Vector3.Zero, Vector3.Zero, Vector3.UnitX,
+                healthRatio: 1.0f, heatOrResourceLoad: 0f, maxWeaponRange: 120f, preferredRange: 60f, canFire: false);
+            var nearbyLoot = new EinheriContact(
+                704UL,
+                EinheriContactKind.LootDrop,
+                EinheriContactFlags.Visible,
+                new Vector3(15f, 0f, 0f),
+                valueScore: 0.9f,
+                lootCategory: EinheriLootFilter.Weapon,
+                isLiveSensed: true);
+            utility.Decide(new EinheriObservation(new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1), unarmedSelf, new[] { closeEnemy, nearbyLoot }))
+                .Kind.Should().Be(TacticalIntentKind.LootNearest);
+        }
+
         private enum PlanTestState { A, B, C, Clear }
         private enum PlanTestVerb { DirectToC, StepB, StepC, ClearFromC }
 

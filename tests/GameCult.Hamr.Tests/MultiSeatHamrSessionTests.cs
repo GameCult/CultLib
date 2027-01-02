@@ -2428,6 +2428,123 @@ namespace GameCult.Hamr.Tests
             }
         }
 
+        [Test]
+        public void MultiSeat_Round3_TimedOutHoldCompileErrorRecovery_AbortedFrameCleanup_AndHamrStepPy()
+        {
+            // 1. TimedOutHold + non-terminating PolicyCompileError must restore TimedOutHold seat to Active (not strand it).
+            {
+                string dir = Path.Combine(_tempDir, "r3_timeout_compile_recover");
+                var host = CreateTwoSeatHost();
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.None,
+                        EnableVideoEncoding = false,
+                        SeatCommandTimeoutSec = 0.5,
+                        SeatTimeoutPolicy = HamrSeatTimeoutPolicy.HoldOnce
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                // Alpha submits an invalid policy; beta misses the 0.5s barrier timeout (HoldOnce -> TimedOutHold).
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand { DurationS = 0.1, PolicySource = "invalid syntax @@@" });
+                session.StepProcessFrame(0.6);
+
+                // Alpha got PolicyCompileError on step 1; beta got NO snapshot (window never ran) and must be Active again!
+                HamrStepState alpha1 = ReadSeatState(session, "alpha", 1);
+                alpha1.WindowEndReason.Should().Be(HamrWindowEndReason.PolicyCompileError);
+                File.Exists(Path.Combine(session.GetSeatDir("beta"), "state_0001.json")).Should().BeFalse();
+
+                // Now BOTH alpha (step 2) and beta (step 1) submit valid commands and advance together!
+                WriteSeatCmd(session, "alpha", 2, new HamrStepCommand { Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }, DurationS = 0.1 });
+                WriteSeatCmd(session, "beta", 1, new HamrStepCommand { Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }, DurationS = 0.1 });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                HamrStepState alpha2 = ReadSeatState(session, "alpha", 2);
+                HamrStepState beta1 = ReadSeatState(session, "beta", 1);
+                alpha2.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+                beta1.WindowEndReason.Should().Be(HamrWindowEndReason.DurationElapsed);
+                beta1.SeatStatus.Should().Be(HamrSeatStatus.Active);
+            }
+
+            // 2. ClearCompletedWindowState cleans up aborted frames_NNNN/ PNG dirs on reset/rewind when KeepFramePngs == false.
+            {
+                string dir = Path.Combine(_tempDir, "r3_reset_frame_cleanup");
+                var alpha = new FakePrivilegedHamrSeat("alpha", actorId: 1u, teamId: 1u, allowDirectorOps: true);
+                var beta = new FakeHamrSeat("beta", actorId: 2u, teamId: 2u);
+                var host = new FakeFullMultiSeatHost(new[] { alpha, beta });
+                var session = new HamrSession(
+                    host,
+                    new HamrSessionOptions(dir)
+                    {
+                        DefaultCaptureMode = HamrCaptureMode.VideoAndFrame,
+                        DefaultCaptureFps = 10.0,
+                        EnableVideoEncoding = true,
+                        WindowEndSettleFrames = 0,
+                        KeepFramePngs = false
+                    },
+                    EinherjarRegistry.Default,
+                    new FfmpegFrameRecorder(probeOnInit: false));
+                session.BeginSession();
+
+                // Beta enters auto_hold for 10s (creating frames_0001/ PNGs during step 1 sub-window); alpha runs 0.2s.
+                WriteSeatCmd(session, "alpha", 1, new HamrStepCommand { Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }, DurationS = 0.2 });
+                WriteSeatCmd(session, "beta", 1, new HamrStepCommand { Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }, DurationS = 10.0, AutoHold = true });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+
+                string betaFramesDir = Path.Combine(session.GetSeatDir("beta"), "frames_0001");
+                Directory.Exists(betaFramesDir).Should().BeTrue("holding seat should have captured sequence frames");
+
+                // Alpha triggers scenario reset on step 2 -> aborted beta frames_0001/ must be cleaned up!
+                WriteSeatCmd(session, "alpha", 2, new HamrStepCommand { Mode = HamrMode.Intent, Intent = new HamrIntentDto { Kind = TacticalIntentKind.Hold }, DurationS = 0.1, ScenarioPath = "arena.json" });
+                PumpStep(session, host, simDt: 1.0 / 60.0);
+                Directory.Exists(betaFramesDir).Should().BeFalse("KeepFramePngs=false must clean aborted frames_0001 on reset/scenario");
+            }
+
+            // 3. hamr_step.py: --step <= 0, --boost with action_mask: null, and _wait_json fast-fail on terminal state / persistent invalid JSON.
+            {
+                string scriptPath = LocateHamrStepPy();
+                string pyDir = Path.Combine(_tempDir, "r3_steppy");
+                Directory.CreateDirectory(pyDir);
+                File.WriteAllText(Path.Combine(pyDir, "ready.json"), "{\"step\":0}");
+
+                // --step 0 and --step -1 rejected with exit code 2
+                var step0 = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --step 0 --duration 0");
+                step0.ExitCode.Should().Be(2);
+                step0.StdErr.Should().Contain("--step");
+                RunPython(scriptPath, $"--session-dir \"{pyDir}\" --step -3 --duration 0").ExitCode.Should().Be(2);
+
+                // --boost with "action_mask": null must succeed (sets action_mask = 1)
+                File.WriteAllText(Path.Combine(pyDir, "state_0001.json"), "{\"step\":1}");
+                var boostNull = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --step 1 --boost --cmd-json \"{{\\\"raw\\\":{{\\\"action_mask\\\":null}}}}\" --duration 0");
+                boostNull.ExitCode.Should().Be(0, boostNull.StdErr);
+                using (var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(pyDir, "cmd_0001.json"))))
+                {
+                    doc.RootElement.GetProperty("raw").GetProperty("action_mask").GetInt32().Should().Be(1);
+                }
+
+                // _wait_json fails fast when prior state_0001.json is forfeited (does NOT wait full --timeout 10s)
+                File.WriteAllText(Path.Combine(pyDir, "state_0001.json"), "{\"step\":1,\"seat_status\":\"forfeited\"}");
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var forfeitedRes = RunPython(scriptPath, $"--session-dir \"{pyDir}\" --step 2 --duration 0 --timeout 10");
+                sw.Stop();
+                forfeitedRes.ExitCode.Should().NotBe(0);
+                sw.Elapsed.TotalSeconds.Should().BeLessThan(3.0, "waiting on forfeited seat must fail fast");
+
+                // _wait_json fails fast on persistent invalid JSON (does NOT wait full --timeout 10s)
+                string badDir = Path.Combine(_tempDir, "r3_steppy_badjson");
+                Directory.CreateDirectory(badDir);
+                File.WriteAllText(Path.Combine(badDir, "ready.json"), "{not valid json");
+                sw.Restart();
+                var badJsonRes = RunPython(scriptPath, $"--session-dir \"{badDir}\" --schema --timeout 10");
+                sw.Stop();
+                badJsonRes.ExitCode.Should().NotBe(0);
+                sw.Elapsed.TotalSeconds.Should().BeLessThan(3.0, "persistent invalid JSON must fail fast");
+            }
+        }
+
         private static FakeMultiSeatHost CreateTwoSeatHost()
         {
             var alpha = new FakeHamrSeat("alpha", actorId: 10u, teamId: 1u);

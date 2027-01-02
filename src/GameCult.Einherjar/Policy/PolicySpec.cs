@@ -700,6 +700,7 @@ namespace GameCult.Einherjar.Policy
             public byte Index;
             public string Name = string.Empty;
             public PolicyBranchSpec Spec = null!;
+            public ulong EffectivePinnedHandle;
             public int[] ChildIndices = Array.Empty<int>();
         }
 
@@ -733,6 +734,7 @@ namespace GameCult.Einherjar.Policy
                 if (!CollectBranch(
                         spec.Branches[i],
                         depth: 1,
+                        inheritedPinnedHandle: 0UL,
                         flatBranches,
                         branchIndexMap,
                         out int rootIdx,
@@ -828,7 +830,7 @@ namespace GameCult.Einherjar.Policy
                     ? new CompiledPolicyAction(bSpec.Action!)
                     : default;
 
-                pinnedHandles[i] = bSpec.PinnedHandle;
+                pinnedHandles[i] = draft.EffectivePinnedHandle;
                 compiledBranches[i] = new CompiledPolicyBranch(
                     draft.Index,
                     draft.Name,
@@ -858,6 +860,7 @@ namespace GameCult.Einherjar.Policy
         private static bool CollectBranch(
             PolicyBranchSpec? branch,
             int depth,
+            ulong inheritedPinnedHandle,
             List<FlatBranchDraft> flatBranches,
             Dictionary<string, byte> branchIndexMap,
             out int branchIndex,
@@ -1010,12 +1013,14 @@ namespace GameCult.Einherjar.Policy
             byte idx = (byte)flatBranches.Count;
             branchIndex = idx;
             branchIndexMap[name] = idx;
+            ulong effectivePinnedHandle = branch.PinnedHandle != 0UL ? branch.PinnedHandle : inheritedPinnedHandle;
 
             var draft = new FlatBranchDraft
             {
                 Index = idx,
                 Name = name,
-                Spec = branch
+                Spec = branch,
+                EffectivePinnedHandle = effectivePinnedHandle
             };
             flatBranches.Add(draft);
 
@@ -1027,6 +1032,7 @@ namespace GameCult.Einherjar.Policy
                     if (!CollectBranch(
                             branch.Branches[i],
                             depth + 1,
+                            effectivePinnedHandle,
                             flatBranches,
                             branchIndexMap,
                             out int childIdx,

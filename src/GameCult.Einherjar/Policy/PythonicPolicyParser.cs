@@ -2472,7 +2472,18 @@ namespace GameCult.Einherjar.Policy
                 uint ontId = (uint)(packed >> 32);
                 ushort archId = (ushort)((packed >> 16) & 0xFFFFUL);
                 ushort affIdx = (ushort)(packed & 0xFFFFUL);
-                handle = new AffordanceHandle(ontId, archId, affIdx);
+                if (ontId == 0u || archId == 0 || affIdx == 0)
+                {
+                    error = $"Invalid numeric affordance handle '{t}': OntologyId, ArchetypeId, and AffordanceIndex must be non-zero.";
+                    return false;
+                }
+                var candidate = new AffordanceHandle(ontId, archId, affIdx);
+                if (ontology != null && !ontology.ContainsAffordance(candidate))
+                {
+                    error = $"Affordance handle '{t}' does not exist in the provided SmartObjectOntology.";
+                    return false;
+                }
+                handle = candidate;
                 return true;
             }
 

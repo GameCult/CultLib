@@ -1306,15 +1306,32 @@ namespace GameCult.Hamr
                 {
                     return liveCmp;
                 }
-                float da = Vector3.DistanceSquared(selfPos, ca.Position);
-                float db = Vector3.DistanceSquared(selfPos, cb.Position);
-                int distCmp = da.CompareTo(db);
-                if (distCmp != 0)
+                double da = DistanceSqFiniteOrNan(selfPos, ca.Position);
+                double db = DistanceSqFiniteOrNan(selfPos, cb.Position);
+                bool fa = double.IsFinite(da);
+                bool fb = double.IsFinite(db);
+                if (fa != fb)
                 {
-                    return distCmp;
+                    return fb.CompareTo(fa);
+                }
+                if (fa)
+                {
+                    int distCmp = da.CompareTo(db);
+                    if (distCmp != 0)
+                    {
+                        return distCmp;
+                    }
                 }
                 return ca.HandleId.CompareTo(cb.HandleId);
             });
+
+            static double DistanceSqFiniteOrNan(Vector3 a, Vector3 b)
+            {
+                double dx = (double)a.X - b.X;
+                double dy = (double)a.Y - b.Y;
+                double dz = (double)a.Z - b.Z;
+                return dx * dx + dy * dy + dz * dz;
+            }
 
             SmartObjectOntology? resolvedOntology = ontology ?? summary.Ontology;
             int take = maxContacts > 0 ? Math.Min(maxContacts, indices.Count) : 0;

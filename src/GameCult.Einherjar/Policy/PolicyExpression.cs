@@ -2367,12 +2367,18 @@ namespace GameCult.Einherjar.Policy
             private bool ParseEquality()
             {
                 if (!ParseRelational()) return false;
-                while (Current.Kind == TokenKind.Eq || Current.Kind == TokenKind.Ne)
+                if (Current.Kind == TokenKind.Eq || Current.Kind == TokenKind.Ne)
                 {
                     TokenKind kind = Current.Kind;
                     int off = Current.Start;
                     _pos++;
                     if (!ParseRelational()) return false;
+                    if (Current.Kind == TokenKind.Eq || Current.Kind == TokenKind.Ne)
+                    {
+                        return Fail(
+                            "Chained equality comparisons (e.g. 'a == b == c') are not supported; combine comparisons explicitly with 'and' / '&&'.",
+                            Current.Start);
+                    }
                     PolicyOpCode op = kind == TokenKind.Eq ? PolicyOpCode.Eq : PolicyOpCode.Ne;
                     if (!Emit(new PolicyOp(op), pops: 2, pushes: 1, off)) return false;
                 }
@@ -2382,13 +2388,20 @@ namespace GameCult.Einherjar.Policy
             private bool ParseRelational()
             {
                 if (!ParseAdditive()) return false;
-                while (Current.Kind == TokenKind.Lt || Current.Kind == TokenKind.Le ||
-                       Current.Kind == TokenKind.Gt || Current.Kind == TokenKind.Ge)
+                if (Current.Kind == TokenKind.Lt || Current.Kind == TokenKind.Le ||
+                    Current.Kind == TokenKind.Gt || Current.Kind == TokenKind.Ge)
                 {
                     TokenKind kind = Current.Kind;
                     int off = Current.Start;
                     _pos++;
                     if (!ParseAdditive()) return false;
+                    if (Current.Kind == TokenKind.Lt || Current.Kind == TokenKind.Le ||
+                        Current.Kind == TokenKind.Gt || Current.Kind == TokenKind.Ge)
+                    {
+                        return Fail(
+                            "Chained relational comparisons (e.g. 'a < b < c') are not supported; combine comparisons explicitly with 'and' / '&&'.",
+                            Current.Start);
+                    }
                     PolicyOpCode op = kind switch
                     {
                         TokenKind.Lt => PolicyOpCode.Lt,

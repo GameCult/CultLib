@@ -1247,6 +1247,17 @@ namespace GameCult.Einherjar
             return true;
         }
 
+        internal bool ContainsAffordance(AffordanceHandle handle)
+        {
+            if (!handle.IsValid ||
+                handle.OntologyId != OntologyId ||
+                handle.AffordanceIndex > _affordances.Length)
+            {
+                return false;
+            }
+            return _affordances[handle.AffordanceIndex - 1].Handle == handle;
+        }
+
         /// <summary>Returns the role definitions attached to <paramref name="handle"/>.</summary>
         public bool TryGetAffordanceRoles(AffordanceHandle handle, out ReadOnlySpan<SmartObjectRoleDef> roles)
         {
