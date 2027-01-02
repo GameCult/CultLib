@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -236,22 +237,10 @@ public sealed class CultMeshGameSessionTests
             PeerCatalog = peers
         });
 
-        using var defaultClient = new Client(ClientSecurityOptions.Development());
+        using var defaultClient = new RudpSessionAuthClient(node.Server.Port, ServerSecurityOptions.Development(), node.Server.ConnectionId);
         var defaultErrorTcs = new TaskCompletionSource<CultNetErrorMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         defaultClient.OnCultNet<CultNetErrorMessage>(err => defaultErrorTcs.TrySetResult(err));
-        defaultClient.Connect("127.0.0.1", node.Server.Port);
-        var defaultDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (!defaultClient.Connected && DateTime.UtcNow < defaultDeadline)
-        {
-            await Task.Delay(10);
-        }
-        defaultClient.Connected.Should().BeTrue();
-        defaultClient.Register("w1@example.test", "witness1", "StrongPass!1");
-        while (!defaultClient.Verified && DateTime.UtcNow < defaultDeadline)
-        {
-            await Task.Delay(10);
-        }
-        defaultClient.Verified.Should().BeTrue();
+        await defaultClient.RegisterAndAwaitVerifiedAsync("w1@example.test", "witness1", "StrongPass!1");
 
         defaultClient.SendCultNet(new CultNetSimulationObservationMessage
         {
@@ -288,42 +277,18 @@ public sealed class CultMeshGameSessionTests
                 CultMeshSystemClock.Instance)
         });
 
-        using var client = new Client(ClientSecurityOptions.Development());
+        using var client = new RudpSessionAuthClient(node.Server.Port, ServerSecurityOptions.Development(), node.Server.ConnectionId);
         var errorTcs = new TaskCompletionSource<CultNetErrorMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var candidateTcs = new TaskCompletionSource<CultNetSimulationConsensusCandidateMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         client.OnCultNet<CultNetErrorMessage>(err => errorTcs.TrySetResult(err));
         client.OnCultNet<CultNetSimulationConsensusCandidateMessage>(cand => candidateTcs.TrySetResult(cand));
-
-        client.Connect("127.0.0.1", node.Server.Port);
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
-        while (!client.Connected && DateTime.UtcNow < deadline)
-        {
-            await Task.Delay(10);
-        }
-        client.Connected.Should().BeTrue();
-        client.Register("w2@example.test", "authorized-witness", "StrongPass!2");
-        while (!client.Verified && DateTime.UtcNow < deadline)
-        {
-            await Task.Delay(10);
-        }
-        client.Verified.Should().BeTrue();
+        await client.RegisterAndAwaitVerifiedAsync("w2@example.test", "authorized-witness", "StrongPass!2");
 
         // 1. Authenticated peer trying to impersonate another witness is rejected (witness spoofing blocked).
-        using var spoofClient = new Client(ClientSecurityOptions.Development());
+        using var spoofClient = new RudpSessionAuthClient(node.Server.Port, ServerSecurityOptions.Development(), node.Server.ConnectionId);
         var spoofErrorTcs = new TaskCompletionSource<CultNetErrorMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         spoofClient.OnCultNet<CultNetErrorMessage>(err => spoofErrorTcs.TrySetResult(err));
-        spoofClient.Connect("127.0.0.1", node.Server.Port);
-        while (!spoofClient.Connected && DateTime.UtcNow < deadline)
-        {
-            await Task.Delay(10);
-        }
-        spoofClient.Connected.Should().BeTrue();
-        spoofClient.Register("spoof@example.test", "rogue-witness", "StrongPass!3");
-        while (!spoofClient.Verified && DateTime.UtcNow < deadline)
-        {
-            await Task.Delay(10);
-        }
-        spoofClient.Verified.Should().BeTrue();
+        await spoofClient.RegisterAndAwaitVerifiedAsync("spoof@example.test", "rogue-witness", "StrongPass!3");
 
         spoofClient.SendCultNet(new CultNetSimulationObservationMessage
         {
@@ -518,6 +483,119 @@ public sealed class CultMeshGameSessionTests
         {
             cts.Cancel();
             pollThread.Join();
+        }
+    }
+
+    private sealed class RudpSessionAuthClient : IDisposable
+    {
+        private static readonly MessagePackSerializerOptions LegacyOptions =
+            MessagePackSerializer.DefaultOptions.WithSecurity(MessagePackSecurity.UntrustedData);
+        private readonly ServerSecurityOptions _security;
+        private readonly Socket _socket;
+        private readonly CultNetRudpSocketTransportConnection _transport;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Thread _pumpThread;
+        private readonly ConcurrentDictionary<Type, Delegate> _schemaHandlers = new();
+        private readonly TaskCompletionSource<bool> _verifiedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public RudpSessionAuthClient(int port, ServerSecurityOptions security, uint connectionId)
+        {
+            _security = security;
+            _socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            _socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            _socket.ReceiveTimeout = 20;
+            _transport = new CultNetRudpSocketTransportConnection(new CultNetRudpSocketTransportOptions
+            {
+                RuntimeId = "game-session-test-client",
+                Mode = CultNetRudpSocketMode.Client,
+                Socket = _socket,
+                RemoteEndPoint = new IPEndPoint(IPAddress.Loopback, port),
+                ConnectionId = connectionId,
+                TransportId = "schema-rudp",
+                MaxFragmentBytes = 1024,
+                ResendDelayMs = 25
+            });
+            _transport.ConnectAndWait("game-session-test-client", TimeSpan.FromSeconds(5)).Should().BeTrue();
+
+            _pumpThread = new Thread(() =>
+            {
+                try
+                {
+                    while (!_cts.IsCancellationRequested)
+                    {
+                        var consumed = 0;
+                        while (consumed < 64 && _transport.TryReceiveOnce(out var frame))
+                        {
+                            consumed++;
+                            if (frame == null || !string.Equals(frame.ChannelId, "schema", StringComparison.Ordinal))
+                                continue;
+
+                            var classified = CultNetFrameClassifier.Decode(frame.Payload);
+                            if (string.Equals(classified.ChannelId, "schema", StringComparison.Ordinal))
+                            {
+                                var msg = CultNetFrameClassifier.DecodeSchema(classified);
+                                if (_schemaHandlers.TryGetValue(msg.GetType(), out var del))
+                                    del.DynamicInvoke(msg);
+                            }
+                            else if (string.Equals(classified.ChannelId, "legacy", StringComparison.Ordinal))
+                            {
+                                var legacy = CultNetFrameClassifier.DecodeLegacy(classified);
+                                if (legacy is LoginSuccessMessage login)
+                                {
+                                    var token = Secret.DecryptString(login.Session, login.Nonce, _security);
+                                    if (!string.IsNullOrEmpty(token)) _verifiedTcs.TrySetResult(true);
+                                }
+                            }
+                        }
+                        _transport.PollResends();
+                        if (_transport.DisconnectReason != null) break;
+                        if (consumed == 0) Thread.Sleep(1);
+                    }
+                }
+                catch (ObjectDisposedException) when (_cts.IsCancellationRequested) { }
+                catch (SocketException) when (_cts.IsCancellationRequested) { }
+            }) { IsBackground = true };
+            _pumpThread.Start();
+        }
+
+        public void OnCultNet<T>(Action<T> handler) where T : ICultNetSchemaMessage =>
+            _schemaHandlers.AddOrUpdate(typeof(T), handler, (_, cur) => Delegate.Combine(cur, handler)!);
+
+        public async Task RegisterAndAwaitVerifiedAsync(string email, string username, string password)
+        {
+            var nonce = Secret.NewNonce;
+            var msg = new RegisterMessage
+            {
+                Nonce = nonce,
+                Name = Secret.EncryptString(username, Secret.DeriveFieldNonce(nonce, "register.name"), _security) ?? Array.Empty<byte>(),
+                Email = Secret.EncryptString(email, Secret.DeriveFieldNonce(nonce, "register.email"), _security) ?? Array.Empty<byte>(),
+                Password = Secret.EncryptString(password, Secret.DeriveFieldNonce(nonce, "register.password"), _security) ?? Array.Empty<byte>()
+            };
+            _transport.SendSchema(MessagePackSerializer.Serialize<Message>(msg, LegacyOptions));
+            var ok = await _verifiedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            ok.Should().BeTrue();
+        }
+
+        public void SendCultNet<T>(T message) where T : ICultNetSchemaMessage =>
+            _transport.SendSchemaMessage(message);
+
+        public void Disconnect()
+        {
+            if (_transport.Connected)
+            {
+                try { _transport.Disconnect(); }
+                catch (SocketException) { }
+                catch (ObjectDisposedException) { }
+            }
+        }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            Disconnect();
+            _transport.Dispose();
+            if (_pumpThread != Thread.CurrentThread) _pumpThread.Join(TimeSpan.FromMilliseconds(250));
+            _cts.Dispose();
         }
     }
 

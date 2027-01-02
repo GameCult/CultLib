@@ -6,9 +6,9 @@ using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using GameCult.Caching;
-using LiteNetLib;
 using NUnit.Framework;
 using R3;
 using static GameCult.Networking.Tests.NetworkingTests;
@@ -72,7 +72,7 @@ namespace GameCult.Networking.Tests
                 Shards =
                 [
                     new CultNetShardDescriptor(ShardId, "primary", epoch: 1, isPrimary: primary, schemaIds: [schemaId],
-                        primaryEndpoints: primary ? null : ["cultnet://runtime-owner:3075"])
+                        primaryEndpoints: primary ? null : ["rudp://runtime-owner:3075"])
                 ]
             });
             var host = new Server(cache, ServerSecurityOptions.Development());
@@ -268,37 +268,34 @@ namespace GameCult.Networking.Tests
             Assert.That(CultNetErrorMessage.ForRemoteWriteRefused(request, null).Error, Is.EqualTo("write_not_authorized"));
         }
 
-        // A real LiteNetLib pair on loopback with both sockets bound to ephemeral ports (Server and Client bind fixed ports,
-        // which a parallel suite cannot share). The server side is a real NetPeer wrapped as the CultNetServerPeer the handlers
-        // answer; the client side decodes what arrives on the wire with the production schema decoder.
+        // A real RUDP pair on loopback with both sockets bound to ephemeral ports (which a parallel suite can share).
+        // The server side is a real Server peer wrapped as the CultNetServerPeer the handlers answer; the client side
+        // decodes what arrives on the wire with the production RUDP schema client.
         private sealed class WirePair : IDisposable
         {
-            private readonly NetManager _serverManager;
-            private readonly NetManager _clientManager;
+            private readonly Server _server;
+            private readonly RudpCultNetSchemaClient _client;
             public CultNetServerPeer Peer { get; }
             public ConcurrentQueue<CultNetErrorMessage> Errors { get; } = new();
 
             public WirePair()
             {
-                var serverListener = new EventBasedNetListener();
-                _serverManager = new NetManager(serverListener) { UnsyncedEvents = true };
-                var clientListener = new EventBasedNetListener();
-                _clientManager = new NetManager(clientListener) { UnsyncedEvents = true };
-                var connected = new TaskCompletionSource<NetPeer>(TaskCreationOptions.RunContinuationsAsynchronously);
-                serverListener.ConnectionRequestEvent += request => request.AcceptIfKey("rwa-wire");
-                serverListener.PeerConnectedEvent += serverSide => connected.TrySetResult(serverSide);
-                var decoder = new LiteNetLibTransportConnection();
-                clientListener.NetworkReceiveEvent += (_, reader, _, _) =>
+                _server = new Server(new CultCache(), ServerSecurityOptions.Development()) { Port = 0 };
+                _server.Start();
+                _client = new RudpCultNetSchemaClient("rwa-wire", _server.ConnectionId);
+                _client.OnCultNet<CultNetErrorMessage>(error => Errors.Enqueue(error));
+                _client.Connect("127.0.0.1", _server.Port);
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+                while ((!_client.Connected || _server.Transport!.Peers.Count == 0 || !_server.Transport.Peers.Single().Connected) &&
+                       DateTime.UtcNow < deadline)
                 {
-                    var frame = decoder.Receive(reader.GetRemainingBytes());
-                    if (LiteNetLibTransportConnection.DecodeSchema(frame) is CultNetErrorMessage error) Errors.Enqueue(error);
-                };
-                _serverManager.Start(0);
-                _clientManager.Start(0);
-                _clientManager.Connect("127.0.0.1", _serverManager.LocalPort, "rwa-wire");
-                if (!connected.Task.Wait(TimeSpan.FromSeconds(10))) Assert.Fail("the wire pair did not connect");
-                var serverPeer = connected.Task.Result;
-                Peer = new CultNetServerPeer(serverPeer, new LiteNetLibTransportConnection(serverPeer));
+                    Thread.Sleep(5);
+                }
+                if (!_client.Connected || _server.Transport!.Peers.Count == 0)
+                {
+                    Assert.Fail("the wire pair did not connect");
+                }
+                Peer = _server.GetPeerContext(_server.Transport.Peers.Single());
             }
 
             public async Task<CultNetErrorMessage> NextErrorAsync()
@@ -316,8 +313,8 @@ namespace GameCult.Networking.Tests
 
             public void Dispose()
             {
-                _clientManager.Stop();
-                _serverManager.Stop();
+                _client.Dispose();
+                _server.Dispose();
             }
         }
 

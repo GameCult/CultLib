@@ -3,16 +3,17 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using GameCult.Caching;
-using LiteNetLib;
 using NUnit.Framework;
 using static GameCult.Networking.Tests.NetworkingTests;
 
 namespace GameCult.Networking.Tests
 {
-    // The receipt server on a real socket: Server.Start on an ephemeral loopback port and real LiteNetLib clients. The
+    // The receipt server on a real socket: Server.Start on an ephemeral loopback port and real RUDP clients. The
     // handler-level tests (CultNetWriteReceiptServerTests) hand frames to the handlers; only a running server decides what
     // a frame that does not decode is answered with.
     public sealed class CultNetWriteReceiptLoopbackTests
@@ -24,36 +25,89 @@ namespace GameCult.Networking.Tests
 
         private sealed class Client : IDisposable
         {
-            private readonly NetManager _manager;
-            private readonly NetPeer _peer;
+            private readonly Socket _socket;
+            private readonly CultNetRudpSocketTransportConnection _transport;
+            private readonly CancellationTokenSource _cts = new();
+            private readonly Thread _pumpThread;
             private readonly BlockingCollection<ICultNetSchemaMessage> _received = new();
             public int Closed;
 
-            public Client(int port, string key)
+            public Client(int port, uint connectionId)
             {
-                var listener = new EventBasedNetListener();
-                var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var decoder = new LiteNetLibTransportConnection();
-                listener.PeerConnectedEvent += _ => connected.TrySetResult(true);
-                listener.PeerDisconnectedEvent += (_, _) => Interlocked.Increment(ref Closed);
-                listener.NetworkReceiveEvent += (_, reader, _, _) =>
-                    _received.Add(LiteNetLibTransportConnection.DecodeSchema(decoder.Receive(reader.GetRemainingBytes())));
-                _manager = new NetManager(listener) { UnsyncedEvents = true };
-                _manager.Start(0);
-                _peer = _manager.Connect("127.0.0.1", port, key);
-                if (!connected.Task.Wait(Cap)) Assert.Fail("the client did not connect");
+                _socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                _socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                _socket.ReceiveTimeout = 20;
+                _transport = new CultNetRudpSocketTransportConnection(new CultNetRudpSocketTransportOptions
+                {
+                    RuntimeId = "loopback-client",
+                    Mode = CultNetRudpSocketMode.Client,
+                    Socket = _socket,
+                    RemoteEndPoint = new IPEndPoint(IPAddress.Loopback, port),
+                    ConnectionId = connectionId,
+                    TransportId = "schema-rudp",
+                    MaxFragmentBytes = 1024,
+                    ResendDelayMs = 25
+                });
+                if (!_transport.ConnectAndWait("loopback-client", Cap))
+                    Assert.Fail("the client did not connect");
+
+                _pumpThread = new Thread(Pump)
+                {
+                    IsBackground = true,
+                    Name = "WriteReceiptLoopbackTest client pump"
+                };
+                _pumpThread.Start();
+            }
+
+            private void Pump()
+            {
+                try
+                {
+                    while (!_cts.IsCancellationRequested)
+                    {
+                        var consumed = 0;
+                        while (consumed < 64 && _transport.TryReceiveOnce(out var frame))
+                        {
+                            consumed++;
+                            if (frame != null && string.Equals(frame.ChannelId, "schema", StringComparison.Ordinal))
+                                _received.Add(CultNetFrameClassifier.DecodeSchema(CultNetFrameClassifier.Decode(frame.Payload)));
+                        }
+                        _transport.PollResends();
+                        if (_transport.DisconnectReason != null)
+                        {
+                            Interlocked.Increment(ref Closed);
+                            break;
+                        }
+                        if (consumed == 0) Thread.Sleep(1);
+                    }
+                }
+                catch (ObjectDisposedException) when (_cts.IsCancellationRequested)
+                {
+                }
+                catch (SocketException) when (_cts.IsCancellationRequested)
+                {
+                }
             }
 
             public void Send<T>(T message) where T : ICultNetSchemaMessage =>
-                _peer.Send(CultNetSchemaMessageSerialization.Serialize(message), DeliveryMethod.ReliableOrdered);
+                _transport.SendSchemaMessage(message);
 
             public void SendUnreliable<T>(T message) where T : ICultNetSchemaMessage =>
-                _peer.Send(CultNetSchemaMessageSerialization.Serialize(message), DeliveryMethod.Unreliable);
+                Send(message, reliable: false, ordered: false, sequenced: false);
 
-            public void Send<T>(T message, DeliveryMethod method) where T : ICultNetSchemaMessage =>
-                _peer.Send(CultNetSchemaMessageSerialization.Serialize(message), method);
+            public void Send<T>(T message, bool reliable, bool ordered, bool sequenced) where T : ICultNetSchemaMessage =>
+                _transport.Send(
+                    "schema",
+                    CultNetSchemaMessageSerialization.Serialize(message),
+                    new CultNetRudpSendOptions
+                    {
+                        Reliable = reliable,
+                        Ordered = ordered,
+                        Sequenced = sequenced,
+                        NowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                    });
 
-            public void SendRaw(byte[] bytes) => _peer.Send(bytes, DeliveryMethod.ReliableOrdered);
+            public void SendRaw(byte[] bytes) => _transport.SendSchema(bytes);
 
             public T Next<T>() where T : ICultNetSchemaMessage
             {
@@ -70,7 +124,16 @@ namespace GameCult.Networking.Tests
 
             public void Dispose()
             {
-                _manager.Stop();
+                _cts.Cancel();
+                if (_transport.Connected)
+                {
+                    try { _transport.Disconnect(); }
+                    catch (SocketException) { }
+                    catch (ObjectDisposedException) { }
+                }
+                _transport.Dispose();
+                if (_pumpThread != Thread.CurrentThread) _pumpThread.Join(TimeSpan.FromMilliseconds(250));
+                _cts.Dispose();
                 _received.Dispose();
             }
         }
@@ -110,7 +173,7 @@ namespace GameCult.Networking.Tests
                 return new Running { Server = server, Cache = cache, Database = database, SchemaId = schemaId, _databaseServer = databaseServer };
             }
 
-            public Client Connect() => new(Server.Port, ServerSecurityOptions.Development().ConnectionKey);
+            public Client Connect() => new(Server.Port, Server.ConnectionId);
 
             public CultNetDocumentPutRawMessage PutOf(string id, CultRecordKey key, string text)
             {
@@ -211,19 +274,19 @@ namespace GameCult.Networking.Tests
 
         // write-receipt.md, Reliable channel only: reliable and not sequenced. Reliable ordered and unordered qualify; reliable
         // sequenced does not, and nor does any unreliable method.
-        [TestCase(DeliveryMethod.ReliableSequenced, true)]
-        [TestCase(DeliveryMethod.Sequenced, true)]
-        [TestCase(DeliveryMethod.Unreliable, true)]
-        [TestCase(DeliveryMethod.ReliableUnordered, false)]
-        [TestCase(DeliveryMethod.ReliableOrdered, false)]
-        public async Task OnlyAReliableNonSequencedChannelCarriesAWriteOfAReceiptPeer(DeliveryMethod method, bool refused)
+        [TestCase(true, false, true, true, TestName = "ReliableSequencedIsRefused")]
+        [TestCase(false, false, true, true, TestName = "UnreliableSequencedIsRefused")]
+        [TestCase(false, false, false, true, TestName = "UnreliableUnorderedIsRefused")]
+        [TestCase(true, false, false, false, TestName = "ReliableUnorderedIsAdmitted")]
+        [TestCase(true, true, false, false, TestName = "ReliableOrderedIsAdmitted")]
+        public async Task OnlyAReliableNonSequencedChannelCarriesAWriteOfAReceiptPeer(bool reliable, bool ordered, bool sequenced, bool refused)
         {
             using var running = Running.Start();
             using var client = running.Connect();
             client.Send(HelloOf(BothFrames));
             client.Next<CultNetHelloMessage>();
 
-            client.Send(running.PutOf("c1", KeyA, "text"), method);
+            client.Send(running.PutOf("c1", KeyA, "text"), reliable, ordered, sequenced);
 
             if (refused)
             {

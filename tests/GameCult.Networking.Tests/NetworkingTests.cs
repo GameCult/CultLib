@@ -210,7 +210,6 @@ namespace GameCult.Networking.Tests
         [Test]
         public void MessageSerialization_RoundTrips_KnownMessageUnion()
         {
-            var client = new Client(DevelopmentClientSecurity);
             var message = new LoginMessage
             {
                 Nonce = Secret.NewNonce,
@@ -218,7 +217,7 @@ namespace GameCult.Networking.Tests
                 Password = Encoding.UTF8.GetBytes("password")
             };
 
-            var serializationType = client.GetType().Assembly
+            var serializationType = typeof(Server).Assembly
                 .GetType("GameCult.Networking.MessageSerialization", throwOnError: true)!;
             var serialize = serializationType.GetMethod("Serialize", BindingFlags.Public | BindingFlags.Static)!
                 .MakeGenericMethod(typeof(Message));
@@ -236,7 +235,6 @@ namespace GameCult.Networking.Tests
         [Test]
         public void MessageSerialization_RoundTrips_SchemaCatalogMessages()
         {
-            var client = new Client(DevelopmentClientSecurity);
             var message = new SchemaCatalogResponseMessage
             {
                 MessageId = "catalog-1",
@@ -255,7 +253,7 @@ namespace GameCult.Networking.Tests
                 ]
             };
 
-            var serializationType = client.GetType().Assembly
+            var serializationType = typeof(Server).Assembly
                 .GetType("GameCult.Networking.MessageSerialization", throwOnError: true)!;
             var serialize = serializationType.GetMethod("Serialize", BindingFlags.Public | BindingFlags.Static)!
                 .MakeGenericMethod(typeof(Message));
@@ -275,8 +273,7 @@ namespace GameCult.Networking.Tests
         [Test]
         public void MessageSerialization_Rejects_InvalidPayload()
         {
-            var client = new Client(DevelopmentClientSecurity);
-            var serializationType = client.GetType().Assembly
+            var serializationType = typeof(Server).Assembly
                 .GetType("GameCult.Networking.MessageSerialization", throwOnError: true)!;
             var deserialize = serializationType.GetMethod("Deserialize", BindingFlags.Public | BindingFlags.Static)!
                 .MakeGenericMethod(typeof(Message));
@@ -454,60 +451,20 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
-        public void LiteNetLibTransportProfile_AdvertisesLegacyAndSchemaChannels()
+        public void Server_ExposesRudpTransportProfile()
         {
-            var policy = CultNetReconnectPolicies.CreateDefault("client-policy", maxAttempts: 4);
-            var profile = CultNetTransportProfiles.CreateLiteNetLib(
-                "csharp-litenetlib",
-                new LiteNetLibTransportProfileOptions
-                {
-                    TransportId = "game-server",
-                    Host = "127.0.0.1",
-                    Port = 3075,
-                    MaxPayloadBytes = 65_507,
-                    ReconnectPolicy = policy
-                });
-
-            var transport = profile.Transports.Single();
-            Assert.That(transport.Protocol, Is.EqualTo("litenetlib"));
-            Assert.That(transport.TransportId, Is.EqualTo("game-server"));
-            Assert.That(transport.Host, Is.EqualTo("127.0.0.1"));
-            Assert.That(transport.Port, Is.EqualTo(3075));
-            Assert.That(transport.WireContracts, Is.EqualTo(new[] { CultNetWireContracts.SchemaV0, CultNetWireContracts.GameCultNetworkingV0 }));
-            Assert.That(transport.ReconnectPolicy, Is.SameAs(policy));
-            Assert.That(
-                transport.Channels.Select(channel => $"{channel.ChannelId}:{channel.Delivery}:{channel.Ordering}:{channel.MaxPayloadBytes}").ToArray(),
-                Is.EqualTo(new[]
-                {
-                    "schema:reliable:ordered:65507",
-                    "legacy:reliable:ordered:65507"
-                }));
-        }
-
-        [Test]
-        public void LiteNetLibClientAndServer_ExposeTransportProfiles()
-        {
-            var policy = CultNetReconnectPolicies.CreateDefault("client-profile", maxAttempts: 3);
-            using var client = new Client(DevelopmentClientSecurity, policy);
             using var server = new Server(new CultCache(), DevelopmentServerSecurity);
 
-            var clientTransport = client.TransportProfile.Transports.Single();
-            Assert.That(clientTransport.Protocol, Is.EqualTo("litenetlib"));
-            Assert.That(clientTransport.TransportId, Is.EqualTo("litenetlib-client"));
-            Assert.That(clientTransport.Host, Is.EqualTo("localhost"));
-            Assert.That(clientTransport.ReconnectPolicy, Is.SameAs(policy));
-            Assert.That(clientTransport.WireContracts, Is.EqualTo(new[] { CultNetWireContracts.SchemaV0, CultNetWireContracts.GameCultNetworkingV0 }));
-
             var serverTransport = server.TransportProfile.Transports.Single();
-            Assert.That(serverTransport.Protocol, Is.EqualTo("litenetlib"));
-            Assert.That(serverTransport.TransportId, Is.EqualTo("litenetlib-server"));
+            Assert.That(serverTransport.Protocol, Is.EqualTo("rudp"));
+            Assert.That(serverTransport.TransportId, Is.EqualTo("rudp-server"));
             Assert.That(serverTransport.Host, Is.EqualTo("0.0.0.0"));
             Assert.That(serverTransport.Port, Is.EqualTo(3075));
-            Assert.That(serverTransport.Channels.Select(channel => channel.ChannelId).ToArray(), Is.EqualTo(new[] { "schema", "legacy" }));
+            Assert.That(serverTransport.Channels.Select(channel => channel.ChannelId).ToArray(), Is.EqualTo(new[] { "schema", "latest", "realtime" }));
         }
 
         [Test]
-        public void LiteNetLibTransportConnection_DecodesSchemaAndLegacyChannels()
+        public void CultNetFrameClassifier_DecodesSchemaAndLegacyChannels()
         {
             var schemaPayload = CultNetSchemaMessageSerialization.Serialize(new CultNetHelloMessage
             {
@@ -516,50 +473,30 @@ namespace GameCult.Networking.Tests
                 DisplayName = "C#",
                 SupportedMessageVersions = [CultNetSchemaVersions.Hello]
             });
-            var schemaFrame = LiteNetLibTransportConnection.Decode(schemaPayload);
+            var schemaFrame = CultNetFrameClassifier.Decode(schemaPayload);
 
             Assert.That(schemaFrame.ChannelId, Is.EqualTo("schema"));
             Assert.That(
-                LiteNetLibTransportConnection.DecodeSchema(schemaFrame),
+                CultNetFrameClassifier.DecodeSchema(schemaFrame),
                 Is.TypeOf<CultNetHelloMessage>());
 
-            var serializationType = typeof(Client).Assembly
+            var serializationType = typeof(Server).Assembly
                 .GetType("GameCult.Networking.MessageSerialization", throwOnError: true)!;
             var serialize = serializationType.GetMethod("Serialize", BindingFlags.Public | BindingFlags.Static)!
                 .MakeGenericMethod(typeof(Message));
             var legacyPayload = (byte[])serialize.Invoke(null, [new ErrorMessage { Error = "Nope" }])!;
-            var legacyFrame = LiteNetLibTransportConnection.Decode(legacyPayload);
+            var legacyFrame = CultNetFrameClassifier.Decode(legacyPayload);
 
             Assert.That(legacyFrame.ChannelId, Is.EqualTo("legacy"));
             Assert.That(
-                LiteNetLibTransportConnection.DecodeLegacy(legacyFrame),
+                CultNetFrameClassifier.DecodeLegacy(legacyFrame),
                 Is.TypeOf<ErrorMessage>());
             Assert.That(
-                () => LiteNetLibTransportConnection.DecodeSchema(legacyFrame),
+                () => CultNetFrameClassifier.DecodeSchema(legacyFrame),
                 Throws.InvalidOperationException);
             Assert.That(
-                () => LiteNetLibTransportConnection.DecodeLegacy(schemaFrame),
+                () => CultNetFrameClassifier.DecodeLegacy(schemaFrame),
                 Throws.InvalidOperationException);
-        }
-
-        [Test]
-        public void LiteNetLibTransportConnection_TracksInboundFrames()
-        {
-            var payload = CultNetSchemaMessageSerialization.Serialize(new CultNetHelloMessage
-            {
-                RuntimeId = "csharp",
-                RuntimeKind = "csharp",
-                DisplayName = "C#",
-                SupportedMessageVersions = [CultNetSchemaVersions.Hello]
-            });
-            var connection = new LiteNetLibTransportConnection(CultNetTransportProfiles.CreateLiteNetLib("stats-test"));
-
-            var frame = connection.Receive(payload);
-
-            Assert.That(frame.ChannelId, Is.EqualTo("schema"));
-            Assert.That(frame.Payload, Is.EqualTo(payload));
-            Assert.That(connection.Stats.FramesReceived, Is.EqualTo(1));
-            Assert.That(connection.Stats.BytesReceived, Is.EqualTo(payload.Length));
         }
 
         [Test]
@@ -2599,7 +2536,7 @@ namespace GameCult.Networking.Tests
         // R-A (docs/cultnet-selection-cut.md, Self's rulings for the Cut 1 fix batch): CultNetDatabaseServer
         // answers a v1 snapshot request against the selection's own Fields predicate, not a selection
         // quietly lowered to v0's two allowlists. CultNetDatabaseServer pairs with Server (the
-        // LiteNetLib/TCP-secured production construction site, per section 1), not RudpCultNetSchemaServer
+        // RUDP/TCP-secured production construction site, per section 1), not RudpCultNetSchemaServer
         // - matching CultNetDatabaseServer_Creates_Filtered_SnapshotResponse above, this drives
         // CreateSelectionResponse directly rather than a real client/server round trip.
         [Test]
@@ -4714,21 +4651,23 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
-        public void CultNetSchemaWriteForwarder_Parses_CultNetEndpoints()
+        public void CultNetSchemaWriteForwarder_Rejects_RetiredCultNetEndpoints()
         {
-            var parsed = CultNetSchemaWriteForwarder.ParseEndpoint("cultnet://primary.example.test:4075");
-
-            Assert.That(parsed.Host, Is.EqualTo("primary.example.test"));
-            Assert.That(parsed.Port, Is.EqualTo(4075));
+            Assert.That(
+                () => CultNetSchemaWriteForwarder.ParseEndpoint("cultnet://primary.example.test:4075"),
+                Throws.TypeOf<FormatException>());
         }
 
         [Test]
-        public void CultNetSchemaWriteForwarder_Uses_DefaultPort()
+        public void CultNetSchemaWriteForwarder_Uses_DefaultPort_ForSupportedSchemes()
         {
-            var parsed = CultNetSchemaWriteForwarder.ParseEndpoint("cultnet://primary.example.test");
+            var tcpParsed = CultNetSchemaWriteForwarder.ParseEndpoint("cultnet+tcp://primary.example.test");
+            var rudpParsed = CultNetSchemaWriteForwarder.ParseEndpoint("rudp://primary.example.test");
 
-            Assert.That(parsed.Host, Is.EqualTo("primary.example.test"));
-            Assert.That(parsed.Port, Is.EqualTo(3075));
+            Assert.That(tcpParsed.Host, Is.EqualTo("primary.example.test"));
+            Assert.That(tcpParsed.Port, Is.EqualTo(3075));
+            Assert.That(rudpParsed.Host, Is.EqualTo("primary.example.test"));
+            Assert.That(rudpParsed.Port, Is.EqualTo(3075));
         }
 
         [Test]
@@ -4749,15 +4688,16 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
-        public void CultNetSchemaClients_CreateForEndpoint_Selects_RudpClient()
+        public void CultNetSchemaClients_CreateForEndpoint_Selects_RudpAndTcpFramed_AndRejects_CultNet()
         {
             using var rudp = CultNetSchemaClients.CreateForEndpoint("rudp://127.0.0.1:5075");
-            using var liteNetLib = CultNetSchemaClients.CreateForEndpoint(
-                "cultnet://127.0.0.1:3075",
-                DevelopmentClientSecurity);
+            using var tcpFramed = CultNetSchemaClients.CreateForEndpoint("cultnet+tcp://127.0.0.1:5076");
 
             Assert.That(rudp, Is.TypeOf<RudpCultNetSchemaClient>());
-            Assert.That(liteNetLib, Is.TypeOf<LiteNetLibCultNetSchemaClient>());
+            Assert.That(tcpFramed, Is.TypeOf<TcpFramedCultNetSchemaClient>());
+            Assert.That(
+                () => CultNetSchemaClients.CreateForEndpoint("cultnet://127.0.0.1:3075", DevelopmentClientSecurity),
+                Throws.TypeOf<FormatException>());
         }
 
         [Test]
@@ -4978,15 +4918,6 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
-        public void CultMesh_CreateClient_Returns_CultNetClient()
-        {
-            using var client = CultMesh.CreateClient(DevelopmentClientSecurity);
-
-            Assert.That(client, Is.Not.Null);
-            Assert.That(client.Connected, Is.False);
-        }
-
-        [Test]
         public void CultMesh_CreateVerseDiscoveryClient_Returns_DiscoveryClient()
         {
             var client = CultMesh.CreateVerseDiscoveryClient(new CultMeshVerseDiscoveryClientOptions
@@ -5026,7 +4957,7 @@ namespace GameCult.Networking.Tests
                             "Local Verse",
                             CultMeshVerseAuthorityModel.OperatorCluster,
                             new CultMeshVerseCompatibility("cultmesh.v0", "rules"),
-                            discoveryEndpoints: ["cultnet://mesh.example.test:4075"]).ToMessage()
+                            discoveryEndpoints: ["rudp://mesh.example.test:4075"]).ToMessage()
                     ]
                 };
             });
@@ -5035,7 +4966,7 @@ namespace GameCult.Networking.Tests
                 CreateClient = () => fake
             });
 
-            var response = await client.FetchAsync("cultnet://mesh.example.test:4075");
+            var response = await client.FetchAsync("rudp://mesh.example.test:4075");
 
             Assert.That(fake.ConnectedHost, Is.EqualTo("mesh.example.test"));
             Assert.That(fake.ConnectedPort, Is.EqualTo(4075));
@@ -5122,7 +5053,7 @@ namespace GameCult.Networking.Tests
                         new CultMeshPeerCard(
                             "peer-a",
                             request.VerseId,
-                            ["cultnet://peer-a.example.test:3075"],
+                            ["rudp://peer-a.example.test:3075"],
                             roles: ["shard-primary"]).ToMessage()
                     ]
                 };
@@ -5133,7 +5064,7 @@ namespace GameCult.Networking.Tests
             });
 
             var response = await client.FetchAsync(
-                "cultnet://mesh.example.test:4075",
+                "rudp://mesh.example.test:4075",
                 new CultMeshPeerExchangeRequestMessage { VerseId = "local" });
 
             Assert.That(fake.ConnectedHost, Is.EqualTo("mesh.example.test"));
@@ -5172,7 +5103,7 @@ namespace GameCult.Networking.Tests
                 7,
                 isPrimary: false,
                 schemaIds: ["note.v0"],
-                primaryEndpoints: ["cultnet://primary.example.test:4075"]);
+                primaryEndpoints: ["rudp://primary.example.test:4075"]);
 
             var logFetcher = new CultNetSchemaShardLogFetcher(new CultNetSchemaShardLogFetcherOptions
             {
@@ -5208,7 +5139,7 @@ namespace GameCult.Networking.Tests
                 "primary",
                 3,
                 isPrimary: false,
-                primaryEndpoints: ["cultnet://primary.example.test:4075"]);
+                primaryEndpoints: ["rudp://primary.example.test:4075"]);
 
             await forwarder.ForwardDeleteAsync(shard, new CultNetDocumentDeleteMessage
             {
@@ -5240,7 +5171,7 @@ namespace GameCult.Networking.Tests
             });
             var shard = new CultNetShardDescriptor(
                 "notes", "primary", 3, isPrimary: false,
-                primaryEndpoints: ["cultnet://primary.example.test:4075"]);
+                primaryEndpoints: ["rudp://primary.example.test:4075"]);
             fake.OnSend = () =>
             {
                 var refusal = new CultNetErrorMessage { Error = "refused", Code = code };
@@ -5265,7 +5196,7 @@ namespace GameCult.Networking.Tests
             });
             var shard = new CultNetShardDescriptor(
                 "notes", "primary", 3, isPrimary: false,
-                primaryEndpoints: ["cultnet://primary.example.test:4075"]);
+                primaryEndpoints: ["rudp://primary.example.test:4075"]);
             var started = DateTime.UtcNow;
 
             var unconfirmed = Assert.ThrowsAsync<CultNetWriteUnconfirmedException>(() =>
@@ -5286,7 +5217,7 @@ namespace GameCult.Networking.Tests
             });
             var shard = new CultNetShardDescriptor(
                 "notes", "primary", 3, isPrimary: false,
-                primaryEndpoints: ["cultnet://primary.example.test:4075"]);
+                primaryEndpoints: ["rudp://primary.example.test:4075"]);
             fake.OnSend = () =>
             {
                 fake.Deliver(new CultNetWriteAdmittedMessage { MessageId = "someone-else", Operation = "delete", SchemaId = "note.v0", RecordKey = "note:1" });
@@ -5304,7 +5235,7 @@ namespace GameCult.Networking.Tests
             var forwarder = new CultNetSchemaWriteForwarder(new CultNetSchemaWriteForwarderOptions { CreateClient = () => fake });
             var shard = new CultNetShardDescriptor(
                 "notes", "primary", 3, isPrimary: false,
-                primaryEndpoints: ["cultnet://primary.example.test:4075"]);
+                primaryEndpoints: ["rudp://primary.example.test:4075"]);
             fake.OnSend = () => fake.Deliver(new CultNetErrorV1Message { Error = "refused", Code = "write_not_authorized", MessageId = "fwd-del" });
 
             var refused = Assert.ThrowsAsync<CultNetWriteRefusedException>(() =>
@@ -7618,7 +7549,8 @@ namespace GameCult.Networking.Tests
             Assert.That(transportProfile.SchemaJson, Does.Contain("cultnet.transport_profile.v0"));
             Assert.That(transportProfile.SchemaJson, Does.Contain("reconnectPolicy"));
             Assert.That(transportProfile.SchemaJson, Does.Contain("cultnet.reconnect_policy.v0"));
-            Assert.That(transportProfile.SchemaJson, Does.Contain("litenetlib"));
+            Assert.That(transportProfile.SchemaJson, Does.Contain("rudp"));
+            Assert.That(transportProfile.SchemaJson, Does.Contain("quic"));
         }
 
         [Test]
@@ -7680,66 +7612,64 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
-        public void Client_Reconnect_Backoff_Is_Bounded_And_Grows()
+        public void ReconnectPolicy_Backoff_Is_Bounded_And_Grows()
         {
-            var method = typeof(Client).GetMethod(
-                "GetReconnectDelayForAttempt",
-                BindingFlags.Static | BindingFlags.NonPublic,
-                null,
-                new[] { typeof(int) },
-                null)!;
-            var deterministicMethod = typeof(Client).GetMethod(
-                "GetReconnectDelayForAttempt",
-                BindingFlags.Static | BindingFlags.NonPublic,
-                null,
-                new[] { typeof(int), typeof(int), typeof(CultNetReconnectPolicy) },
-                null)!;
+            var policy = CultNetReconnectPolicies.CreateDefault(maxAttempts: 8);
 
-            var first = (TimeSpan)method.Invoke(null, new object[] { 1 })!;
-            var third = (TimeSpan)method.Invoke(null, new object[] { 3 })!;
-            var tenth = (TimeSpan)method.Invoke(null, new object[] { 10 })!;
+            var first = TimeSpan.FromMilliseconds(CultNetReconnectPolicies.ComputeDelayMs(policy, 1));
+            var third = TimeSpan.FromMilliseconds(CultNetReconnectPolicies.ComputeDelayMs(policy, 3));
+            var tenth = TimeSpan.FromMilliseconds(CultNetReconnectPolicies.ComputeDelayMs(policy, 10));
 
-            Assert.That(first, Is.GreaterThanOrEqualTo(TimeSpan.FromSeconds(1)));
-            Assert.That(first, Is.LessThanOrEqualTo(TimeSpan.FromSeconds(1.25)));
-            Assert.That(third, Is.GreaterThanOrEqualTo(TimeSpan.FromSeconds(4)));
-            Assert.That(third, Is.LessThanOrEqualTo(TimeSpan.FromSeconds(4.25)));
-            Assert.That(tenth, Is.GreaterThanOrEqualTo(TimeSpan.FromSeconds(30)));
-            Assert.That(tenth, Is.LessThanOrEqualTo(TimeSpan.FromSeconds(30.25)));
+            Assert.That(first, Is.EqualTo(TimeSpan.FromSeconds(1)));
+            Assert.That(third, Is.EqualTo(TimeSpan.FromSeconds(4)));
+            Assert.That(tenth, Is.EqualTo(TimeSpan.FromSeconds(30)));
 
-            var deterministic = (TimeSpan)deterministicMethod.Invoke(
-                null,
-                new object[] { 3, 17, CultNetReconnectPolicies.CreateDefault(maxAttempts: 8) })!;
+            var deterministic = TimeSpan.FromMilliseconds(
+                CultNetReconnectPolicies.ComputeDelayMs(policy, 3, jitterMs: 17));
             Assert.That(deterministic, Is.EqualTo(TimeSpan.FromMilliseconds(4_017)));
         }
 
         [Test]
-        public void Client_Reconnect_Uses_Portable_Policy_Controller()
+        public void CultNetReconnectController_Uses_Portable_Policy()
         {
             var policy = CultNetReconnectPolicies.CreateDefault("client-rudp", maxAttempts: 2);
-            var client = new Client(DevelopmentClientSecurity, policy);
+            var controller = new CultNetReconnectController(policy);
 
-            Assert.That(client.ReconnectPolicy, Is.SameAs(policy));
-            Assert.That(client.ReconnectAttempt, Is.EqualTo(0));
-            Assert.That(client.NextReconnectAttemptAtMs, Is.Null);
+            Assert.That(controller.Policy, Is.SameAs(policy));
+            Assert.That(controller.Attempt, Is.EqualTo(0));
+            Assert.That(controller.NextAttemptAtMs, Is.Null);
+            Assert.That(controller.Exhausted, Is.False);
 
-            var schedule = typeof(Client).GetMethod("ScheduleReconnect", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            schedule.Invoke(client, Array.Empty<object>());
+            var first = controller.RecordFailure(1_000, jitterMs: 0);
+            Assert.That(first.ShouldRetry, Is.True);
+            Assert.That(first.Exhausted, Is.False);
+            Assert.That(controller.Attempt, Is.EqualTo(1));
+            Assert.That(controller.NextAttemptAtMs, Is.EqualTo(2_000));
+            Assert.That(controller.CanAttempt(1_999), Is.False);
+            Assert.That(controller.CanAttempt(2_000), Is.True);
 
-            Assert.That(client.ReconnectAttempt, Is.EqualTo(1));
-            Assert.That(client.NextReconnectAttemptAtMs, Is.Not.Null);
-            Assert.That(client.ReconnectState, Is.EqualTo(ClientReconnectState.WaitingToReconnect));
+            var second = controller.RecordFailure(2_000, jitterMs: 0);
+            Assert.That(second.ShouldRetry, Is.True);
+            Assert.That(controller.Attempt, Is.EqualTo(2));
 
-            client.Dispose();
+            var third = controller.RecordFailure(4_000, jitterMs: 0);
+            Assert.That(third.ShouldRetry, Is.False);
+            Assert.That(third.Exhausted, Is.True);
+            Assert.That(controller.Exhausted, Is.True);
+            Assert.That(controller.CanAttempt(10_000), Is.False);
+
+            controller.Reset();
+            Assert.That(controller.Attempt, Is.EqualTo(0));
+            Assert.That(controller.NextAttemptAtMs, Is.Null);
+            Assert.That(controller.Exhausted, Is.False);
         }
 
         [Test]
         public void SensitivePayloadLogging_Is_Gated_By_Default()
         {
-            var client = new Client(DevelopmentClientSecurity);
             var productionServer = new Server(new CultCache(), new ServerSecurityOptions("prod-connection-key", "prod-session-signing-secret"));
             var developmentServer = new Server(new CultCache(), DevelopmentServerSecurity);
 
-            Assert.That(client.LogSensitivePayloads, Is.False);
             Assert.That(productionServer.LogSensitivePayloads, Is.False);
             Assert.That(developmentServer.LogSensitivePayloads, Is.False);
         }
@@ -7957,16 +7887,6 @@ namespace GameCult.Networking.Tests
                     File.Delete(filePath);
                 }
             }
-        }
-
-        [Test]
-        public void CultNetLocal_CreateClient_Uses_Development_Defaults()
-        {
-            var client = CultNetLocal.CreateClient();
-
-            Assert.That(client, Is.Not.Null);
-            Assert.That(client.LogSensitivePayloads, Is.False);
-            Assert.That(client.ReconnectState, Is.EqualTo(ClientReconnectState.Idle));
         }
 
         [CultDocument("sample.mesh_note", "sample.mesh_note.v0")]

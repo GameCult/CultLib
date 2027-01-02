@@ -1305,8 +1305,7 @@ namespace GameCult.Networking
             }
         }
 
-        private void SendSchema<T>(CultNetRudpSocketServerPeer? peer, T message)
-            where T : ICultNetSchemaMessage
+        private void SendSchema(CultNetRudpSocketServerPeer? peer, ICultNetSchemaMessage message)
         {
             if (peer == null || message == null)
             {
@@ -1319,6 +1318,11 @@ namespace GameCult.Networking
                 return;
             }
 
+            var payload = MessagePackSerializer.Serialize(
+                message.GetType(),
+                message,
+                CultNetSchemaMessageSerialization.Options);
+
             if (_users.TryGetValue(peer.PeerId, out var user))
             {
                 if (user.Disconnected || !ReferenceEquals(user.Peer, peer))
@@ -1326,13 +1330,13 @@ namespace GameCult.Networking
                     return;
                 }
 
-                transport.SendSchemaMessage(peer, message);
+                transport.SendSchema(peer, payload);
                 return;
             }
 
             if (peer.Connected)
             {
-                transport.SendSchemaMessage(peer, message);
+                transport.SendSchema(peer, payload);
             }
         }
 
