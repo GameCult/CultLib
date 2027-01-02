@@ -427,6 +427,12 @@ namespace GameCult.Valhalla.Caching
 
         [Key(11)]
         public List<ValhallaFixtureSlotDto> SideResults { get; set; } = new List<ValhallaFixtureSlotDto>();
+
+        [Key(12)]
+        public List<string>? SideBotIds { get; set; }
+
+        [Key(13)]
+        public List<ValhallaSideSpecDto>? Sides { get; set; }
     }
 
     [CultDocument("valhalla.champion", "v1")]

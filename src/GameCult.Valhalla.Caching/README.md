@@ -4,7 +4,7 @@
 
 ## Store Layout (`valhalla.cc`)
 
-`CultCacheValhallaStore` opens or initializes an isolated CultCache v4/v5 directory store rooted at `DirectoryPath` (`cultcache.store.v4.directory` when no `[CultElementId]` element IDs are written, or `cultcache.store.v5.directory` when element IDs are present as in Valhalla DTOs):
+`CultCacheValhallaStore` opens or initializes an isolated CultCache v5 directory store rooted at `DirectoryPath` (`cultcache.store.v5.directory`):
 
 - **`valhalla.cc`**: Manifest file tracking the store metadata and content-addressed record index.
 - **`valhalla.cc.records/`**: Directory containing content-addressed (SHA-256 hex filename) raw MessagePack record pages (`*.msgpack`), keyed via `ValhallaKeyEncoding` (`champion`, `candidate`, `hypothesis`, `run_summary`, `run_telemetry`, `replay`, `submission`) scoped by `(VerseId, LeagueId)`.
@@ -25,9 +25,11 @@ To prevent accidentally mixing Valhalla benchmark persistence with game save or 
 ## `Refresh()`, Idempotency & Promotion Provenance
 
 - Each `CultCacheValhallaStore` instance keeps an in-memory `CultCache` snapshot populated when opened and updated on its own writes.
-- Long-lived read-only or secondary instances do **not** automatically observe external writes on reads; call `Refresh()` (which pulls from the backing store under `_commitLock`) to synchronize with durable state on disk.
+- Long-lived read-only or secondary instances do **not** automatically observe external writes on reads; call `Refresh()` (which pulls from the backing store under `_commitLock`) to synchronize with durable state on disk. Multi-record reads (`GetRoster`, `GetRun`, `List*`) hold `_commitLock` so concurrent `Refresh()`/commits cannot expose torn snapshots.
 - `SaveCandidate`, `AppendHypothesis`, `SaveReplay`, and `SaveSubmission` are idempotent when re-saved with identical content and fail closed (`InvalidOperationException`) on conflicting overwrites under the same key.
-- `TryPromoteChampion` always pulls durable backing-store state under `_commitLock` before Attempt 1, verifies any referenced `EvalRunId` exists in `(VerseId, LeagueId)` with `BenchmarkTrack.Eval`, confirms `nextChampion.BotId` is present in that run, enforces `OntologyDigest` consistency across candidate, eval run, and `ChampionSlot`, and includes the `evalRun` record key in the CAS `Expect` batch.
+- `SaveRun` validates run metadata, unique `Leaderboard` entries, fixture-to-leaderboard telemetry parity, `SubmissionHashesByBotId` parity, and inline `Replay` field parity before committing, and persists `SideBotIds`/`Sides` on `ValhallaFixtureDto` so `GetRun` verifies `SideBotIds` against stored `SideResults` order without silently healing tampered telemetry.
+- `SeedChampion` and `RefreshIncumbentRating` enforce finite, consistent ratings (`ConservativeScore == Mu - 3 * Sigma`, positive `Sigma`); `SeedChampion` rejects non-empty `History` and verifies any referenced `EvalRunId` and registered candidate provenance.
+- `TryPromoteChampion` delegates promotion evaluation directly to `PromotionGate.Evaluate` on the reconstructed persisted `BenchmarkRunResult` under `_commitLock`, enforces registered candidate and incumbent `BotCandidateSpec` provenance (`SourceKind`, `SourceSha256`, `OntologyDigest`), requires strict `ConservativeLift > 0` against an incumbent (rejecting equal-score ties), and includes candidate, incumbent, `evalRun`, and `evalTelemetry` keys in the CAS `Expect` batch.
 
 ## Read-Only Store Mode
 

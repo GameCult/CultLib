@@ -131,6 +131,7 @@ namespace GameCult.Valhalla
             {
                 throw new InvalidOperationException($"Nested BeginDecision({sideId}) while side {_activeSide} is active.");
             }
+            _faultedSide = -1;
             _activeSide = sideId;
             _activeStartTicks = Stopwatch.GetTimestamp();
         }
@@ -147,6 +148,7 @@ namespace GameCult.Valhalla
                 throw new InvalidOperationException($"EndDecision({sideId}) does not match active side {_activeSide}.");
             }
             _activeSide = -1;
+            _faultedSide = -1;
 
             long elapsed = Math.Max(0L, endTicks - _activeStartTicks);
             _stopwatchTicks[sideId] += elapsed;
@@ -339,6 +341,34 @@ namespace GameCult.Valhalla
             long postWarmupDecisionStopwatchTicks = -1L,
             long postWarmupDecisionCalls = -1L)
         {
+            if (decisionStopwatchTicks < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(decisionStopwatchTicks), "DecisionStopwatchTicks cannot be negative.");
+            }
+            if (decisionCalls < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(decisionCalls), "DecisionCalls cannot be negative.");
+            }
+            if (!double.IsFinite(maxDecisionMs) || maxDecisionMs < 0.0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxDecisionMs), "MaxDecisionMs must be finite and non-negative.");
+            }
+
+            long effectivePostTicks = postWarmupDecisionStopwatchTicks < 0L ? decisionStopwatchTicks : postWarmupDecisionStopwatchTicks;
+            long effectivePostCalls = postWarmupDecisionCalls < 0L ? decisionCalls : postWarmupDecisionCalls;
+            if (effectivePostTicks > decisionStopwatchTicks)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(postWarmupDecisionStopwatchTicks),
+                    "PostWarmupDecisionStopwatchTicks cannot exceed DecisionStopwatchTicks.");
+            }
+            if (effectivePostCalls > decisionCalls)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(postWarmupDecisionCalls),
+                    "PostWarmupDecisionCalls cannot exceed DecisionCalls.");
+            }
+
             SideId = sideId;
             RoleId = roleId ?? string.Empty;
             UnitCount = unitCount;
@@ -351,8 +381,8 @@ namespace GameCult.Valhalla
             DecisionCalls = decisionCalls;
             MaxDecisionMs = maxDecisionMs;
             Metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
-            PostWarmupDecisionStopwatchTicks = postWarmupDecisionStopwatchTicks < 0L ? decisionStopwatchTicks : postWarmupDecisionStopwatchTicks;
-            PostWarmupDecisionCalls = postWarmupDecisionCalls < 0L ? decisionCalls : postWarmupDecisionCalls;
+            PostWarmupDecisionStopwatchTicks = effectivePostTicks;
+            PostWarmupDecisionCalls = effectivePostCalls;
         }
     }
 
@@ -539,6 +569,7 @@ namespace GameCult.Valhalla
                 try
                 {
                     host.Step(fixedDt, meter);
+                    meter.ResetStepFault();
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -859,33 +890,49 @@ namespace GameCult.Valhalla
             ValhallaReplayEnvelope? replay = null;
             if (captureReplay)
             {
-                replay = new ValhallaReplayEnvelope(
-                    verseId: config.VerseId,
-                    verseRev: config.Revision,
-                    leagueId: config.LeagueId,
-                    codeRev: config.CodeRev,
-                    catalogRev: config.CatalogRev,
-                    ontologyDigest: config.OntologyDigest,
-                    scenarioId: fixture.ScenarioId,
-                    seed: fixture.Seed,
-                    variantTag: fixture.VariantTag,
-                    roster: config.Roster,
-                    sideBotIds: fixture.SideBotIds,
-                    endReason: endReason,
-                    maxSimSeconds: config.MaxSimSeconds,
-                    simTime: simTime,
-                    tickCount: tickCount,
-                    fixedDt: config.FixedDt,
-                    cpuBudgetMs: config.CpuBudgetMs,
-                    cpuPolicy: config.CpuPolicy,
-                    hostClass: config.HostClass,
-                    submissionHashes: submissionHashes ?? Array.Empty<string>(),
-                    commandFrames: commandFrames!.ToArray(),
-                    digestFrames: digestFrames!.ToArray(),
-                    systemEvents: systemEvents!.ToArray(),
-                    finalDigest: finalDigest,
-                    cpuWarmupCalls: config.CpuWarmupCalls,
-                    cpuConsecutiveViolationsToForfeit: config.CpuConsecutiveViolationsToForfeit);
+                try
+                {
+                    replay = new ValhallaReplayEnvelope(
+                        verseId: config.VerseId,
+                        verseRev: config.Revision,
+                        leagueId: config.LeagueId,
+                        codeRev: config.CodeRev,
+                        catalogRev: config.CatalogRev,
+                        ontologyDigest: config.OntologyDigest,
+                        scenarioId: fixture.ScenarioId,
+                        seed: fixture.Seed,
+                        variantTag: fixture.VariantTag,
+                        roster: config.Roster,
+                        sideBotIds: fixture.SideBotIds,
+                        endReason: endReason,
+                        maxSimSeconds: config.MaxSimSeconds,
+                        simTime: simTime,
+                        tickCount: tickCount,
+                        fixedDt: config.FixedDt,
+                        cpuBudgetMs: config.CpuBudgetMs,
+                        cpuPolicy: config.CpuPolicy,
+                        hostClass: config.HostClass,
+                        submissionHashes: submissionHashes ?? Array.Empty<string>(),
+                        commandFrames: commandFrames!.ToArray(),
+                        digestFrames: digestFrames!.ToArray(),
+                        systemEvents: systemEvents!.ToArray(),
+                        finalDigest: finalDigest,
+                        cpuWarmupCalls: config.CpuWarmupCalls,
+                        cpuConsecutiveViolationsToForfeit: config.CpuConsecutiveViolationsToForfeit);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    if (endReason != MatchEndReason.Faulted)
+                    {
+                        endReason = MatchEndReason.Faulted;
+                        faultMessage = ex.Message;
+                    }
+                    replay = null;
+                }
             }
 
             return new MatchFixtureResult(

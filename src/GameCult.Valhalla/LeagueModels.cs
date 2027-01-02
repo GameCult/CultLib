@@ -303,6 +303,16 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentException("SourceSha256 must be a 64-character lowercase SHA-256 hex digest.", nameof(sourceSha256));
             }
+            if (!double.IsFinite(conservativeScore) || !double.IsFinite(elo) || !double.IsFinite(mu) || !double.IsFinite(sigma) || sigma <= 0.0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(sigma), "ChampionHistoryEntry scores must be finite with positive sigma.");
+            }
+            if (Math.Abs(conservativeScore - (mu - 3.0 * sigma)) > 1e-6)
+            {
+                throw new ArgumentException(
+                    $"ConservativeScore ({conservativeScore}) must match Mu - 3 * Sigma ({mu - 3.0 * sigma}).",
+                    nameof(conservativeScore));
+            }
             Sequence = sequence;
             PromotedUtc = promotedUtc;
             ReplacedUtc = replacedUtc;
@@ -426,6 +436,12 @@ namespace GameCult.Valhalla
             {
                 throw new ArgumentOutOfRangeException(nameof(sigma), "ChampionSlot scores must be finite with positive sigma.");
             }
+            if (Math.Abs(conservativeScore - (mu - 3.0 * sigma)) > 1e-6)
+            {
+                throw new ArgumentException(
+                    $"ConservativeScore ({conservativeScore}) must match Mu - 3 * Sigma ({mu - 3.0 * sigma}).",
+                    nameof(conservativeScore));
+            }
 
             VerseId = verseId;
             LeagueId = leagueId;
@@ -453,9 +469,18 @@ namespace GameCult.Valhalla
             else
             {
                 var copy = new ChampionHistoryEntry[history.Count];
+                int prevSequence = 0;
                 for (int i = 0; i < copy.Length; i++)
                 {
-                    copy[i] = history[i] ?? throw new ArgumentException("History cannot contain null entries.", nameof(history));
+                    ChampionHistoryEntry entry = history[i] ?? throw new ArgumentException("History cannot contain null entries.", nameof(history));
+                    if (entry.Sequence <= prevSequence)
+                    {
+                        throw new ArgumentException(
+                            $"History entries must have strictly increasing unique Sequence (entry[{i}].Sequence={entry.Sequence} <= {prevSequence}).",
+                            nameof(history));
+                    }
+                    prevSequence = entry.Sequence;
+                    copy[i] = entry;
                 }
                 History = copy;
             }

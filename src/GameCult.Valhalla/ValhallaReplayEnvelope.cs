@@ -246,6 +246,9 @@ namespace GameCult.Valhalla
         /// <summary>Maximum cumulative decoded bytes permitted when reading an envelope from a non-seekable stream.</summary>
         public const long MaxNonSeekableEnvelopeBytes = 64L * 1024 * 1024;
 
+        /// <summary>Maximum total byte size permitted when reading a replay envelope from seekable or non-seekable streams.</summary>
+        public const long MaxEnvelopeBytes = MaxNonSeekableEnvelopeBytes;
+
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
         /// <summary>Verse identifier.</summary>
@@ -360,6 +363,10 @@ namespace GameCult.Valhalla
             if (string.IsNullOrWhiteSpace(verseId)) throw new ArgumentException("VerseId cannot be null or whitespace.", nameof(verseId));
             if (verseRev < 0) throw new ArgumentOutOfRangeException(nameof(verseRev), "VerseRev must be >= 0.");
             if (string.IsNullOrWhiteSpace(leagueId)) throw new ArgumentException("LeagueId cannot be null or whitespace.", nameof(leagueId));
+            if (!string.IsNullOrEmpty(ontologyDigest) && !IsValidSha256Hex(ontologyDigest))
+            {
+                throw new ArgumentException("OntologyDigest must be null/empty or a 64-character lowercase SHA-256 hex digest.", nameof(ontologyDigest));
+            }
             if (string.IsNullOrWhiteSpace(scenarioId)) throw new ArgumentException("ScenarioId cannot be null or whitespace.", nameof(scenarioId));
             if (roster == null) throw new ArgumentNullException(nameof(roster));
             if (sideBotIds == null) throw new ArgumentNullException(nameof(sideBotIds));
@@ -486,7 +493,8 @@ namespace GameCult.Valhalla
             CpuConsecutiveViolationsToForfeit = cpuConsecutiveViolationsToForfeit;
         }
 
-        internal static bool IsValidSha256Hex(string? value)
+        /// <summary>Returns true if <paramref name="value"/> is a 64-character lowercase SHA-256 hex digest.</summary>
+        public static bool IsValidSha256Hex(string? value)
         {
             if (value == null || value.Length != 64)
             {
@@ -641,6 +649,11 @@ namespace GameCult.Valhalla
         public static ValhallaReplayEnvelope Read(BinaryReader reader)
         {
             if (reader == null) throw new ArgumentNullException(nameof(reader));
+            if (reader.BaseStream.CanSeek && RemainingBytes(reader) > MaxEnvelopeBytes)
+            {
+                throw new InvalidDataException(
+                    $"ValhallaReplayEnvelope byte length ({RemainingBytes(reader)}) exceeds MaxEnvelopeBytes ({MaxEnvelopeBytes} bytes).");
+            }
 
             uint magic = reader.ReadUInt32();
             if (magic != BinaryMagic)
@@ -676,6 +689,10 @@ namespace GameCult.Valhalla
             if (string.IsNullOrWhiteSpace(verseId)) throw new InvalidDataException("Replay VerseId cannot be empty.");
             if (verseRev < 0) throw new InvalidDataException("Negative replay VerseRev.");
             if (string.IsNullOrWhiteSpace(leagueId)) throw new InvalidDataException("Replay LeagueId cannot be empty.");
+            if (!string.IsNullOrEmpty(ontologyDigest) && !IsValidSha256Hex(ontologyDigest))
+            {
+                throw new InvalidDataException($"Replay OntologyDigest '{ontologyDigest}' is not a valid 64-character lowercase SHA-256 hex digest.");
+            }
             if (string.IsNullOrWhiteSpace(scenarioId)) throw new InvalidDataException("Replay ScenarioId cannot be empty.");
             if (!HostDeterminismClass.TryParse(hostClassRaw, out HostDeterminismClass? hostClass) ||
                 hostClass is null ||
@@ -1010,7 +1027,10 @@ namespace GameCult.Valhalla
         Diverged = 2,
 
         /// <summary>Match inputs or execution metadata differed.</summary>
-        MetadataMismatch = 3
+        MetadataMismatch = 3,
+
+        /// <summary>Rerun faulted before producing a replay envelope.</summary>
+        ReplayUnavailable = 4
     }
 
     /// <summary>
@@ -1075,6 +1095,10 @@ namespace GameCult.Valhalla
         /// <summary>Creates a digest, command, or system event stream divergence result.</summary>
         public static ReplayVerifyResult Diverged(long firstDivergentTick, ulong expectedDigest, ulong actualDigest, string? reason = null)
             => new ReplayVerifyResult(ReplayVerifyStatus.Diverged, firstDivergentTick, expectedDigest, actualDigest, null, null, reason);
+
+        /// <summary>Creates a failure result when a rerun faulted and produced no replay envelope.</summary>
+        public static ReplayVerifyResult ReplayUnavailable(string reason)
+            => new ReplayVerifyResult(ReplayVerifyStatus.ReplayUnavailable, 0L, 0UL, 0UL, null, null, reason);
 
         /// <inheritdoc />
         public bool Equals(ReplayVerifyResult other)
@@ -1210,6 +1234,14 @@ namespace GameCult.Valhalla
                 return ReplayVerifyResult.MetadataMismatch($"CpuConsecutiveViolationsToForfeit mismatch: expected {expected.CpuConsecutiveViolationsToForfeit}, actual {actual.CpuConsecutiveViolationsToForfeit}.");
             }
 
+            if (expected.SubmissionHashes.Count != expected.Roster.SideCount)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"Expected SubmissionHashes count ({expected.SubmissionHashes.Count}) must match Roster.SideCount ({expected.Roster.SideCount}).");
+            }
+            if (actual.SubmissionHashes.Count != actual.Roster.SideCount)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"Actual SubmissionHashes count ({actual.SubmissionHashes.Count}) must match Roster.SideCount ({actual.Roster.SideCount}).");
+            }
             if (expected.SubmissionHashes.Count != actual.SubmissionHashes.Count)
             {
                 return ReplayVerifyResult.MetadataMismatch($"SubmissionHashes count mismatch: expected {expected.SubmissionHashes.Count}, actual {actual.SubmissionHashes.Count}.");
@@ -1423,6 +1455,11 @@ namespace GameCult.Valhalla
                 }
             }
 
+            if (expected.SubmissionHashes.Count != config.Roster.SideCount)
+            {
+                return ReplayVerifyResult.MetadataMismatch($"SubmissionHashes count ({expected.SubmissionHashes.Count}) must match host SideCount ({config.Roster.SideCount}).");
+            }
+
             IReadOnlyList<string> effectiveHashes = submissionHashes ?? expected.SubmissionHashes;
             if (submissionHashes != null)
             {
@@ -1438,10 +1475,6 @@ namespace GameCult.Valhalla
                     }
                 }
             }
-            else if (expected.SubmissionHashes.Count > 0 && expected.SubmissionHashes.Count != config.Roster.SideCount)
-            {
-                return ReplayVerifyResult.MetadataMismatch($"SubmissionHashes count ({expected.SubmissionHashes.Count}) does not match host SideCount ({config.Roster.SideCount}).");
-            }
 
             MatchFixtureResult rerun = ValhallaMatchRunner.Run(
                 host,
@@ -1451,7 +1484,15 @@ namespace GameCult.Valhalla
                 submissionHashes: effectiveHashes,
                 cancellationToken: cancellationToken);
 
-            return Verify(expected, rerun.Replay!);
+            if (rerun.Replay == null)
+            {
+                return ReplayVerifyResult.ReplayUnavailable(
+                    string.IsNullOrWhiteSpace(rerun.FaultMessage)
+                        ? $"Rerun failed to produce a replay envelope (EndReason={rerun.EndReason})."
+                        : $"Rerun failed to produce a replay envelope (EndReason={rerun.EndReason}): {rerun.FaultMessage}");
+            }
+
+            return Verify(expected, rerun.Replay);
         }
 
         private static ulong FindDigestAtTick(IReadOnlyList<ReplayDigestFrame> frames, long tick)
