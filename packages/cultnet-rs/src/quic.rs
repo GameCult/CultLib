@@ -1097,7 +1097,15 @@ impl FrameSink {
         }
     }
 
-    fn try_push_data(&self, frame: CultNetTransportFrame) -> std::result::Result<(), CultNetTransportFrame> {
+    fn is_client(&self) -> bool {
+        matches!(self, Self::Client(_))
+    }
+
+    fn try_push_data(
+        &self,
+        frame: CultNetTransportFrame,
+        delivery: CultNetTransportDelivery,
+    ) -> std::result::Result<(), CultNetTransportFrame> {
         match self {
             Self::Client(q) => q.try_push_data(ClientInbound::Frame(frame)).map_err(|event| match event {
                 ClientInbound::Frame(frame) => frame,
@@ -1107,6 +1115,7 @@ impl FrameSink {
                 .try_push_data(CultNetQuicServerEvent::Frame {
                     session: session.clone(),
                     frame,
+                    delivery,
                 })
                 .map_err(|event| match event {
                     CultNetQuicServerEvent::Frame { frame, .. } => frame,
@@ -1433,7 +1442,7 @@ async fn run_connection_driver(
                 channel_id: "schema".to_string(),
                 payload: queued.payload,
             };
-            if let Err(rejected) = sink.try_push_data(frame) {
+            if let Err(rejected) = sink.try_push_data(frame, CultNetTransportDelivery::Reliable) {
                 pending_reliable = Some(QueuedStreamFrame {
                     payload: rejected.payload,
                     _byte_permit: queued._byte_permit,
@@ -1513,7 +1522,7 @@ async fn run_connection_driver(
                     channel_id: "schema".to_string(),
                     payload: queued.payload,
                 };
-                if let Err(rejected) = sink.try_push_data(frame) {
+                if let Err(rejected) = sink.try_push_data(frame, CultNetTransportDelivery::Reliable) {
                     pending_reliable = Some(QueuedStreamFrame {
                         payload: rejected.payload,
                         _byte_permit: queued._byte_permit,
@@ -1565,16 +1574,22 @@ async fn run_connection_driver(
                 match datagram {
                     Ok(bytes) => {
                         if let Some((channel_id, payload)) = decode_datagram_frame(&bytes) {
-                            let payload_vec = payload.to_vec();
-                            let payload_len = payload_vec.len();
-                            let frame = CultNetTransportFrame {
-                                channel_id: channel_id.to_string(),
-                                payload: payload_vec,
-                            };
-                            if sink.try_push_data(frame).is_ok() {
-                                record_received_stats(&stats, payload_len);
-                            } else if let Ok(mut s) = stats.lock() {
-                                s.packets_dropped += 1;
+                            if sink.is_client() && channel_id == "schema" {
+                                if let Ok(mut s) = stats.lock() {
+                                    s.packets_dropped += 1;
+                                }
+                            } else {
+                                let payload_vec = payload.to_vec();
+                                let payload_len = payload_vec.len();
+                                let frame = CultNetTransportFrame {
+                                    channel_id: channel_id.to_string(),
+                                    payload: payload_vec,
+                                };
+                                if sink.try_push_data(frame, CultNetTransportDelivery::Unreliable).is_ok() {
+                                    record_received_stats(&stats, payload_len);
+                                } else if let Ok(mut s) = stats.lock() {
+                                    s.packets_dropped += 1;
+                                }
                             }
                         } else if let Ok(mut s) = stats.lock() {
                             s.packets_dropped += 1;
@@ -1632,7 +1647,7 @@ async fn run_connection_driver(
                 channel_id: "schema".to_string(),
                 payload: queued.payload,
             };
-            match sink.try_push_data(frame) {
+            match sink.try_push_data(frame, CultNetTransportDelivery::Reliable) {
                 Ok(()) => record_received_stats(&stats, payload_len),
                 Err(rejected) => {
                     if *shutdown_rx.borrow() || sink.is_closed() {
@@ -1707,6 +1722,7 @@ pub enum CultNetQuicServerEvent {
     Frame {
         session: CultNetQuicServerSessionContext,
         frame: CultNetTransportFrame,
+        delivery: CultNetTransportDelivery,
     },
     Disconnected {
         session: CultNetQuicServerSessionContext,
@@ -2249,6 +2265,7 @@ mod tests {
                         channel_id: "schema".to_string(),
                         payload: vec![i],
                     },
+                    delivery: CultNetTransportDelivery::Reliable,
                 })
                 .is_ok());
         }
@@ -2259,6 +2276,7 @@ mod tests {
                 channel_id: "schema".to_string(),
                 payload: vec![99],
             },
+            delivery: CultNetTransportDelivery::Reliable,
         };
         let returned = queue.try_push_data(overflow_frame.clone()).unwrap_err();
         assert_eq!(returned, overflow_frame);
@@ -2294,6 +2312,7 @@ mod tests {
                         channel_id: "schema".to_string(),
                         payload: vec![i],
                     },
+                    delivery: CultNetTransportDelivery::Reliable,
                 })
                 .is_ok());
         }
@@ -2306,6 +2325,7 @@ mod tests {
                     channel_id: "schema".to_string(),
                     payload: vec![42],
                 },
+                delivery: CultNetTransportDelivery::Reliable,
             })
             .is_ok());
     }

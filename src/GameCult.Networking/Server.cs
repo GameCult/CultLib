@@ -449,6 +449,11 @@ namespace GameCult.Networking
             var user = _users.GetOrAdd(
                 peer.Id,
                 _ => new User { Peer = peer, Transport = new LiteNetLibTransportConnection(peer) });
+            return CreateServerPeer(peer, user);
+        }
+
+        private CultNetServerPeer CreateServerPeer(NetPeer peer, User user)
+        {
             user.Transport ??= new LiteNetLibTransportConnection(peer);
             var authenticatedUsername = SessionData(user)?.Username;
             var authenticatedPlayerId = string.IsNullOrWhiteSpace(authenticatedUsername)
@@ -588,8 +593,8 @@ namespace GameCult.Networking
                     ReferenceEquals(existingUser.Peer, peer) &&
                     ((ICollection<KeyValuePair<long, User>>)_users).Remove(new KeyValuePair<long, User>(peer.Id, existingUser)))
                 {
+                    context = CreateServerPeer(peer, existingUser);
                     existingUser.Disconnected = true;
-                    context = new CultNetServerPeer(peer, existingUser.Transport ?? new LiteNetLibTransportConnection(peer));
                 }
                 else
                 {
@@ -749,8 +754,7 @@ namespace GameCult.Networking
                     return;
                 }
 
-                user.Transport ??= new LiteNetLibTransportConnection(peer);
-                var serverPeer = new CultNetServerPeer(peer, user.Transport);
+                var serverPeer = CreateServerPeer(peer, user);
                 foreach (var listener in serverPeerDel.GetInvocationList())
                 {
                     var result = listener.DynamicInvoke(message, serverPeer);

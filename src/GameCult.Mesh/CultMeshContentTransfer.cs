@@ -179,7 +179,7 @@ namespace GameCult.Mesh
                 throw new InvalidDataException("CDN manifest size does not match its network body descriptor.");
 
             var path = await FetchAsync(manifest, cancellationToken).ConfigureAwait(false);
-            var contentHash = CultMeshCdn.NormalizeHash(manifest.ContentHash, nameof(manifest.ContentHash));
+            var contentHash = CultMeshCdn.ParseSha256Hex(manifest.ContentHash, nameof(manifest.ContentHash));
             var requestedExpiry = nowUtc.Add(leaseDuration);
             var networkExpiry = DateTimeOffset.FromUnixTimeMilliseconds(networkDescriptor.LeaseExpiresAtUnixMs);
             var expiry = requestedExpiry <= networkExpiry ? requestedExpiry : networkExpiry;
@@ -195,7 +195,11 @@ namespace GameCult.Mesh
             if (manifest == null) throw new ArgumentNullException(nameof(manifest));
             CultMeshCdn.ValidateManifest(manifest);
 
-            var contentHash = CultMeshCdn.NormalizeHash(manifest.ContentHash, nameof(manifest.ContentHash));
+            var contentHash = CultMeshCdn.ParseSha256Hex(manifest.ContentHash, nameof(manifest.ContentHash));
+            foreach (var chunk in manifest.Chunks)
+            {
+                CultMeshCdn.ParseSha256Hex(chunk.ChunkHash, nameof(chunk.ChunkHash));
+            }
             var contentLock = _contentLocks.GetOrAdd(contentHash, _ => new SemaphoreSlim(1, 1));
             await contentLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -337,7 +341,7 @@ namespace GameCult.Mesh
                 var bytes = new byte[reference.SizeBytes];
                 stream.Position = reference.Offset;
                 if (stream.Read(bytes, 0, bytes.Length) == bytes.Length &&
-                    string.Equals(CultMeshCdn.HashBytes(bytes), CultMeshCdn.NormalizeHash(reference.ChunkHash, nameof(reference.ChunkHash)), StringComparison.Ordinal))
+                    string.Equals(CultMeshCdn.HashBytes(bytes), CultMeshCdn.ParseSha256Hex(reference.ChunkHash, nameof(reference.ChunkHash)), StringComparison.Ordinal))
                 {
                     verified.Add(index);
                 }
@@ -369,7 +373,7 @@ namespace GameCult.Mesh
                     await provider.CopyChunkToAsync(reference, destination, cancellationToken).ConfigureAwait(false);
                     await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
                     var actualHash = destination.CompleteHash();
-                    var expectedHash = CultMeshCdn.NormalizeHash(reference.ChunkHash, nameof(reference.ChunkHash));
+                    var expectedHash = CultMeshCdn.ParseSha256Hex(reference.ChunkHash, nameof(reference.ChunkHash));
                     if (!string.Equals(actualHash, expectedHash, StringComparison.Ordinal))
                         throw new InvalidDataException("CDN artifact chunk hash does not match its manifest.");
                     return;
@@ -493,7 +497,7 @@ namespace GameCult.Mesh
             var shape = string.Join("|", manifest.Chunks.Select(chunk =>
                 chunk.Offset.ToString(CultureInfo.InvariantCulture) + ":" +
                 chunk.SizeBytes.ToString(CultureInfo.InvariantCulture) + ":" +
-                CultMeshCdn.NormalizeHash(chunk.ChunkHash, nameof(chunk.ChunkHash))));
+                CultMeshCdn.ParseSha256Hex(chunk.ChunkHash, nameof(chunk.ChunkHash))));
             return CultMeshCdn.HashBytes(System.Text.Encoding.UTF8.GetBytes(manifest.SizeBytes.ToString(CultureInfo.InvariantCulture) + "|" + shape));
         }
 

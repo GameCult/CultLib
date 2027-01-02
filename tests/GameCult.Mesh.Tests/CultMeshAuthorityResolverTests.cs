@@ -177,6 +177,43 @@ public sealed class CultMeshAuthorityResolverTests
         reupsertRevoked.Should().Throw<InvalidOperationException>().WithMessage("*revoked*");
     }
 
+    [Test]
+    public void LeaseCatalogAndResolver_EnforceScopeEpochRebindAndPermanentRevocation()
+    {
+        var catalog = new CultMeshAuthorityLeaseCatalog();
+        var resolver = new CultMeshAuthorityResolver(catalog, new SignatureVerifier(), catalog, new ManualClock(Now));
+
+        var lease1 = new CultMeshAuthorityLease(
+            "lease:one", "verse:a", "peer:a", new[] { "pilot" }, new[] { "shard:a" }, "odin",
+            Now.AddMinutes(-1), Now.AddMinutes(5), "valid-1", authorityEpoch: 1);
+        var lease2 = new CultMeshAuthorityLease(
+            "lease:two", "verse:a", "peer:a", new[] { "pilot" }, new[] { "shard:a" }, "odin",
+            Now.AddMinutes(-1), Now.AddMinutes(5), "valid-2", authorityEpoch: 2);
+        catalog.Upsert(lease1);
+        catalog.Upsert(lease2);
+
+        // Superseded lease1 (epoch 1 < max scope epoch 2) must fail Resolve immediately.
+        var peer1 = new CultMeshPeerCard("peer:a", "verse:a", Array.Empty<string>(), new[] { "pilot" }, new[] { "shard:a" }, authorityLeaseId: "lease:one");
+        resolver.Resolve(new CultMeshAuthorityRequest(peer1, "pilot", "shard:a", 1))
+            .DenialReason.Should().Be(CultMeshAuthorityDenialReason.EpochMismatch);
+
+        // Rebinding an existing LeaseId to a different (VerseId, PeerId) must be rejected.
+        var rebound = new CultMeshAuthorityLease(
+            "lease:two", "verse:a", "peer:other", new[] { "pilot" }, new[] { "shard:a" }, "odin",
+            Now.AddMinutes(-1), Now.AddMinutes(5), "valid-3", authorityEpoch: 3);
+        Action rebind = () => catalog.Upsert(rebound);
+        rebind.Should().Throw<InvalidOperationException>().WithMessage("*rebind*");
+
+        // Revoke(leaseId, null) permanently revokes across all future epochs.
+        catalog.Revoke("lease:two", null);
+        catalog.IsRevoked("lease:two", 999).Should().BeTrue();
+        var lease2Epoch3 = new CultMeshAuthorityLease(
+            "lease:two", "verse:a", "peer:a", new[] { "pilot" }, new[] { "shard:a" }, "odin",
+            Now.AddMinutes(-1), Now.AddMinutes(5), "valid-4", authorityEpoch: 3);
+        Action reupsertAfterPermanentRevoke = () => catalog.Upsert(lease2Epoch3);
+        reupsertAfterPermanentRevoke.Should().Throw<InvalidOperationException>().WithMessage("*revoked*");
+    }
+
     private static void AssertDenied(CultMeshAuthorityRequest request, CultMeshAuthorityResolver resolver, CultMeshAuthorityDenialReason reason) =>
         resolver.Resolve(request).DenialReason.Should().Be(reason);
 

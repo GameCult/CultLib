@@ -1403,6 +1403,175 @@ namespace GameCult.Networking.Tests
             await WaitUntilAsync(() => !client.Verified);
         }
 
+        [Test]
+        public async Task Server_OnCultNetServerPeerHandler_AndPeerDisconnected_PreserveAuthenticatedIdentity()
+        {
+            var cache = new CultCache();
+            var security = new ServerSecurityOptions("test-conn-key-auth", "test-sign-secret-auth");
+            using var server = new Server(cache, security) { Port = 0 };
+            var observedAuth = new TaskCompletionSource<(bool IsAuth, Guid PlayerId, string? Username)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var observedDisconnect = new TaskCompletionSource<(bool IsAuth, Guid PlayerId, string? Username)>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            server.OnCultNet<CultNetHelloMessage>((hello, peer) =>
+            {
+                if (hello.RuntimeId == "auth-probe")
+                {
+                    observedAuth.TrySetResult((peer.IsAuthenticated, peer.AuthenticatedPlayerId, peer.AuthenticatedUsername));
+                }
+                return Task.CompletedTask;
+            });
+            server.PeerDisconnected += peer =>
+            {
+                if (peer is CultNetServerPeer serverPeer && serverPeer.IsAuthenticated)
+                {
+                    observedDisconnect.TrySetResult((serverPeer.IsAuthenticated, serverPeer.AuthenticatedPlayerId, serverPeer.AuthenticatedUsername));
+                }
+            };
+            server.Start();
+
+            using var client = new Client(security.ToClientOptions());
+            var loggedIn = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            client.On<LoginSuccessMessage>(msg => loggedIn.TrySetResult(msg));
+            client.Connect("127.0.0.1", server.Port);
+            await WaitUntilAsync(() => client.Connected);
+
+            client.Register("auth-peer@example.test", "auth_peer", "StrongPassword123!");
+            await loggedIn.Task.WaitAsync(WaitCap);
+            var expectedPlayer = cache.GetByName<PlayerData>("auth_peer")!;
+
+            client.SendCultNet(new CultNetHelloMessage
+            {
+                RuntimeId = "auth-probe",
+                RuntimeKind = "csharp"
+            });
+
+            var auth = await observedAuth.Task.WaitAsync(WaitCap);
+            Assert.That(auth.IsAuth, Is.True);
+            Assert.That(auth.PlayerId, Is.EqualTo(expectedPlayer.PlayerId));
+            Assert.That(auth.Username, Is.EqualTo("auth_peer"));
+
+            client.Disconnect();
+            var disc = await observedDisconnect.Task.WaitAsync(WaitCap);
+            Assert.That(disc.IsAuth, Is.True);
+            Assert.That(disc.PlayerId, Is.EqualTo(expectedPlayer.PlayerId));
+            Assert.That(disc.Username, Is.EqualTo("auth_peer"));
+        }
+
+        [Test]
+        public async Task CultNetDatabase_CanonicalizesPutSchemaIdInMutationLog_AndRejectsMismatchedShardId()
+        {
+            var dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "cultnet-acl-log-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var cache = new CultCache();
+                var playerSchemaId = cache.Registry.GetRequired<PlayerData>().SchemaId;
+                var noteSchemaId = cache.Registry.GetRequired<NetworkingTests.NetworkSchemaNote>().SchemaId;
+                var logStore = new CultNetFileShardMutationLogStore(dir);
+                var database = new CultNetDatabase(cache, new CultNetDatabaseOptions
+                {
+                    MutationLogStore = logStore,
+                    Shards =
+                    [
+                        new CultNetShardDescriptor("shard-players", "primary", epoch: 1, isPrimary: true, schemaIds: [playerSchemaId]),
+                        new CultNetShardDescriptor("shard-notes", "primary", epoch: 1, isPrimary: true, schemaIds: [noteSchemaId])
+                    ]
+                });
+                using var server = new Server(cache, ServerSecurityOptions.Development());
+                using var dbServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+                {
+                    AllowRemotePlayerDataReads = false,
+                    RemoteReadAuthority = new DenyNoteSchemaReadAuthority(noteSchemaId),
+                    RemoteWriteAuthority = new ShardNotesOnlyWriteAuthority()
+                });
+
+                var player = new PlayerData
+                {
+                    PlayerId = Guid.NewGuid(),
+                    Email = "secret@example.test",
+                    PasswordHash = "argon2-secret-hash",
+                    Username = "secret_player"
+                };
+                var spoofedPlayerPut = database.Documents.CreateRawDocumentPutMessage(
+                    "spoof-player-put",
+                    new CultRecordHandle<PlayerData>(new CultRecordKey("player:secret")),
+                    player);
+                spoofedPlayerPut.ShardId = "shard-players";
+                spoofedPlayerPut.ShardEpoch = 1;
+                spoofedPlayerPut.Document.SchemaId = "gamecult.player_data.v999";
+
+                await database.ApplyPutAsync(spoofedPlayerPut);
+
+                var note = new NetworkingTests.NetworkSchemaNote
+                {
+                    Schema = "tests.networking_note.v1",
+                    Text = "classified-note"
+                };
+                var spoofedNotePut = database.Documents.CreateRawDocumentPutMessage(
+                    "spoof-note-put",
+                    new CultRecordHandle<NetworkingTests.NetworkSchemaNote>(new CultRecordKey("note:secret")),
+                    note);
+                spoofedNotePut.ShardId = "shard-notes";
+                spoofedNotePut.ShardEpoch = 1;
+                spoofedNotePut.Document.SchemaId = "public.innocent.alias.v1";
+
+                await database.ApplyPutAsync(spoofedNotePut);
+
+                // Mutation logs must store canonical resolved schemaIds, never the spoofed wire SchemaId.
+                var playerLogs = database.GetMutationLogMessages("shard-players");
+                Assert.That(playerLogs, Has.Count.EqualTo(1));
+                Assert.That(playerLogs[0].Put!.Document.SchemaId, Is.EqualTo(playerSchemaId));
+
+                var noteLogs = database.GetMutationLogMessages("shard-notes");
+                Assert.That(noteLogs, Has.Count.EqualTo(1));
+                Assert.That(noteLogs[0].Put!.Document.SchemaId, Is.EqualTo(noteSchemaId));
+
+                // Consequently RemoteReadAuthority denying noteSchemaId (while permitting the spoofed alias)
+                // still blocks shard-log reads of the entry.
+                var noteLogResponse = dbServer.CreateShardLogResponse(new CultNetShardLogRequestMessage
+                {
+                    MessageId = "read-note-log",
+                    ShardId = "shard-notes",
+                    AfterSequence = 0
+                });
+                Assert.That(noteLogResponse.Entries, Is.Empty);
+
+                // Mismatched message.ShardId ("shard-notes" for a PlayerData record owned by "shard-players") must be rejected!
+                var crossShardPut = database.Documents.CreateRawDocumentPutMessage(
+                    "cross-shard-put",
+                    new CultRecordHandle<PlayerData>(new CultRecordKey("player:cross")),
+                    player);
+                crossShardPut.ShardId = "shard-notes";
+                crossShardPut.ShardEpoch = 1;
+
+                var flags = BindingFlags.NonPublic | BindingFlags.Instance;
+                var putHandler = (Func<CultNetDocumentPutRawMessage, CultNetServerPeer, Task>)typeof(CultNetDatabaseServer).GetField("_putHandler", flags)!.GetValue(dbServer)!;
+                var fakePeer = (CultNetServerPeer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(CultNetServerPeer));
+                var failure = Assert.CatchAsync(async () => await putHandler(crossShardPut, fakePeer))!;
+                Assert.That(failure.ToString(), Does.Contain("CultNetServerPeer.SendCultNet"));
+                Assert.That(cache.Get<PlayerData>(new CultRecordKey("player:cross")), Is.Null);
+            }
+            finally
+            {
+                if (System.IO.Directory.Exists(dir)) System.IO.Directory.Delete(dir, recursive: true);
+            }
+        }
+
+        private sealed class DenyNoteSchemaReadAuthority : ICultNetDatabaseReadAuthority
+        {
+            private readonly string _deniedSchemaId;
+            public DenyNoteSchemaReadAuthority(string deniedSchemaId) => _deniedSchemaId = deniedSchemaId;
+            public bool CanRead(CultNetDatabaseReadRequest request) =>
+                !string.Equals(request.SchemaId, _deniedSchemaId, StringComparison.Ordinal);
+        }
+
+        private sealed class ShardNotesOnlyWriteAuthority : ICultNetRemoteWriteAuthority
+        {
+            public CultNetRemoteWriteDecision Decide(CultNetRemoteWriteRequest request) =>
+                string.Equals(request.ShardId, "shard-notes", StringComparison.Ordinal)
+                    ? CultNetRemoteWriteDecision.Grant()
+                    : CultNetRemoteWriteDecision.Refuse("wrong shard");
+        }
+
         private sealed class DenyAllReadAuthority : ICultNetDatabaseReadAuthority
         {
             public bool CanRead(CultNetDatabaseReadRequest request) => false;

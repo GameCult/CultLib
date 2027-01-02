@@ -1079,7 +1079,7 @@ namespace GameCult.Networking
             }
 
             var shard = ResolveShardInternal(descriptor, key);
-            EnsurePrimary(shard, descriptor.SchemaId, key, message.ShardEpoch);
+            EnsurePrimary(shard, descriptor.SchemaId, key, message.ShardEpoch, message.ShardId);
             var document = _documents.DeserializeRawDocument(message.Document);
             using (Door(document, new DoorContext(shard) { Put = message, PredictionKey = PredictionKey(descriptor.SchemaId, key) }))
                 await _cache.UpsertAsync(descriptor.DocumentType, document, key).ConfigureAwait(false);
@@ -1105,7 +1105,7 @@ namespace GameCult.Networking
             var descriptor = _documents.ResolveDescriptorForSchemaId(message.SchemaId);
             authorize?.Invoke(descriptor.SchemaId, key);
             var shard = ResolveShardInternal(descriptor, key);
-            EnsurePrimary(shard, descriptor.SchemaId, key, message.ShardEpoch);
+            EnsurePrimary(shard, descriptor.SchemaId, key, message.ShardEpoch, message.ShardId);
             var previous = _cache.Get(key);
             if (previous == null)
             {
@@ -1329,7 +1329,7 @@ namespace GameCult.Networking
                     }
                     else if (door?.NoLog != true && shard.IsPrimary)
                     {
-                        if (LogPrimaryChange(shard, logKind, descriptor.SchemaId, change, door) is { } burn)
+                        if (LogPrimaryChange(shard, logKind, descriptor, change, door) is { } burn)
                         {
                             (burned ??= new List<CultNetBurnedSequence>()).Add(new CultNetBurnedSequence(shard.ShardId, burn.Sequence));
                             (burnCauses ??= new List<Exception>()).Add(burn.Cause);
@@ -1433,10 +1433,11 @@ namespace GameCult.Networking
         private (long Sequence, Exception Cause)? LogPrimaryChange(
             CultNetShardDescriptor shard,
             CultNetDatabaseChangeKind logKind,
-            string schemaId,
+            CultDocumentDescriptor descriptor,
             CultCacheDocumentChange<object> change,
             DoorContext? door)
         {
+            var schemaId = descriptor.SchemaId;
             lock (_logGate)
             {
                 var sequence = NextMutationLogSequence(shard.ShardId);
@@ -1457,7 +1458,7 @@ namespace GameCult.Networking
                     var wireEntry = _mutationLogStore == null
                         ? null
                         : door is { Put: not null } or { Delete: not null }
-                            ? new CultNetShardLogEntryMessage { Put = door.Put, Delete = door.Delete }
+                            ? CanonicalizePrimaryWireLogEntry(shard, descriptor, door)
                             : ToLogEntryMessage(entry);
                     RecordMutationLogEntry(entry, wireEntry);
                     return null;
@@ -1967,10 +1968,81 @@ namespace GameCult.Networking
             };
         }
 
+        private CultNetShardLogEntryMessage CanonicalizePrimaryWireLogEntry(
+            CultNetShardDescriptor shard,
+            CultDocumentDescriptor descriptor,
+            DoorContext door)
+        {
+            var canonicalSchemaId = _documents.WireSchemaId(descriptor);
+            return new CultNetShardLogEntryMessage
+            {
+                Put = door.Put == null ? null : CanonicalizePutMessage(door.Put, canonicalSchemaId, descriptor, shard.ShardId, shard.Epoch),
+                Delete = door.Delete == null ? null : CanonicalizeDeleteMessage(door.Delete, canonicalSchemaId, shard.ShardId, shard.Epoch)
+            };
+        }
+
+        private static CultNetDocumentPutRawMessage CanonicalizePutMessage(
+            CultNetDocumentPutRawMessage put,
+            string canonicalSchemaId,
+            CultDocumentDescriptor? descriptor,
+            string shardId,
+            long shardEpoch)
+        {
+            var source = put.Document;
+            return new CultNetDocumentPutRawMessage
+            {
+                MessageId = string.IsNullOrWhiteSpace(put.MessageId) ? Guid.NewGuid().ToString("N") : put.MessageId,
+                ShardId = shardId,
+                ShardEpoch = shardEpoch,
+                Document = source == null
+                    ? null!
+                    : new CultNetRawDocumentRecord
+                    {
+                        SchemaId = canonicalSchemaId,
+                        SchemaName = descriptor?.SchemaName ?? source.SchemaName,
+                        SchemaVersion = descriptor?.SchemaVersion ?? source.SchemaVersion,
+                        SchemaContentHash = source.SchemaContentHash,
+                        RecordKey = source.RecordKey,
+                        StoredAt = source.StoredAt,
+                        PayloadEncoding = source.PayloadEncoding,
+                        Payload = source.Payload,
+                        SourceRuntimeId = source.SourceRuntimeId,
+                        SourceAgentId = source.SourceAgentId,
+                        SourceRole = source.SourceRole,
+                        Tags = source.Tags
+                    }
+            };
+        }
+
+        private static CultNetDocumentDeleteMessage CanonicalizeDeleteMessage(
+            CultNetDocumentDeleteMessage delete,
+            string canonicalSchemaId,
+            string shardId,
+            long shardEpoch)
+        {
+            return new CultNetDocumentDeleteMessage
+            {
+                MessageId = string.IsNullOrWhiteSpace(delete.MessageId) ? Guid.NewGuid().ToString("N") : delete.MessageId,
+                SchemaId = canonicalSchemaId,
+                RecordKey = delete.RecordKey,
+                ShardId = shardId,
+                ShardEpoch = shardEpoch
+            };
+        }
+
         private CultNetShardLogEntryMessage NormalizeWireLogEntry(
             CultNetShardMutationLogEntry entry,
             CultNetShardLogEntryMessage wireEntry)
         {
+            var canonicalSchemaId = entry.SchemaId;
+            try
+            {
+                canonicalSchemaId = _documents.WireSchemaId(_cache.Registry.GetRequiredBySchemaId(entry.SchemaId));
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
             return new CultNetShardLogEntryMessage
             {
                 Sequence = entry.Sequence,
@@ -1980,27 +2052,10 @@ namespace GameCult.Networking
                     : entry.Kind == CultNetDatabaseChangeKind.Added ? "added" : "updated",
                 Put = wireEntry.Put == null
                     ? null
-                    : new CultNetDocumentPutRawMessage
-                    {
-                        MessageId = string.IsNullOrWhiteSpace(wireEntry.Put.MessageId)
-                            ? Guid.NewGuid().ToString("N")
-                            : wireEntry.Put.MessageId,
-                        Document = wireEntry.Put.Document,
-                        ShardId = entry.ShardId,
-                        ShardEpoch = entry.ShardEpoch
-                    },
+                    : CanonicalizePutMessage(wireEntry.Put, canonicalSchemaId, descriptor: null, entry.ShardId, entry.ShardEpoch),
                 Delete = wireEntry.Delete == null
                     ? null
-                    : new CultNetDocumentDeleteMessage
-                    {
-                        MessageId = string.IsNullOrWhiteSpace(wireEntry.Delete.MessageId)
-                            ? Guid.NewGuid().ToString("N")
-                            : wireEntry.Delete.MessageId,
-                        SchemaId = wireEntry.Delete.SchemaId,
-                        RecordKey = wireEntry.Delete.RecordKey,
-                        ShardId = entry.ShardId,
-                        ShardEpoch = entry.ShardEpoch
-                    }
+                    : CanonicalizeDeleteMessage(wireEntry.Delete, canonicalSchemaId, entry.ShardId, entry.ShardEpoch)
             };
         }
 
@@ -2101,8 +2156,22 @@ namespace GameCult.Networking
         private CultNetShardDescriptor? FindShard(CultDocumentDescriptor descriptor, CultRecordKey key) =>
             _shards.FirstOrDefault(shard => shard.Matches(descriptor, key));
 
-        private static void EnsurePrimary(CultNetShardDescriptor shard, string schemaId, CultRecordKey key, long? expectedEpoch = null)
+        private static void EnsurePrimary(
+            CultNetShardDescriptor shard,
+            string schemaId,
+            CultRecordKey key,
+            long? expectedEpoch = null,
+            string? expectedShardId = null)
         {
+            if (!string.IsNullOrWhiteSpace(expectedShardId) &&
+                !string.Equals(expectedShardId, shard.ShardId, StringComparison.Ordinal))
+            {
+                throw new CultNetShardAuthorityException(
+                    shard,
+                    $"Shard '{shard.ShardId}' owns schema '{schemaId}' key '{key.Value}', not requested shard '{expectedShardId}'.",
+                    "wrong_shard");
+            }
+
             if (expectedEpoch.HasValue && expectedEpoch.Value != shard.Epoch)
             {
                 throw new CultNetShardAuthorityException(

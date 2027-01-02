@@ -409,6 +409,53 @@ test("CultNetSecret.tryValidateSessionToken rejects non-digit expiry, NaN Date o
       CultNetSecret.createSessionToken("112233445566778899aabbccddeeff00", new Date(Date.now() + 60_000), sec, badVersion),
     );
   }
+  for (const badUserId of ["", "   ", "alice|9999999999", "112233445566778899aabbccddeeff00|1"]) {
+    assert.throws(
+      () => CultNetSecret.createSessionToken(badUserId, new Date(Date.now() + 60_000), sec),
+      /User id must be non-empty and cannot contain '\|'/,
+    );
+    assert.throws(
+      () => CultNetSecret.createSessionToken(badUserId, new Date(Date.now() + 60_000), sec, 1),
+    );
+  }
+});
+
+test("CultNetRudpSession rejects empty fragment payload when fragmentCount > 1 and allows fragmentCount === 1", () => {
+  const sender = new CultNetRudpSession({ connectionId: 606, initialSequence: 1 });
+  const receiver = new CultNetRudpSession({ connectionId: 606, initialSequence: 10 });
+  sender.receive(receiver.acceptConnect(sender.createConnect(0), 0), 0);
+
+  // fragmentCount > 1 with empty payload must fail closed.
+  assert.throws(() => receiver.receive({
+    packetType: "data",
+    connectionId: 606,
+    sequence: 2,
+    ack: 0,
+    ackMask: 0,
+    channelId: "schema",
+    reliable: true,
+    fragmentId: 7,
+    fragmentIndex: 0,
+    fragmentCount: 2,
+    payload: new Uint8Array(0),
+  }, 1), /empty payload/);
+
+  // Legitimate single-packet empty frame with fragmentCount === 1 still succeeds.
+  const single = receiver.receive({
+    packetType: "data",
+    connectionId: 606,
+    sequence: 3,
+    ack: 0,
+    ackMask: 0,
+    channelId: "schema",
+    reliable: true,
+    fragmentId: 8,
+    fragmentIndex: 0,
+    fragmentCount: 1,
+    payload: new Uint8Array(0),
+  }, 2);
+  assert.equal(single.delivered.length, 1);
+  assert.equal(single.delivered[0]!.payload.byteLength, 0);
 });
 
 test("CultNetRudpSession accepts 4 MiB ordered hold behind gap and rejects fragment reliable/sequenced mismatch", () => {

@@ -16,8 +16,8 @@ use cultnet_quic::{PeerId, RpkIdentity, TrustPolicy};
 use cultnet_rs::{
     CultNetMessage, CultNetQuicClientOptions, CultNetQuicReliableFlush, CultNetQuicServerEvent,
     CultNetQuicServerHub, CultNetQuicServerHubOptions, CultNetQuicServerSessionContext,
-    CultNetQuicSocketOptions, CultNetQuicTransportConnection, CultNetTransportFrame,
-    CultNetWireContract, Selection, decode_cultnet_message_from_slice,
+    CultNetQuicSocketOptions, CultNetQuicTransportConnection, CultNetTransportDelivery,
+    CultNetTransportFrame, CultNetWireContract, Selection, decode_cultnet_message_from_slice,
     encode_cultnet_message_to_vec,
 };
 use std::collections::BTreeMap;
@@ -203,7 +203,11 @@ where
                 self.drop_session(session_key(&session));
                 Ok(CultMeshQuicPollOutcome::Handled)
             }
-            CultNetQuicServerEvent::Frame { session, frame } => {
+            CultNetQuicServerEvent::Frame {
+                session,
+                frame,
+                delivery,
+            } => {
                 let key = session_key(&session);
                 let Some(entry) = self.sessions.get_mut(&key) else {
                     return Ok(CultMeshQuicPollOutcome::Handled);
@@ -212,7 +216,7 @@ where
                     return Ok(CultMeshQuicPollOutcome::Handled);
                 }
                 entry.last_activity_monotonic_millis = now_monotonic;
-                if frame.channel_id != "schema" {
+                if delivery != CultNetTransportDelivery::Reliable || frame.channel_id != "schema" {
                     return self.refuse_unreliable_write(key, &frame.payload);
                 }
                 let charge = frame.payload.len();

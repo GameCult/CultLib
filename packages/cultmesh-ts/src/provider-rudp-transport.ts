@@ -71,8 +71,9 @@ export class CultMeshProviderRudpTransport implements CultMeshProviderTransport 
   ): Promise<CultMeshProviderConnection> {
     if (signal.aborted) throw abortError();
     const endpoint = parseEndpoint(this.#options.endpoint);
-    const socket = this.#options.socketFactory?.() ?? createSocket(endpoint.host.includes(":") ? "udp6" : "udp4");
-    await bindSocket(socket, this.#options.bindHost ?? (endpoint.host.includes(":") ? "::" : "0.0.0.0"), signal);
+    const isIpv6 = endpoint.host.includes(":");
+    const socket = this.#options.socketFactory?.() ?? createSocket(isIpv6 ? "udp6" : "udp4");
+    await bindSocket(socket, this.#options.bindHost ?? (isIpv6 ? "::" : "0.0.0.0"), signal);
     const transport = new CultNetRudpSocketTransportConnection({
       mode: "client",
       runtimeId: this.#options.runtimeId,
@@ -356,10 +357,13 @@ function assertIdentity(identity: CultMeshProviderIdentity, lease: CultMeshProvi
 function parseEndpoint(endpoint: string): { host: string; port: number } {
   const url = new URL(endpoint);
   const port = Number(url.port);
-  if (url.protocol !== "rudp:" || !url.hostname || !Number.isInteger(port) || port <= 0 || port > 65_535) {
+  const host = url.hostname.startsWith("[") && url.hostname.endsWith("]")
+    ? url.hostname.slice(1, -1)
+    : url.hostname;
+  if (url.protocol !== "rudp:" || !host || !Number.isInteger(port) || port <= 0 || port > 65_535) {
     throw new Error(`Invalid CultMesh provider RUDP endpoint ${endpoint}.`);
   }
-  return { host: url.hostname, port };
+  return { host, port };
 }
 
 function bindSocket(socket: Socket, host: string, signal: AbortSignal): Promise<void> {

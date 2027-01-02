@@ -766,6 +766,55 @@ class Wave2PythonHardeningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             P256PublicKey("k1", valid_b64, short_b64)
 
+    def test_commit_quorum_candidates_rejects_snake_case_shard_id_bypass(self) -> None:
+        node = CultMesh.create_node(runtime_id="sim-shard-guard")
+        verifier = CultMeshHmacAuthorityLeaseVerifier({"odin": b"secret-key"})
+        leases = CultMeshAuthorityLeaseCatalog(signature_verifier=verifier.verify)
+        now = datetime.now(UTC)
+        leases.upsert(
+            verifier.issue(
+                CultMeshAuthorityLease(
+                    lease_id="lease:sim-allowed",
+                    verse_id="local",
+                    peer_id="sim-shard-guard",
+                    roles=("simulation-authority",),
+                    shard_ids=("allowed-shard",),
+                    valid_from=now - timedelta(seconds=5),
+                    expires_at=now + timedelta(seconds=60),
+                    issuer_runtime_id="odin",
+                )
+            )
+        )
+        peer = CultMeshPeerCard(
+            peer_id="sim-shard-guard",
+            verse_id="local",
+            endpoints=("rudp://127.0.0.1:3075",),
+            roles=("simulation-authority",),
+            shard_ids=("allowed-shard",),
+            authority_lease_id="lease:sim-allowed",
+        )
+        peers = CultMeshPeerCatalog()
+        peers.upsert(peer)
+        session = CultMesh.create_game_session(
+            node,
+            CultMeshGameSessionOptions(peer_catalog=peers, authority_leases=leases),
+        )
+        snake_case_forbidden = {
+            "shard_id": "forbidden-shard",
+            "shard_epoch": 1,
+            "frame": 1,
+            "subject_id": "bob",
+            "claim_kind": "hit",
+            "claim_hash": "hash-forbidden",
+            "witness_count": 1,
+            "support_weight": 1.0,
+            "total_weight": 1.0,
+            "confidence": 1.0,
+            "hasQuorum": True,
+        }
+        with self.assertRaises(PermissionError):
+            session.commit_quorum_candidates([snake_case_forbidden], peer=peer, at=now)
+
 
 if __name__ == "__main__":
     unittest.main()

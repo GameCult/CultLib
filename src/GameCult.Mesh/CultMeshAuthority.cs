@@ -207,6 +207,12 @@ namespace GameCult.Mesh
             if (!string.IsNullOrWhiteSpace(request.ShardId) && request.Peer.ShardIds.Count != 0 && !request.Peer.ShardIds.Contains(request.ShardId!, StringComparer.Ordinal))
                 return Decide(request, lease, CultMeshAuthorityDenialReason.ShardNotAdvertised);
             if (lease.AuthorityEpoch.Value != request.AuthorityEpoch) return Decide(request, lease, CultMeshAuthorityDenialReason.EpochMismatch);
+            if (_leases is CultMeshAuthorityLeaseCatalog catalog &&
+                catalog.TryGetMaxEpoch(lease.VerseId, lease.PeerId, out var maxScopeEpoch) &&
+                lease.AuthorityEpoch.Value < maxScopeEpoch)
+            {
+                return Decide(request, lease, CultMeshAuthorityDenialReason.EpochMismatch);
+            }
             if (!string.IsNullOrWhiteSpace(request.ResourceScope) && !lease.ResourceScopes.Contains(request.ResourceScope!, StringComparer.Ordinal))
                 return Decide(request, lease, CultMeshAuthorityDenialReason.ResourceScopeNotGranted);
             return Decide(request, lease, CultMeshAuthorityDenialReason.None);
@@ -263,7 +269,7 @@ namespace GameCult.Mesh
             if (authorityEpoch < 0) throw new ArgumentOutOfRangeException(nameof(authorityEpoch));
             lock (_gate)
             {
-                var effectiveEpoch = authorityEpoch ?? (_leases.TryGetValue(leaseId, out var existing) ? existing.AuthorityEpoch : null);
+                var effectiveEpoch = authorityEpoch;
                 if (_revokedLeases.TryGetValue(leaseId, out var prev))
                 {
                     if (!prev.HasValue || !effectiveEpoch.HasValue)
@@ -310,12 +316,21 @@ namespace GameCult.Mesh
                     }
                 }
 
-                if (_leases.TryGetValue(lease.LeaseId, out var existing) &&
-                    existing.AuthorityEpoch.HasValue &&
-                    (!lease.AuthorityEpoch.HasValue || lease.AuthorityEpoch.Value < existing.AuthorityEpoch.Value))
+                if (_leases.TryGetValue(lease.LeaseId, out var existing))
                 {
-                    throw new InvalidOperationException(
-                        $"Authority lease '{lease.LeaseId}' cannot downgrade authority epoch from {existing.AuthorityEpoch.Value}.");
+                    if (!string.Equals(existing.VerseId, lease.VerseId, StringComparison.Ordinal) ||
+                        !string.Equals(existing.PeerId, lease.PeerId, StringComparison.Ordinal))
+                    {
+                        throw new InvalidOperationException(
+                            $"Authority lease '{lease.LeaseId}' cannot rebind from ({existing.VerseId}, {existing.PeerId}) to ({lease.VerseId}, {lease.PeerId}).");
+                    }
+
+                    if (existing.AuthorityEpoch.HasValue &&
+                        (!lease.AuthorityEpoch.HasValue || lease.AuthorityEpoch.Value < existing.AuthorityEpoch.Value))
+                    {
+                        throw new InvalidOperationException(
+                            $"Authority lease '{lease.LeaseId}' cannot downgrade authority epoch from {existing.AuthorityEpoch.Value}.");
+                    }
                 }
 
                 if (lease.AuthorityEpoch.HasValue)
@@ -334,6 +349,14 @@ namespace GameCult.Mesh
                 _leases[lease.LeaseId] = lease;
             }
         }
+        internal bool TryGetMaxEpoch(string verseId, string peerId, out long maxEpoch)
+        {
+            lock (_gate)
+            {
+                return _maxEpochByScope.TryGetValue((verseId, peerId), out maxEpoch);
+            }
+        }
+
         public CultMeshAuthorityLease? Get(string leaseId)
         {
             if (string.IsNullOrWhiteSpace(leaseId)) throw new ArgumentException("Value must be non-empty.", nameof(leaseId));

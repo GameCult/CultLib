@@ -5,8 +5,8 @@ use anyhow::{Result, anyhow};
 
 use crate::{
     CultNetMessage, CultNetQuicServerEvent, CultNetQuicServerHub, CultNetQuicServerHubOptions,
-    CultNetRudpSocketTransportConnection, CultNetRudpSocketTransportOptions, CultNetWireContract,
-    decode_cultnet_message_from_slice,
+    CultNetRudpSocketTransportConnection, CultNetRudpSocketTransportOptions,
+    CultNetTransportDelivery, CultNetWireContract, decode_cultnet_message_from_slice,
 };
 
 pub const CULTNET_OPERATION_CONNECTION_ID: u32 = 0x4355_4c54;
@@ -43,10 +43,15 @@ impl CultNetQuicOperationServer {
         mut handler: impl FnMut(CultNetMessage) -> Result<CultNetMessage>,
     ) -> Result<bool> {
         while let Some(event) = self.hub.receive_event_once()? {
-            let CultNetQuicServerEvent::Frame { session, frame } = event else {
+            let CultNetQuicServerEvent::Frame {
+                session,
+                frame,
+                delivery,
+            } = event
+            else {
                 continue;
             };
-            if frame.channel_id != "schema" {
+            if delivery != CultNetTransportDelivery::Reliable || frame.channel_id != "schema" {
                 continue;
             }
             let request = decode_cultnet_message_from_slice(

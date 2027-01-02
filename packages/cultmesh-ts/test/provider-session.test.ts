@@ -604,6 +604,57 @@ test("stop during receipt replay cannot publish active state or leave a renewal 
   assert.equal(scheduler.pendingTaskCount, 0);
 });
 
+test("connection loss during receipt replay cannot leave stale connect stranded in active state", async () => {
+  const scheduler = new ManualScheduler();
+  const transport = new FakeTransport(scheduler);
+  const listBarrier = new Deferred<void>();
+  const states: Array<{ status: string; leaseId?: string }> = [];
+  let blockFirstList = true;
+  const session = new CultMeshProviderSession({
+    identity,
+    transport,
+    scheduler,
+    receiptStore: {
+      get: async () => undefined,
+      put: async () => undefined,
+      listPending: async () => {
+        if (blockFirstList) {
+          blockFirstList = false;
+          await listBarrier.promise;
+        }
+        return [];
+      },
+      markPublished: async () => undefined,
+    },
+    leaseDurationMs: 1_000,
+    renewalLeadMs: 200,
+    reconnectBaseDelayMs: 100,
+  });
+  session.watchState(state => states.push({ status: state.status, leaseId: state.leaseId }));
+
+  const starting = session.start();
+  await settle();
+  const firstConnection = transport.connections[0]!;
+  firstConnection.failNextPublish = new Error("loss during receipt replay");
+
+  await session.upsertPublication(surface);
+  assert.equal(session.state.status, "reconnecting");
+  assert.equal(session.state.leaseId, undefined);
+  const reconnectingIndex = states.length - 1;
+
+  listBarrier.resolve();
+  await starting;
+
+  assert.equal(session.state.status, "reconnecting");
+  assert.equal(session.state.leaseId, undefined);
+  assert.equal(states.slice(reconnectingIndex + 1).some(s => s.status === "active"), false);
+
+  await scheduler.advance(100);
+  assert.equal(session.state.status, "active");
+  assert.ok(session.state.leaseId);
+  await session.stop();
+});
+
 class ManualScheduler implements CultMeshProviderScheduler {
   #nowMs = Date.parse("2026-07-14T00:00:00.000Z");
   readonly #tasks: Array<{
