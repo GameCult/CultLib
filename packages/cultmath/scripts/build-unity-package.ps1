@@ -44,7 +44,13 @@ foreach ($path in @($freshAssembly, $freshSymbols)) {
 
 $rawAssemblyBytes = [System.IO.File]::ReadAllBytes($freshAssembly)
 $asciiAssemblyText = [System.Text.Encoding]::ASCII.GetString($rawAssemblyBytes)
-if ($asciiAssemblyText.Contains("cultmath_core") -or $asciiAssemblyText.Contains("cultmath_apollonian_voronoi_tones")) {
+$utf16AssemblyText = [System.Text.Encoding]::Unicode.GetString($rawAssemblyBytes)
+if (
+  $asciiAssemblyText.Contains("cultmath_core") -or
+  $asciiAssemblyText.Contains("cultmath_apollonian_voronoi_tones") -or
+  $utf16AssemblyText.Contains("cultmath_core") -or
+  $utf16AssemblyText.Contains("cultmath_apollonian_voronoi_tones")
+) {
   throw "CultMath Unity build ($freshAssembly) must not contain native P/Invoke metadata for cultmath_core"
 }
 

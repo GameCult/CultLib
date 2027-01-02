@@ -725,3 +725,34 @@ test("update bumps storedAt past max(found.envelope.storedAt, hydrated.storedAt)
   assert.equal(cache.getEnvelope(counterDocument, KEY)!.storedAt, "2099-01-01T00:00:00.001Z");
   assert.equal(storeRecord.storedAt, "2099-01-01T00:00:00.001Z");
 });
+
+test("adoptStoredStamps ignores older, equal, prototype, or unparseable stamps and only advances forward", async () => {
+  const pinned = () => new Date("2026-03-04T05:06:07.000Z");
+  const cache = new CultCache({ clock: pinned });
+  cache.registerDocumentType(counterDocument);
+  await cache.put(counterDocument, KEY, { value: 1 });
+  const initialStamp = cache.getEnvelope(counterDocument, KEY)!.storedAt;
+
+  // Older, equal, prototype-named, and unparseable stamps must not rewind or mutate storedAt.
+  await cache.adoptStoredStamps({ [KEY]: "2020-01-01T00:00:00.000Z" });
+  assert.equal(cache.getEnvelope(counterDocument, KEY)!.storedAt, initialStamp);
+
+  await cache.adoptStoredStamps({ [KEY]: initialStamp });
+  assert.equal(cache.getEnvelope(counterDocument, KEY)!.storedAt, initialStamp);
+
+  await cache.adoptStoredStamps({ [KEY]: "not-a-stamp" });
+  assert.equal(cache.getEnvelope(counterDocument, KEY)!.storedAt, initialStamp);
+
+  // Key literally named "toString" exists only on Object.prototype unless own property is set.
+  await cache.put(counterDocument, "toString", { value: 2 });
+  const toStringStamp = cache.getEnvelope(counterDocument, "toString")!.storedAt;
+  await cache.adoptStoredStamps({ [KEY]: "2030-01-01T00:00:00.000Z" });
+  assert.equal(cache.getEnvelope(counterDocument, "toString")!.storedAt, toStringStamp);
+  assert.equal(cache.getEnvelope(counterDocument, KEY)!.storedAt, "2030-01-01T00:00:00.000Z");
+
+  // Strictly newer stamp advances forward; subsequent older stamp does not rewind it.
+  await cache.adoptStoredStamps({ [KEY]: "2040-01-01T00:00:00.000Z" });
+  assert.equal(cache.getEnvelope(counterDocument, KEY)!.storedAt, "2040-01-01T00:00:00.000Z");
+  await cache.adoptStoredStamps({ [KEY]: "2035-01-01T00:00:00.000Z" });
+  assert.equal(cache.getEnvelope(counterDocument, KEY)!.storedAt, "2040-01-01T00:00:00.000Z");
+});

@@ -717,16 +717,23 @@ export class CultCache {
     return [...this.#hydrated.entries.values()].map((entry) => this.#hydrated.legacyGlobals.get(entry.type) ?? this.#toEnvelope(entry));
   }
 
-  /** Updates held `storedAt` stamps after an external `pushAll` flush so the in-memory cache matches disk. */
+  /** Updates held `storedAt` stamps monotonically after an external `pushAll` flush so concurrent newer writes never rewind. */
   adoptStoredStamps(stamps: Readonly<Record<string, string>>): Promise<void> {
     return this.#serial(() => {
       for (const hydrated of this.#hydrated.entries.values()) {
         const legacy = this.#hydrated.legacyGlobals.get(hydrated.type);
         const storeKey = legacy?.key ?? hydrated.key;
+        if (!Object.hasOwn(stamps, storeKey)) continue;
         const stamp = stamps[storeKey];
-        if (typeof stamp === "string" && !Number.isNaN(Date.parse(stamp))) {
+        const stampMs = typeof stamp === "string" ? Date.parse(stamp) : Number.NaN;
+        if (Number.isNaN(stampMs)) continue;
+        const hydratedMs = Date.parse(hydrated.storedAt);
+        if (Number.isNaN(hydratedMs) || stampMs > hydratedMs) {
           hydrated.storedAt = stamp;
-          if (legacy !== undefined) {
+        }
+        if (legacy !== undefined) {
+          const legacyMs = Date.parse(legacy.storedAt);
+          if (Number.isNaN(legacyMs) || stampMs > legacyMs) {
             legacy.storedAt = stamp;
           }
         }
