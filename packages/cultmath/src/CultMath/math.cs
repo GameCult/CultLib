@@ -943,12 +943,12 @@ public static partial class math
     // F1 = F2 seam needs one).
     public static float4 smin_grad(float4 a, float4 b, float k)
     {
-        if (float.IsNaN(a.w) || float.IsNaN(b.w) || float.IsNaN(k) || float.IsPositiveInfinity(k))
+        if (float.IsNaN(a.w) || float.IsNaN(b.w) || float.IsNaN(k))
         {
             return new float4(float.NaN, float.NaN, float.NaN, float.NaN);
         }
 
-        if (k <= 0.0f)
+        if (!(k > 0.0f) || !float.IsFinite(k))
         {
             return a.w < b.w ? a : b;
         }

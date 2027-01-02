@@ -63,18 +63,27 @@ public sealed class ExprNode
 
     public static ExprNode Pick(int node, int result) => new(ExprNodeKind.Pick, PickName, new[] { node }, result, null);
 
-    public static ExprNode Call(string op, IReadOnlyList<int> operands) =>
-        new(ExprNodeKind.Call, op, operands.ToArray(), 0, ExprOps.Find(op));
+    public static ExprNode Call(string op, IReadOnlyList<int> operands)
+    {
+        if (op is null) throw new ArgumentNullException(nameof(op));
+        if (operands is null) throw new ArgumentNullException(nameof(operands));
+        return new(ExprNodeKind.Call, op, operands.ToArray(), 0, ExprOps.Find(op));
+    }
 
     /// <summary>The node a persisted <paramref name="wireName"/> names. A name that is none of the four kinds is a call, which the validator checks against the op table.</summary>
-    public static ExprNode FromWire(string wireName, IReadOnlyList<int> operands, int payload) => wireName switch
+    public static ExprNode FromWire(string wireName, IReadOnlyList<int> operands, int payload)
     {
-        InputName => new ExprNode(ExprNodeKind.Input, wireName, operands.ToArray(), payload, null),
-        ParamName => new ExprNode(ExprNodeKind.Param, wireName, operands.ToArray(), payload, null),
-        ConstName => new ExprNode(ExprNodeKind.Const, wireName, operands.ToArray(), payload, null),
-        PickName => new ExprNode(ExprNodeKind.Pick, wireName, operands.ToArray(), payload, null),
-        _ => new ExprNode(ExprNodeKind.Call, wireName, operands.ToArray(), payload, ExprOps.Find(wireName)),
-    };
+        if (wireName is null) throw new ArgumentNullException(nameof(wireName));
+        if (operands is null) throw new ArgumentNullException(nameof(operands));
+        return wireName switch
+        {
+            InputName => new ExprNode(ExprNodeKind.Input, wireName, operands.ToArray(), payload, null),
+            ParamName => new ExprNode(ExprNodeKind.Param, wireName, operands.ToArray(), payload, null),
+            ConstName => new ExprNode(ExprNodeKind.Const, wireName, operands.ToArray(), payload, null),
+            PickName => new ExprNode(ExprNodeKind.Pick, wireName, operands.ToArray(), payload, null),
+            _ => new ExprNode(ExprNodeKind.Call, wireName, operands.ToArray(), payload, ExprOps.Find(wireName)),
+        };
+    }
 
     internal ExprNode WithOperands(int[] operands) => new(Kind, WireName, operands, Payload, Op);
 

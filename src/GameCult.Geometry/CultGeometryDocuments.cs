@@ -97,6 +97,7 @@ namespace GameCult.Geometry
         public CultGeometryDomainNode[] Children { get; set; } = Array.Empty<CultGeometryDomainNode>();
 
         private const int MaxUnfoldedFingerprintChars = 16 * 1024 * 1024;
+        private const int MaxUnfoldedNodeVisits = 250_000;
 
         public string StableFingerprint()
         {
@@ -188,6 +189,12 @@ namespace GameCult.Geometry
 
                     stack.Push((node, true));
                     var children = node.Children ?? Array.Empty<CultGeometryDomainNode>();
+                    if (children.Length > MaxUnfoldedFingerprintChars)
+                    {
+                        throw new InvalidOperationException(
+                            $"CultGeometryDomainNode unfolded fingerprint exceeds maximum length of {MaxUnfoldedFingerprintChars} characters.");
+                    }
+
                     for (var i = children.Length - 1; i >= 0; i--)
                     {
                         var child = children[i];
@@ -212,6 +219,58 @@ namespace GameCult.Geometry
 
                     var claims = node.Claims ?? Array.Empty<CultGeometryFeatureClaim>();
                     var children = node.Children ?? Array.Empty<CultGeometryDomainNode>();
+                    long prefixLength = 4L + claims.Length;
+                    ThrowIfFingerprintExceedsLimit(prefixLength);
+
+                    prefixLength += node.Name?.Length ?? 0;
+                    ThrowIfFingerprintExceedsLimit(prefixLength);
+
+                    prefixLength += node.Kind?.Length ?? 0;
+                    ThrowIfFingerprintExceedsLimit(prefixLength);
+
+                    prefixLength += StableVectorLength(node.Translation);
+                    ThrowIfFingerprintExceedsLimit(prefixLength);
+
+                    prefixLength += StableVectorLength(node.RotationXyzw);
+                    ThrowIfFingerprintExceedsLimit(prefixLength);
+
+                    prefixLength += DecimalDigits(node.Seed);
+                    ThrowIfFingerprintExceedsLimit(prefixLength);
+
+                    for (var i = 0; i < claims.Length; i++)
+                    {
+                        var claim = claims[i];
+                        if (claim != null)
+                        {
+                            prefixLength += claim.MeasureStableFingerprintLength();
+                            ThrowIfFingerprintExceedsLimit(prefixLength);
+                        }
+                    }
+
+                    long totalLength = prefixLength;
+                    long unfoldedVisits = 1L;
+                    for (var i = 0; i < children.Length; i++)
+                    {
+                        var child = children[i];
+                        if (child != null)
+                        {
+                            var childData = memo[child];
+                            totalLength += 1L + childData.UnfoldedLength;
+                            unfoldedVisits += childData.UnfoldedVisits;
+                        }
+                        else
+                        {
+                            totalLength += 1L;
+                        }
+
+                        ThrowIfFingerprintExceedsLimit(totalLength);
+                        if (unfoldedVisits > MaxUnfoldedNodeVisits)
+                        {
+                            throw new InvalidOperationException(
+                                $"CultGeometryDomainNode unfolded node visits exceed maximum of {MaxUnfoldedNodeVisits}.");
+                        }
+                    }
+
                     var prefixParts = new string[5 + claims.Length];
                     prefixParts[0] = node.Name ?? string.Empty;
                     prefixParts[1] = node.Kind ?? string.Empty;
@@ -225,41 +284,34 @@ namespace GameCult.Geometry
                     }
 
                     var prefix = StableArray(prefixParts);
-                    long totalLength = prefix.Length;
-                    if (totalLength > MaxUnfoldedFingerprintChars)
-                    {
-                        throw new InvalidOperationException(
-                            $"CultGeometryDomainNode unfolded fingerprint exceeds maximum length of {MaxUnfoldedFingerprintChars} characters.");
-                    }
-
-                    for (var i = 0; i < children.Length; i++)
-                    {
-                        var child = children[i];
-                        var childLength = child != null ? memo[child].UnfoldedLength : 0L;
-                        totalLength += 1L + childLength;
-                        if (totalLength > MaxUnfoldedFingerprintChars)
-                        {
-                            throw new InvalidOperationException(
-                                $"CultGeometryDomainNode unfolded fingerprint exceeds maximum length of {MaxUnfoldedFingerprintChars} characters.");
-                        }
-                    }
-
-                    memo[node] = new NodeFingerprintData(totalLength, prefix);
+                    memo[node] = new NodeFingerprintData(totalLength, unfoldedVisits, prefix);
                 }
             }
 
             return (memo[this].UnfoldedLength, memo);
         }
 
+        private static void ThrowIfFingerprintExceedsLimit(long length)
+        {
+            if (length > MaxUnfoldedFingerprintChars)
+            {
+                throw new InvalidOperationException(
+                    $"CultGeometryDomainNode unfolded fingerprint exceeds maximum length of {MaxUnfoldedFingerprintChars} characters.");
+            }
+        }
+
         private readonly struct NodeFingerprintData
         {
-            public NodeFingerprintData(long unfoldedLength, string prefix)
+            public NodeFingerprintData(long unfoldedLength, long unfoldedVisits, string prefix)
             {
                 UnfoldedLength = unfoldedLength;
+                UnfoldedVisits = unfoldedVisits;
                 Prefix = prefix;
             }
 
             public long UnfoldedLength { get; }
+
+            public long UnfoldedVisits { get; }
 
             public string Prefix { get; }
         }
@@ -335,6 +387,17 @@ namespace GameCult.Geometry
             Material.ToString(CultureInfo.InvariantCulture),
             LoweringPolicy ?? string.Empty
         ]);
+
+        internal long MeasureStableFingerprintLength() =>
+            7L
+            + (Name?.Length ?? 0)
+            + StableVectorLength(Translation)
+            + StableVectorLength(RotationXyzw)
+            + StableVectorLength(SupportCenter)
+            + StableVectorLength(SupportSize)
+            + (Kind?.Length ?? 0)
+            + DecimalDigits(Material)
+            + (LoweringPolicy?.Length ?? 0);
     }
 
     /// <summary>
@@ -642,6 +705,21 @@ namespace GameCult.Geometry
             }
 
             return new string(hex);
+        }
+
+        internal static long StableVectorLength(float[]? values) =>
+            values == null || values.Length == 0 ? 0L : values.Length * 9L - 1L;
+
+        internal static int DecimalDigits(ulong value)
+        {
+            var digits = 1;
+            while (value >= 10UL)
+            {
+                value /= 10UL;
+                digits++;
+            }
+
+            return digits;
         }
 
         public static string StableVector(float[]? values)
