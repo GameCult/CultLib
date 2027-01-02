@@ -113,9 +113,62 @@ namespace GameCult.Geometry.Tests
             twoNodeCycle.Should().Throw<InvalidOperationException>();
 
             var sharedLeaf = new CultGeometryDomainNode { Name = "leaf", Kind = "Leaf" };
-            var dagRoot = new CultGeometryDomainNode { Name = "root", Children = [sharedLeaf, sharedLeaf] };
-            Action validDag = () => _ = dagRoot.StableFingerprint();
-            validDag.Should().NotThrow();
+            var dagRoot = new CultGeometryDomainNode { Name = "root", Children = [sharedLeaf, null!, sharedLeaf] };
+            var treeRoot = new CultGeometryDomainNode
+            {
+                Name = "root",
+                Children =
+                [
+                    new CultGeometryDomainNode { Name = "leaf", Kind = "Leaf" },
+                    null!,
+                    new CultGeometryDomainNode { Name = "leaf", Kind = "Leaf" },
+                ],
+            };
+            dagRoot.StableFingerprint().Should().Be(treeRoot.StableFingerprint());
+
+            var dagDoc = new CultGeometryDomainDocument { RootKey = "k", SourceRuntime = "rt", Root = dagRoot };
+            var treeDoc = new CultGeometryDomainDocument { RootKey = "k", SourceRuntime = "rt", Root = treeRoot };
+            CultGeometryDomainDocument.CreateRecordKey(dagDoc).Should().Be(CultGeometryDomainDocument.CreateRecordKey(treeDoc));
+        }
+
+        [Test]
+        public void GeometryDomainNode_StableFingerprintHandlesDeepLinearChainAndRejectsExponentialDiamondDag()
+        {
+            var chain = new CultGeometryDomainNode { Name = "leaf", Kind = "Leaf" };
+            for (var i = 0; i < 5000; i++)
+            {
+                chain = new CultGeometryDomainNode
+                {
+                    Name = $"n{i}",
+                    Kind = "Chain",
+                    Seed = (ulong)i,
+                    Children = [chain],
+                };
+            }
+
+            var chainFingerprint = chain.StableFingerprint();
+            chainFingerprint.Should().StartWith("n4999\u001eChain\u001e");
+            chainFingerprint.Should().EndWith("\u001eleaf\u001eLeaf\u001e\u001e\u001e0");
+            var chainDoc = new CultGeometryDomainDocument { RootKey = "deep", SourceRuntime = "test", Root = chain };
+            CultGeometryDomainDocument.CreateRecordKey(chainDoc).Value.Should().StartWith("geometry:domain:");
+
+            var diamond = new CultGeometryDomainNode { Name = "leaf", Kind = "Leaf" };
+            for (var i = 0; i < 35; i++)
+            {
+                diamond = new CultGeometryDomainNode
+                {
+                    Name = $"d{i}",
+                    Kind = "Diamond",
+                    Children = [diamond, diamond],
+                };
+            }
+
+            Action diamondFingerprint = () => _ = diamond.StableFingerprint();
+            diamondFingerprint.Should().Throw<InvalidOperationException>();
+
+            var diamondDoc = new CultGeometryDomainDocument { RootKey = "diamond", SourceRuntime = "test", Root = diamond };
+            Action diamondKey = () => _ = CultGeometryDomainDocument.CreateRecordKey(diamondDoc);
+            diamondKey.Should().Throw<InvalidOperationException>();
         }
 
         [Test]
