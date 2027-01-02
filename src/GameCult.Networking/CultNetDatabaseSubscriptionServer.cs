@@ -794,8 +794,16 @@ namespace GameCult.Networking
                 return true;
             }
 
+            var wireSchemaId = _database.Documents.WireSchemaId(descriptor);
+            if (CultNetSchemaAliasMatching.Matches("gamecult.player_data", wireSchemaId))
+            {
+                return true;
+            }
+
             var binding = _database.Documents.GetByDocumentType(typeof(PlayerData));
-            return binding != null && string.Equals(binding.SchemaId, descriptor.SchemaId, StringComparison.Ordinal);
+            return binding != null &&
+                   (string.Equals(binding.SchemaId, descriptor.SchemaId, StringComparison.Ordinal) ||
+                    string.Equals(binding.SchemaId, wireSchemaId, StringComparison.Ordinal));
         }
 
         // R-A: the one internal shape both a lowered v0 subscribe and a v1 subscribe carry through

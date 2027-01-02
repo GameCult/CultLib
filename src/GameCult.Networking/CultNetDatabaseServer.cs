@@ -1199,7 +1199,7 @@ namespace GameCult.Networking
                     shard.Epoch);
             }
 
-            return true;
+            return false;
         }
 
         private bool CanReadDescriptor(

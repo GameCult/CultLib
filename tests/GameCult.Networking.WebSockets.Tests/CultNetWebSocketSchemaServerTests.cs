@@ -335,15 +335,21 @@ public sealed class CultNetWebSocketSchemaServerTests
             MaxConnections = 4,
             ReceiveIdleTimeout = TimeSpan.FromMilliseconds(120)
         });
+        app.MapCultNetWebSocket("/ws", server, new CultNetWebSocketEndpointOptions
+        {
+            AllowAnonymousDevelopment = true,
+            MaxConnections = 4
+        });
         await app.StartAsync();
         try
         {
             var address = app.Services.GetRequiredService<IServer>()
                 .Features.Get<IServerAddressesFeature>()!.Addresses.Single();
-            var endpoint = new Uri(address.Replace("http://", "ws://", StringComparison.Ordinal) + "/idle");
+            var idleEndpoint = new Uri(address.Replace("http://", "ws://", StringComparison.Ordinal) + "/idle");
+            var activeEndpoint = new Uri(address.Replace("http://", "ws://", StringComparison.Ordinal) + "/ws");
 
             using var idleSocket = new ClientWebSocket();
-            await idleSocket.ConnectAsync(endpoint, CancellationToken.None);
+            await idleSocket.ConnectAsync(idleEndpoint, CancellationToken.None);
             var buf = new byte[64];
             var closeFrame = await idleSocket.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None)
                 .WaitAsync(TimeSpan.FromSeconds(2));
@@ -352,8 +358,8 @@ public sealed class CultNetWebSocketSchemaServerTests
             // Connect two active peers and dispose server while PeerDisconnected throws.
             using var c1 = new CultNetWebSocketSchemaClient();
             using var c2 = new CultNetWebSocketSchemaClient();
-            await c1.ConnectAsync(endpoint);
-            await c2.ConnectAsync(endpoint);
+            await c1.ConnectAsync(activeEndpoint);
+            await c2.ConnectAsync(activeEndpoint);
             await WaitUntilAsync(() => server.PeerCount == 2);
 
             await server.DisposeAsync();

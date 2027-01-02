@@ -181,6 +181,11 @@ public sealed class CultNetWebSocketSchemaServer :
                             .ConfigureAwait(false);
                         _ = await Task.WhenAny(receiveTask, Task.Delay(TimeSpan.FromMilliseconds(250), CancellationToken.None))
                             .ConfigureAwait(false);
+                        _ = receiveTask.ContinueWith(
+                            static t => _ = t.Exception,
+                            CancellationToken.None,
+                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                            TaskScheduler.Default);
                         break;
                     }
                     timerCts.Cancel();
