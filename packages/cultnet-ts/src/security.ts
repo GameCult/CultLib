@@ -181,6 +181,9 @@ export const CultNetSecret = {
     options: CultNetServerSecurityOptions,
     sessionVersion?: number,
   ): string {
+    if (!userId || userId.trim().length === 0 || userId.includes("|")) {
+      throw new Error("User id must be non-empty and cannot contain '|'.");
+    }
     if (sessionVersion !== undefined && (!Number.isInteger(sessionVersion) || sessionVersion < 0)) {
       throw new Error("Session version must be a non-negative integer.");
     }

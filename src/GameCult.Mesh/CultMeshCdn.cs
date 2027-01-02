@@ -566,6 +566,27 @@ namespace GameCult.Mesh
             return value.Trim().ToLowerInvariant();
         }
 
+        internal static string ParseSha256Hex(string hash, string parameterName)
+        {
+            var normalized = NormalizeHash(hash, parameterName);
+            if (normalized.Length != 64)
+            {
+                throw new ArgumentException("Hash must be 64 lowercase hexadecimal digits.", parameterName);
+            }
+
+            for (var i = 0; i < normalized.Length; i++)
+            {
+                var c = normalized[i];
+                var isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                if (!isHex)
+                {
+                    throw new ArgumentException("Hash must be 64 lowercase hexadecimal digits.", parameterName);
+                }
+            }
+
+            return normalized;
+        }
+
         internal static string StableToken(string value, string parameterName)
         {
             if (string.IsNullOrWhiteSpace(value))

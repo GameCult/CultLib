@@ -1770,6 +1770,9 @@ class CultMeshAuthorityLeaseCatalog(
     }
 
     fun upsert(lease: CultMeshAuthorityLease) {
+        if (lease.revoked) {
+            throw IOException("CultMesh authority lease cannot be upserted with revoked=true; call revoke(leaseId) instead")
+        }
         if (signatureVerifier != null) {
             if (lease.signature.isNullOrBlank() || !signatureVerifier.verify(lease)) {
                 throw IOException("CultMesh authority lease failed signature verification")
@@ -1788,6 +1791,9 @@ class CultMeshAuthorityLeaseCatalog(
                 throw IOException("CultMesh authority lease ${lease.leaseId} was revoked and cannot be re-upserted")
             }
             val existing = knownLeases[lease.leaseId]
+            if (existing != null && (existing.verseId != lease.verseId || existing.peerId != lease.peerId)) {
+                throw IOException("CultMesh authority lease ${lease.leaseId} cannot rebind from (${existing.verseId}, ${existing.peerId}) to (${lease.verseId}, ${lease.peerId})")
+            }
             val scopeKey = leaseScopeKey(lease.verseId, lease.peerId)
             val previousEpoch = maxEpochByScope[scopeKey]
             if (previousEpoch != null && (lease.authorityEpoch == null || lease.authorityEpoch < previousEpoch)) {
@@ -1798,9 +1804,6 @@ class CultMeshAuthorityLeaseCatalog(
             }
             if (lease.authorityEpoch != null) {
                 maxEpochByScope[scopeKey] = maxOf(previousEpoch ?: lease.authorityEpoch, lease.authorityEpoch)
-            }
-            if (lease.revoked) {
-                revokedLeaseIds.add(lease.leaseId)
             }
             knownLeases[lease.leaseId] = lease
             subscribers.toList()
@@ -5181,6 +5184,16 @@ private fun cultMeshAuthorityLeasesFailClosedAndVerifyEpochAndRevocation() {
     check(verifiedCatalog.isAuthorized(peer, "shard-primary", "players", during))
     val regressed = runCatching { verifiedCatalog.upsert(signedEpoch1) }.exceptionOrNull()
     check(regressed is IOException)
+
+    // Unsigned revoked=true flag copied onto a valid signed lease cannot poison revokedLeaseIds or maxEpochByScope.
+    val signedRevokedSpoof = signedEpoch2.copy(revoked = true)
+    check(runCatching { verifiedCatalog.upsert(signedRevokedSpoof) }.exceptionOrNull() is IOException)
+    check(verifiedCatalog.isAuthorized(peer, "shard-primary", "players", during))
+
+    // Rebinding an existing leaseId to a different (verseId, peerId) is rejected.
+    val rebound = verifier.issue(unsigned.copy(peerId = "peer-other", authorityEpoch = 3L))
+    check(runCatching { verifiedCatalog.upsert(rebound) }.exceptionOrNull() is IOException)
+    check(verifiedCatalog.isAuthorized(peer, "shard-primary", "players", during))
 
     // Revocation fails closed immediately.
     check(verifiedCatalog.revoke("lease:peer-1"))

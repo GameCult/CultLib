@@ -136,11 +136,14 @@ class CultNetSimulationConsensus:
         observations: list[dict[str, Any] | CultNetSimulationObservation],
     ) -> list[CultNetSimulationConsensusCandidate]:
         normalized = [_observation_wire(observation) for observation in observations]
-        clean = _dedupe_observations([
-            observation
-            for observation in normalized
-            if _is_valid_observation(observation, self.options.max_observation_weight)
-        ])
+        clean = _dedupe_observations(
+            [
+                observation
+                for observation in normalized
+                if _is_valid_observation(observation, self.options.max_observation_weight)
+            ],
+            self.options.max_observation_weight,
+        )
         groups: dict[tuple[str, int, int, str, str], list[dict[str, Any]]] = {}
         for observation in clean:
             groups.setdefault(_subject_key(observation), []).append(observation)
@@ -154,18 +157,39 @@ class CultNetSimulationConsensus:
 
     def _build_candidate(self, observations: list[dict[str, Any]]) -> CultNetSimulationConsensusCandidate:
         max_weight = self.options.max_observation_weight
-        total_weight = sum(_weight_of(observation, max_weight) for observation in observations)
+        weights = [_weight_of(observation, max_weight) for observation in observations]
+        peak_weight = max(weights) if weights else 0.0
+        raw_total_weight = sum(weights)
+        normalized_total_weight = (
+            sum(w / peak_weight for w in weights) if peak_weight > 0.0 else 0.0
+        )
         claim_groups: dict[str, list[dict[str, Any]]] = {}
         for observation in observations:
             claim_groups.setdefault(str(observation.get("claimHash") or ""), []).append(observation)
+
+        def _group_scores(group: list[dict[str, Any]]) -> tuple[float, float]:
+            group_weights = [_weight_of(obs, max_weight) for obs in group]
+            raw = sum(group_weights)
+            normalized = (
+                sum(w / peak_weight for w in group_weights) if peak_weight > 0.0 else 0.0
+            )
+            return (raw, normalized)
+
         claim_hash, best_observations = sorted(
             claim_groups.items(),
-            key=lambda item: (-sum(_weight_of(observation, max_weight) for observation in item[1]), item[0]),
+            key=lambda item: (-_group_scores(item[1])[1], item[0]),
         )[0]
         first = sorted(best_observations, key=lambda observation: str(observation.get("witnessRuntimeId") or ""))[0]
-        support_weight = sum(_weight_of(observation, max_weight) for observation in best_observations)
+        raw_support_weight, normalized_support_weight = _group_scores(best_observations)
         witness_count = len({str(observation.get("witnessRuntimeId") or "") for observation in best_observations})
-        confidence = 0.0 if total_weight <= 0.0 else support_weight / total_weight
+        confidence = (
+            0.0
+            if normalized_total_weight <= 0.0
+            else normalized_support_weight / normalized_total_weight
+        )
+        report_normalized = math.isinf(raw_total_weight) or math.isinf(raw_support_weight)
+        support_weight = normalized_support_weight if report_normalized else raw_support_weight
+        total_weight = normalized_total_weight if report_normalized else raw_total_weight
         return CultNetSimulationConsensusCandidate(
             shard_id=str(first.get("shardId") or ""),
             shard_epoch=int(first.get("shardEpoch") or 0),
@@ -179,8 +203,8 @@ class CultNetSimulationConsensus:
             total_weight=total_weight,
             has_quorum=(
                 witness_count >= self.options.minimum_witnesses
-                and support_weight >= self.options.minimum_weight
-                and total_weight > 0.0
+                and raw_support_weight >= self.options.minimum_weight
+                and normalized_total_weight > 0.0
                 and confidence >= self.options.quorum_ratio
             ),
             confidence=confidence,
@@ -237,12 +261,12 @@ def _observation_wire(observation_or_message: dict[str, Any] | CultNetSimulation
     return CultNetSimulationObservation.from_wire(observation).to_wire()
 
 
-def _dedupe_observations(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _dedupe_observations(observations: list[dict[str, Any]], max_weight: float = 100.0) -> list[dict[str, Any]]:
     groups: dict[tuple[str, str, int, int, str, str], list[dict[str, Any]]] = {}
     for observation in observations:
         groups.setdefault(_dedupe_key(observation), []).append(observation)
     return [
-        sorted(group, key=lambda observation: (-_weight_of(observation), str(observation.get("witnessRuntimeId") or "")))[0]
+        sorted(group, key=lambda observation: (-_weight_of(observation, max_weight), str(observation.get("witnessRuntimeId") or "")))[0]
         for _, group in sorted(groups.items(), key=lambda item: item[0])
     ]
 

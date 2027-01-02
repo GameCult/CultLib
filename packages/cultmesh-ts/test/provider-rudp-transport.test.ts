@@ -607,6 +607,46 @@ test("publishRudpDocumentAndWaitForReceipt rejects cleanly on post-handshake tra
   }
 });
 
+test("CultMeshProviderRudpTransport strips IPv6 brackets from endpoint and uses udp6", async () => {
+  const connectionId = 0x43554c5a;
+  const serverSocket = createSocket("udp6");
+  try {
+    await new Promise<void>(resolve => serverSocket.bind(0, "::1", resolve));
+  } catch {
+    serverSocket.close();
+    return;
+  }
+  const serverPort = (serverSocket.address() as { port: number }).port;
+  const serverSession = new CultNetRudpSession({ connectionId, resendDelayMs: 50 });
+  let connectReceivedFrom: { address: string; port: number } | undefined;
+  serverSocket.on("message", (wire, remote) => {
+    const packet = decodeRudpPacket(wire);
+    if (packet.packetType === "connect") {
+      connectReceivedFrom = { address: remote.address, port: remote.port };
+      serverSocket.send(
+        encodeRudpPacket(serverSession.acceptConnect(packet, Date.now())),
+        remote.port,
+        remote.address,
+      );
+    }
+  });
+
+  const transport = new CultMeshProviderRudpTransport({
+    endpoint: `rudp://[::1]:${serverPort}`,
+    runtimeId: identity.serviceInstanceId,
+    connectionId,
+    connectTimeoutMs: 1_000,
+  });
+  const connection = await transport.connect(identity, new AbortController().signal);
+  try {
+    assert.ok(connectReceivedFrom);
+    assert.equal(connectReceivedFrom!.address, "::1");
+  } finally {
+    connection.close();
+    serverSocket.close();
+  }
+});
+
 function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
   let resolve!: (value: T) => void;
   return { promise: new Promise<T>(done => resolve = done), resolve };

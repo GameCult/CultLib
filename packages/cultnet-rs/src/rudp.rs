@@ -1475,6 +1475,11 @@ impl CultNetRudpSession {
                 "RUDP fragment index must be lower than fragment count"
             ));
         }
+        if packet.fragment_count > 1 && packet.payload.is_empty() {
+            return Err(anyhow!(
+                "RUDP multi-fragment packet must not carry an empty payload"
+            ));
+        }
         if packet.payload.len() > self.max_pending_fragment_bytes {
             return Err(anyhow!(
                 "RUDP fragment payload exceeds max_pending_fragment_bytes"

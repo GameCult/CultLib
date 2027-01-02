@@ -634,6 +634,10 @@ export class CultMeshProviderSession {
   }
 
   async #performConnectionLoss(generation: number, error: unknown): Promise<void> {
+    // Advance generation before clearing connection/lease so any in-flight #connect
+    // resuming across an await point sees its generation is stale and cannot overwrite
+    // the session back to "active" with cleared state.
+    const nextGeneration = ++this.#generation;
     this.#cancelScheduled();
     const connection = this.#connection;
     this.#connection = undefined;
@@ -653,14 +657,14 @@ export class CultMeshProviderSession {
         failures.push(`close failed: ${errorText(cleanupError)}`);
       }
     }
-    if (!this.#isCurrent(generation)) return;
+    if (!this.#isCurrent(nextGeneration)) return;
     this.#setState("reconnecting", failures.join("; "));
     const exponent = Math.max(0, this.#reconnectAttempt - 1);
     const delay = Math.min(
       this.#reconnectMaxDelayMs,
       this.#reconnectBaseDelayMs * 2 ** exponent,
     );
-    this.#scheduled = this.#scheduler.schedule(delay, () => this.#connect(generation, true));
+    this.#scheduled = this.#scheduler.schedule(delay, () => this.#connect(nextGeneration, true));
   }
 
   async #drainPendingReceipts(

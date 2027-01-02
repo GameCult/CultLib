@@ -1234,6 +1234,8 @@ class CultNetRudpSession:
             raise ValueError("RUDP fragment index must be lower than fragment count")
 
         incoming_payload = bytes(packet.payload)
+        if packet.fragment_count > 1 and len(incoming_payload) == 0:
+            raise ValueError("RUDP multi-fragment packet must not carry an empty payload")
         if len(incoming_payload) > self._max_pending_fragment_bytes:
             raise ValueError("RUDP fragment payload exceeds maximum pending fragment bytes")
 

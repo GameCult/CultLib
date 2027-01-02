@@ -578,11 +578,12 @@ class CultMeshGameSession:
         shard_id: str | None = None,
         at: datetime | None = None,
     ) -> list[CultMeshSimulationFactCommit]:
-        candidate_shards = {
-            str(candidate.get("shardId"))
-            for candidate in candidates
-            if candidate.get("shardId")
-        }
+        candidate_shards: set[str] = set()
+        for candidate in candidates:
+            for key in ("shardId", "shard_id"):
+                val = candidate.get(key)
+                if val:
+                    candidate_shards.add(str(val))
         self._require_shards_authority(
             role=role,
             peer=peer,

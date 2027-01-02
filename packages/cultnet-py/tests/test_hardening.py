@@ -373,6 +373,78 @@ class HardeningTests(unittest.TestCase):
                 5,
             )
 
+    def test_rudp_rejects_empty_multi_fragment_and_allows_single_empty_fragment(self) -> None:
+        sender = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=607, initial_sequence=1))
+        receiver = CultNetRudpSession(CultNetRudpSessionOptions(connection_id=607, initial_sequence=10))
+        sender.receive(receiver.accept_connect(sender.create_connect(0), 0), 0)
+
+        with self.assertRaisesRegex(ValueError, "empty payload"):
+            receiver.receive(
+                CultNetRudpPacket(
+                    packet_type=CultNetRudpPacketType.DATA,
+                    connection_id=607,
+                    sequence=2,
+                    ack=0,
+                    ack_mask=0,
+                    channel_id="schema",
+                    reliable=True,
+                    ordered=False,
+                    sequenced=False,
+                    fragment_id=7,
+                    fragment_index=0,
+                    fragment_count=2,
+                    payload=b"",
+                ),
+                1,
+            )
+
+        single = receiver.receive(
+            CultNetRudpPacket(
+                packet_type=CultNetRudpPacketType.DATA,
+                connection_id=607,
+                sequence=3,
+                ack=0,
+                ack_mask=0,
+                channel_id="schema",
+                reliable=True,
+                ordered=False,
+                sequenced=False,
+                fragment_id=8,
+                fragment_index=0,
+                fragment_count=1,
+                payload=b"",
+            ),
+            2,
+        )
+        self.assertEqual(len(single.delivered), 1)
+        self.assertEqual(single.delivered[0].payload, b"")
+
+    def test_simulation_consensus_normalizes_extreme_weights_without_nan(self) -> None:
+        import math
+        from cultnet_py.simulation import CultNetSimulationConsensus, CultNetSimulationConsensusOptions, CultNetSimulationObservation
+
+        consensus = CultNetSimulationConsensus(
+            CultNetSimulationConsensusOptions(
+                minimum_witnesses=2,
+                minimum_weight=1.0,
+                quorum_ratio=0.5,
+                max_observation_weight=1e308,
+            )
+        )
+        candidates = consensus.build_candidate_objects([
+            CultNetSimulationObservation("w1", "arena", 1, 10, "sub-1", "hit", "claim-a", weight=1e308),
+            CultNetSimulationObservation("w2", "arena", 1, 10, "sub-1", "hit", "claim-a", weight=1e308),
+            CultNetSimulationObservation("w3", "arena", 1, 10, "sub-1", "hit", "claim-b", weight=1e308),
+        ])
+        self.assertEqual(len(candidates), 1)
+        cand = candidates[0]
+        self.assertEqual(cand.claim_hash, "claim-a")
+        self.assertTrue(cand.has_quorum)
+        self.assertFalse(math.isnan(cand.confidence))
+        self.assertAlmostEqual(cand.confidence, 2.0 / 3.0, places=6)
+        self.assertFalse(math.isinf(cand.support_weight))
+        self.assertFalse(math.isinf(cand.total_weight))
+
 
 if __name__ == "__main__":
     unittest.main()

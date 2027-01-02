@@ -271,6 +271,33 @@ public sealed class CultMeshContentTransferTests
         fallback.Descriptor.BodyId.Should().Be(first.BodyId);
     }
 
+    [TestCase("../../victim")]
+    [TestCase("/path/to/victim")]
+    [TestCase("..")]
+    [TestCase("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")]
+    [TestCase("0123456789abcdef")]
+    public async Task FetchAsync_RejectsNonHexAndTraversalContentHashWithoutTouchingDisk(string maliciousHash)
+    {
+        var root = Path.Combine(_directory, "nested", "cache");
+        var victimPath = Path.Combine(_directory, "victim.body");
+        Directory.CreateDirectory(_directory);
+        File.WriteAllBytes(victimPath, [0xde, 0xad, 0xbe, 0xef]);
+
+        var artifact = Artifact("traversal", 4);
+        artifact.Manifest.ContentHash = maliciousHash;
+        using var cache = Cache();
+        var provider = new FakeProvider("source", artifact.Chunks);
+        var service = new CultMeshContentTransferService(cache, new[] { provider }, new CultMeshContentTransferOptions(root));
+
+        await FluentActions.Awaiting(() => service.FetchAsync(artifact.Manifest))
+            .Should().ThrowAsync<ArgumentException>();
+
+        File.Exists(victimPath).Should().BeTrue("invalid ContentHash must never delete files outside cache");
+        File.ReadAllBytes(victimPath).Should().Equal([0xde, 0xad, 0xbe, 0xef]);
+        Directory.Exists(root).Should().BeFalse("cache directory must not even be created for an invalid ContentHash");
+        provider.Requests.Should().BeEmpty();
+    }
+
     private CultMeshContentTransferService Service(CultCache cache, params ICultMeshContentProvider[] providers) =>
         new(cache, providers, new CultMeshContentTransferOptions(_directory));
 

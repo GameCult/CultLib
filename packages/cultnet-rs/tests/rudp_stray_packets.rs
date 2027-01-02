@@ -1025,5 +1025,44 @@ fn accept_resends_are_capped_at_8_and_defaults_match_cross_runtime_contract() ->
         fragment_count: 2,
         payload: vec![2],
     }, 2).is_err());
+
+    // Multi-fragment packet (fragment_count > 1) with empty payload must be rejected,
+    // while fragment_count == 1 with empty payload remains valid.
+    let mut empty_client = raw_session(CONNECTION_ID);
+    let mut empty_server = raw_session(CONNECTION_ID);
+    let empty_accept = empty_server.accept_connect(&empty_client.create_connect(0, Vec::new())?, 0, Vec::new())?;
+    empty_client.receive(&empty_accept, 0)?;
+    assert!(empty_server.receive(&CultNetRudpPacket {
+        packet_type: CultNetRudpPacketType::Data,
+        connection_id: CONNECTION_ID,
+        sequence: 2,
+        ack: 0,
+        ack_mask: 0,
+        channel_id: "schema".to_string(),
+        reliable: true,
+        ordered: false,
+        sequenced: false,
+        fragment_id: 7,
+        fragment_index: 0,
+        fragment_count: 2,
+        payload: Vec::new(),
+    }, 1).is_err());
+    let single = empty_server.receive(&CultNetRudpPacket {
+        packet_type: CultNetRudpPacketType::Data,
+        connection_id: CONNECTION_ID,
+        sequence: 3,
+        ack: 0,
+        ack_mask: 0,
+        channel_id: "schema".to_string(),
+        reliable: true,
+        ordered: false,
+        sequenced: false,
+        fragment_id: 8,
+        fragment_index: 0,
+        fragment_count: 1,
+        payload: Vec::new(),
+    }, 2)?;
+    assert_eq!(single.delivered.len(), 1);
+    assert!(single.delivered[0].payload.is_empty());
     Ok(())
 }

@@ -12,8 +12,8 @@ use cultnet_quic::{RpkIdentity, TrustPolicy};
 use cultnet_rs::{
     CultNetErrorCode, CultNetMessage, CultNetQuicClientOptions, CultNetQuicSocketOptions,
     CultNetQuicTransportConnection, CultNetRawDocumentRecord, CultNetRawPayloadEncoding,
-    CultNetWireContract, GameCultProviderHealthIdentity, IdunnServiceIdentity,
-    decode_cultnet_message_from_slice, enroll_service_identity_at,
+    CultNetTransportDelivery, CultNetWireContract, GameCultProviderHealthIdentity,
+    IdunnServiceIdentity, decode_cultnet_message_from_slice, enroll_service_identity_at,
 };
 use pretty_assertions::assert_eq;
 use std::sync::{Arc, Mutex};
@@ -730,5 +730,89 @@ fn quic_document_server_fails_closed_by_default_and_transfers_over_5_mib_sequent
         }
     }
     assert_eq!(server.session_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn quic_document_server_rejects_unreliable_datagram_spoofing_schema_channel() -> Result<()> {
+    let client_identity = Arc::new(RpkIdentity::generate()?);
+    let sink = TestSink::default();
+    let source = TestSource::default();
+    let mut server_opts = CultMeshQuicDocumentServerOptions::default();
+    server_opts.client_trust = Some(TrustPolicy::allow_list([client_identity.peer_id()]));
+    let mut server = CultMeshQuicDocumentServer::new(
+        sink.clone(),
+        source,
+        CultMeshSystemClock::default(),
+        server_opts,
+    )?;
+    let endpoint = server.endpoint_uri().to_string();
+
+    let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
+        "dgram-spoof-client",
+        &endpoint,
+        CultNetQuicClientOptions {
+            socket_options: CultNetQuicSocketOptions {
+                identity: Some(client_identity),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )?;
+    assert!(matches!(poll_until_handled(&mut server)?, CultMeshQuicPollOutcome::Handled));
+
+    client.send_schema_message(&CultNetMessage::Hello {
+        runtime_id: "dgram-spoof-client".into(),
+        runtime_kind: "rust".into(),
+        agent_id: None,
+        role: None,
+        display_name: None,
+        supported_document_types: None,
+        supported_mutation_contracts: None,
+        supported_message_versions: Some(vec![
+            "cultnet.write_admitted.v0".into(),
+            "cultnet.error.v1".into(),
+        ]),
+        transport_profiles: None,
+        supports_schema_catalog: None,
+    })?;
+    assert!(matches!(poll_until_handled(&mut server)?, CultMeshQuicPollOutcome::Handled));
+    assert!(matches!(recv_message(&mut client)?, CultNetMessage::Hello { .. }));
+
+    // Force client to send a "schema"-labelled RFC 9221 datagram carrying a raw write.
+    for ch in &mut client.profile.transports[0].channels {
+        if ch.channel_id == "schema" {
+            ch.delivery = CultNetTransportDelivery::Unreliable;
+        }
+    }
+    let spoofed_put = CultNetMessage::DocumentPutRaw {
+        message_id: "msg-spoofed-schema-dgram".into(),
+        document: raw_doc("spoof-key", "2026-12-16T00:00:00Z", vec![0x81, 0xa1, 0x61, 0x09]),
+    };
+    let wire = cultnet_rs::encode_cultnet_message_to_vec(
+        &spoofed_put,
+        CultNetWireContract::CultNetSchemaV0,
+    )?;
+    client.send("schema", wire)?;
+
+    match poll_until_handled(&mut server)? {
+        CultMeshQuicPollOutcome::ApplicationRejected(rej) => {
+            assert_eq!(rej.reason, CultMeshQuicRejectionReason::ChannelNotReliable);
+        }
+        other => panic!("expected ChannelNotReliable rejection, got {other:?}"),
+    }
+    assert!(sink.0.lock().unwrap().receipts.is_empty());
+    match recv_message(&mut client)? {
+        CultNetMessage::ErrorV1 {
+            code: Some(CultNetErrorCode::MessageInvalid),
+            message_id: Some(id),
+            details,
+            ..
+        } => {
+            assert_eq!(id, "msg-spoofed-schema-dgram");
+            assert_eq!(details.and_then(|d| d.field), Some("channel".into()));
+        }
+        other => panic!("expected ErrorV1 for unreliable schema spoof, got {other:?}"),
+    }
     Ok(())
 }

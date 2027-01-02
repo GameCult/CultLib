@@ -10,7 +10,7 @@ fn wait_for_hub_frame(hub: &mut CultNetQuicServerHub) -> Result<(CultNetQuicServ
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if let Some(event) = hub.receive_event_timeout(Duration::from_millis(25))? {
-            if let CultNetQuicServerEvent::Frame { session, frame } = event {
+            if let CultNetQuicServerEvent::Frame { session, frame, .. } = event {
                 return Ok((session, frame));
             }
         }
@@ -748,7 +748,7 @@ fn quic_multi_peer_concurrent_reliable_schema_under_saturated_queue_delivers_all
             || disconnected_after_frames.len() < PEER_COUNT)
     {
         match hub.receive_event_timeout(Duration::from_millis(25))? {
-            Some(CultNetQuicServerEvent::Frame { session, frame }) => {
+            Some(CultNetQuicServerEvent::Frame { session, frame, .. }) => {
                 assert_eq!(frame.channel_id, "schema");
                 assert_eq!(frame.payload.len(), 8);
                 let peer_idx = u32::from_be_bytes(frame.payload[0..4].try_into().unwrap()) as usize;
@@ -889,7 +889,7 @@ fn quic_per_peer_inbound_quota_prevents_cross_peer_starvation() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && !saw_healthy {
         match hub.receive_event_timeout(Duration::from_millis(25))? {
-            Some(CultNetQuicServerEvent::Frame { session, frame }) => {
+            Some(CultNetQuicServerEvent::Frame { session, frame, .. }) => {
                 if session.session_generation == flooder_session.session_generation {
                     flooder_frames += 1;
                 } else if frame.payload == b"healthy-msg" {
@@ -902,5 +902,59 @@ fn quic_per_peer_inbound_quota_prevents_cross_peer_starvation() -> Result<()> {
     }
     assert!(saw_healthy, "healthy peer must not be starved by flooder peer");
     assert!(flooder_frames <= 700);
+    Ok(())
+}
+
+#[test]
+fn quic_tags_rfc9221_datagram_spoofing_schema_as_unreliable() -> Result<()> {
+    let client_rpk = Arc::new(RpkIdentity::generate()?);
+    let mut hub_opts = CultNetQuicServerHubOptions::new("delivery-tag-hub");
+    hub_opts.client_trust = Some(TrustPolicy::pinned(client_rpk.peer_id()));
+    let mut hub = CultNetQuicServerHub::new(hub_opts)?;
+
+    let mut client_opts = CultNetQuicClientOptions::default();
+    client_opts.socket_options.identity = Some(client_rpk);
+    let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
+        "delivery-tag-client",
+        hub.endpoint_uri(),
+        client_opts,
+    )?;
+    let _session = wait_for_hub_connected(&mut hub)?;
+
+    // Send a legitimate reliable schema frame over QUIC stream.
+    client.send("schema", b"stream-schema".to_vec())?;
+    client.flush_reliable(Duration::from_secs(2))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(Instant::now() < deadline, "timed out waiting for reliable schema event");
+        if let Some(CultNetQuicServerEvent::Frame { frame, delivery, .. }) =
+            hub.receive_event_timeout(Duration::from_millis(25))?
+        {
+            assert_eq!(frame.channel_id, "schema");
+            assert_eq!(frame.payload, b"stream-schema");
+            assert_eq!(delivery, CultNetTransportDelivery::Reliable);
+            break;
+        }
+    }
+
+    // Downgrade client's local channel table so it sends "schema" via RFC 9221 datagram.
+    for ch in &mut client.profile.transports[0].channels {
+        if ch.channel_id == "schema" {
+            ch.delivery = CultNetTransportDelivery::Unreliable;
+        }
+    }
+    client.send("schema", b"dgram-schema-spoof".to_vec())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(Instant::now() < deadline, "timed out waiting for unreliable datagram event");
+        if let Some(CultNetQuicServerEvent::Frame { frame, delivery, .. }) =
+            hub.receive_event_timeout(Duration::from_millis(25))?
+        {
+            assert_eq!(frame.channel_id, "schema");
+            assert_eq!(frame.payload, b"dgram-schema-spoof");
+            assert_eq!(delivery, CultNetTransportDelivery::Unreliable);
+            break;
+        }
+    }
     Ok(())
 }

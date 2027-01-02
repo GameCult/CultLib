@@ -1030,6 +1030,9 @@ export class CultNetRudpSession {
     if (fragmentIndex >= fragmentCount) {
       throw new Error("RUDP fragment index must be lower than fragment count.");
     }
+    if (fragmentCount > 1 && payload.byteLength === 0) {
+      throw new Error("RUDP multi-fragment packet must not carry an empty payload.");
+    }
     if (payload.byteLength > this.#maxPendingFragmentBytes) {
       throw new Error("RUDP fragment payload exceeds maximum pending fragment bytes.");
     }
