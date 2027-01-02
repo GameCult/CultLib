@@ -737,6 +737,7 @@ namespace GameCult.Einherjar.Tests
         {
             const ulong parentHandle = 4242UL;
             const ulong overrideHandle = 9001UL;
+            const ulong deepOverrideHandle = 9999UL;
 
             var spec = new EinherjarPolicySpec
             {
@@ -751,16 +752,37 @@ namespace GameCult.Einherjar.Tests
                         {
                             new PolicyBranchSpec
                             {
-                                Name = "child_inherit",
-                                When = "pinned_target.exists && pinned_target.health > 0.5",
-                                Action = PolicyActionSpec.EngageTarget(PolicyTargetBinding.PinnedTarget)
+                                Name = "mid_inherit",
+                                Branches = new[]
+                                {
+                                    new PolicyBranchSpec
+                                    {
+                                        Name = "grandchild_inherit",
+                                        When = "pinned_target.exists && pinned_target.health > 0.5",
+                                        Action = PolicyActionSpec.EngageTarget(PolicyTargetBinding.PinnedTarget)
+                                    }
+                                }
                             },
                             new PolicyBranchSpec
                             {
                                 Name = "child_override",
                                 PinnedHandle = overrideHandle,
-                                When = "pinned_target.exists",
-                                Action = PolicyActionSpec.EngageTarget(PolicyTargetBinding.PinnedTarget)
+                                Branches = new[]
+                                {
+                                    new PolicyBranchSpec
+                                    {
+                                        Name = "grandchild_override_inherit",
+                                        When = "pinned_target.exists && pinned_target.health > 0.5",
+                                        Action = PolicyActionSpec.EngageTarget(PolicyTargetBinding.PinnedTarget)
+                                    },
+                                    new PolicyBranchSpec
+                                    {
+                                        Name = "grandchild_override_self",
+                                        PinnedHandle = deepOverrideHandle,
+                                        When = "pinned_target.exists",
+                                        Action = PolicyActionSpec.EngageTarget(PolicyTargetBinding.PinnedTarget)
+                                    }
+                                }
                             }
                         }
                     }
@@ -770,7 +792,14 @@ namespace GameCult.Einherjar.Tests
             EinherjarPolicyCompiler.TryCompile(spec, out CompiledPolicy compiled, out PolicyCompileError err)
                 .Should().BeTrue(err.ToString());
 
-            compiled.PinnedHandles.Should().Equal(parentHandle, parentHandle, overrideHandle);
+            // Branches in pre-order: outer, mid_inherit, grandchild_inherit, child_override, grandchild_override_inherit, grandchild_override_self
+            compiled.PinnedHandles.Should().Equal(
+                parentHandle,
+                parentHandle,
+                parentHandle,
+                overrideHandle,
+                overrideHandle,
+                deepOverrideHandle);
 
             var brain = new EinherjarPolicyBrain(compiled);
             brain.Reset(1, 1, 1);
@@ -790,6 +819,13 @@ namespace GameCult.Einherjar.Tests
                     EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
                     new Vector3(50f, 0f, 0f),
                     healthRatio: 0.9f,
+                    isLiveSensed: true),
+                new EinheriContact(
+                    deepOverrideHandle,
+                    EinheriContactKind.HostileCombatant,
+                    EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                    new Vector3(70f, 0f, 0f),
+                    healthRatio: 0.95f,
                     isLiveSensed: true)
             };
 
@@ -801,7 +837,7 @@ namespace GameCult.Einherjar.Tests
             intent1.Kind.Should().Be(TacticalIntentKind.EngageTarget);
             intent1.TargetHandle.Should().Be(parentHandle);
 
-            // When parent target drops below 0.5 health, child_override uses its own overrideHandle.
+            // When parent target drops below 0.5 health, grandchild_override_inherit inherits overrideHandle from child_override.
             contacts[0] = new EinheriContact(
                 parentHandle,
                 EinheriContactKind.HostileCombatant,
@@ -815,6 +851,21 @@ namespace GameCult.Einherjar.Tests
                 contacts);
             TacticalIntent intent2 = brain.Decide(in obs2);
             intent2.TargetHandle.Should().Be(overrideHandle);
+
+            // When overrideHandle also drops below 0.5 health, grandchild_override_self uses deepOverrideHandle.
+            contacts[1] = new EinheriContact(
+                overrideHandle,
+                EinheriContactKind.HostileCombatant,
+                EinheriContactFlags.Visible | EinheriContactFlags.HasLineOfSight | EinheriContactFlags.CanEngage,
+                new Vector3(50f, 0f, 0f),
+                healthRatio: 0.2f,
+                isLiveSensed: true);
+            var obs3 = new EinheriObservation(
+                new EinheriTickContext(3, 1f / 60f, 0.2f, 1, 1, 1),
+                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX),
+                contacts);
+            TacticalIntent intent3 = brain.Decide(in obs3);
+            intent3.TargetHandle.Should().Be(deepOverrideHandle);
         }
 
         [Test]
@@ -824,7 +875,10 @@ namespace GameCult.Einherjar.Tests
             {
                 "0.2 < self.health < 0.5",
                 "self.health >= 0.2 > 0.1",
-                "0.0 <= self.heat <= 1.0"
+                "0.0 <= self.heat <= 1.0",
+                "self.health == 0.5 == 1.0",
+                "self.health != 0.5 != 1.0",
+                "self.health == 0.5 != 0.0"
             };
             foreach (string expr in chained)
             {
@@ -837,13 +891,16 @@ namespace GameCult.Einherjar.Tests
             // Explicit parenthesized / boolean-combined forms still compile and work.
             PolicyExpressionCompiler.TryCompileStandalone("0.2 < self.health and self.health < 0.5", out CompiledExpression okExpr, out PolicyCompileError okErr)
                 .Should().BeTrue(okErr.ToString());
+            PolicyExpressionCompiler.TryCompileStandalone("(0.2 < self.health) == (self.shield < 0.8)", out CompiledExpression parenEqExpr, out PolicyCompileError parenErr)
+                .Should().BeTrue(parenErr.ToString());
             var obs = new EinheriObservation(
                 new EinheriTickContext(1, 1f / 60f, 0f, 1, 1, 1),
-                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, healthRatio: 0.35f),
+                new EinheriSelfState(Vector3.Zero, Vector3.Zero, Vector3.UnitX, healthRatio: 0.35f, shieldOrArmorRatio: 0.5f),
                 ReadOnlySpan<EinheriContact>.Empty);
             PolicySenseCache sense = PolicySenseCache.Build(in obs);
             var ctx = new PolicyEvalContext(in obs, in sense, PolicyContactSlot.Missing, ReadOnlySpan<float>.Empty, 0UL);
             PolicyExpressionVm.EvaluateBool(in okExpr, in ctx).Should().BeTrue();
+            PolicyExpressionVm.EvaluateBool(in parenEqExpr, in ctx).Should().BeTrue();
         }
 
         [Test]

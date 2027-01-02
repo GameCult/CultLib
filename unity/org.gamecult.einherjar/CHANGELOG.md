@@ -15,7 +15,7 @@ All notable changes to this package are documented in this file.
 
 ### Fixed
 
-- Propagated enclosing `PolicyBranchSpec.PinnedHandle` to nested child branches when unset, rejected chained relational comparisons (`a < b < c`) at compile time with `PolicyCompileError`, and validated numeric `affordance=<ulong>` handles against `SmartObjectOntology` (rejecting `OntologyId == 0` and unknown handles).
+- Propagated enclosing `PolicyBranchSpec.PinnedHandle` to nested child branches when unset, rejected chained relational and equality comparisons (`a < b < c`, `a == b == c`) at compile time with `PolicyCompileError`, and validated numeric `affordance=<ulong>` handles against `SmartObjectOntology` (rejecting `OntologyId == 0` and unknown handles).
 - Guarded vector normalization across `BuiltinBrainHelpers`, `GoapEinherjarBrain`, and `EinherjarPolicyBrain` against `LengthSquared()` overflow on large finite vectors; fixed `BuiltinBrainHelpers.Sense` `NaN` health handling via `UtilityCurves.Clamp01`; updated `UtilityCurves.Inverse(float.NaN)` to return `0f` and `UtilityCurves.Normalize` to compute in `double`.
 - Factored `CanFire`, low hull, and high heat readiness into `UtilityEinherjarBrain` combat scoring so critical-hull, overheated, or unarmed actors prefer `RetreatAndRepair` over `EngageEnemy`.
 - Required `FactHealthyHull` on `GoapEinherjarBrain` `ActLootNearest`, retreated away from nearest hostile threat (instead of `(0, 0, 0)` when no repair/zone is active), and forced `HoldFire` during high-heat retreat (`>= 0.85f` GOAP / `>= 0.90f` Behavior Tree).

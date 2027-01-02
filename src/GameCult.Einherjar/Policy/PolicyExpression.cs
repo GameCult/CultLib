@@ -2367,12 +2367,18 @@ namespace GameCult.Einherjar.Policy
             private bool ParseEquality()
             {
                 if (!ParseRelational()) return false;
-                while (Current.Kind == TokenKind.Eq || Current.Kind == TokenKind.Ne)
+                if (Current.Kind == TokenKind.Eq || Current.Kind == TokenKind.Ne)
                 {
                     TokenKind kind = Current.Kind;
                     int off = Current.Start;
                     _pos++;
                     if (!ParseRelational()) return false;
+                    if (Current.Kind == TokenKind.Eq || Current.Kind == TokenKind.Ne)
+                    {
+                        return Fail(
+                            "Chained equality comparisons (e.g. 'a == b == c') are not supported; combine comparisons explicitly with 'and' / '&&'.",
+                            Current.Start);
+                    }
                     PolicyOpCode op = kind == TokenKind.Eq ? PolicyOpCode.Eq : PolicyOpCode.Ne;
                     if (!Emit(new PolicyOp(op), pops: 2, pushes: 1, off)) return false;
                 }
