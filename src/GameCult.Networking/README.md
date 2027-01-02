@@ -3,8 +3,8 @@
 `GameCult.Networking` provides CultNet: schema-aware client/server messaging,
 database replication contracts, encrypted credential exchange, signed session
 tokens, and reliable transport surfaces including CultLib's native
-cross-runtime RUDP pipe. LiteNetLib remains supported as the C# production
-adapter for legacy clients, but it is no longer the protocol boundary.
+cross-runtime RUDP pipe, with TCP-framed, QUIC (`cultnet-quic`), and
+WebSocket adapters alongside it.
 
 It is intended for game or game-service scenarios where you want a compact transport layer with a small set of built-in authentication flows rather than a full HTTP stack.
 
@@ -17,8 +17,8 @@ The library currently includes:
 
 - a shared message contract model
 - native RUDP packet/session contracts with reliable ordered schema frames
-- client and server wrappers for the legacy LiteNetLib lane
-- TCP-framed and WebSocket adapter surfaces used by non-C# runtimes
+- RUDP, TCP-framed, and WebSocket server/client adapters
+- `Server` auth/session host over `RudpCultNetSchemaServer`
 - encrypted login, register, and verify flows
 - signed session-token generation and validation
 - `PlayerData` integration with `CultCache`
@@ -54,19 +54,18 @@ Keep the distinction clean:
     raw snapshot replication, and cross-runtime shared-state work
 
 There is no silent payload coercion across wire contracts: pick the contract
-explicitly on the connection or channel (`schema` vs `legacy`). Note that
-`LiteNetLibTransportConnection.Receive` inspects inbound bytes to route
-`cultnet.schema.v0` payloads onto the `schema` channel and falls back to
-`gamecult.networking.v0` legacy union frames on `legacy`.
+explicitly on the connection or channel (`schema` vs `legacy`). On `Server`,
+inbound `RudpCultNetSchemaServer` frames are classified between
+`cultnet.schema.v0` payloads and `gamecult.networking.v0` legacy auth/session
+frames.
 
 ## Transport Security Boundary
 
-Plaintext custom RUDP (`cultnet.rudp`) and shared-key LiteNetLib (including
-`ServerSecurityOptions.Development()` / `ClientSecurityOptions.Development()`
-and `CultNetLocal` defaults) provide **no transport-level TLS or peer identity
-authentication** and MUST only be used on **trusted loopback or private WireGuard
-networks**. For any untrusted or public network, use `GameCult.Networking.Quic`
-(`cultnet-quic` — TLS 1.3 with mutual Ed25519 Raw Public Key verification).
+Plaintext custom RUDP (`cultnet.rudp`) and `ServerSecurityOptions.Development()`
+provide **no transport-level TLS or peer identity authentication** and MUST only
+be used on **trusted loopback or private WireGuard networks**. For any untrusted
+or public network, use `GameCult.Networking.Quic` (`cultnet-quic` — TLS 1.3 with
+mutual Ed25519 Raw Public Key verification).
 
 Modern schema-v0 helpers live in:
 
@@ -75,13 +74,13 @@ Modern schema-v0 helpers live in:
 - `CultNetDocumentRegistry`
 - `CultNetDatabase`
 - `CultNetDatabaseServer`
-- `NetPeerExtensions.SendCultNet(...)`
+- `RudpCultNetSchemaClient` / `TcpFramedCultNetSchemaClient`
 
 ## Main Types
 
 - `Message`: base type for all wire messages
-- `Client`: client connection, dispatch, reconnect, and login/register helpers
-- `Server`: server dispatch, auth flow handling, rate limiting, and session refresh
+- `RudpCultNetSchemaClient`: RUDP client for `cultnet.schema.v0` messages
+- `Server`: server dispatch, auth flow handling, rate limiting, and session refresh over `RudpCultNetSchemaServer`
 - `Secret`: encryption and signed-token helper methods
 - `PlayerData`: cache-backed player record type
 
@@ -163,7 +162,7 @@ R3 watch streams, raw document puts/deletes, raw snapshot responses,
 schema/key-filtered live subscriptions, shard catalog exchange, and stale-epoch
 write rejection. Non-primary write forwarding is available behind an injectable
 `ICultNetShardWriteForwarder`, with `CultNetSchemaWriteForwarder` as the
-schema-v0 `cultnet://host:port` endpoint dialer. It also records accepted
+schema-v0 `rudp://host:port` and `cultnet+tcp://host:port` endpoint dialer. It also records accepted
 mutations in per-shard ordered logs and exposes those logs over
 `cultnet.shard_log_request.v0` / `cultnet.shard_log_response.v0` for replica
 catch-up. Replicas apply those committed entries through
@@ -298,16 +297,7 @@ var security = ServerSecurityOptions.Development();
 var server = new Server(cache, security);
 ```
 
-Explicit client configuration:
-
-```csharp
-using GameCult.Networking;
-
-var security = new ClientSecurityOptions("<matching-connection-key>");
-var client = new Client(security);
-```
-
-Use `ServerSecurityOptions.Development()` only for trusted loopback or private WireGuard local development and tests — never on untrusted networks. `Client` does not read environment variables.
+Use `ServerSecurityOptions.Development()` only for trusted loopback or private WireGuard local development and tests — never on untrusted networks.
 
 ## Basic Server Usage
 
@@ -344,55 +334,21 @@ server.On<ChatMessage>(message =>
 server.Start();
 ```
 
-## Basic Client Usage
-
-Quickest local-client path:
+## Basic RUDP Schema Client Usage
 
 ```csharp
 using GameCult.Networking;
 
-var client = CultNetLocal.ConnectLocal();
-client.On<ChatMessage>(message => Console.WriteLine(message.Text));
-client.Login("user@example.com", "correct horse battery staple");
-```
-
-Lower-level explicit path:
-
-```csharp
-using GameCult.Logging;
-using GameCult.Networking;
-
-var client = new Client(new ClientSecurityOptions("<matching-connection-key>"))
-{
-    Logger = new ConsoleLogger()
-};
-
-client.OnError += error => client.Logger.LogError($"Client error: {error}");
-client.On<ChatMessage>(message => client.Logger.LogInfo($"Chat: {message.Text}"));
-
-client.Connect("localhost", 3075);
-client.Login("user@example.com", "correct horse battery staple");
+using var client = new RudpCultNetSchemaClient();
+client.Connect("127.0.0.1", host.Server.LocalEndPoint.Port);
 ```
 
 ## Reconnect Behavior
 
-The client:
-
-- disposes its prior polling subscription before reconnecting
-- stops the prior `NetManager`
-- schedules reconnect through `CultNetReconnectController`, using the same
-  `cultnet.reconnect_policy.v0` backoff contract advertised by RUDP profiles
-- automatically re-verifies using the stored signed session token
-- exposes reconnect state for UI/operator surfaces
-
-`Client.TransportProfile` and `Server.TransportProfile` describe the active
-transport as a profile with reliable ordered `schema` and, where needed,
-`legacy` channels. The old C# path is now explicitly a `litenetlib` adapter,
-not an implicit specification. Discovery and operators can inspect whether a
-peer is using native RUDP, TCP-framed schema messages, WebSocket transport, or
-LiteNetLib without changing the message contract above it. `NetPeer` send
-helpers route through `LiteNetLibTransportConnection`, keeping legacy outbound
-schema and union messages behind the same channel-aware adapter surface.
+`Server.TransportProfile` describes the active RUDP transport as a profile with
+reliable ordered `schema` and `legacy` channels. Discovery and operators can
+inspect whether a peer is using native RUDP, TCP-framed schema messages,
+WebSocket transport, or QUIC without changing the message contract above it.
 
 The native RUDP socket path also exposes `CultNetRudpReconnectLoop` for
 caller-owned game or service loops. The caller reports closure, calls

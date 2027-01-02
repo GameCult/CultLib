@@ -119,8 +119,8 @@ namespace GameCult.Networking
     }
 
     /// <summary>
-    /// Friendly local entrypoints for CultNet host/client creation.
-    /// When <see cref="ServerSecurityOptions"/> or <see cref="ClientSecurityOptions"/> are omitted,
+    /// Friendly local entrypoints for CultNet host creation.
+    /// When <see cref="ServerSecurityOptions"/> is omitted,
     /// deterministic shared development keys are used — strictly for trusted loopback or WireGuard private networks.
     /// </summary>
     public static class CultNetLocal
@@ -178,40 +178,6 @@ namespace GameCult.Networking
             options ??= new CultNetHostOptions();
             options.StartServer = true;
             return CreateHostAsync(cachePath, options);
-        }
-
-        /// <summary>
-        /// Creates a client configured for local CultNet use.
-        /// </summary>
-        public static Client CreateClient(ClientSecurityOptions? security = null, Action<Client>? configureClient = null)
-        {
-            var client = new Client(security ?? ClientSecurityOptions.Development());
-            configureClient?.Invoke(client);
-            return client;
-        }
-
-        /// <summary>
-        /// Creates and connects a client to the specified host.
-        /// </summary>
-        public static Client ConnectClient(
-            string host = "localhost",
-            int port = 3075,
-            ClientSecurityOptions? security = null,
-            Action<Client>? configureClient = null)
-        {
-            var client = CreateClient(security, configureClient);
-            client.Connect(host, port);
-            return client;
-        }
-
-        /// <summary>
-        /// Creates and connects a client to a local development host.
-        /// </summary>
-        public static Client ConnectLocal(
-            ClientSecurityOptions? security = null,
-            Action<Client>? configureClient = null)
-        {
-            return ConnectClient("localhost", 3075, security, configureClient);
         }
     }
 }

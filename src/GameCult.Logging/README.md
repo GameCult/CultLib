@@ -46,11 +46,7 @@ Consumers can choose the implementation that fits the runtime.
 using GameCult.Logging;
 using GameCult.Networking;
 
-var client = new Client
-{
-    Logger = new FileLogger("client.log")
-};
-
+using var client = new RudpCultNetSchemaClient();
 client.Connect("127.0.0.1", 3075);
 ```
 

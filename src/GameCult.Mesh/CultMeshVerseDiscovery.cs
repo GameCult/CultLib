@@ -197,13 +197,8 @@ namespace GameCult.Mesh
         public TimeSpan ResponseTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
         /// <summary>
-        /// Gets or sets a callback used to customize each ephemeral discovery client.
-        /// </summary>
-        public Action<Client>? ConfigureClient { get; set; }
-
-        /// <summary>
         /// Gets or sets the schema-v0 client factory.
-        /// Defaults to endpoint selection: rudp:// uses RUDP and cultnet:// uses LiteNetLib.
+        /// Defaults to endpoint selection: rudp:// uses RUDP and cultnet+tcp:// uses framed TCP.
         /// </summary>
         public Func<ICultNetSchemaClient>? CreateClient { get; set; }
 
@@ -357,7 +352,7 @@ namespace GameCult.Mesh
         {
             return _options.CreateClientForEndpoint?.Invoke(endpoint)
                    ?? _options.CreateClient?.Invoke()
-                   ?? CultNetSchemaClients.CreateForEndpoint(endpoint, _options.Security, _options.ConfigureClient);
+                   ?? CultNetSchemaClients.CreateForEndpoint(endpoint, _options.Security);
         }
 
         private async Task WaitForConnectionAsync(

@@ -2459,7 +2459,7 @@ fn shard_catalog_filters_descriptors_and_applies_remote_responses() -> Result<()
         is_primary: Some(false),
         schema_ids: vec!["player.v0".to_string()],
         key_prefix: Some("player:".to_string()),
-        primary_endpoints: vec!["cultnet://127.0.0.1:3075".to_string()],
+        primary_endpoints: vec!["cultnet+tcp://127.0.0.1:3075".to_string()],
         replica_endpoints: vec![],
         read_replica_endpoints: vec![],
         region: None,

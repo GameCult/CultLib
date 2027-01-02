@@ -211,7 +211,7 @@ if ([version]$cultMathDeclared -ne [version]$cultMathAvailable) {
 # deterministic build args declared above for both packages
 foreach ($publish in $managedPublishes) {
   $publishArguments = @("publish", (Join-Path $repoRoot $publish.Project), "-c", $Configuration) + $publish.Extra +
-    @("-o", $publish.Root, "-p:CultLibPackageVersion=$unityPackageVersion") + $deterministicArguments
+    @("-o", $publish.Root, "-p:CultLibPackageVersion=$unityPackageVersion", "-p:DefineConstants=CULTMATH_MANAGED_ONLY") + $deterministicArguments
   if ($NoRestore) { $publishArguments += "--no-restore" }
   if (-not [string]::IsNullOrWhiteSpace($NuGetConfig)) {
     $publishArguments += "-p:RestoreConfigFile=$([IO.Path]::GetFullPath($NuGetConfig))"
@@ -258,7 +258,6 @@ Copy-Item -LiteralPath (Join-Path $templateRoot "README.md") -Destination $outpu
 Copy-Item -LiteralPath (Join-Path $templateRoot "CHANGELOG.md") -Destination $outputRoot
 
 $expectedAssemblies = @(
-  "ConcurrentCollections.dll",
   "GameCult.Caching.dll",
   "GameCult.Caching.MessagePack.dll",
   "GameCult.Logging.dll",
@@ -269,7 +268,6 @@ $expectedAssemblies = @(
   "Isopoh.Cryptography.Argon2.dll",
   "Isopoh.Cryptography.Blake2b.dll",
   "Isopoh.Cryptography.SecureArray.dll",
-  "LiteNetLib.dll",
   "MessagePack.Annotations.dll",
   "MessagePack.dll",
   "Microsoft.Bcl.AsyncInterfaces.dll",

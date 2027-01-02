@@ -83,7 +83,7 @@ serializer bytes are never signature authority.
 
 **Forbidden writers:** applications and renderers do not choose unadvertised
 endpoints, implement reconnect loops, or bypass verification. Schema messages
-must not carry bulk bodies. RUDP/LiteNetLib cannot become an implicit default
+must not carry bulk bodies. RUDP cannot become an implicit default
 for any traffic class. QUIC does not own schemas or immutable files merely
 because it can transport bytes.
 

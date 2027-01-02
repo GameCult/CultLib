@@ -9,7 +9,6 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using GameCult.Caching;
-using LiteNetLib;
 using NUnit.Framework;
 
 namespace GameCult.Networking.Tests
@@ -42,23 +41,23 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
-        public void Client_ValidatesPasswordBounds_8To1024()
+        public async Task Server_ValidatesPasswordBounds_8To1024()
         {
-            var errors = new ConcurrentQueue<string>();
-            using var client = new Client(ClientSecurityOptions.Development());
-            client.OnError += errors.Enqueue;
+            var cache = new CultCache();
+            var security = ServerSecurityOptions.Development();
+            using var server = new Server(cache, security) { Port = 0 };
+            server.Start();
 
-            client.Login("alice@example.test", "short");
-            Assert.That(errors.TryDequeue(out var shortErr), Is.True);
-            Assert.That(shortErr, Does.Contain("at least 8 characters"));
+            using var client = new RudpAuthClient(server.Port, security, server.ConnectionId);
+
+            client.Register("alice@example.test", "alice1", "short");
+            Assert.That(await client.NextErrorAsync(), Is.EqualTo("Password Invalid"));
+
+            client.Register("alice@example.test", "alice2", new string('a', 1025));
+            Assert.That(await client.NextErrorAsync(), Is.EqualTo("Password Invalid"));
 
             client.Login("alice@example.test", new string('a', 1025));
-            Assert.That(errors.TryDequeue(out var longErr), Is.True);
-            Assert.That(longErr, Does.Contain("at most 1024 characters"));
-
-            client.Register("alice@example.test", "alice", new string('a', 1025));
-            Assert.That(errors.TryDequeue(out var regLongErr), Is.True);
-            Assert.That(regLongErr, Does.Contain("at most 1024 characters"));
+            Assert.That(await client.NextErrorAsync(), Is.EqualTo("Invalid credentials"));
         }
 
         [Test]
@@ -86,28 +85,19 @@ namespace GameCult.Networking.Tests
             using var server = new Server(cache, security) { Port = 0, Logger = serverLogger };
             server.Start();
 
-            using var client1 = new Client(security.ToClientOptions());
-            using var client2 = new Client(security.ToClientOptions());
-            var client1Errors = new ConcurrentQueue<string>();
-            var client2Errors = new ConcurrentQueue<string>();
+            using var client1 = new RudpAuthClient(server.Port, security, server.ConnectionId);
+            using var client2 = new RudpAuthClient(server.Port, security, server.ConnectionId);
             var login1 = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
             var login2 = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-            client1.OnError += client1Errors.Enqueue;
-            client2.OnError += client2Errors.Enqueue;
             client1.On<LoginSuccessMessage>(msg => login1.TrySetResult(msg));
             client2.On<LoginSuccessMessage>(msg => login2.TrySetResult(msg));
-
-            // Two clients on the same machine both bind ephemeral UDP port 0 cleanly.
-            client1.Connect("127.0.0.1", server.Port);
-            client2.Connect("127.0.0.1", server.Port);
-            await WaitUntilAsync(() => client1.Connected && client2.Connected);
 
             var longPassword = new string('P', 48); // > 32 chars (previously rejected) and <= 1024.
             client1.Register("alice@example.test", "alice_one", longPassword);
             var completed = await Task.WhenAny(login1.Task, Task.Delay(WaitCap));
             if (completed != login1.Task)
             {
-                Assert.Fail($"Register timed out. client1Errors=[{string.Join("; ", client1Errors)}], serverLogs=[{string.Join("; ", serverLogger.Messages)}]");
+                Assert.Fail($"Register timed out. client1Errors=[{string.Join("; ", client1.Errors)}], serverLogs=[{string.Join("; ", serverLogger.Messages)}]");
             }
             Assert.That(client1.Verified, Is.True);
 
@@ -116,14 +106,10 @@ namespace GameCult.Networking.Tests
 
             // Wrong username and wrong password must both return generic "Invalid credentials".
             client2.Login("nobody@example.test", longPassword);
-            await WaitUntilAsync(() => client2Errors.TryPeek(out _));
-            Assert.That(client2Errors.TryDequeue(out var errMissing), Is.True);
-            Assert.That(errMissing, Is.EqualTo("Invalid credentials"));
+            Assert.That(await client2.NextErrorAsync(), Is.EqualTo("Invalid credentials"));
 
             client2.Login("alice@example.test", new string('X', 48));
-            await WaitUntilAsync(() => client2Errors.TryPeek(out _));
-            Assert.That(client2Errors.TryDequeue(out var errWrongPw), Is.True);
-            Assert.That(errWrongPw, Is.EqualTo("Invalid credentials"));
+            Assert.That(await client2.NextErrorAsync(), Is.EqualTo("Invalid credentials"));
 
             client2.Login("alice@example.test", longPassword);
             await login2.Task.WaitAsync(WaitCap);
@@ -146,46 +132,39 @@ namespace GameCult.Networking.Tests
             using var databaseServer = new CultNetDatabaseServer(server, database);
             server.Start();
 
-            var rawManager = StartRawClient(server.Port, security.ConnectionKey, out var peer, out var received);
-            try
+            using var raw = StartRawClient(server.Port, server.ConnectionId, out var received);
+            raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetSnapshotRequestMessage
             {
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetSnapshotRequestMessage
-                {
-                    MessageId = "unauth-snap"
-                }), DeliveryMethod.ReliableOrdered);
-                var err1 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
-                Assert.That(err1.Error, Is.EqualTo("User Not Verified"));
+                MessageId = "unauth-snap"
+            }));
+            var err1 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+            Assert.That(err1.Error, Is.EqualTo("User Not Verified"));
 
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetSnapshotRequestV1Message
-                {
-                    MessageId = "unauth-snap-v1",
-                    Selection = new CultNetSelection()
-                }), DeliveryMethod.ReliableOrdered);
-                var err2 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
-                Assert.That(err2.Error, Is.EqualTo("User Not Verified"));
-
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
-                {
-                    MessageId = "unauth-sub",
-                    SubscriptionId = "s1",
-                    IncludeSnapshot = true
-                }), DeliveryMethod.ReliableOrdered);
-                var err3 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
-                Assert.That(err3.Error, Is.EqualTo("User Not Verified"));
-
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
-                {
-                    MessageId = "unauth-sub-v1",
-                    SubscriptionId = "s2",
-                    Selection = new CultNetSelection()
-                }), DeliveryMethod.ReliableOrdered);
-                var err4 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
-                Assert.That(err4.Error, Is.EqualTo("User Not Verified"));
-            }
-            finally
+            raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetSnapshotRequestV1Message
             {
-                rawManager.Stop();
-            }
+                MessageId = "unauth-snap-v1",
+                Selection = new CultNetSelection()
+            }));
+            var err2 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+            Assert.That(err2.Error, Is.EqualTo("User Not Verified"));
+
+            raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+            {
+                MessageId = "unauth-sub",
+                SubscriptionId = "s1",
+                IncludeSnapshot = true
+            }));
+            var err3 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+            Assert.That(err3.Error, Is.EqualTo("User Not Verified"));
+
+            raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
+            {
+                MessageId = "unauth-sub-v1",
+                SubscriptionId = "s2",
+                Selection = new CultNetSelection()
+            }));
+            var err4 = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+            Assert.That(err4.Error, Is.EqualTo("User Not Verified"));
         }
 
         [Test]
@@ -205,39 +184,34 @@ namespace GameCult.Networking.Tests
             });
             server.Start();
 
-            var rawManager = StartRawClient(server.Port, security.ConnectionKey, out var peer, out var received);
             var subscriptionsField = typeof(CultNetDatabaseServer).GetField(
                 "_subscriptions",
                 BindingFlags.Instance | BindingFlags.NonPublic)!;
             var subscriptions = (ConcurrentDictionary<string, IDisposable>)subscriptionsField.GetValue(databaseServer)!;
-            try
+            using (var raw = StartRawClient(server.Port, server.ConnectionId, out var received))
             {
                 for (var i = 0; i < 2; i++)
                 {
-                    peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                    raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
                     {
                         MessageId = $"m-{i}",
                         SubscriptionId = $"sub-{i}",
                         IncludeSnapshot = false
-                    }), DeliveryMethod.ReliableOrdered);
+                    }));
                     _ = await NextSchemaMessageAsync<CultNetSnapshotResponseRawMessage>(received);
                 }
 
                 // 3rd distinct subscription exceeds MaxSubscriptionsPerPeer=2.
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
                 {
                     MessageId = "m-2",
                     SubscriptionId = "sub-2",
                     IncludeSnapshot = false
-                }), DeliveryMethod.ReliableOrdered);
+                }));
                 var limitError = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
                 Assert.That(limitError.Error, Does.Contain("subscription limit"));
 
                 Assert.That(subscriptions.Count, Is.EqualTo(2));
-            }
-            finally
-            {
-                rawManager.Stop();
             }
 
             await WaitUntilAsync(() => subscriptions.IsEmpty);
@@ -257,7 +231,7 @@ namespace GameCult.Networking.Tests
             server.Port = 0;
             server.Start();
             server.Start();
-            var delegatesField = typeof(Server).GetField("_messageDelegates", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var delegatesField = typeof(Server).GetField("_legacyServerPeerMessageDelegates", BindingFlags.Instance | BindingFlags.NonPublic)!;
             var delegates = (ConcurrentDictionary<Type, Delegate>)delegatesField.GetValue(server)!;
             Assert.That(delegates[typeof(ChangeNameMessage)].GetInvocationList(), Has.Length.EqualTo(1));
         }
@@ -529,36 +503,29 @@ namespace GameCult.Networking.Tests
             var subscriptionsField = typeof(CultNetDatabaseServer).GetField("_subscriptions", BindingFlags.Instance | BindingFlags.NonPublic)!;
             var subscriptions = (ConcurrentDictionary<string, IDisposable>)subscriptionsField.GetValue(databaseServer)!;
 
-            var rawManager = StartRawClient(server.Port, security.ConnectionKey, out var peer, out var received);
-            try
+            using var raw = StartRawClient(server.Port, server.ConnectionId, out var received);
+            // Failing v0 snapshot (variant record throws NotSupportedException in CreateSnapshotResponse) must roll back the subscription slot.
+            raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
             {
-                // Failing v0 snapshot (variant record throws NotSupportedException in CreateSnapshotResponse) must roll back the subscription slot.
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
-                {
-                    MessageId = "bad-v0-sub",
-                    SubscriptionId = "sub-1",
-                    IncludeSnapshot = true,
-                    RecordKeys = new[] { variantKey.Value }
-                }), DeliveryMethod.ReliableOrdered);
+                MessageId = "bad-v0-sub",
+                SubscriptionId = "sub-1",
+                IncludeSnapshot = true,
+                RecordKeys = new[] { variantKey.Value }
+            }));
 
-                await WaitUntilAsync(() => serverLogger.Messages.Any(m => m.Contains("Message processing failed:", StringComparison.Ordinal)));
-                Assert.That(subscriptions, Is.Empty);
+            await WaitUntilAsync(() => serverLogger.Messages.Any(m => m.Contains("Message processing failed:", StringComparison.Ordinal)));
+            Assert.That(subscriptions, Is.Empty);
 
-                // Subsequent valid subscription still fits in MaxSubscriptionsPerPeer=1.
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
-                {
-                    MessageId = "good-v0-sub",
-                    SubscriptionId = "sub-1",
-                    IncludeSnapshot = false
-                }), DeliveryMethod.ReliableOrdered);
-                var ok = await NextSchemaMessageAsync<CultNetSnapshotResponseRawMessage>(received);
-                Assert.That(ok.MessageId, Is.EqualTo("good-v0-sub"));
-                Assert.That(subscriptions.Count, Is.EqualTo(1));
-            }
-            finally
+            // Subsequent valid subscription still fits in MaxSubscriptionsPerPeer=1.
+            raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
             {
-                rawManager.Stop();
-            }
+                MessageId = "good-v0-sub",
+                SubscriptionId = "sub-1",
+                IncludeSnapshot = false
+            }));
+            var ok = await NextSchemaMessageAsync<CultNetSnapshotResponseRawMessage>(received);
+            Assert.That(ok.MessageId, Is.EqualTo("good-v0-sub"));
+            Assert.That(subscriptions.Count, Is.EqualTo(1));
         }
 
         [Test]
@@ -578,35 +545,28 @@ namespace GameCult.Networking.Tests
             });
             server.Start();
 
-            var rawManager = StartRawClient(server.Port, security.ConnectionKey, out var peer, out var received);
-            try
+            using var raw = StartRawClient(server.Port, server.ConnectionId, out var received);
+            // Failing selection snapshot (bad cursor) must roll back the subscription slot.
+            raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
             {
-                // Failing selection snapshot (bad cursor) must roll back the subscription slot.
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
-                {
-                    MessageId = "bad-sub",
-                    SubscriptionId = "sub-1",
-                    IncludeSnapshot = true,
-                    Selection = new CultNetSelection { Cursor = "not-a-valid-cursor" }
-                }), DeliveryMethod.ReliableOrdered);
-                var cursorErr = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
-                Assert.That(cursorErr.Error, Is.Not.Empty);
+                MessageId = "bad-sub",
+                SubscriptionId = "sub-1",
+                IncludeSnapshot = true,
+                Selection = new CultNetSelection { Cursor = "not-a-valid-cursor" }
+            }));
+            var cursorErr = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+            Assert.That(cursorErr.Error, Is.Not.Empty);
 
-                // Subsequent valid subscription still fits in MaxSubscriptionsPerPeer=1.
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
-                {
-                    MessageId = "good-sub",
-                    SubscriptionId = "sub-1",
-                    IncludeSnapshot = false,
-                    Selection = new CultNetSelection()
-                }), DeliveryMethod.ReliableOrdered);
-                var ok = await NextSchemaMessageAsync<CultNetSnapshotResponseRawV1Message>(received);
-                Assert.That(ok.MessageId, Is.EqualTo("good-sub"));
-            }
-            finally
+            // Subsequent valid subscription still fits in MaxSubscriptionsPerPeer=1.
+            raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
             {
-                rawManager.Stop();
-            }
+                MessageId = "good-sub",
+                SubscriptionId = "sub-1",
+                IncludeSnapshot = false,
+                Selection = new CultNetSelection()
+            }));
+            var ok = await NextSchemaMessageAsync<CultNetSnapshotResponseRawV1Message>(received);
+            Assert.That(ok.MessageId, Is.EqualTo("good-sub"));
         }
 
         [Test]
@@ -752,11 +712,9 @@ namespace GameCult.Networking.Tests
                 });
                 host.Start();
 
-                using var client = CultNetLocal.CreateClient();
+                using var client = new RudpAuthClient(host.Server.Port, ServerSecurityOptions.Development(), host.Server.ConnectionId);
                 var loginTcs = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
                 client.On<LoginSuccessMessage>(m => loginTcs.TrySetResult(m));
-                client.Connect("127.0.0.1", host.Server.Port);
-                await WaitUntilAsync(() => client.Connected);
                 client.Register("bob@example.test", "bob_peer", "StrongPass123!");
                 await loginTcs.Task.WaitAsync(WaitCap);
 
@@ -886,49 +844,42 @@ namespace GameCult.Networking.Tests
                 maxSubscriptionsPerPeer: 1);
             wire.Start();
 
-            var rawManager = StartRawClient(wire.Port, security.ConnectionKey, out var peer, out var received);
-            try
+            using var raw = StartRawClient(wire.Port, wire.ConnectionId, out var received);
+            // Unauthorized peer sending an invalid selection must receive unauthorized error, NOT selection_invalid schema probe details.
+            raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
             {
-                // Unauthorized peer sending an invalid selection must receive unauthorized error, NOT selection_invalid schema probe details.
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
-                {
-                    MessageId = "probe-unauth",
-                    SubscriptionId = "s-unauth",
-                    ConsumerRuntimeId = "blocked-peer",
-                    Selection = new CultNetSelection { Schemas = new[] { "nonexistent.schema.v99" } }
-                }), DeliveryMethod.ReliableOrdered);
-                var unauthErr = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
-                Assert.That(unauthErr.Error, Does.Contain("not authorized"));
-                Assert.That(unauthErr.Code, Is.Not.EqualTo("selection_invalid"));
+                MessageId = "probe-unauth",
+                SubscriptionId = "s-unauth",
+                ConsumerRuntimeId = "blocked-peer",
+                Selection = new CultNetSelection { Schemas = new[] { "nonexistent.schema.v99" } }
+            }));
+            var unauthErr = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+            Assert.That(unauthErr.Error, Does.Contain("not authorized"));
+            Assert.That(unauthErr.Code, Is.Not.EqualTo("selection_invalid"));
 
-                // Authorized peer receives empty PlayerData snapshot by default.
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
-                {
-                    MessageId = "ok-sub-1",
-                    SubscriptionId = "s-1",
-                    ConsumerRuntimeId = "allowed-peer",
-                    IncludeSnapshot = true,
-                    Selection = new CultNetSelection()
-                }), DeliveryMethod.ReliableOrdered);
-                var snap = await NextSchemaMessageAsync<CultNetSnapshotResponseRawV1Message>(received);
-                Assert.That(snap.Matched, Is.EqualTo(0u));
-
-                // Second distinct subscription exceeds maxSubscriptionsPerPeer=1.
-                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
-                {
-                    MessageId = "over-cap",
-                    SubscriptionId = "s-2",
-                    ConsumerRuntimeId = "allowed-peer",
-                    IncludeSnapshot = false,
-                    Selection = new CultNetSelection()
-                }), DeliveryMethod.ReliableOrdered);
-                var capErr = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
-                Assert.That(capErr.Error, Does.Contain("subscription limit"));
-            }
-            finally
+            // Authorized peer receives empty PlayerData snapshot by default.
+            raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
             {
-                rawManager.Stop();
-            }
+                MessageId = "ok-sub-1",
+                SubscriptionId = "s-1",
+                ConsumerRuntimeId = "allowed-peer",
+                IncludeSnapshot = true,
+                Selection = new CultNetSelection()
+            }));
+            var snap = await NextSchemaMessageAsync<CultNetSnapshotResponseRawV1Message>(received);
+            Assert.That(snap.Matched, Is.EqualTo(0u));
+
+            // Second distinct subscription exceeds maxSubscriptionsPerPeer=1.
+            raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
+            {
+                MessageId = "over-cap",
+                SubscriptionId = "s-2",
+                ConsumerRuntimeId = "allowed-peer",
+                IncludeSnapshot = false,
+                Selection = new CultNetSelection()
+            }));
+            var capErr = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+            Assert.That(capErr.Error, Does.Contain("subscription limit"));
         }
 
         [Test]
@@ -939,18 +890,12 @@ namespace GameCult.Networking.Tests
             using var server = new Server(cache, security) { Port = 0 };
             server.Start();
 
-            using var client1 = new Client(security.ToClientOptions());
-            using var client2 = new Client(security.ToClientOptions());
+            using var client1 = new RudpAuthClient(server.Port, security, server.ConnectionId);
+            using var client2 = new RudpAuthClient(server.Port, security, server.ConnectionId);
             var c1Login = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
             var c2Login = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var c1Errors = new ConcurrentQueue<string>();
             client1.On<LoginSuccessMessage>(m => c1Login.TrySetResult(m));
             client2.On<LoginSuccessMessage>(m => c2Login.TrySetResult(m));
-            client1.OnError += c1Errors.Enqueue;
-
-            client1.Connect("127.0.0.1", server.Port);
-            client2.Connect("127.0.0.1", server.Port);
-            await WaitUntilAsync(() => client1.Connected && client2.Connected);
 
             client1.Register("alice@example.test", "alice_sup", "StrongPass123!");
             await c1Login.Task.WaitAsync(WaitCap);
@@ -960,10 +905,8 @@ namespace GameCult.Networking.Tests
             await c2Login.Task.WaitAsync(WaitCap);
 
             // Already-connected client1 is now unverified when sending authenticated messages.
-            client1.Send(new ChangeNameMessage { Name = "alice_hijack" });
-            await WaitUntilAsync(() => c1Errors.TryPeek(out _));
-            Assert.That(c1Errors.TryDequeue(out var err), Is.True);
-            Assert.That(err, Is.EqualTo("User Not Verified"));
+            client1.SendLegacy(new ChangeNameMessage { Name = "alice_hijack" });
+            Assert.That(await client1.NextErrorAsync(), Is.EqualTo("User Not Verified"));
             Assert.That(cache.GetByIndex<PlayerData>("Email", "alice@example.test")!.SessionVersion, Is.EqualTo(2));
         }
 
@@ -1002,31 +945,27 @@ namespace GameCult.Networking.Tests
             var usersA = (ConcurrentDictionary<long, User>)usersField.GetValue(serverA)!;
             var usersB = (ConcurrentDictionary<long, User>)usersField.GetValue(serverB)!;
 
-            var clientA = StartRawClient(serverA.Port, sec.ConnectionKey, out _, out _);
-            var clientB = StartRawClient(serverB.Port, sec.ConnectionKey, out _, out _);
-            try
-            {
-                await WaitUntilAsync(() => usersA.Count == 1 && usersB.Count == 1);
-                var peerA = usersA.Values.Single().Peer;
-                var userB = usersB.Values.Single();
-                Assert.That(peerA.Id, Is.EqualTo(userB.Peer.Id));
+            using var clientA = StartRawClient(serverA.Port, serverA.ConnectionId, out _);
+            using var clientB = StartRawClient(serverB.Port, serverB.ConnectionId, out _);
+            clientA.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetHelloMessage { RuntimeId = "a" }));
+            clientB.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetHelloMessage { RuntimeId = "b" }));
+            await WaitUntilAsync(() => usersA.Count == 1 && usersB.Count == 1);
+            var peerA = usersA.Values.Single().Peer;
+            var userB = usersB.Values.Single();
+            var peerIdField = typeof(CultNetRudpSocketServerPeer).GetField("<PeerId>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            peerIdField.SetValue(peerA, userB.Peer.PeerId);
+            Assert.That(peerA.PeerId, Is.EqualTo(userB.Peer.PeerId));
 
-                // Delayed receive for a mismatched peer instance with the same reused Id must fail without evicting userB.
-                Assert.That(serverB.TryAdmitReceiveUser(peerA), Is.Null);
-                Assert.That(usersB.TryGetValue(userB.Peer.Id, out var stillLive), Is.True);
-                Assert.That(stillLive, Is.SameAs(userB));
-                Assert.That(serverB.TryAdmitReceiveUser(userB.Peer), Is.SameAs(userB));
+            // Delayed receive for a mismatched peer instance with the same PeerId must fail without evicting userB.
+            Assert.That(serverB.TryAdmitReceiveUser(peerA), Is.Null);
+            Assert.That(usersB.TryGetValue(userB.Peer.PeerId, out var stillLive), Is.True);
+            Assert.That(stillLive, Is.SameAs(userB));
+            Assert.That(serverB.TryAdmitReceiveUser(userB.Peer), Is.SameAs(userB));
 
-                // Same peer once marked disconnected IS evicted atomically.
-                userB.Disconnected = true;
-                Assert.That(serverB.TryAdmitReceiveUser(userB.Peer), Is.Null);
-                Assert.That(usersB.ContainsKey(userB.Peer.Id), Is.False);
-            }
-            finally
-            {
-                clientA.Stop();
-                clientB.Stop();
-            }
+            // Same peer once marked disconnected IS evicted atomically.
+            userB.Disconnected = true;
+            Assert.That(serverB.TryAdmitReceiveUser(userB.Peer), Is.Null);
+            Assert.That(usersB.ContainsKey(userB.Peer.PeerId), Is.False);
         }
 
         [Test]
@@ -1231,60 +1170,52 @@ namespace GameCult.Networking.Tests
                 };
                 using var broadcastDbServer = new CultNetDatabaseServer(broadcastServer, database);
                 broadcastServer.Start();
-                var rawA = StartRawClient(broadcastServer.Port, ServerSecurityOptions.Development().ConnectionKey, out var peerA, out _);
-                var rawB = StartRawClient(broadcastServer.Port, ServerSecurityOptions.Development().ConnectionKey, out var peerB, out var receivedB);
-                try
+                using var rawA = StartRawClient(broadcastServer.Port, broadcastServer.ConnectionId, out _);
+                using var rawB = StartRawClient(broadcastServer.Port, broadcastServer.ConnectionId, out var receivedB);
+                var subscriptionsField = typeof(CultNetDatabaseServer).GetField("_subscriptions", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var subscriptions = (ConcurrentDictionary<string, IDisposable>)subscriptionsField.GetValue(broadcastDbServer)!;
+
+                rawA.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
                 {
-                    var subscriptionsField = typeof(CultNetDatabaseServer).GetField("_subscriptions", BindingFlags.Instance | BindingFlags.NonPublic)!;
-                    var subscriptions = (ConcurrentDictionary<string, IDisposable>)subscriptionsField.GetValue(broadcastDbServer)!;
+                    MessageId = "sub-a",
+                    SubscriptionId = "sub-a",
+                    IncludeSnapshot = false
+                }));
+                rawB.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
+                {
+                    MessageId = "sub-b",
+                    SubscriptionId = "sub-b",
+                    IncludeSnapshot = false
+                }));
+                await WaitUntilAsync(() => subscriptions.Count == 2);
 
-                    peerA.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
-                    {
-                        MessageId = "sub-a",
-                        SubscriptionId = "sub-a",
-                        IncludeSnapshot = false
-                    }), DeliveryMethod.ReliableOrdered);
-                    peerB.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeMessage
-                    {
-                        MessageId = "sub-b",
-                        SubscriptionId = "sub-b",
-                        IncludeSnapshot = false
-                    }), DeliveryMethod.ReliableOrdered);
-                    await WaitUntilAsync(() => subscriptions.Count == 2);
+                var usersField = typeof(Server).GetField("_users", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var users = (ConcurrentDictionary<long, User>)usersField.GetValue(broadcastServer)!;
+                var serverUserA = users.Values.Single(u => ((IPEndPoint)u.Peer.RemoteEndPoint).Port == rawA.LocalPort);
+                var connectedField = typeof(CultNetRudpSession).GetField("_connected", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                connectedField.SetValue(serverUserA.Peer.Session, false);
 
-                    var usersField = typeof(Server).GetField("_users", BindingFlags.Instance | BindingFlags.NonPublic)!;
-                    var users = (ConcurrentDictionary<long, User>)usersField.GetValue(broadcastServer)!;
-                    var serverUserA = users.Values.Single(u => u.Peer.Port == rawA.LocalPort);
-                    var deliverField = typeof(LiteNetLibTransportConnection).GetField("_deliver", BindingFlags.Instance | BindingFlags.NonPublic)!;
-                    deliverField.SetValue(serverUserA.Transport!, new Action<byte[]>(_ => throw new InvalidOperationException("simulated broken peer")));
+                await database.PutAsync(new CultRecordKey("note:broadcast"), new NetworkingTests.NetworkSchemaNote
+                {
+                    Schema = "tests.networking_note.v1",
+                    Text = "broadcast-ok",
+                    Revision = 3
+                });
 
-                    await database.PutAsync(new CultRecordKey("note:broadcast"), new NetworkingTests.NetworkSchemaNote
+                CultNetDatabaseChangeRawMessage? changeB = null;
+                await WaitUntilAsync(() =>
+                {
+                    while (receivedB.TryTake(out var msg))
                     {
-                        Schema = "tests.networking_note.v1",
-                        Text = "broadcast-ok",
-                        Revision = 3
-                    });
-
-                    CultNetDatabaseChangeRawMessage? changeB = null;
-                    await WaitUntilAsync(() =>
-                    {
-                        while (receivedB.TryTake(out var msg))
+                        if (msg is CultNetDatabaseChangeRawMessage change && change.Document?.RecordKey == "note:broadcast")
                         {
-                            if (msg is CultNetDatabaseChangeRawMessage change && change.Document?.RecordKey == "note:broadcast")
-                            {
-                                changeB = change;
-                                return true;
-                            }
+                            changeB = change;
+                            return true;
                         }
-                        return false;
-                    });
-                    Assert.That(changeB, Is.Not.Null);
-                }
-                finally
-                {
-                    rawA.Stop();
-                    rawB.Stop();
-                }
+                    }
+                    return false;
+                });
+                Assert.That(changeB, Is.Not.Null);
             }
             finally
             {
@@ -1351,21 +1282,23 @@ namespace GameCult.Networking.Tests
         }
 
         [Test]
-        public async Task ServerAndClient_TokenRefreshTracksTokenExpiry_AndClientClearsDeadSessionTokens()
+        public async Task Server_TokenRefreshTracksTokenExpiry_IssuesSingleRefreshWithoutSuperseding()
         {
             var sec = ServerSecurityOptions.Development();
             var cache = new CultCache();
             using var server = new Server(cache, sec) { Port = 0 };
             server.Start();
 
-            using var client = new Client(sec.ToClientOptions());
+            using var client = new RudpAuthClient(server.Port, sec, server.ConnectionId);
             var loginTcs = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var errors = new ConcurrentQueue<string>();
-            client.On<LoginSuccessMessage>(m => loginTcs.TrySetResult(m));
-            client.OnError += e => errors.Enqueue(e);
+            var refreshedTcs = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var loginCount = 0;
+            client.On<LoginSuccessMessage>(m =>
+            {
+                if (Interlocked.Increment(ref loginCount) == 1) loginTcs.TrySetResult(m);
+                else refreshedTcs.TrySetResult(m);
+            });
 
-            client.Connect("127.0.0.1", server.Port);
-            await WaitUntilAsync(() => client.Connected);
             client.Register("refresh@example.test", "refresh_user", "StrongPass123!");
             await loginTcs.Task.WaitAsync(WaitCap);
             Assert.That(client.Verified, Is.True);
@@ -1382,25 +1315,14 @@ namespace GameCult.Networking.Tests
             await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
                 (Task)refreshMethod.Invoke(server, new object[] { serverUser.Peer, serverUser })!));
             Assert.That(serverUser.SessionVersion, Is.EqualTo(initialVersion + 1));
+
+            var refreshed = await refreshedTcs.Task.WaitAsync(WaitCap);
+            var refreshedToken = Secret.DecryptString(refreshed.Session, refreshed.Nonce, sec);
+            Assert.That(Secret.TryValidateSessionToken(refreshedToken, sec, out _, out _, out var refreshedVersion), Is.True);
+            Assert.That(refreshedVersion, Is.EqualTo(initialVersion + 1));
             await Task.Delay(50);
-            Assert.That(errors.ToArray(), Does.Not.Contain("Session Superseded"));
+            Assert.That(client.Errors.ToArray(), Does.Not.Contain("Session Superseded"));
             Assert.That(client.Verified, Is.True);
-
-            // Simulate receiving "Session Superseded" on the client -> Verified must reset to false.
-            var sessionTokenField = typeof(Client).GetField("_sessionToken", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            Assert.That(client.Verified, Is.True);
-            var onErrorMsg = new ErrorMessage { Error = "Session Superseded" };
-            var sendToClient = typeof(Server).GetMethod("SendLegacy", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            sendToClient.Invoke(server, new object?[] { serverUser.Peer, onErrorMsg });
-            await WaitUntilAsync(() => !client.Verified);
-            Assert.That(sessionTokenField.GetValue(client), Is.Null);
-
-            // Re-establish verified state, then send empty LoginSuccessMessage -> must reject and clear Verified.
-            sessionTokenField.SetValue(client, "non-empty-token");
-            Assert.That(client.Verified, Is.True);
-            var nonce = Secret.NewNonce;
-            sendToClient.Invoke(server, new object?[] { serverUser.Peer, new LoginSuccessMessage { Nonce = nonce, Session = Array.Empty<byte>() } });
-            await WaitUntilAsync(() => !client.Verified);
         }
 
         [Test]
@@ -1429,11 +1351,9 @@ namespace GameCult.Networking.Tests
             };
             server.Start();
 
-            using var client = new Client(security.ToClientOptions());
+            using var client = new RudpAuthClient(server.Port, security, server.ConnectionId);
             var loggedIn = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
             client.On<LoginSuccessMessage>(msg => loggedIn.TrySetResult(msg));
-            client.Connect("127.0.0.1", server.Port);
-            await WaitUntilAsync(() => client.Connected);
 
             client.Register("auth-peer@example.test", "auth_peer", "StrongPassword123!");
             await loggedIn.Task.WaitAsync(WaitCap);
@@ -1583,25 +1503,393 @@ namespace GameCult.Networking.Tests
                 !string.Equals(request.RecordKey.Value, "note:2", StringComparison.Ordinal);
         }
 
-        private static NetManager StartRawClient(
+        private sealed class RawRudpClient : IDisposable
+        {
+            private readonly Socket _socket;
+            private readonly CultNetRudpSocketTransportConnection _transport;
+            private readonly CancellationTokenSource _cts = new();
+            private readonly Thread _pumpThread;
+
+            public int LocalPort => ((IPEndPoint)_socket.LocalEndPoint!).Port;
+
+            public RawRudpClient(
+                int port,
+                uint connectionId,
+                Action<CultNetTransportFrame> onFrame)
+            {
+                _socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                _socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                _socket.ReceiveTimeout = 20;
+                _transport = new CultNetRudpSocketTransportConnection(new CultNetRudpSocketTransportOptions
+                {
+                    RuntimeId = "security-raw-rudp",
+                    Mode = CultNetRudpSocketMode.Client,
+                    Socket = _socket,
+                    RemoteEndPoint = new IPEndPoint(IPAddress.Loopback, port),
+                    ConnectionId = connectionId,
+                    TransportId = "schema-rudp",
+                    MaxFragmentBytes = 1024,
+                    ResendDelayMs = 25
+                });
+                if (!_transport.ConnectAndWait("security-raw-rudp", WaitCap))
+                    Assert.Fail("raw client did not connect");
+
+                _pumpThread = new Thread(() =>
+                {
+                    try
+                    {
+                        while (!_cts.IsCancellationRequested)
+                        {
+                            var consumed = 0;
+                            while (consumed < 64 && _transport.TryReceiveOnce(out var frame))
+                            {
+                                consumed++;
+                                if (frame != null && string.Equals(frame.ChannelId, "schema", StringComparison.Ordinal))
+                                    onFrame(frame);
+                            }
+                            _transport.PollResends();
+                            if (_transport.DisconnectReason != null) break;
+                            if (consumed == 0) Thread.Sleep(1);
+                        }
+                    }
+                    catch (ObjectDisposedException) when (_cts.IsCancellationRequested) { }
+                    catch (SocketException) when (_cts.IsCancellationRequested) { }
+                }) { IsBackground = true };
+                _pumpThread.Start();
+            }
+
+            public void SendSchema(byte[] payload) => _transport.SendSchema(payload);
+
+            public void Disconnect()
+            {
+                if (_transport.Connected)
+                {
+                    try { _transport.Disconnect(); }
+                    catch (SocketException) { }
+                    catch (ObjectDisposedException) { }
+                }
+            }
+
+            public void Dispose()
+            {
+                _cts.Cancel();
+                Disconnect();
+                _transport.Dispose();
+                if (_pumpThread != Thread.CurrentThread) _pumpThread.Join(TimeSpan.FromMilliseconds(250));
+                _cts.Dispose();
+            }
+        }
+
+        private sealed class RudpAuthClient : IDisposable
+        {
+            private readonly ServerSecurityOptions _security;
+            private readonly RawRudpClient _raw;
+            private readonly ConcurrentDictionary<Type, Delegate> _legacyHandlers = new();
+            private readonly ConcurrentDictionary<Type, Delegate> _schemaHandlers = new();
+            public readonly ConcurrentQueue<string> Errors = new();
+            public string? SessionToken { get; private set; }
+            public bool Verified => !string.IsNullOrEmpty(SessionToken);
+
+            public RudpAuthClient(int port, ServerSecurityOptions security, uint connectionId)
+            {
+                _security = security;
+                _raw = new RawRudpClient(port, connectionId, frame =>
+                {
+                    var classified = CultNetFrameClassifier.Decode(frame.Payload);
+                    if (string.Equals(classified.ChannelId, "schema", StringComparison.Ordinal))
+                    {
+                        var schema = CultNetFrameClassifier.DecodeSchema(classified);
+                        if (_schemaHandlers.TryGetValue(schema.GetType(), out var del))
+                            del.DynamicInvoke(schema);
+                    }
+                    else if (string.Equals(classified.ChannelId, "legacy", StringComparison.Ordinal))
+                    {
+                        var legacy = CultNetFrameClassifier.DecodeLegacy(classified);
+                        if (legacy is LoginSuccessMessage login)
+                        {
+                            var token = Secret.DecryptString(login.Session, login.Nonce, _security);
+                            SessionToken = string.IsNullOrEmpty(token) ? null : token;
+                        }
+                        else if (legacy is ErrorMessage err)
+                        {
+                            if (err.Error is "Session Invalid" or "Session Expired" or "Session Superseded" or "Session Not Found" or "User Not Verified")
+                                SessionToken = null;
+                            Errors.Enqueue(err.Error);
+                        }
+                        if (_legacyHandlers.TryGetValue(legacy.GetType(), out var del))
+                            del.DynamicInvoke(legacy);
+                    }
+                });
+            }
+
+            public void On<T>(Action<T> handler) where T : Message
+            {
+                _legacyHandlers.AddOrUpdate(typeof(T), handler, (_, cur) => Delegate.Combine(cur, handler)!);
+            }
+
+            public void OnCultNet<T>(Action<T> handler) where T : ICultNetSchemaMessage
+            {
+                _schemaHandlers.AddOrUpdate(typeof(T), handler, (_, cur) => Delegate.Combine(cur, handler)!);
+            }
+
+            public void Register(string email, string username, string password)
+            {
+                var nonce = Secret.NewNonce;
+                SendLegacy(new RegisterMessage
+                {
+                    Nonce = nonce,
+                    Name = Secret.EncryptString(username, Secret.DeriveFieldNonce(nonce, "register.name"), _security) ?? Array.Empty<byte>(),
+                    Email = Secret.EncryptString(email, Secret.DeriveFieldNonce(nonce, "register.email"), _security) ?? Array.Empty<byte>(),
+                    Password = Secret.EncryptString(password, Secret.DeriveFieldNonce(nonce, "register.password"), _security) ?? Array.Empty<byte>()
+                });
+            }
+
+            public void Login(string auth, string password)
+            {
+                var nonce = Secret.NewNonce;
+                SendLegacy(new LoginMessage
+                {
+                    Nonce = nonce,
+                    Auth = Secret.EncryptString(auth, Secret.DeriveFieldNonce(nonce, "login.auth"), _security) ?? Array.Empty<byte>(),
+                    Password = Secret.EncryptString(password, Secret.DeriveFieldNonce(nonce, "login.password"), _security) ?? Array.Empty<byte>()
+                });
+            }
+
+            public void SendLegacy(Message message) =>
+                _raw.SendSchema(MessageSerialization.Serialize(message));
+
+            public void SendCultNet<T>(T message) where T : ICultNetSchemaMessage =>
+                _raw.SendSchema(CultNetSchemaMessageSerialization.Serialize(message));
+
+            public async Task<string> NextErrorAsync()
+            {
+                await WaitUntilAsync(() => Errors.TryPeek(out _));
+                Assert.That(Errors.TryDequeue(out var err), Is.True);
+                return err!;
+            }
+
+            public void Disconnect()
+            {
+                SessionToken = null;
+                _raw.Disconnect();
+            }
+
+            public void Dispose() => _raw.Dispose();
+        }
+
+        [Test]
+        public void RudpTransportServer_RateLimitedConnectFromAdmittedPeer_DoesNotResetLiveSession_AndRequestEndRetiresEndedPeer()
+        {
+            using var serverSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            serverSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            var serverEndPoint = (IPEndPoint)serverSocket.LocalEndPoint!;
+
+            var acceptGate = true;
+            using var transportServer = new CultNetRudpSocketTransportServer(new CultNetRudpSocketTransportServerOptions
+            {
+                RuntimeId = "rate-limit-regression-server",
+                Socket = serverSocket,
+                ConnectionId = 0x43554c54,
+                ResendDelayMs = 25,
+                ShouldAcceptPeer = _ => acceptGate
+            });
+            var disconnectedPeers = new ConcurrentQueue<CultNetRudpSocketServerPeer>();
+            transportServer.PeerDisconnected += disconnectedPeers.Enqueue;
+
+            using var clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            clientSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            clientSocket.ReceiveTimeout = 20;
+            using var client = new CultNetRudpSocketTransportConnection(new CultNetRudpSocketTransportOptions
+            {
+                RuntimeId = "rate-limit-regression-client",
+                Mode = CultNetRudpSocketMode.Client,
+                Socket = clientSocket,
+                RemoteEndPoint = serverEndPoint,
+                ConnectionId = 0x43554c54,
+                ResendDelayMs = 25
+            });
+
+            client.Connect();
+            var deadline = DateTime.UtcNow + WaitCap;
+            while (!client.Connected && DateTime.UtcNow < deadline)
+            {
+                while (transportServer.TryReceiveOnce(out _)) { }
+                _ = client.TryReceiveOnce(out _);
+                Thread.Sleep(2);
+            }
+            Assert.That(client.Connected, Is.True);
+            Assert.That(transportServer.Peers, Has.Count.EqualTo(1));
+            var livePeer = transportServer.Peers.Single();
+
+            // Rate-limit subsequent new Connects, then send a fresh-generation Connect from the SAME client endpoint.
+            acceptGate = false;
+            var spoofSession = new CultNetRudpSession(new CultNetRudpSessionOptions
+            {
+                ConnectionId = 0x43554c54,
+                InitialSequence = 99_999
+            });
+            var spoofConnectBytes = CultNetRudpPacketCodec.Encode(spoofSession.CreateConnect(0));
+            clientSocket.SendTo(spoofConnectBytes, serverEndPoint);
+
+            deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(250);
+            while (transportServer.Stats.PacketsDropped == 0 && DateTime.UtcNow < deadline)
+            {
+                while (transportServer.TryReceiveOnce(out _)) { }
+                Thread.Sleep(2);
+            }
+            Assert.That(transportServer.Stats.PacketsDropped, Is.GreaterThanOrEqualTo(1));
+            Assert.That(livePeer.Connected, Is.True, "rate-limited Connect must not reset an admitted live peer");
+            Assert.That(transportServer.Peers, Has.Count.EqualTo(1));
+
+            // Original client must still deliver schema frames cleanly over the untouched session.
+            client.SendSchemaMessage(new CultNetHelloMessage { RuntimeId = "still-alive", RuntimeKind = "test" });
+            CultNetRudpSocketServerFrame? delivered = null;
+            deadline = DateTime.UtcNow + WaitCap;
+            while (delivered == null && DateTime.UtcNow < deadline)
+            {
+                while (transportServer.TryReceiveOnce(out var frame))
+                {
+                    if (frame != null) { delivered = frame; break; }
+                }
+                Thread.Sleep(2);
+            }
+            Assert.That(delivered, Is.Not.Null);
+            Assert.That(
+                ((CultNetHelloMessage)CultNetFrameClassifier.DecodeSchema(CultNetFrameClassifier.Decode(delivered!.Frame.Payload))).RuntimeId,
+                Is.EqualTo("still-alive"));
+
+            // RequestEndPeerSession must retire even an already-Ended peer without leaking _peers.
+            lock (livePeer.SessionGate)
+            {
+                livePeer.Session.ResetPeerState();
+                Assert.That(livePeer.Session.Ended, Is.True);
+            }
+            var reason = System.Text.Encoding.UTF8.GetBytes("ended-before-request");
+            transportServer.RequestEndPeerSession(livePeer, reason);
+            while (transportServer.TryReceiveOnce(out _)) { }
+            Assert.That(transportServer.Peers, Is.Empty);
+            Assert.That(disconnectedPeers.TryDequeue(out var retired), Is.True);
+            Assert.That(retired, Is.SameAs(livePeer));
+        }
+
+        [Test]
+        public async Task Server_StopRestart_DisconnectsLivePeerWithReason_AndPreventsStaleServerPeerSend()
+        {
+            var cache = new CultCache();
+            var security = ServerSecurityOptions.Development();
+            using var server = new Server(cache, security)
+            {
+                Port = 0,
+                AllowUnauthenticatedDatabaseMessages = true
+            };
+            var capturedTcs = new TaskCompletionSource<CultNetServerPeer>(TaskCreationOptions.RunContinuationsAsynchronously);
+            server.OnCultNet<CultNetHelloMessage>((hello, peer) =>
+            {
+                if (hello.RuntimeId == "capture-me")
+                {
+                    capturedTcs.TrySetResult(peer);
+                }
+                return Task.CompletedTask;
+            });
+            server.Start();
+
+            using var client1Socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            client1Socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            client1Socket.ReceiveTimeout = 20;
+            using var client1 = new CultNetRudpSocketTransportConnection(new CultNetRudpSocketTransportOptions
+            {
+                RuntimeId = "stop-test-client-1",
+                Mode = CultNetRudpSocketMode.Client,
+                Socket = client1Socket,
+                RemoteEndPoint = new IPEndPoint(IPAddress.Loopback, server.Port),
+                ConnectionId = server.ConnectionId,
+                ResendDelayMs = 25
+            });
+            Assert.That(client1.ConnectAndWait("stop-test-client-1", WaitCap), Is.True);
+            client1.SendSchemaMessage(new CultNetHelloMessage { RuntimeId = "capture-me", RuntimeKind = "test" });
+
+            var capturedPeer = await capturedTcs.Task.WaitAsync(WaitCap);
+            Assert.That(capturedPeer.IsConnected, Is.True);
+
+            server.Stop();
+            Assert.That(capturedPeer.IsConnected, Is.False);
+
+            await WaitUntilAsync(() =>
+            {
+                while (client1.TryReceiveOnce(out _)) { }
+                return client1.DisconnectReason != null;
+            });
+            Assert.That(System.Text.Encoding.UTF8.GetString(client1.DisconnectReason!), Is.EqualTo("server stopped"));
+
+            // Restart server and attach a new client; stale peer from prior instance must not transmit on the new socket.
+            server.Port = 0;
+            server.Start();
+            using var client2 = StartRawClient(server.Port, server.ConnectionId, out var received2);
+            client2.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetHelloMessage { RuntimeId = "new-session" }));
+            await WaitUntilAsync(() => server.Transport!.Peers.Count == 1);
+
+            capturedPeer.SendCultNet(new CultNetErrorMessage { Error = "stale-schema-send" });
+            capturedPeer.Send(new ErrorMessage { Error = "stale-legacy-send" });
+            await Task.Delay(50);
+
+            Assert.That(received2, Is.Empty);
+            Assert.That(server.Transport!.Stats.FramesSent, Is.EqualTo(0));
+        }
+
+        [Test]
+        public async Task Server_DispatchFrameAsync_IgnoresNonSchemaChannelFrames()
+        {
+            var cache = new CultCache();
+            var security = ServerSecurityOptions.Development();
+            using var server = new Server(cache, security)
+            {
+                Port = 0,
+                AllowUnauthenticatedDatabaseMessages = true
+            };
+            var observedIds = new ConcurrentQueue<string>();
+            server.OnCultNet<CultNetHelloMessage>((hello, _) =>
+            {
+                observedIds.Enqueue(hello.RuntimeId);
+                return Task.CompletedTask;
+            });
+            server.Start();
+
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            socket.ReceiveTimeout = 20;
+            using var client = new CultNetRudpSocketTransportConnection(new CultNetRudpSocketTransportOptions
+            {
+                RuntimeId = "channel-filter-client",
+                Mode = CultNetRudpSocketMode.Client,
+                Socket = socket,
+                RemoteEndPoint = new IPEndPoint(IPAddress.Loopback, server.Port),
+                ConnectionId = server.ConnectionId,
+                ResendDelayMs = 25
+            });
+            Assert.That(client.ConnectAndWait("channel-filter-client", WaitCap), Is.True);
+
+            client.Send(
+                "realtime",
+                CultNetSchemaMessageSerialization.Serialize(new CultNetHelloMessage { RuntimeId = "drop-realtime", RuntimeKind = "test" }),
+                new CultNetRudpSendOptions { Reliable = false, Ordered = false, NowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+            client.SendSchemaMessage(new CultNetHelloMessage { RuntimeId = "keep-schema", RuntimeKind = "test" });
+
+            await WaitUntilAsync(() => observedIds.Contains("keep-schema"));
+            Assert.That(observedIds.ToArray(), Is.EqualTo(new[] { "keep-schema" }));
+        }
+
+        private static RawRudpClient StartRawClient(
             int port,
-            string key,
-            out NetPeer peer,
+            uint connectionId,
             out BlockingCollection<ICultNetSchemaMessage> received)
         {
             var queue = new BlockingCollection<ICultNetSchemaMessage>();
-            var listener = new EventBasedNetListener();
-            var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var decoder = new LiteNetLibTransportConnection();
-            listener.PeerConnectedEvent += _ => connected.TrySetResult(true);
-            listener.NetworkReceiveEvent += (_, reader, _, _) =>
-                queue.Add(LiteNetLibTransportConnection.DecodeSchema(decoder.Receive(reader.GetRemainingBytes())));
-            var manager = new NetManager(listener) { UnsyncedEvents = true };
-            manager.Start(0);
-            peer = manager.Connect("127.0.0.1", port, key);
-            if (!connected.Task.Wait(WaitCap)) Assert.Fail("raw client did not connect");
+            var client = new RawRudpClient(
+                port,
+                connectionId,
+                frame => queue.Add(CultNetFrameClassifier.DecodeSchema(CultNetFrameClassifier.Decode(frame.Payload))));
             received = queue;
-            return manager;
+            return client;
         }
 
         private static async Task<T> NextSchemaMessageAsync<T>(BlockingCollection<ICultNetSchemaMessage> received)

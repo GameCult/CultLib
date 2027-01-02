@@ -8,7 +8,7 @@ not yet claiming sainthood on the public internet.
 
 - separate connection-attempt and auth-attempt throttles in `Server`
 - versioned session tokens that supersede older issued tokens
-- bounded reconnect backoff with jitter in `Client`
+- bounded reconnect backoff with jitter via `CultNetReconnectController`
 - raw payload logging gated behind explicit diagnostic opt-in
 - schema-first raw document/snapshot lane with exact `schemaId` routing
 
@@ -16,7 +16,7 @@ not yet claiming sainthood on the public internet.
 
 ### Transport posture
 
-- Plaintext custom RUDP and shared-key LiteNetLib remain strictly for **trusted loopback or private WireGuard networks**; neither provides transport-level TLS or asymmetric peer identity.
+- Plaintext custom RUDP (`cultnet.rudp`) and `ServerSecurityOptions.Development()` remain strictly for **trusted loopback or private WireGuard networks**; neither provides transport-level TLS or asymmetric peer identity.
 - For untrusted networks, **`cultnet-quic`** (`GameCult.Networking.Quic`, TLS 1.3 with mutual Ed25519 RPK) is the sole supported transport.
 - Browser edges must terminate TLS (`wss://`) and enforce explicit `AllowedOrigins` (CSWSH protection) plus `AuthorizeAsync` in `GameCult.Networking.WebSockets`.
 
@@ -44,11 +44,10 @@ Before hostile exposure:
 ### Input abuse and malformed payload handling
 
 - malformed MessagePack is rejected by the serializer path
-- TCP framed, WebSocket, and RUDP transports enforce bounded frame/payload ceilings (`16 MiB` TCP framed default, `4 MiB` WebSocket default, `MaxPendingFragmentBytes = 4 MiB` / `MaxFragmentsPerSet = 4096` across C#, `cultnet-rs`, `cultnet-ts`, and `cultnet-py` RUDP, and `MaxPasswordLength = 1024` before Argon2); legacy LiteNetLib still relies on its underlying peer packet boundary without an independent application envelope cap
+- TCP framed, WebSocket, and RUDP transports enforce bounded frame/payload ceilings (`16 MiB` TCP framed default, `4 MiB` WebSocket default, `MaxPendingFragmentBytes = 4 MiB` / `MaxFragmentsPerSet = 4096` across C#, `cultnet-rs`, `cultnet-ts`, and `cultnet-py` RUDP, and `MaxPasswordLength = 1024` before Argon2)
 
 Before hostile exposure:
 
-- add configurable payload-size ceilings on legacy LiteNetLib envelopes as well
 - add stress tests for sustained oversized and malformed inputs
 - decide what gets dropped, logged, or disconnected across all transports
 

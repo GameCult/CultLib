@@ -1,5 +1,4 @@
 using System;
-using LiteNetLib;
 using MessagePack;
 
 namespace GameCult.Networking
@@ -20,10 +19,6 @@ namespace GameCult.Networking
      MessagePackObject]
     public abstract class Message
     {
-        /// <summary>
-        /// Gets or sets the peer associated with the received message.
-        /// </summary>
-        [IgnoreMember] public NetPeer? Peer { get; set; }
     }
 
     /// <summary>

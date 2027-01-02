@@ -10,7 +10,7 @@ namespace GameCult.Networking
     public sealed class ServerSecurityOptions
     {
         /// <summary>
-        /// Environment variable name for the LiteNetLib connection key.
+        /// Environment variable name for the shared connection key.
         /// </summary>
         public const string ConnectionKeyEnvironmentVariable = "GAMECULT_CONNECTION_KEY";
 
@@ -23,7 +23,9 @@ namespace GameCult.Networking
         private readonly byte[] _sessionSigningKey;
 
         /// <summary>
-        /// Shared LiteNetLib connection key and encryption seed.
+        /// Shared connection key used to derive the AES-GCM credential and session-token encryption key
+        /// (<see cref="Secret"/>). Over RUDP it encrypts <c>Login</c>, <c>Register</c>, <c>Verify</c>,
+        /// and <c>LoginSuccess</c> payloads rather than gating UDP connection handshakes.
         /// </summary>
         public string ConnectionKey { get; }
 

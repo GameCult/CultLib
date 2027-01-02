@@ -3,7 +3,7 @@
 This is the claim CultLib can make without turning evidence into incense.
 Parity means the targeted runtimes speak the same wire language and expose
 similar developer-facing entrypoints for the roles they own. It does not mean
-every runtime clones the C# production server, LiteNetLib history, or hot-loop
+every runtime clones the C# production server or hot-loop
 memory layout.
 
 ## Objective
@@ -41,7 +41,7 @@ to speak CultNet or participate in CultMesh.
 
 | Runtime | Role | Claimed parity | Not claimed |
 | --- | --- | --- | --- |
-| C# | Reference implementation and production game/server substrate | CultCache typed documents, CultNet schema-v0, LiteNetLib production path with adapter profile, shared transport profiles, shared RUDP socket transport, C# multi-peer RUDP listener and schema service host, C# interop RUDP serve/dial path, connected RUDP CultMesh client helpers, RUDP-backed schema-client selection for `rudp://` service endpoints, RUDP reconnect policy/controller and reconnect-loop helper, LiteNetLib client reconnect-controller adoption, schema-client transport port for service request/response clients, CultMesh node/session/catalog/stream/simulation/RUDP surfaces, authorized peer lookup | No need to abandon LiteNetLib before the CultNet adapter fully owns production service adoption |
+| C# | Reference implementation and production game/server substrate | CultCache typed documents, CultNet schema-v0, RUDP `Server` production path with adapter profile, shared transport profiles, shared RUDP socket transport, C# multi-peer RUDP listener and schema service host, C# interop RUDP serve/dial path, connected RUDP CultMesh client helpers, RUDP-backed schema-client selection for `rudp://` service endpoints, RUDP reconnect policy/controller and reconnect-loop helper, schema-client transport port for service request/response clients, CultMesh node/session/catalog/stream/simulation/RUDP surfaces, authorized peer lookup | Broader daemon/service reconnect adoption beyond the tested RUDP loops |
 | Python | Package runtime, local daemon endpoint, raw interop peer, typed state participant | CultCache/CultNet/CultMesh package surface, branded CultMesh node/schema/shard/Verse/peer/authority/stream/RUDP ergonomics, authorized peer lookup, shard catalogs/logs, schema-transport factory for raw client request/subscription flows, local TCP and RUDP CultMesh server listeners, Python interop RUDP serve/dial path, session/prediction/simulation fact helpers, RUDP codec/session/socket transport, RUDP reconnect policy/controller and reconnect-loop helper, schema-v0 MessagePack over RUDP evidence, benchmark evidence against C# cache paths | Universal C# throughput, full C# daemon/server stack, and RUDP as the only public service pipe |
 | TypeScript | Node/browser-adjacent projection and interop runtime | CultCache parity tests, CultNet schema-v0 peer, advertised schema/shard catalog wire contracts plus request/sync helpers, transport profiles, TCP-framed transport port and peer helper, shared RUDP socket transport, RUDP interop serve/dial path, RUDP reconnect policy/controller, RUDP reconnect-loop helper, branded CultMesh node/schema/shard/Verse/peer/authority/stream/RUDP ergonomics, authorized peer lookup | Full C# game session/server stack |
 | Rust | Low-level cache/transport/runtime substrate | CultCache/CultNet interop lane, schema and shard catalog helpers, typed hydration of raw snapshots into the receiver's own registered type for each schema id, transport profiles, TCP-framed port, shared RUDP codec/session/socket transport, Rust interop RUDP serve/dial path, connected RUDP CultMesh client helpers, RUDP reconnect policy/controller and reconnect-loop helper, schema-v0 MessagePack over RUDP evidence, small CultMesh facade for schema registry, shard catalog, peer cards, authority leases, authorized peer lookup, RUDP endpoint parsing, and peer-card/authorized-peer RUDP client construction | Full CultMesh game-session/server facade or production game-session server. `packages/cultmesh-rs` now holds a Rust stream and session surface -- node, document sets, RUDP document publication, stream descriptors, negotiation, stream catalog, and shared-memory frame rings -- but no interop lane exercises it, so it carries no cross-runtime parity claim |
@@ -66,7 +66,7 @@ to speak CultNet or participate in CultMesh.
 - `docs/python-runtime-parity.md` is the Python-specific audit ledger. Its
   "Still Not Claimed" section is part of the contract, not an apology.
 - `docs/cultnet-transport-parity.md` is the transport ownership map. It tracks
-  the remaining work to lower older LiteNetLib/WebSocket bodies behind the
+  the remaining work to lower older TCP-framed/WebSocket bodies behind the
   shared transport port and expand RUDP adoption beyond the core proof.
 - `packages/cultmesh-kotlin/README.md` records Kotlin's runtime role and
   ergonomic surface, including the explicit non-claim around C# SoA storage.
@@ -107,18 +107,18 @@ has already moved to native RUDP, or that every runtime clones the C# production
 server body, is deliberately not made.
 
 - Broaden production service adoption so remaining daemon paths use the shared
-  transport port consistently. The C# built-in LiteNetLib service wrappers now
-  register transport-aware `CultNetServerPeer` listeners instead of requiring
-  `NetPeer` callbacks, and TypeScript TCP peer creation has a transport-first
-  helper. C# Verse discovery, peer exchange, shard-log fetch, shard-snapshot
-  fetch, and shard write forwarding clients now consume a schema-client
-  transport port and select the C# RUDP schema client for `rudp://` endpoints
-  while keeping LiteNetLib for `cultnet://` endpoints. Broader daemon adoption
-  remains the unclaimed layer.
+  transport port consistently. The C# `Server` service wrappers now
+  register transport-aware `ICultNetSchemaServerPeer` listeners instead of
+  concrete UDP peer callbacks, and TypeScript TCP peer creation has a
+  transport-first helper. C# Verse discovery, peer exchange, shard-log fetch,
+  shard-snapshot fetch, and shard write forwarding clients now consume a
+  schema-client transport port and select the C# RUDP schema client for
+  `rudp://` endpoints (and TCP-framed for `cultnet+tcp://` endpoints). Broader
+  daemon adoption remains the unclaimed layer.
 - Extend RUDP adoption through daemon/socket reconnect loops. RUDP profiles now
   advertise the portable reconnect policy, runtime-local tests prove the shared
-  controller across the targeted runtimes, and the C# LiteNetLib client plus
-  C#/TypeScript/Rust/Python/Kotlin RUDP reconnect loops use that controller;
+  controller across the targeted runtimes, and C#/TypeScript/Rust/Python/Kotlin
+  RUDP reconnect loops use that controller;
   broader service adoption remains a separate claim.
 - Keep Kotlin ergonomic parity moving with Android/JVM-shaped APIs instead of
   backfilling C# server responsibilities it should not own. Kotlin WebSocket

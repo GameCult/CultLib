@@ -6,7 +6,6 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using GameCult.Caching;
-using LiteNetLib;
 using R3;
 using MessagePack;
 using NUnit.Framework;
@@ -1049,47 +1048,8 @@ namespace GameCult.Networking.Tests
             Assert.That(run.Client.Fault, Is.Null);
         }
 
-        // Source, wire and client all real: a CultNetDatabaseServer behind a Server on a loopback socket, a LiteNetLib client
+        // Source, wire and client all real: a CultNetDatabaseServer behind a Server on a loopback socket, an RUDP client
         // standing in for the transport of a CultNetDatabaseSubscriptionClient. No handler is called directly.
-        private sealed class SocketClient : ICultNetSchemaClient
-        {
-            private readonly NetManager _manager;
-            private readonly NetPeer _peer;
-            private readonly List<Action<CultNetSnapshotResponseRawMessage>> _snapshots = new();
-            private readonly List<Action<CultNetDatabaseChangeRawMessage>> _changes = new();
-
-            public SocketClient(int port, string key)
-            {
-                var listener = new EventBasedNetListener();
-                var connected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                var decoder = new LiteNetLibTransportConnection();
-                listener.PeerConnectedEvent += _ => connected.TrySetResult(true);
-                listener.NetworkReceiveEvent += (_, reader, _, _) =>
-                {
-                    switch (LiteNetLibTransportConnection.DecodeSchema(decoder.Receive(reader.GetRemainingBytes())))
-                    {
-                        case CultNetSnapshotResponseRawMessage snapshot: foreach (var handler in _snapshots.ToArray()) handler(snapshot); break;
-                        case CultNetDatabaseChangeRawMessage change: foreach (var handler in _changes.ToArray()) handler(change); break;
-                    }
-                };
-                _manager = new NetManager(listener) { UnsyncedEvents = true };
-                _manager.Start(0);
-                _peer = _manager.Connect("127.0.0.1", port, key);
-                if (!connected.Task.Wait(TimeSpan.FromSeconds(10))) Assert.Fail("the client did not connect");
-            }
-
-            public bool Connected => _peer.ConnectionState == ConnectionState.Connected;
-            public void Connect(string host, int port) { }
-            public void SendCultNet<T>(T message) where T : ICultNetSchemaMessage =>
-                _peer.Send(CultNetSchemaMessageSerialization.Serialize(message), DeliveryMethod.ReliableOrdered);
-            public void OnCultNet<T>(Action<T> callback) where T : ICultNetSchemaMessage
-            {
-                if (callback is Action<CultNetSnapshotResponseRawMessage> snapshot) _snapshots.Add(snapshot);
-                else if (callback is Action<CultNetDatabaseChangeRawMessage> change) _changes.Add(change);
-            }
-            public void Dispose() => _manager.Stop();
-        }
-
         [Test]
         public async Task ASwapThroughTheRealDatabaseServerReachesTheClientIntact()
         {
@@ -1106,8 +1066,10 @@ namespace GameCult.Networking.Tests
             var replica = new CultCache();
             var documents = new CultNetDocumentRegistry(replica.Registry)
                 .Register(CultNetDocumentBinding.ForDocument<ReplicaItem>(replica.Registry));
-            using var client = new CultNetDatabaseSubscriptionClient(
-                new SocketClient(server.Port, ServerSecurityOptions.Development().ConnectionKey), replica, documents);
+            using var transport = new RudpCultNetSchemaClient("replica-commit-client", server.ConnectionId);
+            transport.Connect("127.0.0.1", server.Port);
+            await Until(() => transport.Connected);
+            using var client = new CultNetDatabaseSubscriptionClient(transport, replica, documents);
             var faults = new List<Exception>();
             client.Faulted += faults.Add;
             await client.SubscribeAsync("items", schemaIds: new[] { source.Registry.GetRequired<ReplicaItem>().SchemaId });

@@ -1850,7 +1850,7 @@ public sealed class CultMeshStreamingTests
             Text = "initial",
             Revision = 1
         }, new CultRecordHandle<MeshNoteDocument>(key));
-        var endpoint = "cultnet://remote-correction.test:3080";
+        var endpoint = "rudp://remote-correction.test:3080";
         var surface = CultMesh.SnapshotEndpoint(
             endpoint,
             new CultMeshSnapshotEndpointOptions
@@ -1909,7 +1909,7 @@ public sealed class CultMeshStreamingTests
             Text = "before-crash",
             Revision = 1
         }, new CultRecordHandle<MeshNoteDocument>(key));
-        var endpoint = "cultnet://runtime-reconnect.test:3081";
+        var endpoint = "rudp://runtime-reconnect.test:3081";
         var surface = CultMesh.SnapshotEndpoint(
             endpoint,
             new CultMeshSnapshotEndpointOptions
@@ -1986,7 +1986,7 @@ public sealed class CultMeshStreamingTests
             Text = "initial",
             Revision = 1
         }, new CultRecordHandle<MeshNoteDocument>(key));
-        var endpoint = "cultnet://readonly-refresh.test:3082";
+        var endpoint = "rudp://readonly-refresh.test:3082";
         var surface = CultMesh.SnapshotEndpoint(
             endpoint,
             new CultMeshSnapshotEndpointOptions
@@ -2607,7 +2607,7 @@ public sealed class CultMeshStreamingTests
                     requests.Add(request);
                     return registry.CreateRawSnapshotResponse(cache, request.MessageId, request);
                 }),
-                "cultnet://snapshot.test:3075"),
+                "rudp://snapshot.test:3075"),
             key,
             CultMesh.Verse("starbridge", "unity-pilot"),
             peerOptions: new CultMeshPeerSnapshotDocumentOptions
@@ -2767,7 +2767,7 @@ public sealed class CultMeshStreamingTests
         var requests = new List<CultNetSnapshotRequestMessage>();
 
         using var session = CultMesh.SnapshotSession(
-            "cultnet://empty-keys-default.test:3075",
+            "rudp://empty-keys-default.test:3075",
             new CultMeshSnapshotRequestOptions
             {
                 CreateClient = () => new MeshSnapshotSchemaClient(request =>
@@ -2937,7 +2937,7 @@ public sealed class CultMeshStreamingTests
                     requests.Add(request);
                     return registry.CreateRawSnapshotResponse(sourceCache, request.MessageId, request);
                 }),
-                "cultnet://publication-sync.test:3075"),
+                "rudp://publication-sync.test:3075"),
             key,
             verse,
             peerOptions: new CultMeshPeerSnapshotDocumentOptions
@@ -2969,7 +2969,7 @@ public sealed class CultMeshStreamingTests
             Revision = 11
         }, new CultRecordHandle<MeshPublicationNoteDocument>(key));
         var requests = new List<CultNetSnapshotRequestMessage>();
-        var endpoint = "cultnet://snapshot-helper.test:3075";
+        var endpoint = "rudp://snapshot-helper.test:3075";
         var options = new CultMeshSnapshotRequestOptions
         {
             Selection = new CultNetSelection { Keys = new[] { key.Value } },
@@ -3084,7 +3084,7 @@ public sealed class CultMeshStreamingTests
         };
 
         var documents = await CultMesh.FetchSnapshotDocumentsAsync<MeshNoteDocument>(
-            "cultnet://foreign-schema.test:3075",
+            "rudp://foreign-schema.test:3075",
             new CultMeshSnapshotRequestOptions
             {
                 Selection = new CultNetSelection { Keys = new[] { key.Value } },
@@ -3132,7 +3132,7 @@ public sealed class CultMeshStreamingTests
             new[] { typeof(MeshNoteDocument), typeof(MeshNoteDocument) },
             cacheRegistry);
         var endpoint = CultMesh.SnapshotEndpoint(
-            "cultnet://foreign-schema.test:3075",
+            "rudp://foreign-schema.test:3075",
             new CultMeshSnapshotEndpointOptions
             {
                 DocumentRegistry = registry,
@@ -3203,7 +3203,7 @@ public sealed class CultMeshStreamingTests
                 requests.Add(request);
                 return registry.CreateRawSnapshotResponse(sourceCache, request.MessageId, request);
             }),
-            "cultnet://facade-sync.test:3075",
+            "rudp://facade-sync.test:3075",
             key.Value,
             new CultMeshSnapshotEndpointOptions
             {
@@ -3238,7 +3238,7 @@ public sealed class CultMeshStreamingTests
             registry.CreateRawSnapshotResponse(sourceCache, request.MessageId, request));
 
         using var session = CultMesh.SnapshotSession(
-            "cultnet://session.test:3075",
+            "rudp://session.test:3075",
             new CultMeshSnapshotRequestOptions { CreateClient = () => client },
             registry);
         var first = await session.FetchDocumentsAsync<MeshNoteDocument>(new[] { firstKey.Value });
@@ -3266,7 +3266,7 @@ public sealed class CultMeshStreamingTests
             Text = "registry-helper",
             Revision = 23
         }, new CultRecordHandle<MeshNoteDocument>(key));
-        var endpoint = "cultnet://registry-helper.test:3077";
+        var endpoint = "rudp://registry-helper.test:3077";
 
         var documents = await CultMesh.FetchSnapshotDocumentsAsync<MeshNoteDocument>(
             endpoint,
@@ -3300,7 +3300,7 @@ public sealed class CultMeshStreamingTests
             Revision = 19
         }, new CultRecordHandle<MeshNoteDocument>(key));
         var requests = new List<CultNetSnapshotRequestMessage>();
-        var endpoint = "cultnet://snapshot-endpoint.test:3076";
+        var endpoint = "rudp://snapshot-endpoint.test:3076";
         var surface = CultMesh.SnapshotEndpoint(
             endpoint,
             new CultMeshSnapshotEndpointOptions

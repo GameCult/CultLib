@@ -9,7 +9,6 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using LiteNetLib;
 
 namespace GameCult.Networking
 {
@@ -303,33 +302,6 @@ namespace GameCult.Networking
     }
 
     /// <summary>
-    /// Options for creating a LiteNetLib transport profile.
-    /// </summary>
-    public sealed class LiteNetLibTransportProfileOptions
-    {
-        /// <summary>
-        /// Gets or sets the advertised transport id.
-        /// </summary>
-        public string TransportId { get; set; } = "litenetlib";
-        /// <summary>
-        /// Gets or sets the advertised host.
-        /// </summary>
-        public string? Host { get; set; }
-        /// <summary>
-        /// Gets or sets the advertised port.
-        /// </summary>
-        public int? Port { get; set; }
-        /// <summary>
-        /// Gets or sets the maximum payload size for LiteNetLib channels.
-        /// </summary>
-        public int? MaxPayloadBytes { get; set; }
-        /// <summary>
-        /// Gets or sets the advertised reconnect policy for this LiteNetLib transport.
-        /// </summary>
-        public CultNetReconnectPolicy? ReconnectPolicy { get; set; }
-    }
-
-    /// <summary>
     /// Options for creating a CultNet RUDP transport profile.
     /// </summary>
     public sealed class RudpTransportProfileOptions
@@ -406,56 +378,6 @@ namespace GameCult.Networking
                                 Ordering = "ordered",
                                 MaxPayloadBytes = options.MaxPayloadBytes,
                                 MaxFragmentBytes = options.MaxFragmentBytes
-                            }
-                        ]
-                    }
-                ]
-            };
-        }
-
-        /// <summary>
-        /// Creates a profile for the current C# LiteNetLib production lane.
-        /// </summary>
-        public static CultNetTransportProfile CreateLiteNetLib(
-            string runtimeId,
-            LiteNetLibTransportProfileOptions? options = null)
-        {
-            if (string.IsNullOrWhiteSpace(runtimeId)) throw new ArgumentException("Runtime id is required.", nameof(runtimeId));
-            options ??= new LiteNetLibTransportProfileOptions();
-            return new CultNetTransportProfile
-            {
-                RuntimeId = runtimeId,
-                Transports =
-                [
-                    new CultNetTransportDescriptor
-                    {
-                        TransportId = string.IsNullOrWhiteSpace(options.TransportId)
-                            ? "litenetlib"
-                            : options.TransportId,
-                        Protocol = "litenetlib",
-                        Host = options.Host,
-                        Port = options.Port,
-                        WireContracts =
-                        [
-                            CultNetWireContracts.SchemaV0,
-                            CultNetWireContracts.GameCultNetworkingV0
-                        ],
-                        ReconnectPolicy = options.ReconnectPolicy ?? CultNetReconnectPolicies.CreateDefault(),
-                        Channels =
-                        [
-                            new CultNetTransportChannel
-                            {
-                                ChannelId = "schema",
-                                Delivery = "reliable",
-                                Ordering = "ordered",
-                                MaxPayloadBytes = options.MaxPayloadBytes
-                            },
-                            new CultNetTransportChannel
-                            {
-                                ChannelId = "legacy",
-                                Delivery = "reliable",
-                                Ordering = "ordered",
-                                MaxPayloadBytes = options.MaxPayloadBytes
                             }
                         ]
                     }
@@ -2457,8 +2379,17 @@ namespace GameCult.Networking
         /// </summary>
         public void Send(string channelId, byte[] payload)
         {
+            Send(channelId, payload, ChannelSendOptions(channelId));
+        }
+
+        /// <summary>
+        /// Sends a logical transport frame through the RUDP session with explicit send options.
+        /// </summary>
+        public void Send(string channelId, byte[] payload, CultNetRudpSendOptions options)
+        {
+            if (options == null) throw new ArgumentNullException(nameof(options));
             lock (_sessionGate)
-                SendPackets(_session.SendMany(channelId, payload, ChannelSendOptions(channelId), _maxFragmentBytes));
+                SendPackets(_session.SendMany(channelId, payload, options, _maxFragmentBytes));
             _stats.FramesSent++;
         }
 
@@ -3006,6 +2937,7 @@ namespace GameCult.Networking
         /// Gets or sets the payload sent with accept packets.
         /// </summary>
         public byte[]? AcceptPayload { get; set; }
+        internal Func<EndPoint, bool>? ShouldAcceptPeer { get; set; }
     }
 
     /// <summary>
@@ -3044,6 +2976,8 @@ namespace GameCult.Networking
         /// Gets the last transport-level remote disconnect reason, if one was received.
         /// </summary>
         public byte[]? DisconnectReason { get; internal set; }
+
+        internal bool RetirementQueued { get; set; }
 
         // The goodbye's reason once the session ended over a packet it could never send. Written
         // under SessionGate by whichever thread's send found the failure; the polling thread reads
@@ -3093,6 +3027,7 @@ namespace GameCult.Networking
         private readonly long _peerTimeoutMs;
         private long _lastTimeoutSweepMs;
         private readonly byte[] _acceptPayload;
+        private readonly Func<EndPoint, bool>? _shouldAcceptPeer;
         private readonly CultNetTransportStats _stats = new CultNetTransportStats();
         private readonly Dictionary<string, CultNetRudpSocketServerPeer> _peers = new Dictionary<string, CultNetRudpSocketServerPeer>(StringComparer.Ordinal);
         private readonly Queue<CultNetRudpSocketServerFrame> _deliveredFrames = new Queue<CultNetRudpSocketServerFrame>();
@@ -3134,6 +3069,7 @@ namespace GameCult.Networking
             _peerTimeoutMs = options.PeerTimeoutMs;
             _lastTimeoutSweepMs = NowMs();
             _acceptPayload = options.AcceptPayload ?? Array.Empty<byte>();
+            _shouldAcceptPeer = options.ShouldAcceptPeer;
 
             var local = _socket.LocalEndPoint as IPEndPoint;
             Profile = CultNetTransportProfiles.CreateRudp(
@@ -3320,11 +3256,7 @@ namespace GameCult.Networking
                     lock (admitted.SessionGate)
                     {
                         admittedGeneration = admitted.Session.Generation;
-                        if (!admitted.Session.ConnectRepeats(packet))
-                        {
-                            admitted.Session.ResetPeerState();
-                        }
-                        else
+                        if (admitted.Session.ConnectRepeats(packet))
                         {
                             repeats = true;
                             CultNetRudpPacket reply;
@@ -3351,6 +3283,20 @@ namespace GameCult.Networking
                 {
                     _stats.PacketsDropped++;
                     return true;
+                }
+
+                if (_shouldAcceptPeer != null && !_shouldAcceptPeer(remote))
+                {
+                    _stats.PacketsDropped++;
+                    return true;
+                }
+
+                if (admitted != null)
+                {
+                    lock (admitted.SessionGate)
+                    {
+                        admitted.Session.ResetPeerState();
+                    }
                 }
 
                 var peer = new CultNetRudpSocketServerPeer(
@@ -3556,6 +3502,7 @@ namespace GameCult.Networking
         // goodbye is built and sent under the gate, so no Connect is admitted between the two.
         private void EndUnsendableSession(CultNetRudpSocketServerPeer peer, SocketException error, long generation)
         {
+            var shouldEnqueue = false;
             lock (peer.SessionGate)
             {
                 if (peer.Session.Generation != generation || peer.Session.Ended)
@@ -3563,8 +3510,14 @@ namespace GameCult.Networking
                 var goodbye = peer.Session.EndUnsendable(error);
                 peer.UnsendableReason = goodbye.Payload;
                 SendPacket(peer.RemoteEndPoint, goodbye);
+                if (!peer.RetirementQueued)
+                {
+                    peer.RetirementQueued = true;
+                    shouldEnqueue = true;
+                }
             }
-            _unsendablePeers.Enqueue(peer);
+            if (shouldEnqueue)
+                _unsendablePeers.Enqueue(peer);
         }
 
         // Thread-safe session termination when a service layer cannot deliver a required answer.
@@ -3573,14 +3526,27 @@ namespace GameCult.Networking
         {
             if (peer == null) throw new ArgumentNullException(nameof(peer));
             if (reason == null) throw new ArgumentNullException(nameof(reason));
+            var shouldEnqueue = false;
             lock (peer.SessionGate)
             {
-                if (peer.Session.Ended)
-                    return;
-                peer.UnsendableReason = reason;
-                SendPacket(peer.RemoteEndPoint, peer.Session.EndWith(reason));
+                if (!peer.Session.Ended)
+                {
+                    peer.UnsendableReason = reason;
+                    SendPacket(peer.RemoteEndPoint, peer.Session.EndWith(reason));
+                }
+                else if (peer.UnsendableReason == null)
+                {
+                    peer.UnsendableReason = reason;
+                }
+
+                if (!peer.RetirementQueued)
+                {
+                    peer.RetirementQueued = true;
+                    shouldEnqueue = true;
+                }
             }
-            _unsendablePeers.Enqueue(peer);
+            if (shouldEnqueue)
+                _unsendablePeers.Enqueue(peer);
         }
 
         // Polling thread only. Ends the session of a peer whose delivered frame the application could not
@@ -3910,143 +3876,12 @@ namespace GameCult.Networking
     }
 
     /// <summary>
-    /// Channel-aware send adapter for the C# LiteNetLib production lane.
+    /// Pure MessagePack frame classification helpers distinguishing schema-v0 frames from legacy union messages.
     /// </summary>
-    public sealed class LiteNetLibTransportConnection
+    public static class CultNetFrameClassifier
     {
-        private readonly Action<byte[]>? _deliver;
-        private readonly Action? _end;
-        private readonly CultNetTransportStats _stats = new CultNetTransportStats();
-        private readonly CultNetWriteReceiptChannel _receiptChannel;
-
         /// <summary>
-        /// Initializes a new channel-aware adapter around a LiteNetLib peer.
-        /// </summary>
-        public LiteNetLibTransportConnection(NetPeer peer, CultNetTransportProfile? profile = null)
-        {
-            if (peer == null) throw new ArgumentNullException(nameof(peer));
-            _deliver = payload => peer.Send(payload, DeliveryMethod.ReliableOrdered);
-            _end = peer.Disconnect;
-            Profile = profile ?? CultNetTransportProfiles.CreateLiteNetLib("csharp-litenetlib-peer");
-            _receiptChannel = new CultNetWriteReceiptChannel(SendSchema, () => _end?.Invoke());
-        }
-
-        // The mock point for what leaves the connection: the peer's reliable ordered send.
-        internal LiteNetLibTransportConnection(Action<byte[]> deliver, Action? end = null)
-        {
-            _deliver = deliver ?? throw new ArgumentNullException(nameof(deliver));
-            _end = end;
-            Profile = CultNetTransportProfiles.CreateLiteNetLib("csharp-litenetlib-peer");
-            _receiptChannel = new CultNetWriteReceiptChannel(SendSchema, () => _end?.Invoke());
-        }
-
-        internal CultNetWriteReceiptChannel ReceiptChannel => _receiptChannel;
-
-        /// <summary>
-        /// Ends the connection. A write that can be neither answered nor refused is answered by this goodbye: the peer sees
-        /// its session end and settles the write as unconfirmed (<c>session_ended</c>), never as silence.
-        /// </summary>
-        internal void End() => _receiptChannel.End();
-
-        /// <summary>
-        /// Answers a schema frame that did not decode with a <c>message_invalid</c> error.v1 naming its id when it holds one;
-        /// when that answer cannot be sent the connection ends instead.
-        /// </summary>
-        internal void AnswerUnreadableSchemaFrame(byte[] payload) => _receiptChannel.AnswerUnreadableSchemaFrame(payload);
-
-        /// <summary>
-        /// A put or delete that arrived on an unreliable or sequenced channel of a receipt session (write-receipt.md, Reliable channel only):
-        /// answered <c>message_invalid</c>, details <c>channel</c>, fixed text, carrying the write's id, and not applied. True when
-        /// the frame was such a write and has been answered here.
-        /// </summary>
-        internal bool RefuseUnreliableWrite(ICultNetSchemaMessage message, DeliveryMethod method) =>
-            _receiptChannel.RefuseUnreliableWrite(
-                message,
-                method is DeliveryMethod.ReliableOrdered or DeliveryMethod.ReliableUnordered);
-
-        /// <summary>
-        /// The write-receipt state of a connection that opted in (write-receipt.md); null for every other connection, which is
-        /// answered exactly as before.
-        /// </summary>
-        internal CultNetWriteReceiptSession? WriteReceipts => _receiptChannel.WriteReceipts;
-
-        /// <summary>
-        /// Decides this connection's write framing once: by its first hello, or by its first write if no hello came first. A
-        /// later hello changes nothing. The capability changes framing only; it never authorizes. Returns true when this call
-        /// opted the connection in.
-        /// </summary>
-        internal bool SettleWriteFraming(CultNetHelloMessage? hello) => _receiptChannel.SettleWriteFraming(hello);
-
-        /// <summary>
-        /// Initializes a receive-only channel-aware adapter for LiteNetLib payload classification.
-        /// </summary>
-        public LiteNetLibTransportConnection(CultNetTransportProfile? profile = null)
-        {
-            Profile = profile ?? CultNetTransportProfiles.CreateLiteNetLib("csharp-litenetlib-peer");
-            _receiptChannel = new CultNetWriteReceiptChannel(SendSchema);
-        }
-
-        /// <summary>
-        /// Gets the transport profile this adapter implements.
-        /// </summary>
-        public CultNetTransportProfile Profile { get; }
-
-        /// <summary>
-        /// Gets a snapshot of outbound transfer counters.
-        /// </summary>
-        public CultNetTransportStats Stats => _stats.Snapshot();
-
-        /// <summary>
-        /// Classifies an inbound LiteNetLib payload into the adapter's schema or legacy channel shape.
-        /// </summary>
-        public CultNetTransportFrame Receive(byte[] payload)
-        {
-            var frame = Decode(payload);
-            _stats.BytesReceived += frame.Payload.Length;
-            _stats.FramesReceived++;
-            return frame;
-        }
-
-        /// <summary>
-        /// Sends a payload over a supported LiteNetLib transport channel.
-        /// </summary>
-        public void Send(string channelId, byte[] payload)
-        {
-            if (payload == null) throw new ArgumentNullException(nameof(payload));
-            if (_deliver == null) throw new InvalidOperationException("A LiteNetLib peer is required to send through this transport.");
-            if (!string.Equals(channelId, "schema", StringComparison.Ordinal)
-                && !string.Equals(channelId, "legacy", StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException($"litenetlib transport only supports schema and legacy channels, got \"{channelId}\".");
-            }
-
-            _deliver(payload);
-            _stats.BytesSent += payload.Length;
-            _stats.FramesSent++;
-        }
-
-        /// <summary>
-        /// Serializes and sends a legacy GameCult.Networking union message.
-        /// </summary>
-        public void SendLegacy<T>(T message)
-            where T : Message
-        {
-            if (message == null) throw new ArgumentNullException(nameof(message));
-            Send("legacy", MessageSerialization.Serialize<Message>(message));
-        }
-
-        /// <summary>
-        /// Serializes and sends a CultNet schema-v0 message.
-        /// </summary>
-        public void SendSchema<T>(T message)
-            where T : ICultNetSchemaMessage
-        {
-            if (message == null) throw new ArgumentNullException(nameof(message));
-            Send("schema", CultNetSchemaMessageSerialization.Serialize(message));
-        }
-
-        /// <summary>
-        /// Decodes an inbound LiteNetLib payload into the adapter's schema or legacy channel shape.
+        /// Classifies an inbound payload into a schema or legacy channel frame without mutating the bytes.
         /// </summary>
         public static CultNetTransportFrame Decode(byte[] payload)
         {
@@ -4095,8 +3930,12 @@ namespace GameCult.Networking
             return MessageSerialization.Deserialize<Message>(frame.Payload);
         }
 
-        private static bool TryDeserializeCultNet(byte[] payload, out ICultNetSchemaMessage message)
+        /// <summary>
+        /// Attempts to deserialize <paramref name="payload"/> as a CultNet schema-v0 message.
+        /// </summary>
+        public static bool TryDeserializeCultNet(byte[] payload, out ICultNetSchemaMessage message)
         {
+            if (payload == null) throw new ArgumentNullException(nameof(payload));
             try
             {
                 message = CultNetSchemaMessageSerialization.Deserialize(payload);

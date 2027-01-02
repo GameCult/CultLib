@@ -7,7 +7,6 @@
   "allowUnsafeCode": false,
   "overrideReferences": true,
   "precompiledReferences": [
-    "ConcurrentCollections.dll",
     "CultMath.dll",
     "GameCult.Caching.dll",
     "GameCult.Caching.MessagePack.dll",
@@ -19,7 +18,6 @@
     "Isopoh.Cryptography.Argon2.dll",
     "Isopoh.Cryptography.Blake2b.dll",
     "Isopoh.Cryptography.SecureArray.dll",
-    "LiteNetLib.dll",
     "MessagePack.Annotations.dll",
     "MessagePack.dll",
     "Microsoft.Bcl.AsyncInterfaces.dll",

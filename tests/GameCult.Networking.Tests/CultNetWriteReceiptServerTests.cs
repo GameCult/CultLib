@@ -124,7 +124,7 @@ namespace GameCult.Networking.Tests
                 Shards =
                 [
                     new CultNetShardDescriptor(ShardId, "primary", epoch: 1, isPrimary: primary, schemaIds: [schemaId],
-                        primaryEndpoints: primary ? null : ["cultnet://runtime-owner:3075"])
+                        primaryEndpoints: primary ? null : ["rudp://runtime-owner:3075"])
                 ]
             });
             var host = new Server(cache, ServerSecurityOptions.Development());
@@ -784,7 +784,7 @@ namespace GameCult.Networking.Tests
             ResultWindow = TimeSpan.FromMilliseconds(100)
         });
 
-        private static readonly CultNetShardDescriptor ForwardShard = new("notes", "primary", 1, isPrimary: false, primaryEndpoints: ["cultnet://primary.example.test:4075"]);
+        private static readonly CultNetShardDescriptor ForwardShard = new("notes", "primary", 1, isPrimary: false, primaryEndpoints: ["rudp://primary.example.test:4075"]);
 
         private static CultNetDocumentPutRawMessage ForwardPut() => new() { MessageId = "fwd-1", Document = new CultNetRawDocumentRecord { SchemaId = "s", RecordKey = "k", Payload = [1] } };
 

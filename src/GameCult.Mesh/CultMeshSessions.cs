@@ -224,7 +224,7 @@ namespace GameCult.Mesh
     }
 
     /// <summary>
-    /// Explicit compatibility connector for the previous RUDP/LiteNetLib schema lanes.
+    /// Explicit compatibility connector for the RUDP and framed-TCP schema lanes.
     /// Prefer <see cref="CultMeshTcpSchemaTransportConnector"/> for registered schemas.
     /// </summary>
     public sealed class CultMeshSchemaTransportConnector : ICultMeshTransportConnector

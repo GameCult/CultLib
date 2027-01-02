@@ -715,15 +715,15 @@ namespace GameCult.Networking.Tests
         // and leaving anything else to escape into the RUDP dispatch backstop's silent swallow. The
         // handler is a private delegate keyed to the concrete sealed CultNetServerPeer (no
         // ICultNetSchemaServerPeer seam here, unlike CultNetOperationServer's handlers, so a FakePeer
-        // cannot substitute), and CultNetServerPeer's own constructor needs a live LiteNetLib NetPeer
-        // this test does not stand up. Reached the only way available instead: the private delegate
-        // field directly, with Selection: null (a shape CultNetSnapshotRequestV1Message's own type
-        // does not forbid, so a client could still send it) and an uninitialized CultNetServerPeer
-        // (RuntimeHelpers.GetUninitializedObject bypasses its internal constructor). SendCultNet then
-        // NREs on the peer's null Transport - a different, later exception than the
-        // ArgumentNullException CreateSelectionResponse actually threw for a null selection, which is
-        // exactly the proof the catch (Exception) block ran: logged the original fault, then tried and
-        // failed to reply on a peer this test never gave working transport plumbing.
+        // cannot substitute), and CultNetServerPeer's own constructor is internal. Reached the only way
+        // available instead: the private delegate field directly, with Selection: null (a shape
+        // CultNetSnapshotRequestV1Message's own type does not forbid, so a client could still send it)
+        // and an uninitialized CultNetServerPeer (RuntimeHelpers.GetUninitializedObject bypasses its
+        // internal constructor). SendCultNet then NREs on the peer's uninitialized send delegate - a
+        // different, later exception than the ArgumentNullException CreateSelectionResponse actually
+        // threw for a null selection, which is exactly the proof the catch (Exception) block ran:
+        // logged the original fault, then tried and failed to reply on a peer this test never gave
+        // working transport plumbing.
         [Test]
         public void CultNetDatabaseServer_SnapshotV1Handler_CatchesAnUntypedFaultAndLogsBeforeAnswering()
         {

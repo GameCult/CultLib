@@ -12,7 +12,7 @@ namespace GameCult.Networking
         private readonly byte[] _encryptionKey;
 
         /// <summary>
-        /// Shared LiteNetLib connection key and encryption seed.
+        /// Shared connection key and credential encryption seed.
         /// </summary>
         public string ConnectionKey { get; }
 
