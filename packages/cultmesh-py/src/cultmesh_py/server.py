@@ -3,10 +3,12 @@ from __future__ import annotations
 import errno
 import logging
 import socket
+import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Callable
 
 import msgpack
 
@@ -98,9 +100,21 @@ class _DatabaseSubscription:
 
 
 @dataclass
-class _RudpPeerConnection:
-    session: CultNetRudpSession
+class _TcpPeerSubscriber:
+    subscriber_id: int
+    transport: TcpFramedTransportConnection
+    send_lock: threading.Lock = field(default_factory=threading.Lock)
     subscriptions: dict[str, _DatabaseSubscription] = field(default_factory=dict)
+    dead: bool = False
+
+
+@dataclass
+class _RudpPeerConnection:
+    subscriber_id: int
+    session: CultNetRudpSession
+    last_activity_ms: int
+    subscriptions: dict[str, _DatabaseSubscription] = field(default_factory=dict)
+    pending_notifications: deque[dict[str, Any]] = field(default_factory=deque)
     undecodable_frames_in_a_row: int = 0
     refused_deletes_in_a_row: int = 0
     # Set once the peer's capped frame has been answered: the session ends when the answers are acknowledged.
@@ -113,6 +127,7 @@ class CultMeshLocalServer:
     verse_catalog: CultMeshVerseCatalog = field(default_factory=CultMeshVerseCatalog)
     peer_catalog: CultMeshPeerCatalog = field(default_factory=CultMeshPeerCatalog)
     observation_hub: CultNetSimulationObservationHub | None = None
+    observation_authorizer: Callable[[dict[str, Any], CultMeshServerPeer | None], None] | None = None
     # Asked once per peer put and delete. None refuses every one of them (write_not_authorized); a node's own
     # writes never come through here.
     write_authority: CultMeshRemoteWriteAuthority | None = None
@@ -132,6 +147,9 @@ class CultMeshLocalServer:
     rudp_max_fragment_bytes: int = CULTMESH_RUDP_DEFAULT_MAX_FRAGMENT_BYTES
     rudp_max_pending_reliable_packets: int | None = None
     max_connections: int = 256
+    max_rudp_sessions: int = 256
+    rudp_idle_timeout_ms: int = 60_000
+    tcp_idle_timeout_seconds: float = 60.0
     _socket: socket.socket | None = field(default=None, init=False, repr=False)
     _rudp_socket: socket.socket | None = field(default=None, init=False, repr=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
@@ -139,6 +157,10 @@ class CultMeshLocalServer:
     _rudp_thread: threading.Thread | None = field(default=None, init=False, repr=False)
     _rudp_send_failures: int = field(default=0, init=False, repr=False)
     _connection_slots: threading.Semaphore = field(init=False, repr=False)
+    _pub_sub_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _next_subscriber_id: int = field(default=0, init=False, repr=False)
+    _tcp_subscribers: dict[int, _TcpPeerSubscriber] = field(default_factory=dict, init=False, repr=False)
+    _rudp_subscribers: dict[int, _RudpPeerConnection] = field(default_factory=dict, init=False, repr=False)
 
     @property
     def rudp_send_failures(self) -> int:
@@ -157,12 +179,18 @@ class CultMeshLocalServer:
         # Rust checks them only for the RUDP server they configure.
         if self.max_connections <= 0:
             raise ValueError("max_connections must be greater than zero")
+        if self.tcp_idle_timeout_seconds <= 0:
+            raise ValueError("tcp_idle_timeout_seconds must be greater than zero")
         self._connection_slots = threading.Semaphore(self.max_connections)
         if self.max_snapshot_bytes is not None and self.max_snapshot_bytes <= 0:
             raise ValueError("max_snapshot_bytes must be greater than zero")
         if self.max_snapshot_documents is not None and self.max_snapshot_documents <= 0:
             raise ValueError("max_snapshot_documents must be greater than zero")
         if self.enable_rudp:
+            if self.max_rudp_sessions <= 0:
+                raise ValueError("max_rudp_sessions must be greater than zero")
+            if self.rudp_idle_timeout_ms <= 0:
+                raise ValueError("rudp_idle_timeout_ms must be greater than zero")
             if self.rudp_resend_delay_ms <= 0:
                 raise ValueError("rudp_resend_delay_ms must be greater than zero")
             if self.rudp_max_pending_reliable_packets is not None and self.rudp_max_pending_reliable_packets <= 0:
@@ -218,12 +246,14 @@ class CultMeshLocalServer:
             server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             rudp_socket = None
             try:
-                server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if sys.platform != "win32":
+                    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 server.bind((self.host, self.port))
                 server.listen()
                 if self.enable_rudp:
                     rudp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    rudp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    if sys.platform != "win32":
+                        rudp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     rudp_socket.bind((self.host, int(server.getsockname()[1])))
                 return server, rudp_socket
             except OSError as error:
@@ -318,8 +348,10 @@ class CultMeshLocalServer:
                 raise
 
     def _handle_connection(self, client: socket.socket, peer: CultMeshServerPeer) -> None:
+        tcp_subscriber: _TcpPeerSubscriber | None = None
         try:
             with client:
+                client.settimeout(self.tcp_idle_timeout_seconds)
                 stream = client.makefile("rwb")
                 transport = TcpFramedTransportConnection(
                     stream,
@@ -330,17 +362,37 @@ class CultMeshLocalServer:
                         port=self.port,
                     ),
                 )
-                subscriptions: dict[str, _DatabaseSubscription] = {}
+                with self._pub_sub_lock:
+                    self._next_subscriber_id += 1
+                    subscriber_id = self._next_subscriber_id
+                    tcp_subscriber = _TcpPeerSubscriber(subscriber_id=subscriber_id, transport=transport)
+                    self._tcp_subscribers[subscriber_id] = tcp_subscriber
+                undecodable_in_a_row = 0
                 while not self._stop.is_set():
                     try:
                         frame = transport.receive()
-                        message = msgpack.unpackb(frame.payload, raw=False)
-                    except EOFError:
+                    except (EOFError, TimeoutError, OSError):
                         return
-                    if not isinstance(message, dict):
-                        continue
                     try:
-                        responses = self._handle_connection_message(message, subscriptions, peer=peer)
+                        message = msgpack.unpackb(frame.payload, raw=False)
+                    except (msgpack.ExtraData, msgpack.FormatError, msgpack.StackError, ValueError):
+                        message = None
+                    if not isinstance(message, dict):
+                        undecodable_in_a_row += 1
+                        invalid = self._message_invalid({}, "message", "CultMesh TCP server could not read the message.")
+                        with tcp_subscriber.send_lock:
+                            transport.send("schema", msgpack.packb(invalid, use_bin_type=True))
+                        if undecodable_in_a_row >= MAX_CONSECUTIVE_REFUSED_FRAMES:
+                            return
+                        continue
+                    undecodable_in_a_row = 0
+                    try:
+                        responses = self._handle_connection_message(
+                            message,
+                            tcp_subscriber.subscriptions,
+                            peer=peer,
+                            subscriber_id=subscriber_id,
+                        )
                     except Exception as error:  # noqa: BLE001 - one message never ends the connection
                         # Whatever a peer's message makes the handling raise is that peer's failure:
                         # it is refused with fixed text and the connection serves on. The log names
@@ -355,24 +407,41 @@ class CultMeshLocalServer:
                             message_id=message_id if isinstance(message_id, str) else "",
                             code="message_unhandled",
                         )]
-                    for response in responses:
-                        transport.send("schema", msgpack.packb(response, use_bin_type=True))
+                    with tcp_subscriber.send_lock:
+                        for response in responses:
+                            transport.send("schema", msgpack.packb(response, use_bin_type=True))
         finally:
+            if tcp_subscriber is not None:
+                with self._pub_sub_lock:
+                    tcp_subscriber.dead = True
+                    self._tcp_subscribers.pop(tcp_subscriber.subscriber_id, None)
             self._connection_slots.release()
 
     def _rudp_loop(self) -> None:
         rudp_socket = self._rudp_socket
         if rudp_socket is None:
             return
-        peers: dict[tuple[str, int], _RudpPeerConnection] = {}
+        peers: dict[tuple[tuple[str, int], int], _RudpPeerConnection] = {}
+        last_maintenance_ms = _now_ms()
+        maintenance_cadence_ms = max(5, min(self.rudp_resend_delay_ms, 20))
         while not self._stop.is_set():
+            self._flush_rudp_notifications(rudp_socket, peers)
+            now_ms = _now_ms()
+            if now_ms - last_maintenance_ms >= maintenance_cadence_ms:
+                self._poll_rudp_resends(rudp_socket, peers)
+                self._sweep_idle_rudp_peers(peers, now_ms)
+                last_maintenance_ms = now_ms
+
             try:
                 wire, remote_addr = rudp_socket.recvfrom(65535)
             except (TimeoutError, ConnectionResetError):
                 # Windows reports an earlier ICMP port-unreachable, from a peer that
                 # has gone away, as an error on the next receive. It names no datagram
                 # of this read, so it is idle, not the end of the thread.
+                now_ms = _now_ms()
                 self._poll_rudp_resends(rudp_socket, peers)
+                self._sweep_idle_rudp_peers(peers, now_ms)
+                last_maintenance_ms = now_ms
                 continue
             except OSError:
                 return
@@ -386,40 +455,61 @@ class CultMeshLocalServer:
 
             self._end_answered_peers(rudp_socket, peers)
             now_ms = _now_ms()
-            peer = peers.get(remote_addr)
+            session_key = (remote_addr, packet.connection_id)
+            peer = peers.get(session_key)
             if packet.packet_type == CultNetRudpPacketType.CONNECT:
-                # The session decides whether this Connect repeats the one it
-                # accepted. Any other Connect is a new client session, with new
-                # subscriptions.
-                if peer is None or not peer.session.connect_repeats(packet):
-                    peer = _RudpPeerConnection(
-                        CultNetRudpSession(
-                            CultNetRudpSessionOptions(
-                                connection_id=self.rudp_connection_id,
-                                resend_delay_ms=self.rudp_resend_delay_ms,
-                                max_pending_reliable_packets=self.rudp_max_pending_reliable_packets,
-                            )
-                        )
+                if peer is not None and peer.ending_deadline_ms is not None:
+                    continue
+                if peer is not None and peer.session.connect_repeats(packet):
+                    peer.last_activity_ms = now_ms
+                    unsendable = self._send_rudp_packet(
+                        rudp_socket,
+                        remote_addr,
+                        peer.session.accept_connect(packet, now_ms, b"cultmesh-local-rudp"),
                     )
-                    peers[remote_addr] = peer
-                unsendable = self._send_rudp_packet(
-                    rudp_socket,
-                    remote_addr,
-                    peer.session.accept_connect(packet, now_ms, b"cultmesh-local-rudp"),
+                    if unsendable is not None:
+                        self._end_unsendable_peer(rudp_socket, peers, session_key, unsendable)
+                    continue
+                if peer is None and len(peers) >= self.max_rudp_sessions:
+                    self._sweep_idle_rudp_peers(peers, now_ms)
+                    if len(peers) >= self.max_rudp_sessions:
+                        continue
+                new_session = CultNetRudpSession(
+                    CultNetRudpSessionOptions(
+                        connection_id=self.rudp_connection_id,
+                        resend_delay_ms=self.rudp_resend_delay_ms,
+                        max_pending_reliable_packets=self.rudp_max_pending_reliable_packets,
+                    )
                 )
+                accept_packet = new_session.accept_connect(packet, now_ms, b"cultmesh-local-rudp")
+                unsendable = self._send_rudp_packet(rudp_socket, remote_addr, accept_packet)
                 if unsendable is not None:
-                    self._end_unsendable_peer(rudp_socket, peers, remote_addr, unsendable)
+                    self._send_rudp_packet(rudp_socket, remote_addr, new_session.end_unsendable_session(unsendable))
+                    continue
+                if peer is not None:
+                    self._unregister_rudp_subscriber(peer.subscriber_id)
+                with self._pub_sub_lock:
+                    self._next_subscriber_id += 1
+                    subscriber_id = self._next_subscriber_id
+                    next_peer = _RudpPeerConnection(
+                        subscriber_id=subscriber_id,
+                        session=new_session,
+                        last_activity_ms=now_ms,
+                    )
+                    self._rudp_subscribers[subscriber_id] = next_peer
+                peers[session_key] = next_peer
                 continue
             if peer is None:
                 continue
 
+            peer.last_activity_ms = now_ms
             try:
                 result = peer.session.receive(packet, now_ms)
             except ValueError:
                 # receive() has already recorded the packet's reliable sequence, so the
                 # session cannot be kept: a retransmit would be acknowledged and the
                 # frame silently lost. It ends, never the thread, and the peer is told.
-                self._end_refused_peer(rudp_socket, peers, remote_addr)
+                self._end_refused_peer(rudp_socket, peers, session_key)
                 continue
             unsendable: OSError | None = None
             for outgoing in (*([result.reply] if result.reply is not None else []), *result.ready_to_send):
@@ -427,7 +517,9 @@ class CultMeshLocalServer:
                 if unsendable is not None:
                     break
             if result.disconnected:
-                peers.pop(remote_addr, None)
+                removed = peers.pop(session_key, None)
+                if removed is not None:
+                    self._unregister_rudp_subscriber(removed.subscriber_id)
                 continue
             try:
                 for delivered in result.delivered:
@@ -447,6 +539,7 @@ class CultMeshLocalServer:
                             peer.subscriptions,
                             over_rudp=True,
                             peer=CultMeshServerPeer(f"{remote_addr[0]}:{remote_addr[1]}", "rudp"),
+                            subscriber_id=peer.subscriber_id,
                         )
                         refused_delete = message.get("schemaVersion") == "cultnet.document_delete.v0" and any(
                             response.get("code") == "write_not_authorized" for response in responses
@@ -489,7 +582,7 @@ class CultMeshLocalServer:
                         message_id=error.message_id,
                         code="response_unqueueable",
                     )
-                self._end_refused_peer(rudp_socket, peers, remote_addr, refusal=refusal)
+                self._end_refused_peer(rudp_socket, peers, session_key, refusal=refusal)
                 continue
             if unsendable is None and (
                 packet.reliable or packet.packet_type == CultNetRudpPacketType.DATA or result.delivered
@@ -500,34 +593,81 @@ class CultMeshLocalServer:
                     peer.session.create_ack_for_received(packet.sequence),
                 )
             if unsendable is not None:
-                self._end_unsendable_peer(rudp_socket, peers, remote_addr, unsendable)
+                self._end_unsendable_peer(rudp_socket, peers, session_key, unsendable)
+
+    def _unregister_rudp_subscriber(self, subscriber_id: int) -> None:
+        with self._pub_sub_lock:
+            self._rudp_subscribers.pop(subscriber_id, None)
+
+    def _sweep_idle_rudp_peers(
+        self,
+        peers: dict[tuple[tuple[str, int], int], _RudpPeerConnection],
+        now_ms: int,
+    ) -> None:
+        expired = [
+            session_key
+            for session_key, peer in peers.items()
+            if now_ms - peer.last_activity_ms >= self.rudp_idle_timeout_ms
+        ]
+        for session_key in expired:
+            removed = peers.pop(session_key, None)
+            if removed is not None:
+                self._unregister_rudp_subscriber(removed.subscriber_id)
+
+    def _flush_rudp_notifications(
+        self,
+        rudp_socket: socket.socket,
+        peers: dict[tuple[tuple[str, int], int], _RudpPeerConnection],
+    ) -> None:
+        for session_key, peer in list(peers.items()):
+            remote_addr = session_key[0]
+            while True:
+                with self._pub_sub_lock:
+                    if not peer.pending_notifications:
+                        break
+                    notification = peer.pending_notifications.popleft()
+                try:
+                    unsendable = self._send_rudp_schema_frame(
+                        rudp_socket,
+                        remote_addr,
+                        peer.session,
+                        msgpack.packb(notification, use_bin_type=True),
+                        message_id=str(notification.get("messageId") or ""),
+                    )
+                except _ReplyUnqueueable:
+                    self._end_refused_peer(rudp_socket, peers, session_key)
+                    break
+                if unsendable is not None:
+                    self._end_unsendable_peer(rudp_socket, peers, session_key, unsendable)
+                    break
 
     def _end_answered_peers(
         self,
         rudp_socket: socket.socket,
-        peers: dict[tuple[str, int], _RudpPeerConnection],
+        peers: dict[tuple[tuple[str, int], int], _RudpPeerConnection],
     ) -> None:
         """Ends each session whose capped frame was answered once the peer has acknowledged every answer (a lost
         answer is resent first), or when the grace has run out."""
         now_ms = _now_ms()
-        for remote_addr, peer in list(peers.items()):
+        for session_key, peer in list(peers.items()):
             if peer.ending_deadline_ms is None:
                 continue
             if peer.session.outstanding_reliable_packet_count == 0 or now_ms >= peer.ending_deadline_ms:
-                self._end_refused_peer(rudp_socket, peers, remote_addr)
+                self._end_refused_peer(rudp_socket, peers, session_key)
 
     def _poll_rudp_resends(
         self,
         rudp_socket: socket.socket,
-        peers: dict[tuple[str, int], _RudpPeerConnection],
+        peers: dict[tuple[tuple[str, int], int], _RudpPeerConnection],
     ) -> None:
         self._end_answered_peers(rudp_socket, peers)
         now_ms = _now_ms()
-        for remote_addr, peer in list(peers.items()):
+        for session_key, peer in list(peers.items()):
+            remote_addr = session_key[0]
             for packet in peer.session.due_resends(now_ms):
                 unsendable = self._send_rudp_packet(rudp_socket, remote_addr, packet)
                 if unsendable is not None:
-                    self._end_unsendable_peer(rudp_socket, peers, remote_addr, unsendable)
+                    self._end_unsendable_peer(rudp_socket, peers, session_key, unsendable)
                     break
 
     def _send_rudp_schema_frame(
@@ -578,8 +718,8 @@ class CultMeshLocalServer:
     def _end_refused_peer(
         self,
         rudp_socket: socket.socket,
-        peers: dict[tuple[str, int], _RudpPeerConnection],
-        remote_addr: tuple[str, int],
+        peers: dict[tuple[tuple[str, int], int], _RudpPeerConnection],
+        session_key: tuple[tuple[str, int], int],
         *,
         refusal: dict[str, Any] | None = None,
     ) -> None:
@@ -589,7 +729,9 @@ class CultMeshLocalServer:
         before the reset and carries acknowledgement fields built after it, which acknowledge
         nothing, like the goodbye: the ack would otherwise cover the very frame refused. A
         refusal fragment that can never be sent is not dropped: the goodbye names its failure."""
-        peer = peers.pop(remote_addr)
+        remote_addr = session_key[0]
+        peer = peers.pop(session_key)
+        self._unregister_rudp_subscriber(peer.subscriber_id)
         packets: list[CultNetRudpPacket] = []
         if refusal is not None:
             try:
@@ -616,15 +758,17 @@ class CultMeshLocalServer:
     def _end_unsendable_peer(
         self,
         rudp_socket: socket.socket,
-        peers: dict[tuple[str, int], _RudpPeerConnection],
-        remote_addr: tuple[str, int],
+        peers: dict[tuple[tuple[str, int], int], _RudpPeerConnection],
+        session_key: tuple[tuple[str, int], int],
         error: OSError,
     ) -> None:
         """The session owes its peer a packet that can never be sent as built. It ends,
         never the thread, and the peer's goodbye names the error."""
-        peer = peers.pop(remote_addr, None)
+        remote_addr = session_key[0]
+        peer = peers.pop(session_key, None)
         if peer is None:
             return
+        self._unregister_rudp_subscriber(peer.subscriber_id)
         self._send_rudp_packet(rudp_socket, remote_addr, peer.session.end_unsendable_session(error))
 
     def _handle_connection_message(
@@ -634,34 +778,49 @@ class CultMeshLocalServer:
         *,
         over_rudp: bool = False,
         peer: CultMeshServerPeer | None = None,
+        subscriber_id: int | None = None,
     ) -> list[dict[str, Any]]:
         schema_version = message.get("schemaVersion")
         if schema_version == "cultnet.database_subscribe.v0":
             subscription_id = str(message.get("subscriptionId") or message.get("messageId") or "")
             if not subscription_id:
                 return []
-            subscriptions[subscription_id] = _DatabaseSubscription(
+            sub = _DatabaseSubscription(
                 subscription_id=subscription_id,
                 schema_ids={str(value) for value in message.get("schemaIds") or []},
                 record_keys={str(value) for value in message.get("recordKeys") or []},
             )
+            with self._pub_sub_lock:
+                subscriptions[subscription_id] = sub
             if message.get("includeSnapshot", True) is False:
                 return []
             snapshot_request = {
                 "messageId": str(message.get("messageId") or ""),
-                "schemaIds": list(subscriptions[subscription_id].schema_ids),
-                "recordKeys": list(subscriptions[subscription_id].record_keys),
+                "schemaIds": list(sub.schema_ids),
+                "recordKeys": list(sub.record_keys),
             }
             return [self._snapshot_response(snapshot_request)]
         if schema_version == "cultnet.database_unsubscribe.v0":
-            subscriptions.pop(str(message.get("subscriptionId") or ""), None)
+            with self._pub_sub_lock:
+                subscriptions.pop(str(message.get("subscriptionId") or ""), None)
             return []
         if schema_version == "cultnet.document_put_raw.v0":
-            return self._handle_raw_put(message, subscriptions, over_rudp=over_rudp, peer=peer)
+            return self._handle_raw_put(
+                message,
+                subscriptions,
+                over_rudp=over_rudp,
+                peer=peer,
+                subscriber_id=subscriber_id,
+            )
         if schema_version == "cultnet.document_delete.v0":
-            return self._handle_raw_delete(message, subscriptions, peer=peer)
+            return self._handle_raw_delete(
+                message,
+                subscriptions,
+                peer=peer,
+                subscriber_id=subscriber_id,
+            )
         if schema_version == "cultnet.simulation_observation.v0":
-            return self._candidate_responses(message)
+            return self._candidate_responses(message, peer=peer)
         response = self.handle_message(message)
         return [] if response is None else [response]
 
@@ -672,6 +831,7 @@ class CultMeshLocalServer:
         *,
         over_rudp: bool = False,
         peer: CultMeshServerPeer | None = None,
+        subscriber_id: int | None = None,
     ) -> list[dict[str, Any]]:
         document_record = message.get("document")
         if not isinstance(document_record, dict):
@@ -712,12 +872,16 @@ class CultMeshLocalServer:
             )]
         # Subscribers are sent the stamp the store holds, which a replacing put mints later than the record it replaces, not the peer's.
         stored = self.node.database.cache.get_required_envelope(change.document, change.record_key).stored_at
-        return self._database_change_notifications(
-            message,
-            {**document_record, "storedAt": stored},
-            change.change_kind,
+        return self._fanout_notifications(
+            subscriber_id,
             subscriptions,
-            resolved_schema_id=change.schema_id,
+            lambda subs: self._database_change_notifications(
+                message,
+                {**document_record, "storedAt": stored},
+                change.change_kind,
+                subs,
+                resolved_schema_id=change.schema_id,
+            ),
         )
 
     def _handle_raw_delete(
@@ -726,6 +890,7 @@ class CultMeshLocalServer:
         subscriptions: dict[str, _DatabaseSubscription],
         *,
         peer: CultMeshServerPeer | None = None,
+        subscriber_id: int | None = None,
     ) -> list[dict[str, Any]]:
         schema_id = str(message.get("schemaId") or "")
         record_key = str(message.get("recordKey") or "")
@@ -747,7 +912,56 @@ class CultMeshLocalServer:
                 message_id=str(message.get("messageId") or ""),
                 code="unregistered_document_delete",
             )]
-        return self._database_delete_notifications(message, subscriptions, resolved_schema_id=change.schema_id)
+        return self._fanout_notifications(
+            subscriber_id,
+            subscriptions,
+            lambda subs: self._database_delete_notifications(
+                message,
+                subs,
+                resolved_schema_id=change.schema_id,
+            ),
+        )
+
+    def _fanout_notifications(
+        self,
+        source_subscriber_id: int | None,
+        fallback_subscriptions: dict[str, _DatabaseSubscription],
+        build: Callable[[dict[str, _DatabaseSubscription]], list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        if source_subscriber_id is None:
+            return build(fallback_subscriptions)
+        tcp_deliveries: list[tuple[_TcpPeerSubscriber, list[dict[str, Any]]]] = []
+        with self._pub_sub_lock:
+            own_notifications = build(fallback_subscriptions)
+            for sub_id, tcp_sub in list(self._tcp_subscribers.items()):
+                if sub_id == source_subscriber_id or tcp_sub.dead:
+                    continue
+                if not tcp_sub.subscriptions:
+                    continue
+                notes = build(tcp_sub.subscriptions)
+                if notes:
+                    tcp_deliveries.append((tcp_sub, notes))
+            for sub_id, rudp_peer in list(self._rudp_subscribers.items()):
+                if sub_id == source_subscriber_id or rudp_peer.ending_deadline_ms is not None:
+                    continue
+                if not rudp_peer.subscriptions:
+                    continue
+                notes = build(rudp_peer.subscriptions)
+                if notes:
+                    rudp_peer.pending_notifications.extend(notes)
+
+        for tcp_sub, notes in tcp_deliveries:
+            try:
+                with tcp_sub.send_lock:
+                    if tcp_sub.dead:
+                        continue
+                    for note in notes:
+                        tcp_sub.transport.send("schema", msgpack.packb(note, use_bin_type=True))
+            except OSError:
+                with self._pub_sub_lock:
+                    tcp_sub.dead = True
+                    self._tcp_subscribers.pop(tcp_sub.subscriber_id, None)
+        return own_notifications
 
     def _message_invalid(self, message: dict[str, Any], field: str, reason: str) -> dict[str, Any]:
         """The typed `message_invalid` refusal naming the request field at fault, under the request's messageId."""
@@ -1050,7 +1264,12 @@ class CultMeshLocalServer:
             response["details"] = details
         return response
 
-    def _candidate_responses(self, message: dict[str, Any]) -> list[dict[str, Any]]:
+    def _candidate_responses(
+        self,
+        message: dict[str, Any],
+        *,
+        peer: CultMeshServerPeer | None = None,
+    ) -> list[dict[str, Any]]:
         if self.observation_hub is None:
             return [self._error_response(
                 "Simulation observations are not enabled for this CultMesh server.",
@@ -1059,6 +1278,15 @@ class CultMeshLocalServer:
                 details={"schemaVersion": "cultnet.simulation_observation.v0"},
             )]
         message_id = str(message.get("messageId") or "")
+        if self.observation_authorizer is not None:
+            try:
+                self.observation_authorizer(message, peer)
+            except (PermissionError, ValueError) as error:
+                return [self._error_response(
+                    f"Simulation observation denied: {error}",
+                    message_id=message_id,
+                    code="observation_not_authorized",
+                )]
         return [
             {
                 **candidate.to_wire(),

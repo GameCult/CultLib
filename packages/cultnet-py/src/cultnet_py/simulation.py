@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Callable
 
 
@@ -119,18 +120,27 @@ class CultNetSimulationConsensusOptions:
     minimum_witnesses: int = 1
     minimum_weight: float = 1.0
     quorum_ratio: float = 0.5
+    max_observation_weight: float = 100.0
 
 
 @dataclass
 class CultNetSimulationConsensus:
     options: CultNetSimulationConsensusOptions = field(default_factory=CultNetSimulationConsensusOptions)
 
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.options.max_observation_weight) or self.options.max_observation_weight <= 0.0:
+            raise ValueError("max_observation_weight must be finite and positive")
+
     def build_candidate_objects(
         self,
         observations: list[dict[str, Any] | CultNetSimulationObservation],
     ) -> list[CultNetSimulationConsensusCandidate]:
         normalized = [_observation_wire(observation) for observation in observations]
-        clean = _dedupe_observations([observation for observation in normalized if _is_valid_observation(observation)])
+        clean = _dedupe_observations([
+            observation
+            for observation in normalized
+            if _is_valid_observation(observation, self.options.max_observation_weight)
+        ])
         groups: dict[tuple[str, int, int, str, str], list[dict[str, Any]]] = {}
         for observation in clean:
             groups.setdefault(_subject_key(observation), []).append(observation)
@@ -236,19 +246,33 @@ def _dedupe_observations(observations: list[dict[str, Any]]) -> list[dict[str, A
     ]
 
 
-def _is_valid_observation(observation: dict[str, Any]) -> bool:
+def _is_valid_observation(observation: dict[str, Any], max_weight: float = 100.0) -> bool:
+    shard_id = str(observation.get("shardId") or "")
+    subject_id = str(observation.get("subjectId") or "")
+    claim_kind = str(observation.get("claimKind") or "")
+    weight = _weight_of(observation, max_weight)
     return (
         bool(str(observation.get("witnessRuntimeId") or "").strip())
-        and bool(str(observation.get("shardId") or "").strip())
-        and bool(str(observation.get("subjectId") or "").strip())
-        and bool(str(observation.get("claimKind") or "").strip())
+        and bool(shard_id.strip())
+        and bool(subject_id.strip())
+        and bool(claim_kind.strip())
         and bool(str(observation.get("claimHash") or "").strip())
-        and _weight_of(observation) > 0.0
+        and "\x1f" not in shard_id
+        and "\x1f" not in subject_id
+        and "\x1f" not in claim_kind
+        and weight > 0.0
     )
 
 
-def _weight_of(observation: dict[str, Any]) -> float:
-    return max(float(observation.get("weight", 1.0) or 0.0), 0.0)
+def _weight_of(observation: dict[str, Any], max_weight: float = 100.0) -> float:
+    raw = observation.get("weight", 1.0)
+    try:
+        value = float(raw if raw is not None else 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value) or value <= 0.0 or value > max_weight:
+        return 0.0
+    return min(value, max_weight)
 
 
 def _dedupe_key(observation: dict[str, Any]) -> tuple[str, str, int, int, str, str]:

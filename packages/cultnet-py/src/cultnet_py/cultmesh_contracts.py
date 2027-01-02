@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import threading
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -261,6 +262,19 @@ class CultMeshPeerCatalog:
             callback(peer)
 
 
+_ROLE_ALIASES: dict[str, frozenset[str]] = {
+    "client-predictor": frozenset({"client-predictor", "client-prediction"}),
+    "client-prediction": frozenset({"client-predictor", "client-prediction"}),
+    "shard-primary": frozenset({"shard-primary", "simulation-authority"}),
+    "simulation-authority": frozenset({"shard-primary", "simulation-authority"}),
+}
+
+
+def _roles_contain(roles: tuple[str, ...], requested_role: str) -> bool:
+    accepted = _ROLE_ALIASES.get(requested_role, frozenset({requested_role}))
+    return any(candidate in roles for candidate in accepted)
+
+
 @dataclass(frozen=True)
 class CultMeshAuthorityLease:
     lease_id: str
@@ -272,13 +286,19 @@ class CultMeshAuthorityLease:
     shard_ids: tuple[str, ...] = ()
     issuer_runtime_id: str = "local"
     signature: str | None = None
+    authority_epoch: int | None = None
+    revoked: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "roles", _clean_tuple(self.roles))
         object.__setattr__(self, "shard_ids", _clean_tuple(self.shard_ids))
+        if self.authority_epoch is not None and (
+            isinstance(self.authority_epoch, bool) or not isinstance(self.authority_epoch, int) or self.authority_epoch < 0
+        ):
+            raise ValueError("CultMesh authority lease authority_epoch must be a non-negative integer")
 
     def signature_payload(self) -> bytes:
-        return msgpack.packb([
+        base = [
             "cultmesh.authority_lease.v0",
             self.lease_id,
             self.verse_id,
@@ -288,7 +308,10 @@ class CultMeshAuthorityLease:
             self.expires_at.isoformat(),
             list(self.shard_ids),
             self.issuer_runtime_id,
-        ], use_bin_type=True)
+        ]
+        if self.authority_epoch is not None:
+            base.append(self.authority_epoch)
+        return msgpack.packb(base, use_bin_type=True)
 
     def with_signature(self, signature: str) -> "CultMeshAuthorityLease":
         require_non_empty(signature, "signature")
@@ -307,12 +330,13 @@ class CultMeshAuthorityLease:
         require_non_empty(role, "role")
         checked_at = at or datetime.now(self.valid_from.tzinfo)
         return (
-            self.is_valid_at(checked_at)
+            not self.revoked
+            and self.is_valid_at(checked_at)
             and self.verse_id == peer.verse_id
             and self.peer_id == peer.peer_id
             and self.lease_id == peer.authority_lease_id
-            and role in self.roles
-            and role in peer.roles
+            and _roles_contain(self.roles, role)
+            and _roles_contain(peer.roles, role)
             and (shard_id is None or not self.shard_ids or shard_id in self.shard_ids)
         )
 
@@ -352,11 +376,27 @@ class CultMeshHmacAuthorityLeaseVerifier:
 class CultMeshAuthorityLeaseCatalog:
     _leases: dict[str, CultMeshAuthorityLease] = field(default_factory=dict)
     signature_verifier: AuthorityLeaseVerifier | None = None
-    require_verified_signatures: bool = False
+    require_verified_signatures: bool | None = None
+    allow_unsigned_local_leases: bool = False
+    _revoked_lease_ids: set[str] = field(default_factory=set, init=False, repr=False)
+    _max_epoch_by_scope: dict[tuple[str, str], int] = field(default_factory=dict, init=False, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.require_verified_signatures is None:
+            self.require_verified_signatures = not self.allow_unsigned_local_leases
 
     @property
     def leases(self) -> tuple[CultMeshAuthorityLease, ...]:
-        return tuple(sorted(self._leases.values(), key=lambda lease: lease.lease_id))
+        with self._lock:
+            return tuple(sorted(self._leases.values(), key=lambda lease: lease.lease_id))
+
+    def revoke(self, lease_id: str) -> bool:
+        require_non_empty(lease_id, "lease_id")
+        with self._lock:
+            existed = lease_id in self._leases
+            self._revoked_lease_ids.add(lease_id)
+            return existed
 
     def upsert(self, lease: CultMeshAuthorityLease) -> None:
         require_non_empty(lease.lease_id, "lease.lease_id")
@@ -365,11 +405,27 @@ class CultMeshAuthorityLeaseCatalog:
         require_non_empty(lease.issuer_runtime_id, "lease.issuer_runtime_id")
         if lease.expires_at <= lease.valid_from:
             raise ValueError("CultMesh authority lease expiry must be after valid_from")
-        self._leases[lease.lease_id] = lease
+        with self._lock:
+            if lease.lease_id in self._revoked_lease_ids:
+                raise ValueError(f"CultMesh authority lease {lease.lease_id!r} was revoked and cannot be re-upserted")
+            existing = self._leases.get(lease.lease_id)
+            if existing is not None and existing.authority_epoch is not None:
+                if lease.authority_epoch is None or lease.authority_epoch < existing.authority_epoch:
+                    raise ValueError("CultMesh authority lease authority_epoch must not regress")
+            if lease.authority_epoch is not None:
+                scope_key = (lease.verse_id, lease.peer_id)
+                previous_epoch = self._max_epoch_by_scope.get(scope_key)
+                if previous_epoch is not None and lease.authority_epoch < previous_epoch:
+                    raise ValueError("CultMesh authority lease authority_epoch must not regress")
+                self._max_epoch_by_scope[scope_key] = lease.authority_epoch
+            if lease.revoked:
+                self._revoked_lease_ids.add(lease.lease_id)
+            self._leases[lease.lease_id] = lease
 
     def get(self, lease_id: str) -> CultMeshAuthorityLease | None:
         require_non_empty(lease_id, "lease_id")
-        return self._leases.get(lease_id)
+        with self._lock:
+            return self._leases.get(lease_id)
 
     def is_authorized(
         self,
@@ -381,20 +437,28 @@ class CultMeshAuthorityLeaseCatalog:
         require_non_empty(role, "role")
         if not peer.authority_lease_id:
             return False
-        lease = self._leases.get(peer.authority_lease_id)
-        if lease is None:
-            return False
-        if not self._is_verified(lease):
-            return False
-        return lease.covers(peer, role, shard_id, at)
+        with self._lock:
+            lease = self._leases.get(peer.authority_lease_id)
+            if lease is None:
+                return False
+            if lease.revoked or lease.lease_id in self._revoked_lease_ids:
+                return False
+            if lease.authority_epoch is not None:
+                max_epoch = self._max_epoch_by_scope.get((lease.verse_id, lease.peer_id))
+                if max_epoch is not None and lease.authority_epoch < max_epoch:
+                    return False
+            if not self._is_verified(lease):
+                return False
+            return lease.covers(peer, role, shard_id, at)
 
     def is_verified(self, lease_id: str) -> bool:
-        lease = self.get(lease_id)
-        return False if lease is None else self._is_verified(lease)
+        with self._lock:
+            lease = self.get(lease_id)
+            return False if lease is None else self._is_verified(lease)
 
     def _is_verified(self, lease: CultMeshAuthorityLease) -> bool:
         if self.signature_verifier is None:
-            return not self.require_verified_signatures
+            return (not self.require_verified_signatures) or self.allow_unsigned_local_leases
         return self.signature_verifier(lease)
 
 
@@ -641,12 +705,15 @@ class CultMeshSimulationFact:
 
     @staticmethod
     def compute_fact_id(candidate: dict[str, Any]) -> str:
+        shard_id = _validate_fact_slot_part(_candidate_string(candidate, "shardId", "shard_id"), "shardId")
+        subject_id = _validate_fact_slot_part(_candidate_string(candidate, "subjectId", "subject_id"), "subjectId")
+        claim_kind = _validate_fact_slot_part(_candidate_string(candidate, "claimKind", "claim_kind"), "claimKind")
         canonical = "\x1f".join([
-            _candidate_string(candidate, "shardId", "shard_id"),
+            shard_id,
             str(_candidate_int(candidate, "shardEpoch", "shard_epoch")),
             str(_candidate_int(candidate, "frame", "frame")),
-            _candidate_string(candidate, "subjectId", "subject_id"),
-            _candidate_string(candidate, "claimKind", "claim_kind"),
+            subject_id,
+            claim_kind,
         ])
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -696,6 +763,14 @@ simulation_fact_document: DocumentDefinition[CultMeshSimulationFact] = define_da
     schema_name=SIMULATION_FACT_DOCUMENT_TYPE,
     schema_version=SIMULATION_FACT_SCHEMA_VERSION,
 )
+
+
+def _validate_fact_slot_part(value: str, name: str) -> str:
+    if not value or not value.strip():
+        raise ValueError(f"Simulation fact slot component {name!r} must be non-empty")
+    if "\x1f" in value:
+        raise ValueError(f"Simulation fact slot component {name!r} must not contain U+001F")
+    return value
 
 
 def _candidate_string(candidate: dict[str, Any], camel: str, snake: str) -> str:

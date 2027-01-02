@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import re
 import struct
 from dataclasses import dataclass
@@ -78,9 +79,11 @@ class P256PublicKey:
         for name in ("x", "y"):
             value = _require(getattr(self, name), name)
             try:
-                _b64_strict(value)
+                decoded = _b64_strict(value)
             except (binascii.Error, ValueError) as error:
                 raise ValueError(f"Coordinate must be base64. (Parameter '{name}')") from error
+            if len(decoded) != 32:
+                raise ValueError(f"Coordinate must be 32 bytes. (Parameter '{name}')")
             object.__setattr__(self, name, value)
 
     def verify(self, payload: bytes, signature_base64: str) -> bool:
@@ -264,9 +267,15 @@ def is_loopback_endpoint(endpoint: str) -> bool:
     if parts is None:
         return False
     host = parts[1]
-    return host in ("localhost", "loopback", "::1", "::ffff:127.0.0.1") or bool(
-        re.fullmatch(r"127\.\d{1,3}\.\d{1,3}\.\d{1,3}", host)
-    )
+    if host == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    return isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None and addr.ipv4_mapped.is_loopback
 
 
 _PROTECTED_SCHEMES = frozenset({

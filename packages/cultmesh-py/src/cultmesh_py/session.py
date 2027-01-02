@@ -143,7 +143,7 @@ class CultMeshGameSession:
         )
         self.fact_committer = CultMeshSimulationFactCommitter(self.node)
         self._max_committed_fact_ids = options.max_committed_fact_ids
-        self._committed_fact_ids: OrderedDict[str, None] = OrderedDict()
+        self._committed_fact_ids: OrderedDict[str, str] = OrderedDict()
         self._client_authority_scopes = tuple(options.client_authority_scopes)
         self._predictions: dict[tuple[str, str], CultMeshPrediction] = {}
         self._serve_verse_discovery = options.serve_verse_discovery
@@ -198,6 +198,9 @@ class CultMeshGameSession:
             verse_catalog=self.verse_catalog if self._serve_verse_discovery else CultMeshVerseCatalog(),
             peer_catalog=self.peer_catalog if self._serve_peer_exchange else CultMeshPeerCatalog(),
             observation_hub=self.observation_hub if self._serve_simulation_observations else None,
+            observation_authorizer=(
+                self._authorize_network_observation if self._serve_simulation_observations else None
+            ),
             write_authority=write_authority,
             host=host,
             port=port,
@@ -205,6 +208,38 @@ class CultMeshGameSession:
             max_snapshot_documents=max_snapshot_documents,
             max_snapshot_bytes=max_snapshot_bytes,
         ).start()
+
+    def _authorize_network_observation(
+        self,
+        message: dict[str, Any],
+        peer: Any | None = None,
+    ) -> None:
+        witness_id, obs_shard = self._observation_context(message)
+        if not witness_id:
+            raise PermissionError("Simulation observation witnessRuntimeId is required")
+        self._require_shards_authority(
+            role="simulation-observer",
+            peer=None,
+            peer_id=witness_id,
+            caller_shard_id=None,
+            payload_shard_ids={obs_shard} if obs_shard else set(),
+            at=None,
+        )
+        if peer is not None:
+            remote_endpoint = str(getattr(peer, "endpoint", "") or "")
+            peer_card = self.peer_catalog.get(witness_id)
+            if remote_endpoint and peer_card is not None and peer_card.endpoints:
+                remote_host = _extract_host(remote_endpoint)
+                advertised_hosts = {
+                    host
+                    for ep in peer_card.endpoints
+                    for host in [_extract_host(ep)]
+                    if host and host not in {"0.0.0.0", "::"} and not _is_ephemeral_endpoint(ep)
+                }
+                if advertised_hosts and remote_host not in advertised_hosts:
+                    raise PermissionError(
+                        f"Transport peer {remote_endpoint!r} cannot impersonate witness {witness_id!r}"
+                    )
 
     def _resolve_peer_for_authority(
         self,
@@ -528,22 +563,38 @@ class CultMeshGameSession:
             if not bool(candidate.get("hasQuorum")):
                 continue
             fact_id = CultMeshSimulationFact.compute_fact_id(candidate)
+            claim_hash = str(
+                candidate.get("claimHash") if "claimHash" in candidate else candidate.get("claim_hash") or ""
+            )
             if fact_id in self._committed_fact_ids:
+                committed_hash = self._committed_fact_ids[fact_id]
+                if committed_hash != claim_hash:
+                    raise ValueError(
+                        f"Simulation fact slot {fact_id!r} is already committed with claim hash "
+                        f"{committed_hash!r} (cannot overwrite with {claim_hash!r})"
+                    )
+                self._committed_fact_ids.move_to_end(fact_id)
                 continue
             key = CultMeshSimulationFact.create_record_key(candidate)
-            if self.node.get(simulation_fact_document, key) is not None:
-                self._remember_committed_fact_id(fact_id)
+            existing = self.node.get(simulation_fact_document, key)
+            if existing is not None:
+                if existing.claim_hash != claim_hash:
+                    raise ValueError(
+                        f"Simulation fact slot {key!r} is already committed with claim hash "
+                        f"{existing.claim_hash!r} (cannot overwrite with {claim_hash!r})"
+                    )
+                self._remember_committed_fact_id(fact_id, existing.claim_hash)
                 continue
             commit = self.fact_committer.commit(candidate)
-            self._remember_committed_fact_id(fact_id)
+            self._remember_committed_fact_id(fact_id, commit.fact.claim_hash)
             commits.append(commit)
         return commits
 
-    def _remember_committed_fact_id(self, fact_id: str) -> None:
+    def _remember_committed_fact_id(self, fact_id: str, claim_hash: str) -> None:
         if fact_id in self._committed_fact_ids:
             self._committed_fact_ids.move_to_end(fact_id)
             return
-        self._committed_fact_ids[fact_id] = None
+        self._committed_fact_ids[fact_id] = claim_hash
         while len(self._committed_fact_ids) > self._max_committed_fact_ids:
             self._committed_fact_ids.popitem(last=False)
 
@@ -575,3 +626,20 @@ class CultMeshGameSession:
         if key is None:
             raise ValueError("key is required when rolling back by schema id")
         return prediction_or_schema_id, key
+
+
+def _extract_host(endpoint: str) -> str:
+    value = endpoint.strip()
+    if "://" in value:
+        value = value.split("://", 1)[1]
+    value = value.split("/", 1)[0].split("?", 1)[0]
+    if "@" in value:
+        value = value.rsplit("@", 1)[1]
+    if value.startswith("[") and "]" in value:
+        return value[1:value.index("]")].lower()
+    return value.rsplit(":", 1)[0].lower()
+
+
+def _is_ephemeral_endpoint(endpoint: str) -> bool:
+    value = endpoint.strip().split("/", 1)[0].split("?", 1)[0]
+    return value.endswith(":0")
