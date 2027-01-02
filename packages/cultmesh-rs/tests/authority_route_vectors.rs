@@ -205,9 +205,17 @@ fn local_development_admits_only_unsigned_loopback() {
     let loopback = route("ws://127.0.0.1:9/mesh");
     dev.validate(&v.verse_id, &loopback, v.now).unwrap();
     assert!(verify_session_proof(&v.request, &v.accepted, &v.verse_id, &loopback, &dev, v.now).unwrap());
-    for endpoint in ["ws://provider.example/mesh", "ws://127.0.0.1./mesh", "ws:127.0.0.1"] {
+    for endpoint in [
+        "ws://provider.example/mesh",
+        "ws://127.0.0.1./mesh",
+        "ws:127.0.0.1",
+        "ws://loopback/mesh",
+        "ws://127.999.999.999/mesh",
+    ] {
         assert!(dev.validate(&v.verse_id, &route(endpoint), v.now).is_err(), "{endpoint}");
     }
+    assert!(P256PublicKey::new("k", &STANDARD.encode([1u8; 31]), &STANDARD.encode([2u8; 32])).is_err());
+    assert!(P256PublicKey::new("k", &STANDARD.encode([1u8; 32]), &STANDARD.encode([2u8; 31])).is_err());
     let remote = AuthorityTrustPolicy::new(TrustMode::AuthenticatedRemote, vec![]).unwrap();
     assert!(remote.validate(&v.verse_id, &loopback, v.now).is_err());
 }

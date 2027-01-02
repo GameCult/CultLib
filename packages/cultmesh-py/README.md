@@ -37,6 +37,7 @@ from cultmesh_py import (
     CultMeshGameSessionOptions,
     CultMeshHmacAuthorityLeaseVerifier,
     CultMeshNodeOptions,
+    CultMeshPeerCard,
     CultMeshSnapshotFanout,
     peer_exchange_request,
 )
@@ -98,25 +99,35 @@ lease = lease_verifier.issue(CultMeshAuthorityLease(
     lease_id="lease:python-runtime",
     verse_id="local",
     peer_id="python-runtime",
-    roles=("shard-primary",),
+    roles=("shard-primary", "client-predictor"),
     valid_from=lease_valid_from,
     expires_at=lease_valid_from + timedelta(minutes=5),
     shard_ids=("interop",),
     issuer_runtime_id="odin",
+    authority_epoch=1,
 ))
 lease_catalog.upsert(lease)
+local_peer = CultMeshPeerCard(
+    peer_id="python-runtime",
+    verse_id="local",
+    endpoints=("cultnet://127.0.0.1:3075",),
+    roles=("shard-primary", "client-predictor"),
+    shard_ids=("interop",),
+    authority_lease_id=lease.lease_id,
+)
+peers.upsert(local_peer)
 session = CultMesh.create_game_session(
     node,
     CultMeshGameSessionOptions(
+        peer_catalog=peers,
+        authority_leases=lease_catalog,
+        local_peer=local_peer,
         client_authority_scopes=(
             CultNetClientAuthorityScope("python-runtime", schema_ids=(note_doc.catalog_entry().schema_id,), key_prefix="input:python"),
         ),
     ),
 )
-server = CultMesh.serve_node(
-    node,
-    peer_catalog=peers,
-    observation_hub=session.observation_hub,
+server = session.serve(
     port=3075,
     max_snapshot_documents=1000,
     max_snapshot_bytes=4 * 1024 * 1024,

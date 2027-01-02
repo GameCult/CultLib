@@ -731,58 +731,67 @@ where
         if self
             .sessions
             .get(&key)
-            .is_some_and(|entry| !entry.session.connect_repeats(packet))
+            .is_some_and(|entry| entry.ending_deadline_monotonic_millis.is_some())
         {
-            self.drop_session(key);
-        }
-        let reply = match self.sessions.get_mut(&key) {
-            Some(entry) => {
-                entry.last_activity_monotonic_millis = now;
-                match entry.session.accept_connect(packet, now, Vec::new()) {
-                    Ok(reply) => reply,
-                    Err(_) => {
-                        self.end_session(key, SessionEnd::Refused)?;
-                        return Ok(false);
-                    }
-                }
-            }
-            None => {
-                if self.sessions.len() >= self.options.max_sessions {
-                    return Ok(false);
-                }
-                let mut session = CultNetRudpSession::new(CultNetRudpSessionOptions {
-                    connection_id: key.connection_id,
-                    initial_sequence: None,
-                    resend_delay_ms: duration_millis(self.options.resend_delay),
-                    max_pending_reliable_packets: Some(
-                        self.options.max_pending_reliable_packets_per_session,
-                    ),
-                });
-                session.set_max_payload_bytes(Some(
-                    self.options.max_admitted_payload_bytes_per_session,
-                ));
-                let accept = session.accept_connect(packet, now, Vec::new())?;
-                self.sessions.insert(
-                    key,
-                    SessionEntry {
-                        session,
-                        created_at_monotonic_millis: now,
-                        last_activity_monotonic_millis: now,
-                        inbound_in_flight_bytes: 0,
-                        outbound_snapshot_in_flight_bytes: 0,
-                        outbound_snapshot_packets: Vec::new(),
-                        untracked_queued_snapshot_bytes: 0,
-                        ending_deadline_monotonic_millis: None,
-                        tracker: SessionWriteTracker::new(),
-                    },
-                );
-                accept
-            }
-        };
-        if let Some(error) = self.send_packet(key.remote_addr, &reply)? {
-            self.end_session(key, SessionEnd::Unsendable(error))?;
             return Ok(false);
         }
+        if let Some(entry) = self.sessions.get_mut(&key)
+            && entry.session.connect_repeats(packet)
+        {
+            entry.last_activity_monotonic_millis = now;
+            let reply = match entry.session.accept_connect(packet, now, Vec::new()) {
+                Ok(reply) => reply,
+                Err(_) => {
+                    self.end_session(key, SessionEnd::Refused)?;
+                    return Ok(false);
+                }
+            };
+            if let Some(error) = self.send_packet(key.remote_addr, &reply)? {
+                self.end_session(key, SessionEnd::Unsendable(error))?;
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+
+        if !self.sessions.contains_key(&key) && self.sessions.len() >= self.options.max_sessions {
+            return Ok(false);
+        }
+
+        let mut session = CultNetRudpSession::new(CultNetRudpSessionOptions {
+            connection_id: key.connection_id,
+            initial_sequence: None,
+            resend_delay_ms: duration_millis(self.options.resend_delay),
+            max_pending_reliable_packets: Some(
+                self.options.max_pending_reliable_packets_per_session,
+            ),
+        });
+        session.set_max_payload_bytes(Some(
+            self.options.max_admitted_payload_bytes_per_session,
+        ));
+        let accept = match session.accept_connect(packet, now, Vec::new()) {
+            Ok(reply) => reply,
+            Err(_) => return Ok(false),
+        };
+        if self.send_packet(key.remote_addr, &accept)?.is_some() {
+            return Ok(false);
+        }
+        if self.sessions.contains_key(&key) {
+            self.drop_session(key);
+        }
+        self.sessions.insert(
+            key,
+            SessionEntry {
+                session,
+                created_at_monotonic_millis: now,
+                last_activity_monotonic_millis: now,
+                inbound_in_flight_bytes: 0,
+                outbound_snapshot_in_flight_bytes: 0,
+                outbound_snapshot_packets: Vec::new(),
+                untracked_queued_snapshot_bytes: 0,
+                ending_deadline_monotonic_millis: None,
+                tracker: SessionWriteTracker::new(),
+            },
+        );
         Ok(true)
     }
 
