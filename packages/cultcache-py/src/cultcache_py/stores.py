@@ -597,10 +597,11 @@ class StoreLinkedError(OSError):
 def _refuse_linked(path: Path) -> None:
     """Refuses a link at the store path: a file or directory link, and on Windows a junction or any reparse point (islink misses
     junctions before Python 3.12). Absent is not a link."""
-    linked = os.path.islink(path)
+    probe_path: str | Path = _windows_extended_path(os.fspath(path)) if sys.platform == "win32" else path
+    linked = os.path.islink(probe_path)
     if not linked and sys.platform == "win32":
         try:
-            linked = bool(os.lstat(path).st_file_attributes & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+            linked = bool(os.lstat(probe_path).st_file_attributes & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
         except FileNotFoundError:
             pass
     if linked:
@@ -675,30 +676,46 @@ def _try_lock_windows(lock_path: Path) -> Callable[[], None] | None:
     ]
     kernel.CreateFileW.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel.GetFileInformationByHandle.restype = wintypes.BOOL
     kernel.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
 
     generic_read_write = 0x80000000 | 0x40000000
     share_all = 0x7  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
     open_always = 4
     file_attribute_normal = 0x80
+    file_flag_open_reparse_point = 0x00200000
+    file_attribute_reparse_point = 0x0400
+    error_access_denied = 5
     invalid_handle_value = wintypes.HANDLE(-1).value
 
     # Open via Win32 CreateFileW so Windows returns the exact Win32 error code (ERROR_SHARING_VIOLATION=32 vs
     # ERROR_ACCESS_DENIED=5 for directories/read-only/ACLs) rather than CRT _wopen collapsing all of them to EACCES.
     handle = kernel.CreateFileW(
-        os.fspath(lock_path),
+        _windows_extended_path(os.fspath(lock_path)),
         generic_read_write,
         share_all,
         None,
         open_always,
-        file_attribute_normal,
+        file_attribute_normal | file_flag_open_reparse_point,
         None,
     )
     if handle == invalid_handle_value:
         err = ctypes.get_last_error()
         if err == _WIN_ERROR_SHARING_VIOLATION:
             return None
+        if err == error_access_denied:
+            _refuse_linked(lock_path)
         raise ctypes.WinError(err) if hasattr(ctypes, "WinError") else OSError(err, os.strerror(err))
+
+    info = ctypes.create_string_buffer(52)
+    if not kernel.GetFileInformationByHandle(handle, info):
+        err = ctypes.get_last_error()
+        kernel.CloseHandle(handle)
+        raise ctypes.WinError(err) if hasattr(ctypes, "WinError") else OSError(err, os.strerror(err))
+    if int.from_bytes(info[0:4], "little") & file_attribute_reparse_point:
+        kernel.CloseHandle(handle)
+        raise StoreLinkedError(lock_path)
 
     try:
         fd = msvcrt.open_osfhandle(handle, 0)

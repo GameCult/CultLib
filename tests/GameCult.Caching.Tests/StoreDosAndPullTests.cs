@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using GameCult.Caching.MessagePack;
 using GameCult.Logging;
 using MessagePack;
+using Microsoft.Win32.SafeHandles;
 using NUnit.Framework;
 
 namespace GameCult.Caching.Tests
@@ -422,6 +423,51 @@ namespace GameCult.Caching.Tests
                     File.Delete(commitLock);
             }
         }
+
+        [Test]
+        public void WindowsLockStreamChecksReparseHandleAndLongPaths()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                Assert.Ignore("Windows only");
+
+            var deep = _directory;
+            for (var i = 0; i < 8; i++)
+                deep = Path.Combine(deep, $"segment_{i}_0123456789abcdef0123456789");
+            var extDeep = @"\\?\" + Path.GetFullPath(deep);
+            Directory.CreateDirectory(extDeep);
+            var longLockPath = Path.Combine(deep, "store.cc.lock");
+            Assert.That(longLockPath.Length, Is.GreaterThanOrEqualTo(260));
+            try
+            {
+                using (var stream = CultStoreLinks.OpenLockStream(longLockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1, FileOptions.None))
+                {
+                    Assert.That(stream.SafeFileHandle.IsInvalid, Is.False);
+                }
+
+                // Direct handle-level reparse-point check against an opened NTFS junction SafeFileHandle.
+                var targetDir = Path.Combine(_directory, "handle-target");
+                Directory.CreateDirectory(targetDir);
+                var juncPath = Path.Combine(_directory, "handle-junc.lock");
+                CreateDanglingLink(juncPath, targetDir);
+                const uint GenericRead = 0x80000000;
+                const uint ShareAll = 0x7;
+                const uint OpenExisting = 3;
+                const uint FileFlagOpenReparsePoint = 0x00200000;
+                const uint FileFlagBackupSemantics = 0x02000000;
+                var rawHandle = CreateFileW(@"\\?\" + Path.GetFullPath(juncPath), GenericRead, ShareAll, IntPtr.Zero, OpenExisting, FileFlagOpenReparsePoint | FileFlagBackupSemantics, IntPtr.Zero);
+                Assert.That(rawHandle, Is.Not.EqualTo(new IntPtr(-1)));
+                using var safeHandle = new SafeFileHandle(rawHandle, ownsHandle: true);
+                Assert.That(() => CultStoreLinks.RefuseHandle(safeHandle, juncPath), Throws.TypeOf<CultStoreLinkedException>());
+            }
+            finally
+            {
+                if (Directory.Exists(extDeep))
+                    Directory.Delete(extDeep, recursive: true);
+            }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileW(string fileName, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
 
         [Test]
         public void ReadPersistedRecordRejectsShortSlotsAndNilRequiredFields()
