@@ -858,19 +858,20 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             try
             {
                 held = create
-                    ? new FileStream(
+                    ? CultStoreLinks.OpenLockStream(
                         lockPath,
                         FileMode.OpenOrCreate,
                         FileAccess.ReadWrite,
                         FileShare.None,
                         bufferSize: 1,
                         FileOptions.WriteThrough)
-                    : new FileStream(
+                    : CultStoreLinks.OpenLockStream(
                         lockPath,
                         FileMode.Open,
                         FileAccess.Read,
                         FileShare.ReadWrite | FileShare.Delete,
-                        bufferSize: 1);
+                        bufferSize: 1,
+                        FileOptions.None);
             }
             catch (FileNotFoundException) when (!create)
             {
@@ -883,6 +884,10 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
             catch (UnauthorizedAccessException) when (!create)
             {
                 return null;
+            }
+            catch (CultStoreLinkedException)
+            {
+                throw;
             }
             catch (IOException) when (!wait)
             {

@@ -36,6 +36,7 @@ import {
   assertSeq,
   axisTagCodec,
   bytesBatchCodec,
+  bytesCodec,
   commandResultCodec,
   commandResultDocument,
   cursorIconCodec,
@@ -318,6 +319,14 @@ test("negative wire probes: unknown arm, nil bytes, [1, 2] arrays, depth 257", (
   assert.throws(() => decodeDocumentPayload(validatedDocDocument, documentPayloadFromBytes(arrReq)), /expected bytes, found array/);
   const arrOpt = new Uint8Array([0x93, 0xa2, 0x6f, 0x6b, 0xc4, 0x01, 0x05, 0x92, 0x01, 0x02]);
   assert.throws(() => decodeDocumentPayload(validatedDocDocument, documentPayloadFromBytes(arrOpt)), /expected bytes, found array/);
+
+  // cultgen bytesCodec strictly rejects MessagePack str (while legacy codecs.bytes keeps UTF-8 str compatibility)
+  assert.throws(() => bytesCodec.decode("hello"), /expected bytes, found string/);
+  assert.throws(() => bytesCodec.encode("hello" as unknown as Uint8Array), /expected bytes, found string/);
+  assert.throws(() => validatedPayloadCodec.decode(["ok", "abc", null]), /expected bytes, found string/);
+  const strBytesDoc = documentPayloadFromBytes(msgpackEncode(["ok", "abc", null]));
+  assert.throws(() => decodeDocumentPayload(validatedDocDocument, strBytesDoc), /expected bytes, found string/);
+  assert.deepEqual(codecs.bytes.decode("abc"), new TextEncoder().encode("abc"));
 
   // Depth 257 payload refused
   const depth257 = new Uint8Array(258);

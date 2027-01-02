@@ -163,6 +163,7 @@ fn emit_domain_ts(ir: &NormalizedIr, cfg: &EmitConfig) -> String {
            return {\n\
              get typeName() { return inner.typeName; },\n\
              get valueType() { return inner.valueType; },\n\
+             nonNull: true,\n\
              encode(value) {\n\
                if (value === null || value === undefined) throw new Error(\"expected a present value, found nil\");\n\
                return inner.encode(value as T);\n\
@@ -225,6 +226,7 @@ fn emit_domain_ts(ir: &NormalizedIr, cfg: &EmitConfig) -> String {
            return {\n\
              typeName,\n\
              valueType: inner.valueType,\n\
+             nonNull: inner.nonNull,\n\
              encode: (value) => inner.encode(value),\n\
              decode: (raw) => inner.decode(raw),\n\
            };\n\
@@ -235,8 +237,18 @@ fn emit_domain_ts(ir: &NormalizedIr, cfg: &EmitConfig) -> String {
         "export const bytesCodec: Codec<Uint8Array> = {\n\
            typeName: \"System.ReadOnlyMemory<System.Byte>\",\n\
            valueType: true,\n\
-           encode: (value) => codecs.bytes.encode(value),\n\
-           decode: (raw) => codecs.bytes.decode(raw),\n\
+           encode(value) {\n\
+             if (!(value instanceof Uint8Array)) {\n\
+               return codecs.bytes.encode(value);\n\
+             }\n\
+             return value;\n\
+           },\n\
+           decode(raw) {\n\
+             if (typeof raw === \"string\") {\n\
+               throw new Error(\"expected bytes, found string\");\n\
+             }\n\
+             return codecs.bytes.decode(raw);\n\
+           },\n\
          };\n\n",
     );
 

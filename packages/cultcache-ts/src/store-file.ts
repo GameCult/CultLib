@@ -35,9 +35,10 @@ export class StoreLinkedError extends Error {
 
 /** Refuses a link at the store path (file or directory link; libuv reports Windows junctions as links). Absent is not a link. */
 export async function refuseLinkedStore(storePath: string): Promise<void> {
+  const probePath = process.platform === "win32" ? windowsExtendedPath(storePath) : storePath;
   let linked = false;
   try {
-    linked = (await lstat(storePath)).isSymbolicLink();
+    linked = (await lstat(probePath)).isSymbolicLink();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
       throw error;
@@ -253,6 +254,8 @@ const SHARE_READ_WRITE_DELETE = 0x7;
 const OPEN_EXISTING = 3;
 const OPEN_ALWAYS = 4;
 const FILE_ATTRIBUTE_NORMAL = 0x80;
+const FILE_ATTRIBUTE_REPARSE_POINT = 0x0400;
+const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
 const LOCKFILE_EXCLUSIVE_FAIL_IMMEDIATELY = 0x3;
 const FILE_RENAME_INFO_EX = 22;
 const RENAME_REPLACE_POSIX = 0x3;
@@ -262,7 +265,8 @@ const LOCK_UN = 8;
 const EINTR = 4;
 
 type Kernel32 = {
-  createFile(path: string, access: number, share: number, disposition: number): number;
+  createFile(path: string, access: number, share: number, disposition: number, flags?: number): number;
+  fileAttributes(handle: number): number | undefined;
   lockFileEx(handle: number): boolean;
   unlockFileEx(handle: number): void;
   closeHandle(handle: number): void;
@@ -300,12 +304,19 @@ function loadKernel32(): Kernel32 {
   const setFileInformationByHandle = lib.func(
     "int SetFileInformationByHandle(intptr_t handle, int infoClass, void *info, uint32_t size)",
   );
+  const getFileInformationByHandle = lib.func(
+    "int GetFileInformationByHandle(intptr_t handle, void *info)",
+  );
   const moveFileExW = lib.func("int MoveFileExW(str16 existing, str16 destination, uint32_t flags)");
   const getLastError = lib.func("uint32_t GetLastError()");
 
   kernel32Cache = {
-    createFile: (path, access, share, disposition) =>
-      Number(createFileW(path, access, share, null, disposition, FILE_ATTRIBUTE_NORMAL, null)),
+    createFile: (path, access, share, disposition, flags = FILE_ATTRIBUTE_NORMAL) =>
+      Number(createFileW(path, access, share, null, disposition, flags, null)),
+    fileAttributes: (handle) => {
+      const info = Buffer.alloc(52);
+      return getFileInformationByHandle(handle, info) !== 0 ? info.readUInt32LE(0) : undefined;
+    },
     lockFileEx: (handle) => lockFileEx(handle, LOCKFILE_EXCLUSIVE_FAIL_IMMEDIATELY, 0, 0xffffffff, 0xffffffff, Buffer.alloc(32)) !== 0,
     unlockFileEx: (handle) => {
       unlockFileEx(handle, 0, 0xffffffff, 0xffffffff, Buffer.alloc(32));
@@ -380,8 +391,9 @@ export function windowsKernel(): ReplaceKernel {
 }
 
 function refuseLinkedSync(targetPath: string): void {
+  const probePath = process.platform === "win32" ? windowsExtendedPath(targetPath) : targetPath;
   try {
-    if (lstatSync(targetPath).isSymbolicLink()) {
+    if (lstatSync(probePath).isSymbolicLink()) {
       throw new StoreLinkedError(targetPath);
     }
   } catch (error) {
@@ -394,15 +406,35 @@ function refuseLinkedSync(targetPath: string): void {
 function tryLockWindows(lockPath: string): (() => void) | undefined {
   refuseLinkedSync(lockPath);
   const k = loadKernel32();
-  const handle = k.createFile(lockPath, GENERIC_READ_WRITE, SHARE_READ_WRITE_DELETE, OPEN_ALWAYS);
+  const handle = k.createFile(
+    windowsExtendedPath(lockPath),
+    GENERIC_READ_WRITE,
+    SHARE_READ_WRITE_DELETE,
+    OPEN_ALWAYS,
+    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+  );
   if (handle === INVALID_HANDLE_VALUE) {
     const code = k.lastError();
     if (code === ERROR_SHARING_VIOLATION) {
       // A C# holder opened the lock file share-none.
       return undefined;
     }
+    if (code === ERROR_ACCESS_DENIED) {
+      refuseLinkedSync(lockPath);
+    }
 
     throw new Error(`CultCache could not open the store lock ${lockPath}: Win32 error ${code}.`);
+  }
+
+  const attributes = k.fileAttributes(handle);
+  if (attributes === undefined) {
+    const code = k.lastError();
+    k.closeHandle(handle);
+    throw new Error(`CultCache could not inspect the store lock ${lockPath}: Win32 error ${code}.`);
+  }
+  if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) !== 0) {
+    k.closeHandle(handle);
+    throw new StoreLinkedError(lockPath);
   }
 
   if (!k.lockFileEx(handle)) {

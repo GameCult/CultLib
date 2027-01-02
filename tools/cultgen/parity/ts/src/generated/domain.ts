@@ -5,6 +5,7 @@ export function present<T>(inner: Codec<T>): Codec<NonNullable<T>> {
 return {
 get typeName() { return inner.typeName; },
 get valueType() { return inner.valueType; },
+nonNull: true,
 encode(value) {
 if (value === null || value === undefined) throw new Error("expected a present value, found nil");
 return inner.encode(value as T);
@@ -59,6 +60,7 @@ export function withTypeName<T>(inner: Codec<T>, typeName: string): Codec<T> {
 return {
 typeName,
 valueType: inner.valueType,
+nonNull: inner.nonNull,
 encode: (value) => inner.encode(value),
 decode: (raw) => inner.decode(raw),
 };
@@ -67,8 +69,18 @@ decode: (raw) => inner.decode(raw),
 export const bytesCodec: Codec<Uint8Array> = {
 typeName: "System.ReadOnlyMemory<System.Byte>",
 valueType: true,
-encode: (value) => codecs.bytes.encode(value),
-decode: (raw) => codecs.bytes.decode(raw),
+encode(value) {
+if (!(value instanceof Uint8Array)) {
+return codecs.bytes.encode(value);
+}
+return value;
+},
+decode(raw) {
+if (typeof raw === "string") {
+throw new Error("expected bytes, found string");
+}
+return codecs.bytes.decode(raw);
+},
 };
 
 export const uint8: Codec<number> = {

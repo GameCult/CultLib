@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using GameCult.Caching.MessagePack;
 using GameCult.Logging;
 using MessagePack;
+using Microsoft.Win32.SafeHandles;
 using NUnit.Framework;
 
 namespace GameCult.Caching.Tests
@@ -422,6 +423,101 @@ namespace GameCult.Caching.Tests
                     File.Delete(commitLock);
             }
         }
+
+        [Test]
+        public void WindowsLockStreamChecksReparseHandleAndLongPaths()
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                Assert.Ignore("Windows only");
+
+            var deep = _directory;
+            for (var i = 0; i < 8; i++)
+                deep = Path.Combine(deep, $"segment_{i}_0123456789abcdef0123456789");
+            var extDeep = @"\\?\" + Path.GetFullPath(deep);
+            Directory.CreateDirectory(extDeep);
+            var longLockPath = Path.Combine(deep, "store.cc.lock");
+            Assert.That(longLockPath.Length, Is.GreaterThanOrEqualTo(260));
+            try
+            {
+                using (var stream = CultStoreLinks.OpenLockStream(longLockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1, FileOptions.None))
+                {
+                    Assert.That(stream.SafeFileHandle.IsInvalid, Is.False);
+                }
+
+                // Direct handle-level reparse-point check against an opened NTFS junction SafeFileHandle.
+                var targetDir = Path.Combine(_directory, "handle-target");
+                Directory.CreateDirectory(targetDir);
+                var juncPath = Path.Combine(_directory, "handle-junc.lock");
+                CreateDanglingLink(juncPath, targetDir);
+                const uint GenericRead = 0x80000000;
+                const uint ShareAll = 0x7;
+                const uint OpenExisting = 3;
+                const uint FileFlagOpenReparsePoint = 0x00200000;
+                const uint FileFlagBackupSemantics = 0x02000000;
+                var rawHandle = CreateFileW(@"\\?\" + Path.GetFullPath(juncPath), GenericRead, ShareAll, IntPtr.Zero, OpenExisting, FileFlagOpenReparsePoint | FileFlagBackupSemantics, IntPtr.Zero);
+                Assert.That(rawHandle, Is.Not.EqualTo(new IntPtr(-1)));
+                using var safeHandle = new SafeFileHandle(rawHandle, ownsHandle: true);
+                Assert.That(() => CultStoreLinks.RefuseHandle(safeHandle, juncPath), Throws.TypeOf<CultStoreLinkedException>());
+
+                // Long-path (>=260 chars) junction must be caught by CultStoreLinks.Refuse / IsLink / OpenLockStream
+                // and CultStoreLinkedException must propagate out of IsLockHeld, AcquireLock, and AcquireCommitLease.
+                var longJuncPath = Path.Combine(deep, "junc.cc.lock");
+                CreateDanglingLink(longJuncPath, targetDir);
+                try
+                {
+                    Assert.That(CultStoreLinks.IsLink(longJuncPath), Is.True);
+                    Assert.That(() => CultStoreLinks.Refuse(longJuncPath), Throws.TypeOf<CultStoreLinkedException>());
+                    Assert.That(
+                        () => CultStoreLinks.OpenLockStream(longJuncPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1, FileOptions.None),
+                        Throws.TypeOf<CultStoreLinkedException>());
+                }
+                finally
+                {
+                    var extJunc = @"\\?\" + Path.GetFullPath(longJuncPath);
+                    if (Directory.Exists(extJunc))
+                        Directory.Delete(extJunc, false);
+                }
+
+                var isLockHeld = typeof(SingleFileMessagePackBackingStore).BaseType!.GetMethod("IsLockHeld", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+                var heldEx = Assert.Throws<System.Reflection.TargetInvocationException>(() => isLockHeld.Invoke(null, new object[] { juncPath }))!;
+                Assert.That(heldEx.InnerException, Is.TypeOf<CultStoreLinkedException>());
+
+                var singleStorePath = Path.Combine(_directory, "junc-caller.cc");
+                CreateDanglingLink(singleStorePath + ".lock", targetDir);
+                using (var sfStore = new SingleFileMessagePackBackingStore(singleStorePath))
+                {
+                    var acquireLock = typeof(SingleFileMessagePackBackingStore).BaseType!.GetMethod("AcquireLock", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                    var acqEx = Assert.Throws<System.Reflection.TargetInvocationException>(() => acquireLock.Invoke(sfStore, new object[] { false }))!;
+                    Assert.That(acqEx.InnerException, Is.TypeOf<CultStoreLinkedException>());
+                }
+
+                var dirManifest = Path.Combine(_directory, "junc-dir-caller.cc");
+                var recordsDir = DirectoryMessagePackBackingStore.DefaultRecordDirectoryPath(dirManifest);
+                Directory.CreateDirectory(recordsDir);
+                var commitLockPath = Path.Combine(recordsDir, ".commit.lock");
+                CreateDanglingLink(commitLockPath, targetDir);
+                try
+                {
+                    using var dirStore = new DirectoryMessagePackBackingStore(dirManifest, recordsDir);
+                    var acquireLease = typeof(DirectoryMessagePackBackingStore).GetMethod("AcquireCommitLease", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                    var leaseEx = Assert.Throws<System.Reflection.TargetInvocationException>(() => acquireLease.Invoke(dirStore, new object[] { false, false }))!;
+                    Assert.That(leaseEx.InnerException, Is.TypeOf<CultStoreLinkedException>());
+                }
+                finally
+                {
+                    if (Directory.Exists(commitLockPath))
+                        Directory.Delete(commitLockPath, false);
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(extDeep))
+                    Directory.Delete(extDeep, recursive: true);
+            }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateFileW(string fileName, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
 
         [Test]
         public void ReadPersistedRecordRejectsShortSlotsAndNilRequiredFields()

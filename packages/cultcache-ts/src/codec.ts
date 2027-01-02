@@ -12,6 +12,8 @@ export interface Codec<TValue> {
   readonly typeName?: string;
   // True for a type the reference makes Nullable<T> when the slot may be nil (int, long, float, double, bool).
   readonly valueType?: boolean;
+  // True when a slot must never be nil (e.g. wrapped by present(...)): slots() will not short-circuit null.
+  readonly nonNull?: boolean;
 }
 
 export interface SlotsCodec<TValue extends object> extends Codec<TValue> {
@@ -172,12 +174,31 @@ export function nullable<TValue>(inner: Codec<TValue>): Codec<TValue | null> {
   };
 }
 
+export function present<TValue>(inner: Codec<TValue>): Codec<NonNullable<TValue>> {
+  return {
+    get typeName() { return inner.typeName; },
+    get valueType() { return inner.valueType; },
+    nonNull: true,
+    encode(value) {
+      if (value === null || value === undefined) throw new Error("expected a present value, found nil");
+      return inner.encode(value as TValue);
+    },
+    decode(raw) {
+      if (raw === null || raw === undefined) throw new Error("expected a present value, found nil");
+      const decoded = inner.decode(raw);
+      if (decoded === null || decoded === undefined) throw new Error("expected a present value, found nil");
+      return decoded as NonNullable<TValue>;
+    },
+  };
+}
+
 export function lazy<TValue>(get: () => Codec<TValue>): Codec<TValue> {
   let resolved: Codec<TValue> | undefined;
   const codec = () => (resolved ??= get());
   return {
     get typeName() { return codec().typeName; },
     get valueType() { return codec().valueType; },
+    get nonNull() { return codec().nonNull; },
     encode: (value) => codec().encode(value),
     decode: (raw) => codec().decode(raw),
   };
@@ -332,7 +353,7 @@ export function slots<TValue extends object>(spec: SlotsSpec<TValue>, typeName?:
       const out: unknown[] = new Array(length).fill(null);
       for (const field of fields) {
         const member = (value as Record<string, unknown>)[field.name];
-        out[field.key] = member === null && !field.codec.valueType
+        out[field.key] = member === null && !field.codec.valueType && !field.codec.nonNull
           ? null
           : at(`${field.name} (slot ${field.key})`, () => field.codec.encode(member));
       }
@@ -352,7 +373,7 @@ export function slots<TValue extends object>(spec: SlotsSpec<TValue>, typeName?:
         }
         const value = !present
           ? defaultOf(field)
-          : input[field.key] === null && !field.codec.valueType
+          : input[field.key] === null && !field.codec.valueType && !field.codec.nonNull
             ? null
             : at(`${field.name} (slot ${field.key})`, () => nested(() => field.codec.decode(input[field.key])));
         Object.defineProperty(out, field.name, {

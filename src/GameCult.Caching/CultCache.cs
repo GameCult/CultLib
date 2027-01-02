@@ -5421,7 +5421,7 @@ namespace GameCult.Caching
                 return false;
             try
             {
-                using var probe = new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var probe = CultStoreLinks.OpenLockStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 1, FileOptions.None);
                 if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                 {
                     var overlapped = new NativeOverlapped();
@@ -5444,6 +5444,10 @@ namespace GameCult.Caching
             catch (UnauthorizedAccessException)
             {
                 return false;
+            }
+            catch (CultStoreLinkedException)
+            {
+                throw;
             }
             catch (IOException)
             {
@@ -5474,7 +5478,11 @@ namespace GameCult.Caching
                 FileStream held;
                 try
                 {
-                    held = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1);
+                    held = CultStoreLinks.OpenLockStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1, FileOptions.None);
+                }
+                catch (CultStoreLinkedException)
+                {
+                    throw;
                 }
                 catch (IOException) when (!wait)
                 {

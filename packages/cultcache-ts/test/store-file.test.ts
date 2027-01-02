@@ -1016,6 +1016,13 @@ test("windowsKernel.renamePosix succeeds on long (>260 char) paths and readStore
     assert.equal(code, 0);
     assert.deepEqual([...(await readFile(`\\\\?\\${resolve(dest)}`))], [7, 8]);
 
+    // Extended-path lock acquisition (>=260 chars) succeeds cleanly via \\?\ CreateFileW
+    let lockedLongPath = false;
+    await withStoreWriteLock(dest, async () => {
+      lockedLongPath = true;
+    });
+    assert.equal(lockedLongPath, true);
+
     // Transient ENOENT while .lock exists: restore store asynchronously from a worker thread
     const transientStore = join(directory, "transient.cc");
     await writeFile(`${transientStore}.lock`, "");

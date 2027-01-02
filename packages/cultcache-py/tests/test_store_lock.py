@@ -238,6 +238,41 @@ class StagedWriteTests(unittest.TestCase):
         finally:
             t.join()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_windows_extended_lock_path_and_reparse_handle_check(self) -> None:
+        deep = self.dir
+        for i in range(8):
+            deep = deep / f"segment_{i}_0123456789abcdef0123456789"
+        os.makedirs(stores._windows_extended_path(str(deep)), exist_ok=True)
+        dest = deep / "store.cc"
+        self.assertGreaterEqual(len(str(dest)), 260)
+
+        entered_long_lock = False
+        with store_write_lock(dest):
+            entered_long_lock = True
+        self.assertTrue(entered_long_lock)
+
+        import ctypes
+        calls: list[tuple[str, int]] = []
+        closed: list[int] = []
+        fake_kernel = mock.MagicMock()
+        fake_kernel.CreateFileW.side_effect = lambda path, access, share, sec, disp, flags, tmpl: (
+            calls.append((path, flags)),
+            1234,
+        )[1]
+        def fake_get_info(handle: int, buf: ctypes.Array[ctypes.c_char]) -> int:
+            buf[0:4] = (0x0400).to_bytes(4, "little")  # FILE_ATTRIBUTE_REPARSE_POINT
+            return 1
+        fake_kernel.GetFileInformationByHandle.side_effect = fake_get_info
+        fake_kernel.CloseHandle.side_effect = lambda handle: closed.append(handle)
+        with mock.patch.object(ctypes, "WinDLL", return_value=fake_kernel):
+            with self.assertRaises(StoreLinkedError):
+                stores._try_lock_windows(dest)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][0].startswith("\\\\?\\"))
+        self.assertTrue(calls[0][1] & 0x00200000)
+        self.assertEqual(closed, [1234])
+
 
 if __name__ == "__main__":
     unittest.main()
