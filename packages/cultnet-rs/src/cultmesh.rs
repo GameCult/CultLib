@@ -265,7 +265,13 @@ impl CultMeshHmacAuthorityLeaseVerifier {
         for (issuer, key) in keys_by_issuer {
             let issuer = issuer.into();
             require_non_empty(&issuer, "issuer")?;
-            map.insert(issuer, Zeroizing::new(key.as_ref().to_vec()));
+            let secret = key.as_ref();
+            if secret.is_empty() || secret.iter().all(|byte| byte.is_ascii_whitespace()) {
+                return Err(anyhow!(
+                    "CultMesh HMAC authority lease secret for issuer '{issuer}' must not be empty or whitespace-only"
+                ));
+            }
+            map.insert(issuer, Zeroizing::new(secret.to_vec()));
         }
         Ok(Self {
             keys_by_issuer: map,
@@ -294,20 +300,36 @@ impl CultMeshHmacAuthorityLeaseVerifier {
 
 impl CultMeshAuthorityLeaseVerifier for CultMeshHmacAuthorityLeaseVerifier {
     fn verify(&self, lease: &CultMeshAuthorityLease) -> bool {
-        let Some(signature) = lease
+        let Some(encoded_tag) = lease
             .signature
             .as_deref()
-            .filter(|sig| !sig.trim().is_empty())
+            .and_then(|sig| sig.strip_prefix("hmac-sha256:"))
         else {
             return false;
         };
-        let Ok(expected) = self.sign(lease) else {
+        let Ok(decoded_tag) = URL_SAFE_NO_PAD.decode(encoded_tag) else {
             return false;
         };
-        crate::security::constant_time_eq(signature.as_bytes(), expected.as_bytes())
+        let issuer = lease.issuer_runtime_id.as_deref().unwrap_or("local");
+        let Some(key) = self.keys_by_issuer.get(issuer) else {
+            return false;
+        };
+        let Ok(payload) = lease.signature_payload() else {
+            return false;
+        };
+        let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(key.as_slice()) else {
+            return false;
+        };
+        mac.update(&payload);
+        mac.verify_slice(&decoded_tag).is_ok()
     }
 }
 
+/// Fail-closed authority lease catalog.
+///
+/// Monotonic `authority_epoch` is tracked per `(verse_id, peer_id)` scope to match
+/// C#/TS/Kotlin/Python parity. When rotating or taking over a peer with a new lease,
+/// explicitly call `revoke(old_lease_id)` (or advance `authority_epoch`).
 #[derive(Clone)]
 pub struct CultMeshAuthorityLeaseCatalog {
     leases: BTreeMap<String, CultMeshAuthorityLease>,
@@ -385,9 +407,13 @@ impl CultMeshAuthorityLeaseCatalog {
 
     pub fn revoke(&mut self, lease_id: &str) -> Result<bool> {
         require_non_empty(lease_id, "lease_id")?;
-        let existed = self.leases.contains_key(lease_id);
         self.revoked_lease_ids.insert(lease_id.to_string());
-        Ok(existed)
+        if let Some(lease) = self.leases.get_mut(lease_id) {
+            lease.revoked = true;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn is_revoked(&self, lease_id: &str) -> bool {
@@ -435,9 +461,12 @@ impl CultMeshAuthorityLeaseCatalog {
             ));
         }
 
-        if !self.allow_unsigned_local_leases && lease.authority_epoch.is_none() {
+        let require_epoch = self.verifier.is_some()
+            || self.require_verified_signatures
+            || !self.allow_unsigned_local_leases;
+        if require_epoch && lease.authority_epoch.is_none() {
             return Err(anyhow!(
-                "CultMesh authority lease requires authority_epoch unless unsigned local leases are enabled"
+                "CultMesh authority lease requires authority_epoch unless unsigned local leases are enabled without signature verification"
             ));
         }
 
@@ -525,7 +554,10 @@ impl CultMeshAuthorityLeaseCatalog {
         {
             return false;
         }
-        if !self.allow_unsigned_local_leases && lease.authority_epoch.is_none() {
+        let require_epoch = self.verifier.is_some()
+            || self.require_verified_signatures
+            || !self.allow_unsigned_local_leases;
+        if require_epoch && lease.authority_epoch.is_none() {
             return false;
         }
         if let Some(verifier) = &self.verifier {
@@ -1265,9 +1297,10 @@ mod tests {
         })?;
         assert!(catalog.upsert(rebound).is_err());
 
-        // Revoking lease_e2 fails closed in is_authorized and blocks re-upsert via tombstone.
+        // Revoking lease_e2 fails closed in is_authorized, marks stored lease revoked=true, and blocks re-upsert via tombstone.
         assert!(catalog.revoke("lease:peer-1-e2")?);
         assert!(catalog.is_revoked("lease:peer-1-e2"));
+        assert!(catalog.get("lease:peer-1-e2").expect("lease remains inspectable").revoked);
         assert!(!catalog.is_authorized(&peer_v2, "shard-primary", Some("players"), now));
         let reissued_same_id = verifier.issue(CultMeshAuthorityLease {
             lease_id: "lease:peer-1-e2".to_string(),
@@ -1275,6 +1308,57 @@ mod tests {
             ..sample_unsigned_lease(now - Duration::minutes(1))
         })?;
         assert!(catalog.upsert(reissued_same_id).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn negative_verifier_and_revocation_edge_cases_fail_closed() -> Result<()> {
+        // 1. Empty / whitespace-only issuer secrets are rejected.
+        assert!(CultMeshHmacAuthorityLeaseVerifier::new([("odin", "")]).is_err());
+        assert!(CultMeshHmacAuthorityLeaseVerifier::new([("odin", "   \t\r\n")]).is_err());
+
+        let now = Utc::now();
+        let verifier = CultMeshHmacAuthorityLeaseVerifier::new([("odin", "valid-secret")])?;
+        let valid = verifier.issue(sample_unsigned_lease(now - Duration::minutes(1)))?;
+        let valid_sig = valid.signature.as_ref().unwrap();
+        let tag_only = valid_sig.strip_prefix("hmac-sha256:").unwrap();
+
+        // 2. Uppercase prefix, padded base64, and whitespace-padded signatures are rejected.
+        let mut upper_prefix = valid.clone();
+        upper_prefix.signature = Some(format!("HMAC-SHA256:{tag_only}"));
+        assert!(!verifier.verify(&upper_prefix));
+
+        let mut base64_padded = valid.clone();
+        base64_padded.signature = Some(format!("{valid_sig}="));
+        assert!(!verifier.verify(&base64_padded));
+
+        let mut trailing_ws = valid.clone();
+        trailing_ws.signature = Some(format!("{valid_sig} "));
+        assert!(!verifier.verify(&trailing_ws));
+
+        let mut leading_ws = valid.clone();
+        leading_ws.signature = Some(format!(" {valid_sig}"));
+        assert!(!verifier.verify(&leading_ws));
+
+        // 3. Whitespace-only lease_id to revoke() fails; revoking an unknown lease_id returns Ok(false)
+        //    and blocks any subsequent upsert of that lease_id.
+        let mut catalog = CultMesh::create_verified_authority_lease_catalog(verifier.clone());
+        assert!(catalog.revoke("   ").is_err());
+        assert!(!catalog.revoke("lease:peer-1")?);
+        assert!(catalog.is_revoked("lease:peer-1"));
+        assert!(catalog.upsert(valid).is_err());
+
+        // 4. with_verifier(v).with_allow_unsigned_local_leases(true) still enforces authority_epoch.
+        let mut verified_with_allow_unsigned =
+            CultMeshAuthorityLeaseCatalog::with_verifier(verifier.clone())
+                .with_allow_unsigned_local_leases(true);
+        let no_epoch = verifier.issue(CultMeshAuthorityLease {
+            lease_id: "lease:no-epoch".to_string(),
+            authority_epoch: None,
+            ..sample_unsigned_lease(now - Duration::minutes(1))
+        })?;
+        assert!(verified_with_allow_unsigned.upsert(no_epoch).is_err());
 
         Ok(())
     }

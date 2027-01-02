@@ -178,8 +178,8 @@ contact and authority ergonomics:
 
 ```rust
 use cultnet_rs::{
-    CultMesh, CultMeshAuthorityLease, CultMeshPeerCard, CultMeshRudpClientOptions,
-    CultMeshRudpSocketOptions, CultNetMessage, CultNetSchemaKind,
+    CultMesh, CultMeshAuthorityLease, CultMeshHmacAuthorityLeaseVerifier, CultMeshPeerCard,
+    CultMeshRudpClientOptions, CultMeshRudpSocketOptions, CultNetMessage, CultNetSchemaKind,
 };
 use chrono::{Duration, Utc};
 
@@ -207,18 +207,22 @@ let peer = CultMeshPeerCard::new(
 
 let now = Utc::now();
 let mut peers = CultMesh::create_peer_catalog();
-let mut leases = CultMesh::create_authority_lease_catalog();
+let verifier = CultMeshHmacAuthorityLeaseVerifier::new([("odin", "shared-lease-secret")])?;
+let mut leases = CultMesh::create_verified_authority_lease_catalog(verifier.clone());
 peers.upsert(peer.clone())?;
-leases.upsert(CultMeshAuthorityLease {
+leases.upsert(verifier.issue(CultMeshAuthorityLease {
     lease_id: "lease:rust-server".to_string(),
     verse_id: "local".to_string(),
     peer_id: "rust-server".to_string(),
     roles: vec!["schema".to_string()],
     shard_ids: Vec::new(),
-    issuer_runtime_id: None,
+    issuer_runtime_id: Some("odin".to_string()),
     valid_from: now - Duration::minutes(1),
     expires_at: now + Duration::minutes(1),
-})?;
+    authority_epoch: Some(1),
+    signature: None,
+    revoked: false,
+})?)?;
 
 let mut client = CultMesh::connect_rudp_client_for_authorized_peer(
     "rust-client",
