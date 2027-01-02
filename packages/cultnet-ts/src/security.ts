@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, 
 
 const NONCE_LENGTH = 12;
 const TAG_LENGTH = 16;
+const FIELD_NONCE_SALT = Buffer.from("cultnet.field-nonce.v1", "utf8");
 
 export class CultNetClientSecurityOptions {
   readonly #encryptionKey: Buffer;
@@ -102,6 +103,17 @@ export interface ValidatedCultNetSessionToken {
 export const CultNetSecret = {
   newNonce(): Uint8Array {
     return randomBytes(NONCE_LENGTH);
+  },
+
+  deriveFieldNonce(masterNonce: Uint8Array, domain: string): Uint8Array {
+    const master = validateNonce(masterNonce);
+    if (!domain || domain.length === 0) {
+      throw new Error("Domain must be provided.");
+    }
+
+    const prk = hmacSha256(FIELD_NONCE_SALT, master);
+    const okm = hmacSha256(prk, Buffer.from(domain, "utf8"));
+    return Uint8Array.from(okm.subarray(0, NONCE_LENGTH));
   },
 
   encryptString(
@@ -206,17 +218,31 @@ export const CultNetSecret = {
       }
 
       const [userId, expiresAtUnix] = payloadParts;
-      const expiresAtSeconds = Number.parseInt(expiresAtUnix, 10);
-      if (!Number.isFinite(expiresAtSeconds)) {
-        return null;
-      }
-      const sessionVersion = payloadParts.length === 3 ? Number.parseInt(payloadParts[2]!, 10) : 0;
-      if (!Number.isFinite(sessionVersion)) {
+      if (!userId || userId.length === 0 || !/^\d+$/u.test(expiresAtUnix)) {
         return null;
       }
 
-      const expiresAtUtc = new Date(expiresAtSeconds * 1000);
-      if (expiresAtUtc.getTime() <= Date.now()) {
+      const expiresAtSeconds = Number(expiresAtUnix);
+      if (!Number.isSafeInteger(expiresAtSeconds)) {
+        return null;
+      }
+
+      let sessionVersion = 0;
+      if (payloadParts.length === 3) {
+        const rawVersion = payloadParts[2]!;
+        if (!/^\d+$/u.test(rawVersion)) {
+          return null;
+        }
+        sessionVersion = Number(rawVersion);
+        if (!Number.isSafeInteger(sessionVersion)) {
+          return null;
+        }
+      }
+
+      const expiresAtMs = expiresAtSeconds * 1000;
+      const expiresAtUtc = new Date(expiresAtMs);
+      const expiresAtTime = expiresAtUtc.getTime();
+      if (!Number.isFinite(expiresAtMs) || Number.isNaN(expiresAtTime) || expiresAtTime <= Date.now()) {
         return null;
       }
 
@@ -274,6 +300,10 @@ function toBase64Url(input: Uint8Array): string {
 }
 
 function fromBase64Url(input: string): Buffer {
+  if (!input || input.length % 4 === 1 || !/^[A-Za-z0-9_-]+$/u.test(input)) {
+    throw new Error("Invalid base64url data.");
+  }
+
   const normalized = input
     .replace(/-/g, "+")
     .replace(/_/g, "/");

@@ -295,6 +295,7 @@ namespace GameCult.Networking
                 var payloadParts = payload.Split('|');
                 if ((payloadParts.Length != 2 && payloadParts.Length != 3) ||
                     !Guid.TryParseExact(payloadParts[0], "N", out userId) ||
+                    !IsAsciiDigitsOnly(payloadParts[1]) ||
                     !long.TryParse(payloadParts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var expiryUnixSeconds))
                 {
                     userId = Guid.Empty;
@@ -302,7 +303,8 @@ namespace GameCult.Networking
                 }
 
                 if (payloadParts.Length == 3 &&
-                    !long.TryParse(payloadParts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out sessionVersion))
+                    (!IsAsciiDigitsOnly(payloadParts[2]) ||
+                     !long.TryParse(payloadParts[2], NumberStyles.None, CultureInfo.InvariantCulture, out sessionVersion)))
                 {
                     userId = Guid.Empty;
                     expiresAtUtc = DateTimeOffset.MinValue;
@@ -313,13 +315,32 @@ namespace GameCult.Networking
                 expiresAtUtc = DateTimeOffset.FromUnixTimeSeconds(expiryUnixSeconds);
                 return expiresAtUtc > DateTimeOffset.UtcNow;
             }
-            catch (FormatException)
+            catch (Exception ex) when (ex is FormatException or ArgumentOutOfRangeException)
             {
                 userId = Guid.Empty;
                 expiresAtUtc = DateTimeOffset.MinValue;
                 sessionVersion = 0;
                 return false;
             }
+        }
+
+        private static bool IsAsciiDigitsOnly(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return false;
+            }
+
+            for (var i = 0; i < value.Length; i++)
+            {
+                var c = value[i];
+                if (c < '0' || c > '9')
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private static string ToBase64Url(byte[] bytes)
@@ -332,6 +353,25 @@ namespace GameCult.Networking
 
         private static byte[] FromBase64Url(string input)
         {
+            if (string.IsNullOrEmpty(input) || input.Length % 4 == 1)
+            {
+                throw new FormatException("Invalid base64url token segment.");
+            }
+
+            for (var i = 0; i < input.Length; i++)
+            {
+                var c = input[i];
+                var isValid = (c >= 'A' && c <= 'Z') ||
+                              (c >= 'a' && c <= 'z') ||
+                              (c >= '0' && c <= '9') ||
+                              c == '-' ||
+                              c == '_';
+                if (!isValid)
+                {
+                    throw new FormatException("Invalid base64url character.");
+                }
+            }
+
             var padded = input
                 .Replace('-', '+')
                 .Replace('_', '/');

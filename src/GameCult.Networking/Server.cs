@@ -43,6 +43,9 @@ namespace GameCult.Networking
         private readonly ConcurrentDictionary<Type, Delegate> _cultNetServerPeerMessageDelegates = new();
         private readonly ConcurrentDictionary<Delegate, Delegate> _cultNetSchemaPeerAdapters = new();
         private readonly ConcurrentDictionary<long, User> _users = new();
+        private readonly System.Threading.SemaphoreSlim[] _playerSessionGates = Enumerable.Range(0, 64)
+            .Select(_ => new System.Threading.SemaphoreSlim(1, 1))
+            .ToArray();
         private readonly RateLimiterTable _connectionLimiter = new(MaxConnectionAttemptsPerMinute, MaxTrackedRateLimitIps);
         private readonly RateLimiterTable _authLimiter = new(MaxLoginAttemptsPerMinute, MaxTrackedRateLimitIps);
         private readonly IDisposable _cleanupSubscription;
@@ -563,8 +566,16 @@ namespace GameCult.Networking
             listener.PeerDisconnectedEvent += (peer, info) =>
             {
                 Logger.LogInfo($"User Disconnected: {peer.Address}");
-                var context = GetPeerContext(peer);
-                _users.TryRemove(peer.Id, out _);
+                CultNetServerPeer context;
+                if (_users.TryRemove(peer.Id, out var removedUser))
+                {
+                    removedUser.Disconnected = true;
+                    context = new CultNetServerPeer(peer, removedUser.Transport ?? new LiteNetLibTransportConnection(peer));
+                }
+                else
+                {
+                    context = new CultNetServerPeer(peer, new LiteNetLibTransportConnection(peer));
+                }
                 PeerDisconnected?.Invoke(context);
             };
 
@@ -580,8 +591,17 @@ namespace GameCult.Networking
             {
                 try
                 {
+                    if (peer.ConnectionState != ConnectionState.Connected)
+                    {
+                        return;
+                    }
+
                     var bytes = reader.GetRemainingBytes();
-                    var user = _users.GetOrAdd(peer.Id, _ => new User { Peer = peer, Transport = new LiteNetLibTransportConnection(peer) });
+                    var user = TryAdmitReceiveUser(peer);
+                    if (user == null)
+                    {
+                        return;
+                    }
                     user.Transport ??= new LiteNetLibTransportConnection(peer);
                     var transport = user.Transport;
                     var frame = transport.Receive(bytes);
@@ -626,7 +646,7 @@ namespace GameCult.Networking
                     {
                         if (IsVerified(user))
                         {
-                            await SendSessionTokenAsync(peer, user.PlayerId).ConfigureAwait(false);
+                            await SendSessionTokenAsync(peer, user, user.PlayerId, expectedSessionVersion: user.SessionVersion).ConfigureAwait(false);
                             return;
                         }
 
@@ -660,8 +680,11 @@ namespace GameCult.Networking
                             Logger.LogWarning($"No listener for {message.GetType().Name}");
                         }
 
-                        user.SessionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
                         await RefreshSessionIfNeededAsync(peer, user).ConfigureAwait(false);
+                        if (IsVerified(user))
+                        {
+                            user.SessionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
+                        }
                     }
                     else
                     {
@@ -719,8 +742,11 @@ namespace GameCult.Networking
             {
                 if (IsVerified(user))
                 {
-                    user.SessionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
                     await RefreshSessionIfNeededAsync(peer, user).ConfigureAwait(false);
+                    if (IsVerified(user))
+                    {
+                        user.SessionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
+                    }
                 }
             }
             else
@@ -821,8 +847,11 @@ namespace GameCult.Networking
             };
 
             await _database.AddAsync(newUserData).ConfigureAwait(false);
-            AttachUser(user, newUserData.PlayerId);
-            await SendSessionTokenAsync(peer, newUserData).ConfigureAwait(false);
+            if (!IsActiveUser(peer, user))
+            {
+                return;
+            }
+            await SendSessionTokenAsync(peer, user, newUserData).ConfigureAwait(false);
         }
 
         private async Task HandleVerifyAsync(NetPeer peer, User user, VerifyMessage verify)
@@ -857,8 +886,11 @@ namespace GameCult.Networking
                 return;
             }
 
-            AttachUser(user, playerId);
-            await SendSessionTokenAsync(peer, player).ConfigureAwait(false);
+            if (!IsActiveUser(peer, user))
+            {
+                return;
+            }
+            await SendSessionTokenAsync(peer, user, player, expectedSessionVersion: sessionVersion).ConfigureAwait(false);
         }
 
         private async Task HandleLoginAsync(NetPeer peer, User user, LoginMessage login)
@@ -900,18 +932,58 @@ namespace GameCult.Networking
                 return;
             }
 
-            AttachUser(user, userData.PlayerId);
-            await SendSessionTokenAsync(peer, userData).ConfigureAwait(false);
+            if (!IsActiveUser(peer, user))
+            {
+                return;
+            }
+            await SendSessionTokenAsync(peer, user, userData).ConfigureAwait(false);
         }
 
-        private bool IsVerified(User? user) =>
-            user != null &&
-            user.PlayerId != Guid.Empty &&
-            user.SessionExpiresAt > DateTimeOffset.UtcNow &&
-            _database.GetByIndex<PlayerData>("PlayerId", user.PlayerId.ToString("D")) != null;
+        private bool IsActiveUser(NetPeer peer, User expectedUser) =>
+            !expectedUser.Disconnected &&
+            ReferenceEquals(expectedUser.Peer, peer) &&
+            _users.TryGetValue(peer.Id, out var current) &&
+            ReferenceEquals(current, expectedUser);
 
-        private PlayerData? SessionData(User user) =>
-            IsVerified(user) ? _database.GetByIndex<PlayerData>("PlayerId", user.PlayerId.ToString("D")) : null;
+        private bool IsVerified(User? user)
+        {
+            if (user == null ||
+                user.Disconnected ||
+                user.PlayerId == Guid.Empty ||
+                user.SessionExpiresAt <= DateTimeOffset.UtcNow)
+            {
+                return false;
+            }
+
+            var player = _database.GetByIndex<PlayerData>("PlayerId", user.PlayerId.ToString("D"));
+            return player != null && player.SessionVersion == user.SessionVersion;
+        }
+
+        private PlayerData? SessionData(User user)
+        {
+            if (!IsVerified(user))
+            {
+                return null;
+            }
+
+            var player = _database.GetByIndex<PlayerData>("PlayerId", user.PlayerId.ToString("D"));
+            return player != null && player.SessionVersion == user.SessionVersion ? player : null;
+        }
+
+        internal User? TryAdmitReceiveUser(NetPeer peer)
+        {
+            var user = _users.GetOrAdd(peer.Id, _ => new User { Peer = peer, Transport = new LiteNetLibTransportConnection(peer) });
+            if (!ReferenceEquals(user.Peer, peer))
+            {
+                return null;
+            }
+            if (user.Disconnected || peer.ConnectionState != ConnectionState.Connected)
+            {
+                ((ICollection<KeyValuePair<long, User>>)_users).Remove(new KeyValuePair<long, User>(peer.Id, user));
+                return null;
+            }
+            return user;
+        }
 
         internal int AuthRateLimitBucketCount => _authLimiter.BucketCount;
         internal int ConnectionRateLimitBucketCount => _connectionLimiter.BucketCount;
@@ -940,6 +1012,7 @@ namespace GameCult.Networking
                 {
                     if (_users.TryRemove(entry.Key, out var removed))
                     {
+                        removed.Disconnected = true;
                         removed.Peer.Disconnect();
                     }
                 }
@@ -950,37 +1023,70 @@ namespace GameCult.Networking
             _authLimiter.PruneExpired(windowStartMs);
         }
 
-        private void AttachUser(User user, Guid playerId)
-        {
-            user.PlayerId = playerId;
-            user.SessionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
-        }
-
-        private async Task SendSessionTokenAsync(NetPeer peer, Guid playerId)
+        private Task SendSessionTokenAsync(NetPeer peer, User expectedUser, Guid playerId, long? expectedSessionVersion = null)
         {
             var player = _database.GetByIndex<PlayerData>("PlayerId", playerId.ToString("D"));
             if (player == null)
             {
-                SendLegacy(peer, new ErrorMessage { Error = "Session Not Found" });
-                return;
+                if (IsActiveUser(peer, expectedUser))
+                {
+                    SendLegacy(peer, new ErrorMessage { Error = "Session Not Found" });
+                }
+                return Task.CompletedTask;
             }
 
-            await SendSessionTokenAsync(peer, player).ConfigureAwait(false);
+            return SendSessionTokenAsync(peer, expectedUser, player, expectedSessionVersion);
         }
 
-        private async Task SendSessionTokenAsync(NetPeer peer, PlayerData player)
+        private async Task SendSessionTokenAsync(NetPeer peer, User expectedUser, PlayerData player, long? expectedSessionVersion = null)
         {
-            var expiresAtUtc = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
-            player.SessionVersion++;
-            var token = Secret.CreateSessionToken(player.PlayerId, expiresAtUtc, player.SessionVersion, _security);
-            await _database.AddAsync(player).ConfigureAwait(false);
-
-            if (_users.TryGetValue(peer.Id, out var user))
+            var gate = _playerSessionGates[(uint)player.PlayerId.GetHashCode() % (uint)_playerSessionGates.Length];
+            await gate.WaitAsync().ConfigureAwait(false);
+            string token;
+            DateTimeOffset expiresAtUtc;
+            try
             {
-                user.PlayerId = player.PlayerId;
-                user.SessionExpiresAt = expiresAtUtc;
-                user.SessionVersion = player.SessionVersion;
-                user.SessionToken = token;
+                if (!IsActiveUser(peer, expectedUser))
+                {
+                    return;
+                }
+
+                var currentPlayer = _database.GetByIndex<PlayerData>("PlayerId", player.PlayerId.ToString("D"));
+                if (currentPlayer == null)
+                {
+                    SendLegacy(peer, new ErrorMessage { Error = "Session Not Found" });
+                    return;
+                }
+
+                if (expectedSessionVersion.HasValue && currentPlayer.SessionVersion != expectedSessionVersion.Value)
+                {
+                    SendLegacy(peer, new ErrorMessage { Error = "Session Superseded" });
+                    return;
+                }
+
+                expiresAtUtc = DateTimeOffset.UtcNow.AddSeconds(SessionTimeoutSeconds);
+                currentPlayer.SessionVersion++;
+                token = Secret.CreateSessionToken(currentPlayer.PlayerId, expiresAtUtc, currentPlayer.SessionVersion, _security);
+                await _database.AddAsync(currentPlayer).ConfigureAwait(false);
+
+                if (!IsActiveUser(peer, expectedUser))
+                {
+                    return;
+                }
+
+                expectedUser.PlayerId = currentPlayer.PlayerId;
+                expectedUser.SessionExpiresAt = expiresAtUtc;
+                expectedUser.SessionVersion = currentPlayer.SessionVersion;
+                expectedUser.SessionToken = token;
+            }
+            finally
+            {
+                gate.Release();
+            }
+
+            if (!IsActiveUser(peer, expectedUser))
+            {
+                return;
             }
 
             var nonce = Secret.NewNonce;
@@ -998,7 +1104,7 @@ namespace GameCult.Networking
                 return;
             }
 
-            await SendSessionTokenAsync(peer, user.PlayerId).ConfigureAwait(false);
+            await SendSessionTokenAsync(peer, user, user.PlayerId, expectedSessionVersion: user.SessionVersion).ConfigureAwait(false);
         }
 
         private void SendLegacy(NetPeer? peer, Message message)
@@ -1008,7 +1114,22 @@ namespace GameCult.Networking
                 return;
             }
 
-            GetPeerContext(peer).Send(message);
+            if (_users.TryGetValue(peer.Id, out var user))
+            {
+                if (user.Disconnected || !ReferenceEquals(user.Peer, peer))
+                {
+                    return;
+                }
+
+                user.Transport ??= new LiteNetLibTransportConnection(peer);
+                user.Transport.SendLegacy(message);
+                return;
+            }
+
+            if (peer.ConnectionState == ConnectionState.Connected)
+            {
+                GetPeerContext(peer).Send(message);
+            }
         }
 
         private void SendSchema<T>(NetPeer? peer, T message)
@@ -1019,7 +1140,22 @@ namespace GameCult.Networking
                 return;
             }
 
-            GetPeerContext(peer).SendCultNet(message);
+            if (_users.TryGetValue(peer.Id, out var user))
+            {
+                if (user.Disconnected || !ReferenceEquals(user.Peer, peer))
+                {
+                    return;
+                }
+
+                user.Transport ??= new LiteNetLibTransportConnection(peer);
+                user.Transport.SendSchema(message);
+                return;
+            }
+
+            if (peer.ConnectionState == ConnectionState.Connected)
+            {
+                GetPeerContext(peer).SendCultNet(message);
+            }
         }
 
         private sealed class RateLimiterTable
@@ -1054,18 +1190,20 @@ namespace GameCult.Networking
 
             public int GetSampleCount(string ip)
             {
+                var key = NormalizeRateLimitKey(ip);
                 lock (_gate)
                 {
-                    return _buckets.TryGetValue(ip, out var bucket) ? bucket.Timestamps.Count : 0;
+                    return _buckets.TryGetValue(key, out var bucket) ? bucket.Timestamps.Count : 0;
                 }
             }
 
             public bool Check(string ip, long nowMs)
             {
+                var key = NormalizeRateLimitKey(ip);
                 var windowStartMs = nowMs - WindowMs;
                 lock (_gate)
                 {
-                    if (_buckets.TryGetValue(ip, out var bucket))
+                    if (_buckets.TryGetValue(key, out var bucket))
                     {
                         while (bucket.Timestamps.Count > 0 && bucket.Timestamps.Peek() < windowStartMs)
                         {
@@ -1103,7 +1241,7 @@ namespace GameCult.Networking
                         }
                         else
                         {
-                            bucket.NonBannedNode = _nonBannedLru.AddLast(ip);
+                            bucket.NonBannedNode = _nonBannedLru.AddLast(key);
                         }
 
                         return true;
@@ -1120,14 +1258,41 @@ namespace GameCult.Networking
 
                     var newBucket = new IpRateBucket { LastSeenMs = nowMs };
                     newBucket.Timestamps.Enqueue(nowMs);
-                    newBucket.LruNode = _lruOrder.AddLast(ip);
+                    newBucket.LruNode = _lruOrder.AddLast(key);
                     if (newBucket.Timestamps.Count < _maxAttemptsPerMinute)
                     {
-                        newBucket.NonBannedNode = _nonBannedLru.AddLast(ip);
+                        newBucket.NonBannedNode = _nonBannedLru.AddLast(key);
                     }
-                    _buckets[ip] = newBucket;
+                    _buckets[key] = newBucket;
                     return true;
                 }
+            }
+
+            private static string NormalizeRateLimitKey(string ip)
+            {
+                if (string.IsNullOrWhiteSpace(ip))
+                {
+                    return string.Empty;
+                }
+
+                if (!IPAddress.TryParse(ip.Trim(), out var address))
+                {
+                    return ip;
+                }
+
+                if (address.IsIPv4MappedToIPv6)
+                {
+                    return address.MapToIPv4().ToString();
+                }
+
+                if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+                {
+                    var bytes = address.GetAddressBytes();
+                    Array.Clear(bytes, 8, 8);
+                    return $"{new IPAddress(bytes)}/64";
+                }
+
+                return address.ToString();
             }
 
             public void PruneExpired(long windowStartMs)
@@ -1285,5 +1450,7 @@ namespace GameCult.Networking
         /// Timestamp in UTC when this peer connected (used to expire idle unverified peers).
         /// </summary>
         public DateTimeOffset ConnectedAtUtc = DateTimeOffset.UtcNow;
+
+        internal volatile bool Disconnected;
     }
 }

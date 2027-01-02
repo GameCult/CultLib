@@ -300,6 +300,14 @@ impl QuicEndpoint {
         self.server_trust.as_ref()
     }
 
+    /// Returns whether `peer_id` is currently allowed by the endpoint's server trust policy (if configured).
+    #[must_use]
+    pub fn is_peer_allowed(&self, peer_id: PeerId) -> bool {
+        self.server_trust
+            .as_ref()
+            .is_none_or(|policy| policy.is_allowed(peer_id))
+    }
+
     /// Records an active connection on this endpoint for revocation tracking.
     pub fn track_connection(&self, conn: &QuicConnection) {
         if let Ok(mut guard) = self.active_connections.lock() {

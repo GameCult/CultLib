@@ -13,6 +13,7 @@ from uuid import UUID
 
 NONCE_LENGTH = 12
 TAG_LENGTH = 16
+FIELD_NONCE_SALT = b"cultnet.field-nonce.v1"
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,15 @@ class CultNetSecret:
         return os.urandom(NONCE_LENGTH)
 
     @staticmethod
+    def derive_field_nonce(master_nonce: bytes, domain: str) -> bytes:
+        master = _validate_nonce(master_nonce)
+        if not domain:
+            raise ValueError("Domain must be provided.")
+        prk = hmac.new(FIELD_NONCE_SALT, master, hashlib.sha256).digest()
+        okm = hmac.new(prk, domain.encode("utf-8"), hashlib.sha256).digest()
+        return okm[:NONCE_LENGTH]
+
+    @staticmethod
     def encrypt_string(
         value: str | None,
         nonce: bytes,
@@ -186,16 +196,21 @@ class CultNetSecret:
             payload_parts = decoded.split("|")
             if len(payload_parts) not in (2, 3):
                 return None
+            if not payload_parts[1].isascii() or not payload_parts[1].isdigit():
+                return None
+            if len(payload_parts) == 3 and (not payload_parts[2].isascii() or not payload_parts[2].isdigit()):
+                return None
             user_id = UUID(payload_parts[0])
             expires_at_seconds = int(payload_parts[1])
             session_version = int(payload_parts[2]) if len(payload_parts) == 3 else 0
-        except (ValueError, UnicodeDecodeError):
-            return None
-        if expires_at_seconds <= _now_seconds(now_utc):
+            if expires_at_seconds <= _now_seconds(now_utc):
+                return None
+            expires_at_utc = datetime.fromtimestamp(expires_at_seconds, UTC)
+        except (ValueError, UnicodeDecodeError, OverflowError, OSError):
             return None
         return ValidatedCultNetSessionToken(
             user_id=user_id,
-            expires_at_utc=datetime.fromtimestamp(expires_at_seconds, UTC),
+            expires_at_utc=expires_at_utc,
             session_version=session_version,
         )
 
@@ -205,6 +220,11 @@ class CultNetSecret:
 
     @staticmethod
     def from_base64url(value: str) -> bytes:
+        if not value or len(value) % 4 == 1:
+            raise ValueError("Invalid base64url data.")
+        for ch in value:
+            if not (ch.isascii() and (ch.isalnum() or ch in ("-", "_"))):
+                raise ValueError("Invalid base64url data.")
         try:
             return base64.urlsafe_b64decode(value + "=" * ((4 - len(value) % 4) % 4))
         except Exception as exc:

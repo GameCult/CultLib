@@ -7,16 +7,25 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use bytes::{BufMut, Bytes, BytesMut};
 use cultnet_quic::{
-    CULTNET_QUIC_ALPN, CultNetQuicError, DEFAULT_MAX_FRAME_BYTES, PeerId, QuicConfig,
-    QuicConnection, QuicEndpoint, RpkIdentity, TrustPolicy, read_framed, write_framed,
+    CultNetQuicError, DEFAULT_MAX_FRAME_BYTES, PeerId, QuicConfig, QuicConnection, QuicEndpoint,
+    RpkIdentity, TrustPolicy, write_framed,
 };
-use tokio::sync::{Notify, Semaphore, mpsc as tokio_mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, oneshot, watch};
 
 const BOUNDED_OUTBOUND_QUEUE: usize = 256;
 const BOUNDED_INBOUND_QUEUE: usize = 1024;
+const MAX_PEER_INBOUND_QUEUE: usize = 512;
 const BOUNDED_STREAM_FRAME_QUEUE: usize = 256;
+const MAX_CONCURRENT_STREAM_READERS_PER_PEER: usize = 64;
+const MAX_STREAM_READER_BUFFER_BYTES_PER_PEER: usize = 32 * 1024 * 1024;
+const OUTBOUND_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const HUB_CMD_ACK_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_CONCURRENT_HANDSHAKES: usize = 128;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Distinct ALPN for `cultnet-rs`'s higher-level channel-muxed QUIC transport (`[u8 len][ch][payload]`),
+/// preventing cross-protocol handshakes with raw `cultnet-quic-v1` RFC 9221 datagram peers.
+pub const CULTNET_QUIC_MUX_ALPN: &[u8] = b"cultnet-quic-mux-v1";
 
 use crate::{
     CultNetMessage, CultNetReconnectPolicy, CultNetTransportChannel, CultNetTransportDelivery,
@@ -357,7 +366,7 @@ fn build_quic_config(
     if let Some(alpn) = alpn {
         cfg.alpn = alpn.to_vec();
     } else {
-        cfg.alpn = CULTNET_QUIC_ALPN.to_vec();
+        cfg.alpn = CULTNET_QUIC_MUX_ALPN.to_vec();
     }
     cfg.max_idle_timeout = max_idle_timeout;
     cfg.keep_alive_interval = keep_alive_interval;
@@ -502,29 +511,34 @@ enum QueueEventKind {
 
 trait ClassifiedEvent {
     fn kind(&self) -> QueueEventKind;
+    fn peer_key(&self) -> u64;
 }
 
 struct BoundedEventQueueInner<T> {
     items: VecDeque<T>,
     data_count: usize,
+    per_peer_data_counts: BTreeMap<u64, usize>,
     connected_count: usize,
     closed: bool,
 }
 
 struct BoundedEventQueue<T> {
     capacity: usize,
+    per_peer_capacity: usize,
     inner: Mutex<BoundedEventQueueInner<T>>,
     item_notify: Notify,
     space_notify: Notify,
 }
 
 impl<T: ClassifiedEvent> BoundedEventQueue<T> {
-    fn new(capacity: usize) -> Arc<Self> {
+    fn new(capacity: usize, per_peer_capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             capacity,
+            per_peer_capacity: per_peer_capacity.min(capacity).max(1),
             inner: Mutex::new(BoundedEventQueueInner {
                 items: VecDeque::new(),
                 data_count: 0,
+                per_peer_data_counts: BTreeMap::new(),
                 connected_count: 0,
                 closed: false,
             }),
@@ -537,10 +551,15 @@ impl<T: ClassifiedEvent> BoundedEventQueue<T> {
         self.inner.lock().map(|g| g.closed).unwrap_or(true)
     }
 
-    fn data_has_space(&self) -> bool {
+    fn data_has_space(&self, peer_key: u64) -> bool {
         self.inner
             .lock()
-            .map(|g| !g.closed && g.data_count < self.capacity)
+            .map(|g| {
+                !g.closed
+                    && g.data_count < self.capacity
+                    && g.per_peer_data_counts.get(&peer_key).copied().unwrap_or(0)
+                        < self.per_peer_capacity
+            })
             .unwrap_or(false)
     }
 
@@ -552,11 +571,14 @@ impl<T: ClassifiedEvent> BoundedEventQueue<T> {
     }
 
     fn try_push_data(&self, item: T) -> std::result::Result<(), T> {
+        let peer_key = item.peer_key();
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if g.closed || g.data_count >= self.capacity {
+        let peer_count = g.per_peer_data_counts.get(&peer_key).copied().unwrap_or(0);
+        if g.closed || g.data_count >= self.capacity || peer_count >= self.per_peer_capacity {
             return Err(item);
         }
         g.data_count += 1;
+        g.per_peer_data_counts.insert(peer_key, peer_count + 1);
         g.items.push_back(item);
         drop(g);
         self.item_notify.notify_waiters();
@@ -590,6 +612,13 @@ impl<T: ClassifiedEvent> BoundedEventQueue<T> {
         let notify_space = match item.kind() {
             QueueEventKind::Data => {
                 g.data_count = g.data_count.saturating_sub(1);
+                let peer_key = item.peer_key();
+                if let Some(count) = g.per_peer_data_counts.get_mut(&peer_key) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        g.per_peer_data_counts.remove(&peer_key);
+                    }
+                }
                 true
             }
             QueueEventKind::Connected => {
@@ -684,6 +713,10 @@ impl ClassifiedEvent for ClientInbound {
             Self::Disconnected(_) => QueueEventKind::Disconnected,
         }
     }
+
+    fn peer_key(&self) -> u64 {
+        0
+    }
 }
 
 /// Synchronous CultNet QUIC client transport wrapping `cultnet_quic::QuicEndpoint` & `QuicConnection`
@@ -777,7 +810,7 @@ impl CultNetQuicTransportConnection {
         );
 
         let (outbound_tx, outbound_rx) = tokio_mpsc::channel(BOUNDED_OUTBOUND_QUEUE);
-        let inbound_queue = BoundedEventQueue::new(BOUNDED_INBOUND_QUEUE);
+        let inbound_queue = BoundedEventQueue::new(BOUNDED_INBOUND_QUEUE, BOUNDED_INBOUND_QUEUE);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let connected = Arc::new(AtomicBool::new(true));
         let stats = Arc::new(Mutex::new(CultNetTransportStats::default()));
@@ -1042,10 +1075,18 @@ impl FrameSink {
         }
     }
 
-    fn data_has_space(&self) -> bool {
+    fn peer_key(&self) -> u64 {
         match self {
-            Self::Client(q) => q.data_has_space(),
-            Self::Server { queue, .. } => queue.data_has_space(),
+            Self::Client(_) => 0,
+            Self::Server { session, .. } => session.session_generation,
+        }
+    }
+
+    fn data_has_space(&self) -> bool {
+        let key = self.peer_key();
+        match self {
+            Self::Client(q) => q.data_has_space(key),
+            Self::Server { queue, .. } => queue.data_has_space(key),
         }
     }
 
@@ -1075,39 +1116,267 @@ impl FrameSink {
     }
 }
 
-fn spawn_stream_reader(
+struct QueuedStreamFrame {
+    payload: Vec<u8>,
+    _byte_permit: OwnedSemaphorePermit,
+}
+
+enum StreamWriterCmd {
+    Write {
+        payload: Vec<u8>,
+        ack: oneshot::Sender<Result<()>>,
+    },
+    Flush {
+        timeout: Duration,
+        ack: oneshot::Sender<Result<()>>,
+    },
+}
+
+async fn read_framed_bounded(
+    recv: &mut cultnet_quic::quinn::RecvStream,
+    max_frame_bytes: usize,
+    byte_budget: &Arc<Semaphore>,
+    max_byte_budget: usize,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> std::result::Result<Option<(Vec<u8>, OwnedSemaphorePermit)>, ()> {
+    let mut header = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < 4 {
+        let res = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Ok(None),
+            r = recv.read(&mut header[filled..]) => r,
+        };
+        match res {
+            Ok(Some(n)) => filled += n,
+            Ok(None) => {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                return Err(());
+            }
+            Err(_) => return Err(()),
+        }
+    }
+    let len = u32::from_be_bytes(header) as usize;
+    if len > max_frame_bytes {
+        return Err(());
+    }
+    let needed = len.min(max_byte_budget).min(u32::MAX as usize) as u32;
+    let byte_permit = tokio::select! {
+        biased;
+        _ = cancel_rx.changed() => return Ok(None),
+        res = Arc::clone(byte_budget).acquire_many_owned(needed) => match res {
+            Ok(permit) => permit,
+            Err(_) => return Err(()),
+        }
+    };
+    if len == 0 {
+        return Ok(Some((Vec::new(), byte_permit)));
+    }
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let mut payload = Vec::new();
+    let mut remaining = len;
+    while remaining > 0 {
+        let step = remaining.min(CHUNK_BYTES);
+        let cur = payload.len();
+        payload.resize(cur + step, 0);
+        let res = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Ok(None),
+            r = recv.read(&mut payload[cur..cur + step]) => r,
+        };
+        match res {
+            Ok(Some(n)) => {
+                payload.truncate(cur + n);
+                remaining -= n;
+            }
+            Ok(None) | Err(_) => return Err(()),
+        }
+    }
+    Ok(Some((payload, byte_permit)))
+}
+
+fn try_spawn_stream_reader(
     mut recv: cultnet_quic::quinn::RecvStream,
     max_frame_bytes: usize,
-    tx: tokio_mpsc::Sender<Vec<u8>>,
+    tx: tokio_mpsc::Sender<QueuedStreamFrame>,
+    reader_slots: &Arc<Semaphore>,
+    byte_budget: &Arc<Semaphore>,
+    max_byte_budget: usize,
     mut cancel_rx: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+) -> Option<tokio::task::JoinHandle<()>> {
+    let Ok(slot_permit) = Arc::clone(reader_slots).try_acquire_owned() else {
+        let _ = recv.stop(cultnet_quic::quinn::VarInt::from_u32(0));
+        return None;
+    };
+    let byte_budget = Arc::clone(byte_budget);
+    Some(tokio::spawn(async move {
+        let _slot_permit = slot_permit;
         loop {
             if *cancel_rx.borrow() {
                 break;
             }
-            let frame_opt = tokio::select! {
-                biased;
-                _ = cancel_rx.changed() => break,
-                res = read_framed(&mut recv, max_frame_bytes) => match res {
-                    Ok(opt) => opt,
-                    Err(_) => break,
-                }
-            };
-            let Some(frame) = frame_opt else {
+            let Ok(Some((frame, byte_permit))) = read_framed_bounded(
+                &mut recv,
+                max_frame_bytes,
+                &byte_budget,
+                max_byte_budget,
+                &mut cancel_rx,
+            )
+            .await
+            else {
                 break;
+            };
+            let queued = QueuedStreamFrame {
+                payload: frame,
+                _byte_permit: byte_permit,
             };
             tokio::select! {
                 biased;
                 _ = cancel_rx.changed() => break,
-                res = tx.send(frame) => {
+                res = tx.send(queued) => {
                     if res.is_err() {
                         break;
                     }
                 }
             }
         }
-    })
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_stream_writer(
+    conn: QuicConnection,
+    max_frame_bytes: usize,
+    mut writer_rx: tokio_mpsc::Receiver<StreamWriterCmd>,
+    mut adopted_send_rx: tokio_mpsc::Receiver<cultnet_quic::quinn::SendStream>,
+    stream_frame_tx: tokio_mpsc::Sender<QueuedStreamFrame>,
+    reader_slots: Arc<Semaphore>,
+    byte_budget: Arc<Semaphore>,
+    max_byte_budget: usize,
+    reader_cancel_rx: watch::Receiver<bool>,
+    mut writer_cancel_rx: watch::Receiver<bool>,
+    stats: Arc<Mutex<CultNetTransportStats>>,
+) {
+    let mut schema_send: Option<cultnet_quic::quinn::SendStream> = None;
+    loop {
+        if *writer_cancel_rx.borrow() {
+            break;
+        }
+        let cmd = tokio::select! {
+            biased;
+            _ = writer_cancel_rx.changed() => break,
+            cmd = writer_rx.recv() => match cmd {
+                Some(cmd) => cmd,
+                None => break,
+            }
+        };
+        match cmd {
+            StreamWriterCmd::Write { payload, ack } => {
+                if payload.len() > max_frame_bytes {
+                    let _ = ack.send(Err(anyhow!(
+                        "QUIC schema frame {} bytes exceeds max_frame_bytes {}",
+                        payload.len(),
+                        max_frame_bytes
+                    )));
+                    continue;
+                }
+                if schema_send.is_none()
+                    && let Ok(adopted) = adopted_send_rx.try_recv()
+                {
+                    schema_send = Some(adopted);
+                }
+                if schema_send.is_none() {
+                    let open_res = tokio::select! {
+                        biased;
+                        _ = writer_cancel_rx.changed() => break,
+                        res = conn.open_bi() => res,
+                    };
+                    match open_res {
+                        Ok((send, recv)) => {
+                            schema_send = Some(send);
+                            let _ = try_spawn_stream_reader(
+                                recv,
+                                max_frame_bytes,
+                                stream_frame_tx.clone(),
+                                &reader_slots,
+                                &byte_budget,
+                                max_byte_budget,
+                                reader_cancel_rx.clone(),
+                            );
+                        }
+                        Err(error) => {
+                            let _ = ack.send(Err(error.into()));
+                            continue;
+                        }
+                    }
+                }
+                let send = schema_send.as_mut().expect("schema_send initialized");
+                let payload_len = payload.len();
+                let write_res = tokio::select! {
+                    biased;
+                    _ = writer_cancel_rx.changed() => {
+                        let _ = send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
+                        let _ = ack.send(Err(anyhow!("QUIC connection closed")));
+                        break;
+                    }
+                    res = tokio::time::timeout(OUTBOUND_WRITE_TIMEOUT, write_framed(send, &payload)) => match res {
+                        Ok(r) => r.map_err(anyhow::Error::from),
+                        Err(_) => Err(anyhow!("QUIC outbound stream write timed out")),
+                    }
+                };
+                if write_res.is_ok() {
+                    if let Ok(mut s) = stats.lock() {
+                        s.frames_sent += 1;
+                        s.bytes_sent += payload_len as u64;
+                    }
+                } else {
+                    if let Some(mut failed_send) = schema_send.take() {
+                        let _ = failed_send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
+                    }
+                }
+                let _ = ack.send(write_res);
+            }
+            StreamWriterCmd::Flush { timeout, ack } => {
+                if let Some(mut send) = schema_send.take() {
+                    let flush_timeout = timeout.min(OUTBOUND_WRITE_TIMEOUT);
+                    let res = match send.finish() {
+                        Ok(()) => {
+                            tokio::select! {
+                                biased;
+                                _ = writer_cancel_rx.changed() => {
+                                    let _ = send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
+                                    Err(anyhow!("QUIC connection closed"))
+                                }
+                                stopped = tokio::time::timeout(flush_timeout, send.stopped()) => match stopped {
+                                    Ok(Ok(None)) => Ok(()),
+                                    Ok(Ok(Some(code))) => Err(anyhow!(
+                                        "QUIC reliable stream stopped by peer with code {code}"
+                                    )),
+                                    Ok(Err(error)) => {
+                                        let _ = send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
+                                        Err(anyhow!("QUIC reliable stream flush failed: {error}"))
+                                    }
+                                    Err(_) => {
+                                        let _ = send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
+                                        Err(anyhow!("QUIC reliable flush timed out"))
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let _ = send.reset(cultnet_quic::quinn::VarInt::from_u32(1));
+                            Err(anyhow!("QUIC reliable stream finish failed: {error}"))
+                        }
+                    };
+                    let _ = ack.send(res);
+                } else {
+                    let _ = ack.send(Ok(()));
+                }
+            }
+        }
+    }
 }
 
 async fn run_connection_driver(
@@ -1119,13 +1388,32 @@ async fn run_connection_driver(
     sink: FrameSink,
 ) -> Vec<u8> {
     let (stream_frame_tx, mut stream_frame_rx) =
-        tokio_mpsc::channel::<Vec<u8>>(BOUNDED_STREAM_FRAME_QUEUE);
+        tokio_mpsc::channel::<QueuedStreamFrame>(BOUNDED_STREAM_FRAME_QUEUE);
     let (reader_cancel_tx, reader_cancel_rx) = watch::channel(false);
+    let (writer_cancel_tx, writer_cancel_rx) = watch::channel(false);
+    let (writer_tx, writer_rx) = tokio_mpsc::channel::<StreamWriterCmd>(BOUNDED_OUTBOUND_QUEUE);
+    let (adopted_send_tx, adopted_send_rx) = tokio_mpsc::channel::<cultnet_quic::quinn::SendStream>(8);
+    let reader_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAM_READERS_PER_PEER));
+    let max_byte_budget = MAX_STREAM_READER_BUFFER_BYTES_PER_PEER.max(max_frame_bytes);
+    let byte_budget = Arc::new(Semaphore::new(max_byte_budget));
+
+    let mut writer_task = tokio::spawn(run_stream_writer(
+        conn.clone(),
+        max_frame_bytes,
+        writer_rx,
+        adopted_send_rx,
+        stream_frame_tx.clone(),
+        Arc::clone(&reader_slots),
+        Arc::clone(&byte_budget),
+        max_byte_budget,
+        reader_cancel_rx.clone(),
+        writer_cancel_rx,
+        Arc::clone(&stats),
+    ));
+
     let mut reader_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    let mut flush_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    let mut schema_send = None;
     let mut datagrams_enabled = conn.max_datagram_size().is_some();
-    let mut pending_reliable: Option<Vec<u8>> = None;
+    let mut pending_reliable: Option<QueuedStreamFrame> = None;
 
     let close_reason = loop {
         // Register & enable space_notified BEFORE checking data_has_space() or calling try_push_data()
@@ -1139,15 +1427,19 @@ async fn run_connection_driver(
             break b"shutdown".to_vec();
         }
 
-        if let Some(payload) = pending_reliable.take() {
-            let payload_len = payload.len();
+        if let Some(queued) = pending_reliable.take() {
+            let payload_len = queued.payload.len();
             let frame = CultNetTransportFrame {
                 channel_id: "schema".to_string(),
-                payload,
+                payload: queued.payload,
             };
-            match sink.try_push_data(frame) {
-                Ok(()) => record_received_stats(&stats, payload_len),
-                Err(rejected) => pending_reliable = Some(rejected.payload),
+            if let Err(rejected) = sink.try_push_data(frame) {
+                pending_reliable = Some(QueuedStreamFrame {
+                    payload: rejected.payload,
+                    _byte_permit: queued._byte_permit,
+                });
+            } else {
+                record_received_stats(&stats, payload_len);
             }
         }
 
@@ -1165,43 +1457,16 @@ async fn run_connection_driver(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(PeerCmd::SendReliable(payload, ack_tx)) => {
-                        if payload.len() > max_frame_bytes {
-                            let _ = ack_tx.send(Err(anyhow!(
-                                "QUIC schema frame {} bytes exceeds max_frame_bytes {}",
-                                payload.len(),
-                                max_frame_bytes
-                            )));
-                            continue;
-                        }
-                        if schema_send.is_none() {
-                            match conn.open_bi().await {
-                                Ok((send, recv)) => {
-                                    schema_send = Some(send);
-                                    reader_tasks.retain(|handle| !handle.is_finished());
-                                    reader_tasks.push(spawn_stream_reader(
-                                        recv,
-                                        max_frame_bytes,
-                                        stream_frame_tx.clone(),
-                                        reader_cancel_rx.clone(),
-                                    ));
-                                }
-                                Err(error) => {
-                                    let _ = ack_tx.send(Err(error.into()));
-                                    continue;
-                                }
+                        match writer_tx.try_send(StreamWriterCmd::Write { payload, ack: ack_tx }) {
+                            Ok(()) => {}
+                            Err(tokio_mpsc::error::TrySendError::Full(StreamWriterCmd::Write { ack, .. })) => {
+                                let _ = ack.send(Err(anyhow!("QUIC outbound stream queue is full (backpressure)")));
                             }
-                        }
-                        let send = schema_send.as_mut().expect("schema_send initialized");
-                        let res = write_framed(send, &payload).await;
-                        if res.is_ok() {
-                            if let Ok(mut s) = stats.lock() {
-                                s.frames_sent += 1;
-                                s.bytes_sent += payload.len() as u64;
+                            Err(tokio_mpsc::error::TrySendError::Closed(StreamWriterCmd::Write { ack, .. })) => {
+                                let _ = ack.send(Err(anyhow!("QUIC outbound writer stopped")));
                             }
-                        } else {
-                            schema_send = None;
+                            _ => unreachable!(),
                         }
-                        let _ = ack_tx.send(res.map_err(Into::into));
                     }
                     Some(PeerCmd::SendDatagram { wire, payload_len, ack }) => {
                         let res = conn.send_datagram(wire);
@@ -1214,29 +1479,15 @@ async fn run_connection_driver(
                         let _ = ack.send(res.map_err(Into::into));
                     }
                     Some(PeerCmd::Flush(timeout, ack_tx)) => {
-                        if let Some(mut send) = schema_send.take() {
-                            let finish_res = send.finish();
-                            flush_tasks.retain(|handle| !handle.is_finished());
-                            flush_tasks.push(tokio::spawn(async move {
-                                let res = match finish_res {
-                                    Ok(()) => match tokio::time::timeout(timeout, send.stopped()).await {
-                                        Ok(Ok(None)) => Ok(()),
-                                        Ok(Ok(Some(code))) => Err(anyhow!(
-                                            "QUIC reliable stream stopped by peer with code {code}"
-                                        )),
-                                        Ok(Err(error)) => {
-                                            Err(anyhow!("QUIC reliable stream flush failed: {error}"))
-                                        }
-                                        Err(_) => Err(anyhow!("QUIC reliable flush timed out")),
-                                    },
-                                    Err(error) => {
-                                        Err(anyhow!("QUIC reliable stream finish failed: {error}"))
-                                    }
-                                };
-                                let _ = ack_tx.send(res);
-                            }));
-                        } else {
-                            let _ = ack_tx.send(Ok(()));
+                        match writer_tx.try_send(StreamWriterCmd::Flush { timeout, ack: ack_tx }) {
+                            Ok(()) => {}
+                            Err(tokio_mpsc::error::TrySendError::Full(StreamWriterCmd::Flush { ack, .. })) => {
+                                let _ = ack.send(Err(anyhow!("QUIC outbound stream queue is full (backpressure)")));
+                            }
+                            Err(tokio_mpsc::error::TrySendError::Closed(StreamWriterCmd::Flush { ack, .. })) => {
+                                let _ = ack.send(Err(anyhow!("QUIC outbound writer stopped")));
+                            }
+                            _ => unreachable!(),
                         }
                     }
                     Some(PeerCmd::Close(reason, ack_tx)) => {
@@ -1256,30 +1507,37 @@ async fn run_connection_driver(
             _ = &mut space_notified, if wait_for_space => {
                 continue;
             }
-            Some(payload) = stream_frame_rx.recv(), if can_recv_stream => {
-                let payload_len = payload.len();
+            Some(queued) = stream_frame_rx.recv(), if can_recv_stream => {
+                let payload_len = queued.payload.len();
                 let frame = CultNetTransportFrame {
                     channel_id: "schema".to_string(),
-                    payload,
+                    payload: queued.payload,
                 };
-                match sink.try_push_data(frame) {
-                    Ok(()) => record_received_stats(&stats, payload_len),
-                    Err(rejected) => pending_reliable = Some(rejected.payload),
+                if let Err(rejected) = sink.try_push_data(frame) {
+                    pending_reliable = Some(QueuedStreamFrame {
+                        payload: rejected.payload,
+                        _byte_permit: queued._byte_permit,
+                    });
+                } else {
+                    record_received_stats(&stats, payload_len);
                 }
             }
             accepted_bi = conn.accept_bi() => {
                 match accepted_bi {
                     Ok((send, recv)) => {
-                        if schema_send.is_none() {
-                            schema_send = Some(send);
-                        }
+                        let _ = adopted_send_tx.try_send(send);
                         reader_tasks.retain(|handle| !handle.is_finished());
-                        reader_tasks.push(spawn_stream_reader(
+                        if let Some(h) = try_spawn_stream_reader(
                             recv,
                             max_frame_bytes,
                             stream_frame_tx.clone(),
+                            &reader_slots,
+                            &byte_budget,
+                            max_byte_budget,
                             reader_cancel_rx.clone(),
-                        ));
+                        ) {
+                            reader_tasks.push(h);
+                        }
                     }
                     Err(err) => break err.to_string().into_bytes(),
                 }
@@ -1288,12 +1546,17 @@ async fn run_connection_driver(
                 match accepted_uni {
                     Ok(recv) => {
                         reader_tasks.retain(|handle| !handle.is_finished());
-                        reader_tasks.push(spawn_stream_reader(
+                        if let Some(h) = try_spawn_stream_reader(
                             recv,
                             max_frame_bytes,
                             stream_frame_tx.clone(),
+                            &reader_slots,
+                            &byte_budget,
+                            max_byte_budget,
                             reader_cancel_rx.clone(),
-                        ));
+                        ) {
+                            reader_tasks.push(h);
+                        }
                     }
                     Err(err) => break err.to_string().into_bytes(),
                 }
@@ -1326,13 +1589,22 @@ async fn run_connection_driver(
         }
     };
 
-    for handle in flush_tasks {
-        handle.abort();
+    let _ = writer_cancel_tx.send(true);
+    let draining = !*shutdown_rx.borrow() && !sink.is_closed();
+    if !draining {
+        let _ = reader_cancel_tx.send(true);
+    }
+    if tokio::time::timeout(Duration::from_millis(50), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
     }
     drop(stream_frame_tx);
 
     // Drain all reliable frames cleanly before pushing Disconnected unless the whole hub/client
-    // is shutting down (or the queue was closed).
+    // is shutting down (or the queue was closed). Since `conn` is already closed, reader tasks
+    // will finish reading buffered stream bytes to EOF/ConnectionClosed and exit on their own.
     while !*shutdown_rx.borrow() && !sink.is_closed() {
         if pending_reliable.is_none() {
             tokio::select! {
@@ -1344,21 +1616,21 @@ async fn run_connection_driver(
                 }
                 recv_opt = stream_frame_rx.recv() => {
                     match recv_opt {
-                        Some(payload) => pending_reliable = Some(payload),
+                        Some(queued) => pending_reliable = Some(queued),
                         None => break,
                     }
                 }
             }
         }
-        if let Some(payload) = pending_reliable.take() {
+        if let Some(queued) = pending_reliable.take() {
             let space_notified = sink.space_notified();
             tokio::pin!(space_notified);
             space_notified.as_mut().enable();
 
-            let payload_len = payload.len();
+            let payload_len = queued.payload.len();
             let frame = CultNetTransportFrame {
                 channel_id: "schema".to_string(),
-                payload,
+                payload: queued.payload,
             };
             match sink.try_push_data(frame) {
                 Ok(()) => record_received_stats(&stats, payload_len),
@@ -1366,7 +1638,10 @@ async fn run_connection_driver(
                     if *shutdown_rx.borrow() || sink.is_closed() {
                         break;
                     }
-                    pending_reliable = Some(rejected.payload);
+                    pending_reliable = Some(QueuedStreamFrame {
+                        payload: rejected.payload,
+                        _byte_permit: queued._byte_permit,
+                    });
                     tokio::select! {
                         biased;
                         _ = shutdown_rx.changed() => {
@@ -1382,12 +1657,13 @@ async fn run_connection_driver(
     }
 
     let _ = reader_cancel_tx.send(true);
-    for handle in reader_tasks {
-        if tokio::time::timeout(Duration::from_millis(50), handle)
+    let reader_deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+    for mut handle in reader_tasks {
+        if tokio::time::timeout_at(reader_deadline, &mut handle)
             .await
             .is_err()
         {
-            // Timed out reader will finish once connection closes.
+            handle.abort();
         }
     }
     close_reason
@@ -1446,11 +1722,21 @@ impl ClassifiedEvent for CultNetQuicServerEvent {
             Self::Disconnected { .. } => QueueEventKind::Disconnected,
         }
     }
+
+    fn peer_key(&self) -> u64 {
+        match self {
+            Self::Frame { session, .. }
+            | Self::Connected { session }
+            | Self::Disconnected { session, .. } => session.session_generation,
+        }
+    }
 }
 
 struct ServerPeerHandle {
     context: CultNetQuicServerSessionContext,
     cmd_tx: tokio_mpsc::Sender<PeerCmd>,
+    conn: QuicConnection,
+    peer_cancel_tx: watch::Sender<bool>,
 }
 
 /// Multi-peer QUIC server listener wrapping `cultnet_quic::QuicEndpoint` over a scoped Tokio runtime.
@@ -1524,7 +1810,7 @@ impl CultNetQuicServerHub {
             },
         );
 
-        let events_queue = BoundedEventQueue::new(BOUNDED_INBOUND_QUEUE);
+        let events_queue = BoundedEventQueue::new(BOUNDED_INBOUND_QUEUE, MAX_PEER_INBOUND_QUEUE);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let peers = Arc::new(Mutex::new(BTreeMap::new()));
         let stats = Arc::new(Mutex::new(CultNetTransportStats::default()));
@@ -1642,13 +1928,18 @@ impl CultNetQuicServerHub {
         let Some(rt) = self.runtime.as_ref() else {
             bail!("QUIC server runtime already shut down");
         };
+        cmd_tx.try_send(cmd).map_err(|err| match err {
+            tokio_mpsc::error::TrySendError::Full(_) => {
+                anyhow!("QUIC peer outbound command queue is full (backpressure)")
+            }
+            tokio_mpsc::error::TrySendError::Closed(_) => {
+                anyhow!("QUIC peer driver stopped")
+            }
+        })?;
         run_on_scoped_rt(rt, async move {
-            cmd_tx
-                .send(cmd)
+            tokio::time::timeout(HUB_CMD_ACK_TIMEOUT, ack_rx)
                 .await
-                .map_err(|_| anyhow!("QUIC peer driver stopped"))?;
-            ack_rx
-                .await
+                .map_err(|_| anyhow!("QUIC server send timed out awaiting peer driver"))?
                 .map_err(|_| anyhow!("QUIC server send acknowledgement dropped"))?
         })?
     }
@@ -1667,30 +1958,39 @@ impl CultNetQuicServerHub {
         session: &CultNetQuicServerSessionContext,
         reason: Vec<u8>,
     ) -> Result<bool> {
-        let cmd_tx = {
+        let peer_handle = {
             let guard = self
                 .peers
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .get(&session.session_generation)
-                .map(|peer| peer.cmd_tx.clone())
+            guard.get(&session.session_generation).map(|peer| {
+                (
+                    peer.cmd_tx.clone(),
+                    peer.conn.clone(),
+                    peer.peer_cancel_tx.clone(),
+                )
+            })
         };
-        let Some(cmd_tx) = cmd_tx else {
+        let Some((cmd_tx, conn, peer_cancel_tx)) = peer_handle else {
             return Ok(false);
         };
         let (ack_tx, ack_rx) = oneshot::channel();
-        if let Some(rt) = self.runtime.as_ref() {
-            let sent = run_on_scoped_rt(rt, async move {
-                if cmd_tx.send(PeerCmd::Close(reason, ack_tx)).await.is_err() {
-                    return false;
+        match cmd_tx.try_send(PeerCmd::Close(reason.clone(), ack_tx)) {
+            Ok(()) => {
+                if let Some(rt) = self.runtime.as_ref() {
+                    let _ = run_on_scoped_rt(rt, async move {
+                        let _ = tokio::time::timeout(Duration::from_millis(500), ack_rx).await;
+                    });
                 }
-                let _ = tokio::time::timeout(Duration::from_millis(500), ack_rx).await;
-                true
-            })?;
-            return Ok(sent);
+                Ok(true)
+            }
+            Err(tokio_mpsc::error::TrySendError::Full(_)) => {
+                conn.close(0, &reason);
+                let _ = peer_cancel_tx.send(true);
+                Ok(true)
+            }
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => Ok(false),
         }
-        Ok(false)
     }
 
     pub fn receive_event_once(&mut self) -> Result<Option<CultNetQuicServerEvent>> {
@@ -1812,6 +2112,7 @@ async fn run_server_accept_loop(
                 session_generation: generation,
             };
             let (cmd_tx, cmd_rx) = tokio_mpsc::channel(BOUNDED_OUTBOUND_QUEUE);
+            let (peer_cancel_tx, mut peer_cancel_rx) = watch::channel(false);
             {
                 let mut guard = peers_hs.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.len() >= max_peers || *shutdown_hs.borrow() {
@@ -1832,9 +2133,30 @@ async fn run_server_accept_loop(
                     ServerPeerHandle {
                         context: context.clone(),
                         cmd_tx,
+                        conn: conn.clone(),
+                        peer_cancel_tx,
                     },
                 );
             }
+            let (combined_shutdown_tx, combined_shutdown_rx) = watch::channel(*shutdown_hs.borrow());
+            let forward_cancel = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        res = shutdown_hs.changed() => {
+                            if res.is_err() || *shutdown_hs.borrow_and_update() {
+                                let _ = combined_shutdown_tx.send(true);
+                                break;
+                            }
+                        }
+                        res = peer_cancel_rx.changed() => {
+                            if res.is_err() || *peer_cancel_rx.borrow_and_update() {
+                                let _ = combined_shutdown_tx.send(true);
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
             run_server_peer_driver(
                 conn,
                 context,
@@ -1843,9 +2165,10 @@ async fn run_server_accept_loop(
                 events_queue_hs,
                 peers_hs,
                 stats_hs,
-                shutdown_hs,
+                combined_shutdown_rx,
             )
             .await;
+            forward_cancel.abort();
         });
 
         peer_tasks.retain(|h| !h.is_finished());
@@ -1897,7 +2220,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_event_queue_returns_rejected_data_caps_connected_and_keeps_disconnected() {
-        let queue = BoundedEventQueue::<CultNetQuicServerEvent>::new(4);
+        let queue = BoundedEventQueue::<CultNetQuicServerEvent>::new(4, 4);
 
         // Connected is capped at capacity (4) while Disconnected remains unconditional.
         for g in 1..=4_u64 {
@@ -1929,7 +2252,7 @@ mod tests {
                 })
                 .is_ok());
         }
-        assert!(!queue.data_has_space());
+        assert!(!queue.data_has_space(1));
         let overflow_frame = CultNetQuicServerEvent::Frame {
             session: test_session(1),
             frame: CultNetTransportFrame {
@@ -1944,19 +2267,46 @@ mod tests {
         let space_notified = queue.space_notify.notified();
         tokio::pin!(space_notified);
         space_notified.as_mut().enable();
-        assert!(!queue.data_has_space());
+        assert!(!queue.data_has_space(1));
 
         // Pop 4 Connected + 4 Disconnected (lifecycle only, should not free data space yet).
         for _ in 0..8 {
             assert!(queue.try_pop().is_some());
         }
         assert!(queue.connected_has_space());
-        assert!(!queue.data_has_space());
+        assert!(!queue.data_has_space(1));
 
         // Popping one Frame wakes space_notify and restores data + connected slots.
         assert!(matches!(queue.try_pop(), Some(CultNetQuicServerEvent::Frame { .. })));
         space_notified.await;
-        assert!(queue.data_has_space());
+        assert!(queue.data_has_space(1));
         assert!(queue.try_push_data(overflow_frame).is_ok());
+    }
+
+    #[tokio::test]
+    async fn bounded_event_queue_per_peer_quota_prevents_starvation() {
+        let queue = BoundedEventQueue::<CultNetQuicServerEvent>::new(4, 2);
+        for i in 0..2_u8 {
+            assert!(queue
+                .try_push_data(CultNetQuicServerEvent::Frame {
+                    session: test_session(1),
+                    frame: CultNetTransportFrame {
+                        channel_id: "schema".to_string(),
+                        payload: vec![i],
+                    },
+                })
+                .is_ok());
+        }
+        assert!(!queue.data_has_space(1));
+        assert!(queue.data_has_space(2));
+        assert!(queue
+            .try_push_data(CultNetQuicServerEvent::Frame {
+                session: test_session(2),
+                frame: CultNetTransportFrame {
+                    channel_id: "schema".to_string(),
+                    payload: vec![42],
+                },
+            })
+            .is_ok());
     }
 }

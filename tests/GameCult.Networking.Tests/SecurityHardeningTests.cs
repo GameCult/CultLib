@@ -33,6 +33,12 @@ namespace GameCult.Networking.Tests
             Assert.That(password, Is.Not.EqualTo(auth));
             Assert.That(email, Is.Not.EqualTo(auth));
             Assert.That(email, Is.Not.EqualTo(password));
+
+            // Cross-runtime golden vectors matching Rust/TypeScript/Python.
+            var goldenMaster = Convert.FromHexString("000102030405060708090a0b");
+            Assert.That(Convert.ToHexString(Secret.DeriveFieldNonce(goldenMaster, "login.auth")).ToLowerInvariant(), Is.EqualTo("0d086261903400f4af7b0cb7"));
+            Assert.That(Convert.ToHexString(Secret.DeriveFieldNonce(goldenMaster, "login.password")).ToLowerInvariant(), Is.EqualTo("a2a0fd5967143c308988dc07"));
+            Assert.That(Convert.ToHexString(Secret.DeriveFieldNonce(goldenMaster, "register.email")).ToLowerInvariant(), Is.EqualTo("8c103e760e077ae818ad1120"));
         }
 
         [Test]
@@ -712,6 +718,354 @@ namespace GameCult.Networking.Tests
             Assert.That(wrapSender.NextSequence, Is.EqualTo(0xFFFF_FFFFu));
             var reissued = wrapSender.Send("schema", new byte[] { 7 }, new CultNetRudpSendOptions { Reliable = true, Ordered = true });
             Assert.That(reissued.Sequence, Is.EqualTo(0xFFFF_FFFFu));
+        }
+
+        [Test]
+        public async Task CultNetLocal_DeniesRemotePlayerDataReads_ByDefault_AcrossSnapshotSelectionSubscribeAndShardLog()
+        {
+            var cachePath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"cultnet-playerdata-deny-{Guid.NewGuid():N}.msgpack");
+            CultNetHost? host = null;
+            try
+            {
+                host = await CultNetLocal.CreateHostAsync(cachePath, new CultNetHostOptions
+                {
+                    StartServer = false,
+                    ConfigureServer = s => s.Port = 0
+                });
+                host.Database.Documents
+                    .Register(CultNetDocumentBinding.ForDocument<NetworkingTests.NetworkSchemaNote>(host.Cache.Registry));
+                await host.Cache.UpsertAsync(new PlayerData
+                {
+                    PlayerId = Guid.NewGuid(),
+                    Email = "secret@example.test",
+                    PasswordHash = "argon2-secret-hash",
+                    Username = "AliceSecret",
+                    SessionVersion = 9
+                }, new CultRecordHandle<PlayerData>(new CultRecordKey("player:secret")));
+                await host.Database.PutAsync(new CultRecordKey("note:public"), new NetworkingTests.NetworkSchemaNote
+                {
+                    Schema = "tests.networking_note.v1",
+                    Text = "public-note",
+                    Revision = 1
+                });
+                host.Start();
+
+                using var client = CultNetLocal.CreateClient();
+                var loginTcs = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+                client.On<LoginSuccessMessage>(m => loginTcs.TrySetResult(m));
+                client.Connect("127.0.0.1", host.Server.Port);
+                await WaitUntilAsync(() => client.Connected);
+                client.Register("bob@example.test", "bob_peer", "StrongPass123!");
+                await loginTcs.Task.WaitAsync(WaitCap);
+
+                var received = new BlockingCollection<ICultNetSchemaMessage>();
+                client.OnCultNet<CultNetSnapshotResponseRawMessage>(received.Add);
+                client.OnCultNet<CultNetSnapshotResponseRawV1Message>(received.Add);
+                client.OnCultNet<CultNetShardCatalogResponseMessage>(received.Add);
+                client.OnCultNet<CultNetShardLogResponseMessage>(received.Add);
+                client.OnCultNet<CultNetDatabaseChangeRawMessage>(received.Add);
+
+                var playerSchemaId = host.Cache.Registry.GetRequired<PlayerData>().SchemaId;
+
+                // 1. v0 snapshot must not return PlayerData (including Bob's own registered PlayerData or Alice's).
+                client.SendCultNet(new CultNetSnapshotRequestMessage { MessageId = "snap-v0" });
+                var snapV0 = await NextSchemaMessageAsync<CultNetSnapshotResponseRawMessage>(received);
+                Assert.That(snapV0.Documents.All(d => !d.SchemaId.Contains("player_data", StringComparison.Ordinal)), Is.True);
+                Assert.That(snapV0.Documents.Any(d => d.RecordKey == "note:public"), Is.True);
+
+                // 2. v1 selection snapshot must filter out PlayerData.
+                client.SendCultNet(new CultNetSnapshotRequestV1Message
+                {
+                    MessageId = "snap-v1",
+                    Selection = new CultNetSelection { Schemas = new[] { playerSchemaId } }
+                });
+                var snapV1 = await NextSchemaMessageAsync<CultNetSnapshotResponseRawV1Message>(received);
+                Assert.That(snapV1.Documents ?? Array.Empty<CultNetRawDocumentRecord>(), Is.Empty);
+
+                // 3. Shard log must filter out PlayerData entries.
+                client.SendCultNet(new CultNetShardLogRequestMessage
+                {
+                    MessageId = "log-req",
+                    ShardId = host.Database.Shards[0].ShardId
+                });
+                var logResp = await NextSchemaMessageAsync<CultNetShardLogResponseMessage>(received);
+                Assert.That(logResp.Entries.All(e =>
+                    e.Put?.Document?.SchemaId != playerSchemaId &&
+                    e.Delete?.SchemaId != playerSchemaId), Is.True);
+
+                // 4. Subscribe v0 & v1 must not deliver PlayerData snapshots or live updates.
+                client.SendCultNet(new CultNetDatabaseSubscribeMessage
+                {
+                    MessageId = "sub-v0",
+                    SubscriptionId = "sub-v0",
+                    SchemaIds = new[] { playerSchemaId },
+                    IncludeSnapshot = true
+                });
+                var subV0Snap = await NextSchemaMessageAsync<CultNetSnapshotResponseRawMessage>(received);
+                Assert.That(subV0Snap.Documents, Is.Empty);
+
+                await host.Cache.UpsertAsync(new PlayerData
+                {
+                    PlayerId = Guid.NewGuid(),
+                    Email = "live@example.test",
+                    PasswordHash = "live-hash",
+                    Username = "LiveUser"
+                }, new CultRecordHandle<PlayerData>(new CultRecordKey("player:live")));
+
+                // Trigger a non-PlayerData message to confirm the channel is alive without PlayerData change.
+                client.SendCultNet(new CultNetSnapshotRequestMessage
+                {
+                    MessageId = "probe-after-write",
+                    RecordKeys = new[] { "note:public" }
+                });
+                var probe = await NextSchemaMessageAsync<CultNetSnapshotResponseRawMessage>(received);
+                Assert.That(probe.MessageId, Is.EqualTo("probe-after-write"));
+                Assert.That(received.ToArray().OfType<CultNetDatabaseChangeRawMessage>(), Is.Empty);
+            }
+            finally
+            {
+                host?.Dispose();
+                if (System.IO.File.Exists(cachePath)) System.IO.File.Delete(cachePath);
+            }
+        }
+
+        [Test]
+        public async Task CultNetDatabaseServer_CapsUnboundedShardLog_AndSupportsReadAuthority()
+        {
+            var cache = new CultCache();
+            var database = new CultNetDatabase(cache);
+            database.Documents.Register(CultNetDocumentBinding.ForDocument<NetworkingTests.NetworkSchemaNote>(cache.Registry));
+            for (var i = 0; i < 5; i++)
+            {
+                await database.PutAsync(new CultRecordKey($"note:{i}"), new NetworkingTests.NetworkSchemaNote
+                {
+                    Schema = "tests.networking_note.v1",
+                    Text = $"n{i}",
+                    Revision = i
+                });
+            }
+
+            using var server = new Server(cache, ServerSecurityOptions.Development());
+            using var dbServer = new CultNetDatabaseServer(server, database, new CultNetDatabaseServerOptions
+            {
+                MaxShardLogEntriesPerResponse = 3,
+                RemoteReadAuthority = new DenyNote2ReadAuthority()
+            });
+
+            var log = dbServer.CreateShardLogResponse(new CultNetShardLogRequestMessage
+            {
+                MessageId = "bounded-log",
+                ShardId = database.Shards[0].ShardId,
+                Limit = null
+            });
+            Assert.That(log.Entries, Has.Length.EqualTo(3));
+            Assert.That(log.Entries.Select(e => e.Put!.Document.RecordKey), Is.EqualTo(new[] { "note:0", "note:1", "note:3" }));
+        }
+
+        [Test]
+        public async Task CultNetDatabaseSubscriptionServer_AuthorizesBeforeValidation_EnforcesMaxSubscriptions_AndDeniesPlayerData()
+        {
+            var cache = new CultCache();
+            var database = new CultNetDatabase(cache);
+            await database.PutAsync(new CultRecordKey("player:sub-secret"), new PlayerData
+            {
+                PlayerId = Guid.NewGuid(),
+                Email = "sub@example.test",
+                PasswordHash = "hash",
+                Username = "SubSecret"
+            });
+
+            var security = ServerSecurityOptions.Development();
+            using var wire = new Server(cache, security) { Port = 0, AllowUnauthenticatedDatabaseMessages = true };
+            using var subServer = new CultNetDatabaseSubscriptionServer(
+                wire,
+                database,
+                authorizeRequest: (req, _) => req.ConsumerRuntimeId != "blocked-peer",
+                maxSubscriptionsPerPeer: 1);
+            wire.Start();
+
+            var rawManager = StartRawClient(wire.Port, security.ConnectionKey, out var peer, out var received);
+            try
+            {
+                // Unauthorized peer sending an invalid selection must receive unauthorized error, NOT selection_invalid schema probe details.
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
+                {
+                    MessageId = "probe-unauth",
+                    SubscriptionId = "s-unauth",
+                    ConsumerRuntimeId = "blocked-peer",
+                    Selection = new CultNetSelection { Schemas = new[] { "nonexistent.schema.v99" } }
+                }), DeliveryMethod.ReliableOrdered);
+                var unauthErr = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+                Assert.That(unauthErr.Error, Does.Contain("not authorized"));
+                Assert.That(unauthErr.Code, Is.Not.EqualTo("selection_invalid"));
+
+                // Authorized peer receives empty PlayerData snapshot by default.
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
+                {
+                    MessageId = "ok-sub-1",
+                    SubscriptionId = "s-1",
+                    ConsumerRuntimeId = "allowed-peer",
+                    IncludeSnapshot = true,
+                    Selection = new CultNetSelection()
+                }), DeliveryMethod.ReliableOrdered);
+                var snap = await NextSchemaMessageAsync<CultNetSnapshotResponseRawV1Message>(received);
+                Assert.That(snap.Matched, Is.EqualTo(0u));
+
+                // Second distinct subscription exceeds maxSubscriptionsPerPeer=1.
+                peer.Send(CultNetSchemaMessageSerialization.Serialize(new CultNetDatabaseSubscribeV1Message
+                {
+                    MessageId = "over-cap",
+                    SubscriptionId = "s-2",
+                    ConsumerRuntimeId = "allowed-peer",
+                    IncludeSnapshot = false,
+                    Selection = new CultNetSelection()
+                }), DeliveryMethod.ReliableOrdered);
+                var capErr = await NextSchemaMessageAsync<CultNetErrorMessage>(received);
+                Assert.That(capErr.Error, Does.Contain("subscription limit"));
+            }
+            finally
+            {
+                rawManager.Stop();
+            }
+        }
+
+        [Test]
+        public async Task Server_SessionVersionSupersession_RevokesConnectedPeerImmediately_AndPreventsStaleRefresh()
+        {
+            var cache = new CultCache();
+            var security = new ServerSecurityOptions("supersede-conn", "supersede-sign");
+            using var server = new Server(cache, security) { Port = 0 };
+            server.Start();
+
+            using var client1 = new Client(security.ToClientOptions());
+            using var client2 = new Client(security.ToClientOptions());
+            var c1Login = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var c2Login = new TaskCompletionSource<LoginSuccessMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var c1Errors = new ConcurrentQueue<string>();
+            client1.On<LoginSuccessMessage>(m => c1Login.TrySetResult(m));
+            client2.On<LoginSuccessMessage>(m => c2Login.TrySetResult(m));
+            client1.OnError += c1Errors.Enqueue;
+
+            client1.Connect("127.0.0.1", server.Port);
+            client2.Connect("127.0.0.1", server.Port);
+            await WaitUntilAsync(() => client1.Connected && client2.Connected);
+
+            client1.Register("alice@example.test", "alice_sup", "StrongPass123!");
+            await c1Login.Task.WaitAsync(WaitCap);
+
+            // Second login supersedes session version from 1 -> 2.
+            client2.Login("alice@example.test", "StrongPass123!");
+            await c2Login.Task.WaitAsync(WaitCap);
+
+            // Already-connected client1 is now unverified when sending authenticated messages.
+            client1.Send(new ChangeNameMessage { Name = "alice_hijack" });
+            await WaitUntilAsync(() => c1Errors.TryPeek(out _));
+            Assert.That(c1Errors.TryDequeue(out var err), Is.True);
+            Assert.That(err, Is.EqualTo("User Not Verified"));
+            Assert.That(cache.GetByIndex<PlayerData>("Email", "alice@example.test")!.SessionVersion, Is.EqualTo(2));
+        }
+
+        [Test]
+        public void Server_RateLimiter_AggregatesIpv6ToSlash64_AndUnwrapsIpv4MappedIpv6()
+        {
+            using var server = new Server(new CultCache(), ServerSecurityOptions.Development());
+            for (var i = 0; i < 5; i++)
+            {
+                Assert.That(server.CheckAuthRateLimitAt($"2001:db8:1234:5678::{i + 1:x}", 1_000), Is.True);
+            }
+
+            // 6th distinct host in the same /64 shares the bucket and is throttled.
+            Assert.That(server.CheckAuthRateLimitAt("2001:db8:1234:5678:ffff::9999", 1_000), Is.False);
+            Assert.That(server.AuthRateLimitBucketCount, Is.EqualTo(1));
+
+            // IPv4-mapped IPv6 shares the IPv4 bucket.
+            for (var i = 0; i < 5; i++)
+            {
+                Assert.That(server.CheckAuthRateLimitAt("198.51.100.10", 1_000), Is.True);
+            }
+            Assert.That(server.CheckAuthRateLimitAt("::ffff:198.51.100.10", 1_000), Is.False);
+            Assert.That(server.AuthRateLimitBucketCount, Is.EqualTo(2));
+        }
+
+        [Test]
+        public async Task Server_TryAdmitReceiveUser_MismatchedPeerDoesNotEvictLiveUser()
+        {
+            var sec = ServerSecurityOptions.Development();
+            using var serverA = new Server(new CultCache(), sec) { Port = 0 };
+            using var serverB = new Server(new CultCache(), sec) { Port = 0 };
+            serverA.Start();
+            serverB.Start();
+
+            var usersField = typeof(Server).GetField("_users", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var usersA = (ConcurrentDictionary<long, User>)usersField.GetValue(serverA)!;
+            var usersB = (ConcurrentDictionary<long, User>)usersField.GetValue(serverB)!;
+
+            var clientA = StartRawClient(serverA.Port, sec.ConnectionKey, out _, out _);
+            var clientB = StartRawClient(serverB.Port, sec.ConnectionKey, out _, out _);
+            try
+            {
+                await WaitUntilAsync(() => usersA.Count == 1 && usersB.Count == 1);
+                var peerA = usersA.Values.Single().Peer;
+                var userB = usersB.Values.Single();
+                Assert.That(peerA.Id, Is.EqualTo(userB.Peer.Id));
+
+                // Delayed receive for a mismatched peer instance with the same reused Id must fail without evicting userB.
+                Assert.That(serverB.TryAdmitReceiveUser(peerA), Is.Null);
+                Assert.That(usersB.TryGetValue(userB.Peer.Id, out var stillLive), Is.True);
+                Assert.That(stillLive, Is.SameAs(userB));
+                Assert.That(serverB.TryAdmitReceiveUser(userB.Peer), Is.SameAs(userB));
+
+                // Same peer once marked disconnected IS evicted atomically.
+                userB.Disconnected = true;
+                Assert.That(serverB.TryAdmitReceiveUser(userB.Peer), Is.Null);
+                Assert.That(usersB.ContainsKey(userB.Peer.Id), Is.False);
+            }
+            finally
+            {
+                clientA.Stop();
+                clientB.Stop();
+            }
+        }
+
+        [Test]
+        public void Secret_TryValidateSessionToken_RejectsNonBase64Url_NonAsciiDigits_AndOverflowExpiry()
+        {
+            var sec = ServerSecurityOptions.Development();
+            var userId = Guid.NewGuid();
+            var validExpiry = DateTimeOffset.UtcNow.AddMinutes(10).ToUnixTimeSeconds();
+
+            // Overflowing Unix seconds (beyond DateTimeOffset.MaxValue) signed with valid key must return false, not throw.
+            static string SignRaw(string payload, ServerSecurityOptions options)
+            {
+                using var hmac = new System.Security.Cryptography.HMACSHA256(options.GetSessionSigningKey());
+                var payloadBytes = System.Text.Encoding.UTF8.GetBytes(payload);
+                var sig = hmac.ComputeHash(payloadBytes);
+                static string B64Url(byte[] b) => Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+                return $"{B64Url(payloadBytes)}.{B64Url(sig)}";
+            }
+
+            var overflowToken = SignRaw($"{userId:N}|999999999999999999|1", sec);
+            Assert.That(Secret.TryValidateSessionToken(overflowToken, sec, out _, out _, out _), Is.False);
+
+            var signedPlusVersion = SignRaw($"{userId:N}|{validExpiry}|+1", sec);
+            Assert.That(Secret.TryValidateSessionToken(signedPlusVersion, sec, out _, out _, out _), Is.False);
+
+            var whitespaceVersion = SignRaw($"{userId:N}|{validExpiry}| 1 ", sec);
+            Assert.That(Secret.TryValidateSessionToken(whitespaceVersion, sec, out _, out _, out _), Is.False);
+
+            // Standard base64 characters (+ / =) must be rejected in token segments.
+            var valid = Secret.CreateSessionToken(userId, DateTimeOffset.UtcNow.AddMinutes(10), 1, sec);
+            var parts = valid.Split('.');
+            Assert.That(Secret.TryValidateSessionToken(parts[0] + "==." + parts[1], sec, out _, out _, out _), Is.False);
+            Assert.That(Secret.TryValidateSessionToken(valid, sec, out var parsedId, out _, out var parsedVersion), Is.True);
+            Assert.That(parsedId, Is.EqualTo(userId));
+            Assert.That(parsedVersion, Is.EqualTo(1));
+        }
+
+        private sealed class DenyNote2ReadAuthority : ICultNetDatabaseReadAuthority
+        {
+            public bool CanRead(CultNetDatabaseReadRequest request) =>
+                !string.Equals(request.RecordKey.Value, "note:2", StringComparison.Ordinal);
         }
 
         private static NetManager StartRawClient(

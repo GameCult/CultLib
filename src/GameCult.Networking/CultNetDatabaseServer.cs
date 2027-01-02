@@ -49,6 +49,12 @@ namespace GameCult.Networking
                     nameof(options),
                     "MaxSubscriptionsPerPeer must be greater than zero.");
             }
+            if (_options.MaxShardLogEntriesPerResponse <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(options),
+                    "MaxShardLogEntriesPerResponse must be greater than zero.");
+            }
             _snapshotHandler = HandleSnapshotRequestAsync;
             _snapshotHandlerV1 = HandleSnapshotRequestV1Async;
             _putHandler = HandlePutAsync;
@@ -81,7 +87,12 @@ namespace GameCult.Networking
         /// <summary>
         /// Creates a raw snapshot response from the database cache.
         /// </summary>
-        public CultNetSnapshotResponseRawMessage CreateSnapshotResponse(CultNetSnapshotRequestMessage request)
+        public CultNetSnapshotResponseRawMessage CreateSnapshotResponse(CultNetSnapshotRequestMessage request) =>
+            CreateSnapshotResponse(request, peer: null);
+
+        private CultNetSnapshotResponseRawMessage CreateSnapshotResponse(
+            CultNetSnapshotRequestMessage request,
+            CultNetServerPeer? peer)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (!string.IsNullOrWhiteSpace(request.ShardId))
@@ -104,16 +115,31 @@ namespace GameCult.Networking
                 return _database.CreateShardSnapshotResponse(
                     shard,
                     string.IsNullOrWhiteSpace(request.MessageId) ? Guid.NewGuid().ToString("N") : request.MessageId,
-                    request);
+                    request,
+                    rowFilter: (descriptor, key) => CanReadDescriptor(
+                        peer,
+                        CultNetDatabaseReadOperation.Snapshot,
+                        descriptor,
+                        key,
+                        shard.ShardId,
+                        shard.Epoch));
             }
 
-            // A database serves only what its shards own.
+            // A database serves only what its shards own and what the read authority admits.
             return _database.Documents.CreateRawSnapshotResponse(
                 _database.Cache,
                 string.IsNullOrWhiteSpace(request.MessageId) ? Guid.NewGuid().ToString("N") : request.MessageId,
                 request,
                 options: null,
-                rowFilter: _database.Owns);
+                rowFilter: (descriptor, key) =>
+                    _database.Owns(descriptor, key) &&
+                    CanReadDescriptor(
+                        peer,
+                        CultNetDatabaseReadOperation.Snapshot,
+                        descriptor,
+                        key,
+                        shardId: null,
+                        shardEpoch: null));
         }
 
         /// <summary>
@@ -121,7 +147,12 @@ namespace GameCult.Networking
         /// then one evaluation over the database's rows in last-write order, through
         /// <see cref="CultNetDocumentRegistry.CreateSelectionResponse"/>.
         /// </summary>
-        public CultNetSnapshotResponseRawV1Message CreateSelectionResponse(CultNetSnapshotRequestV1Message request)
+        public CultNetSnapshotResponseRawV1Message CreateSelectionResponse(CultNetSnapshotRequestV1Message request) =>
+            CreateSelectionResponse(request, peer: null);
+
+        private CultNetSnapshotResponseRawV1Message CreateSelectionResponse(
+            CultNetSnapshotRequestV1Message request,
+            CultNetServerPeer? peer)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             return _database.Documents.CreateSelectionResponse(
@@ -133,9 +164,17 @@ namespace GameCult.Networking
                 // R-Q: asOf is one shard-log watermark, so a selection whose matched rows span more than
                 // one shard's log is refused rather than answered against a watermark that is not
                 // exact for all of them.
-                // A row whose schema no shard owns is not part of what this database serves: it is left out, not an error.
+                // A row whose schema no shard owns or whose read is denied is left out before evaluation.
                 options: null,
-                rowFilter: _database.Owns,
+                rowFilter: (descriptor, key) =>
+                    _database.Owns(descriptor, key) &&
+                    CanReadDescriptor(
+                        peer,
+                        CultNetDatabaseReadOperation.Selection,
+                        descriptor,
+                        key,
+                        shardId: null,
+                        shardEpoch: null),
                 shardIdOf: (schemaId, key) => _database.ResolveShard(schemaId, key).ShardId,
                 cursorKey: _database.CursorKey,
                 // S-9: once the matched rows resolve to one shard, asOf is that shard's own watermark,
@@ -146,15 +185,70 @@ namespace GameCult.Networking
         /// <summary>
         /// Creates a shard catalog response from the database shard map.
         /// </summary>
-        public CultNetShardCatalogResponseMessage CreateShardCatalogResponse(CultNetShardCatalogRequestMessage request)
+        public CultNetShardCatalogResponseMessage CreateShardCatalogResponse(CultNetShardCatalogRequestMessage request) =>
+            CreateShardCatalogResponse(request, peer: null);
+
+        private CultNetShardCatalogResponseMessage CreateShardCatalogResponse(
+            CultNetShardCatalogRequestMessage request,
+            CultNetServerPeer? peer)
         {
-            return _database.CreateShardCatalogResponse(request);
+            var response = _database.CreateShardCatalogResponse(request);
+            if (response.Shards.Length == 0)
+            {
+                return response;
+            }
+
+            var filteredShards = new List<CultNetShardDescriptorMessage>(response.Shards.Length);
+            foreach (var shard in response.Shards)
+            {
+                if (shard.SchemaIds.Length == 0)
+                {
+                    if (CanRead(peer, CultNetDatabaseReadOperation.ShardCatalog, string.Empty, default, shard.ShardId, shard.Epoch))
+                    {
+                        filteredShards.Add(shard);
+                    }
+                    continue;
+                }
+
+                var allowedSchemas = shard.SchemaIds
+                    .Where(schemaId => CanRead(peer, CultNetDatabaseReadOperation.ShardCatalog, schemaId, default, shard.ShardId, shard.Epoch))
+                    .ToArray();
+                if (allowedSchemas.Length == 0)
+                {
+                    continue;
+                }
+
+                filteredShards.Add(new CultNetShardDescriptorMessage
+                {
+                    ShardId = shard.ShardId,
+                    OwnerRuntimeId = shard.OwnerRuntimeId,
+                    Epoch = shard.Epoch,
+                    IsPrimary = shard.IsPrimary,
+                    SchemaIds = allowedSchemas,
+                    KeyPrefix = shard.KeyPrefix,
+                    PrimaryEndpoints = shard.PrimaryEndpoints,
+                    ReplicaEndpoints = shard.ReplicaEndpoints,
+                    ReadReplicaEndpoints = shard.ReadReplicaEndpoints,
+                    Region = shard.Region
+                });
+            }
+
+            return new CultNetShardCatalogResponseMessage
+            {
+                MessageId = response.MessageId,
+                Shards = filteredShards.ToArray()
+            };
         }
 
         /// <summary>
         /// Creates a shard mutation-log response from the database log.
         /// </summary>
-        public CultNetShardLogResponseMessage CreateShardLogResponse(CultNetShardLogRequestMessage request)
+        public CultNetShardLogResponseMessage CreateShardLogResponse(CultNetShardLogRequestMessage request) =>
+            CreateShardLogResponse(request, peer: null);
+
+        private CultNetShardLogResponseMessage CreateShardLogResponse(
+            CultNetShardLogRequestMessage request,
+            CultNetServerPeer? peer)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (string.IsNullOrWhiteSpace(request.ShardId))
@@ -201,15 +295,66 @@ namespace GameCult.Networking
                 };
             }
 
-            var entries = _database.GetMutationLogMessages(request.ShardId, request.AfterSequence, request.Limit)
-                .ToArray();
+            var effectiveLimit = Math.Clamp(
+                request.Limit ?? _options.MaxShardLogEntriesPerResponse,
+                0,
+                _options.MaxShardLogEntriesPerResponse);
+            if (effectiveLimit == 0 ||
+                (shard.SchemaIds.Count > 0 &&
+                 shard.SchemaIds.All(schemaId => !CanRead(peer, CultNetDatabaseReadOperation.ShardLog, schemaId, default, shard.ShardId, shard.Epoch))))
+            {
+                return new CultNetShardLogResponseMessage
+                {
+                    MessageId = RequestMessageId(request.MessageId),
+                    ShardId = request.ShardId,
+                    ShardEpoch = shard.Epoch,
+                    Entries = Array.Empty<CultNetShardLogEntryMessage>()
+                };
+            }
+
+            var filteredEntries = new List<CultNetShardLogEntryMessage>(effectiveLimit);
+            var cursor = request.AfterSequence;
+            var scanned = 0;
+            var maxScan = _options.MaxShardLogEntriesPerResponse * 8;
+            while (filteredEntries.Count < effectiveLimit && scanned < maxScan)
+            {
+                var batch = _database.GetMutationLogMessages(request.ShardId, cursor, effectiveLimit);
+                if (batch.Count == 0)
+                {
+                    break;
+                }
+
+                var previousCursor = cursor;
+                foreach (var entry in batch)
+                {
+                    scanned++;
+                    if (entry.Sequence > cursor)
+                    {
+                        cursor = entry.Sequence;
+                    }
+
+                    if (CanReadLogEntry(peer, shard, entry))
+                    {
+                        filteredEntries.Add(entry);
+                        if (filteredEntries.Count >= effectiveLimit)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                if (batch.Count < effectiveLimit || cursor <= previousCursor)
+                {
+                    break;
+                }
+            }
 
             return new CultNetShardLogResponseMessage
             {
                 MessageId = RequestMessageId(request.MessageId),
                 ShardId = request.ShardId,
                 ShardEpoch = shard.Epoch,
-                Entries = entries
+                Entries = filteredEntries.ToArray()
             };
         }
 
@@ -283,7 +428,7 @@ namespace GameCult.Networking
 
         private Task HandleSnapshotRequestAsync(CultNetSnapshotRequestMessage request, CultNetServerPeer peer)
         {
-            peer.SendCultNet(CreateSnapshotResponse(request));
+            peer.SendCultNet(CreateSnapshotResponse(request, peer));
             return Task.CompletedTask;
         }
 
@@ -291,7 +436,7 @@ namespace GameCult.Networking
         {
             try
             {
-                peer.SendCultNet(CreateSelectionResponse(request));
+                peer.SendCultNet(CreateSelectionResponse(request, peer));
             }
             catch (CultNetSelectionInvalidException ex)
             {
@@ -321,7 +466,7 @@ namespace GameCult.Networking
 
         private Task HandleShardCatalogRequestAsync(CultNetShardCatalogRequestMessage request, CultNetServerPeer peer)
         {
-            peer.SendCultNet(CreateShardCatalogResponse(request));
+            peer.SendCultNet(CreateShardCatalogResponse(request, peer));
             return Task.CompletedTask;
         }
 
@@ -329,7 +474,7 @@ namespace GameCult.Networking
         {
             try
             {
-                peer.SendCultNet(CreateShardLogResponse(request));
+                peer.SendCultNet(CreateShardLogResponse(request, peer));
             }
             catch (Exception ex)
             {
@@ -644,7 +789,7 @@ namespace GameCult.Networking
                 _server.Logger.LogWarning($"CultNet raw delete committed but its shard log failed: {ex.Message}");
                 write?.Admitted();
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 Refuse(peer, write, new CultNetErrorMessage { Error = CultNetWriteReceiptSession.WriteFailedText });
             }
@@ -680,7 +825,7 @@ namespace GameCult.Networking
                         MessageId = message.MessageId,
                         SchemaIds = message.SchemaIds,
                         RecordKeys = message.RecordKeys
-                    }));
+                    }, peer));
                 }
                 catch
                 {
@@ -761,7 +906,7 @@ namespace GameCult.Networking
                     {
                         MessageId = message.MessageId,
                         Selection = message.Selection
-                    }));
+                    }, peer));
                 }
                 catch (CultNetSelectionInvalidException ex)
                 {
@@ -876,7 +1021,7 @@ namespace GameCult.Networking
             var refused = new HashSet<string>(StringComparer.Ordinal);
             return _database.WatchCommits().Subscribe(commit =>
             {
-                foreach (var message in DeliverCommit(commit, subscriptionId, selection, refused, error => peer.SendCultNet(error)))
+                foreach (var message in DeliverCommitCore(commit, subscriptionId, selection, refused, error => peer.SendCultNet(error), peer))
                     peer.SendCultNet(message);
             });
         }
@@ -887,12 +1032,21 @@ namespace GameCult.Networking
             string subscriptionId,
             CultNetSelection selection,
             HashSet<string> refused,
-            Action<CultNetErrorMessage> sendError)
+            Action<CultNetErrorMessage> sendError) =>
+            DeliverCommitCore(commit, subscriptionId, selection, refused, sendError, peer: null);
+
+        private IReadOnlyList<CultNetDatabaseChangeRawMessage> DeliverCommitCore(
+            CultNetDatabaseCommit commit,
+            string subscriptionId,
+            CultNetSelection selection,
+            HashSet<string> refused,
+            Action<CultNetErrorMessage> sendError,
+            CultNetServerPeer? peer)
         {
             var outbound = new List<CultNetDatabaseChangeRawMessage>();
             foreach (var change in commit.Changes)
             {
-                var message = DeliverChange(change, subscriptionId, selection, refused, sendError);
+                var message = DeliverChangeCore(change, subscriptionId, selection, refused, sendError, peer);
                 if (message != null)
                     outbound.Add(message);
             }
@@ -916,14 +1070,23 @@ namespace GameCult.Networking
             string subscriptionId,
             CultNetSelection selection,
             HashSet<string> refused,
-            Action<CultNetErrorMessage> sendError)
+            Action<CultNetErrorMessage> sendError) =>
+            DeliverChangeCore(change, subscriptionId, selection, refused, sendError, peer: null);
+
+        private CultNetDatabaseChangeRawMessage? DeliverChangeCore(
+            object change,
+            string subscriptionId,
+            CultNetSelection selection,
+            HashSet<string> refused,
+            Action<CultNetErrorMessage> sendError,
+            CultNetServerPeer? peer)
         {
             CultNetDatabaseChangeRawMessage? outbound;
             try
             {
-                outbound = CreateChangeMessage(change, subscriptionId, selection);
+                outbound = CreateChangeMessageCore(change, subscriptionId, selection, peer);
             }
-            catch (NotSupportedException refusal)
+            catch (NotSupportedException)
             {
                 var refusedKey = change.GetType().GetProperty("Key")?.GetValue(change) is CultRecordKey changed ? changed.Value : string.Empty;
                 lock (refused)
@@ -944,7 +1107,14 @@ namespace GameCult.Networking
         internal CultNetDatabaseChangeRawMessage? CreateChangeMessage(
             object change,
             string subscriptionId,
-            CultNetSelection selection)
+            CultNetSelection selection) =>
+            CreateChangeMessageCore(change, subscriptionId, selection, peer: null);
+
+        private CultNetDatabaseChangeRawMessage? CreateChangeMessageCore(
+            object change,
+            string subscriptionId,
+            CultNetSelection selection,
+            CultNetServerPeer? peer)
         {
             var changeType = change.GetType();
             var key = (CultRecordKey)(changeType.GetProperty("Key")?.GetValue(change) ?? new CultRecordKey(string.Empty));
@@ -962,6 +1132,11 @@ namespace GameCult.Networking
             // R-M: the one binding-alias reconciler (CultNetDocumentRegistry.ExpandSchemaBindingAliases).
             var effectiveSelection = _database.Documents.ExpandSchemaBindingAliases(selection);
             if (!CultNetSelectionEvaluator.Matches(descriptor, key, document, effectiveSelection))
+            {
+                return null;
+            }
+
+            if (!CanReadDescriptor(peer, CultNetDatabaseReadOperation.Subscribe, descriptor, key, shardId: null, shardEpoch: null))
             {
                 return null;
             }
@@ -998,6 +1173,111 @@ namespace GameCult.Networking
             return string.IsNullOrWhiteSpace(messageId)
                 ? Guid.NewGuid().ToString("N")
                 : messageId;
+        }
+
+        private bool CanReadLogEntry(CultNetServerPeer? peer, CultNetShardDescriptor shard, CultNetShardLogEntryMessage entry)
+        {
+            if (entry.Put?.Document != null)
+            {
+                return CanRead(
+                    peer,
+                    CultNetDatabaseReadOperation.ShardLog,
+                    entry.Put.Document.SchemaId,
+                    new CultRecordKey(entry.Put.Document.RecordKey),
+                    shard.ShardId,
+                    shard.Epoch);
+            }
+
+            if (entry.Delete != null)
+            {
+                return CanRead(
+                    peer,
+                    CultNetDatabaseReadOperation.ShardLog,
+                    entry.Delete.SchemaId,
+                    new CultRecordKey(entry.Delete.RecordKey),
+                    shard.ShardId,
+                    shard.Epoch);
+            }
+
+            return false;
+        }
+
+        private bool CanReadDescriptor(
+            CultNetServerPeer? peer,
+            CultNetDatabaseReadOperation operation,
+            CultDocumentDescriptor descriptor,
+            CultRecordKey recordKey,
+            string? shardId,
+            long? shardEpoch)
+        {
+            var wireSchemaId = _database.Documents.WireSchemaId(descriptor);
+            if (_options.RemoteReadAuthority == null)
+            {
+                return _options.AllowRemotePlayerDataReads || !IsPlayerDataDescriptor(descriptor);
+            }
+
+            return CanRead(peer, operation, wireSchemaId, recordKey, shardId, shardEpoch);
+        }
+
+        private bool CanRead(
+            CultNetServerPeer? peer,
+            CultNetDatabaseReadOperation operation,
+            string schemaId,
+            CultRecordKey recordKey,
+            string? shardId,
+            long? shardEpoch)
+        {
+            var authority = _options.RemoteReadAuthority;
+            if (authority == null)
+            {
+                return _options.AllowRemotePlayerDataReads || !IsPlayerDataSchemaId(schemaId);
+            }
+
+            try
+            {
+                return authority.CanRead(new CultNetDatabaseReadRequest(
+                    peer,
+                    operation,
+                    schemaId,
+                    recordKey,
+                    shardId,
+                    shardEpoch));
+            }
+            catch (Exception ex)
+            {
+                _server.Logger.LogError($"CultNet remote read authority failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        private bool IsPlayerDataDescriptor(CultDocumentDescriptor descriptor)
+        {
+            return descriptor.DocumentType == typeof(PlayerData) ||
+                   IsPlayerDataSchemaId(descriptor.SchemaId) ||
+                   IsPlayerDataSchemaId(_database.Documents.WireSchemaId(descriptor));
+        }
+
+        private bool IsPlayerDataSchemaId(string? schemaId)
+        {
+            if (string.IsNullOrWhiteSpace(schemaId))
+            {
+                return false;
+            }
+
+            if (CultNetSchemaAliasMatching.Matches("gamecult.player_data", schemaId))
+            {
+                return true;
+            }
+
+            var binding = _database.Documents.GetByDocumentType(typeof(PlayerData));
+            if (binding != null && string.Equals(binding.SchemaId, schemaId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            return _database.Cache.Registry.AllDescriptors.Any(descriptor =>
+                descriptor.DocumentType == typeof(PlayerData) &&
+                CultNetSchemaAliasMatching.Matches(schemaId, descriptor));
         }
 
         // A CultNetShardLogException means the write committed and was published (the writer hears of a failed log afterwards);

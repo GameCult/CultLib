@@ -2836,6 +2836,7 @@ fn rudp_reset_forgets_held_frames_and_reseeds_the_watermark_from_the_next_handsh
 #[test]
 fn rudp_large_ordered_frame_without_a_gap_is_never_held_or_refused() -> Result<()> {
     let (mut sender, mut receiver) = rudp_ordered_pair()?;
+    receiver.set_max_pending_fragment_bytes(8 * 1024 * 1024)?;
     let packets = sender.send_many(
         "schema",
         vec![7u8; 5 * 1024 * 1024],
@@ -2937,11 +2938,9 @@ fn rudp_far_ahead_sequence_cannot_starve_the_session() -> Result<()> {
 }
 
 #[test]
-fn rudp_reliable_sequence_exhaustion_is_reported_not_fatal() -> Result<()> {
+fn rudp_reliable_sequence_wraps_across_u32_max_and_exhaustion_is_reported_not_fatal() -> Result<()> {
     let mut sender = CultNetRudpSession::new(CultNetRudpSessionOptions {
         connection_id: 405,
-        // One sequence left: the handshake takes it, so the next send is the
-        // first allocation with nowhere to go.
         initial_sequence: Some(u32::MAX - 1),
         ..CultNetRudpSessionOptions::default()
     });
@@ -2954,7 +2953,62 @@ fn rudp_reliable_sequence_exhaustion_is_reported_not_fatal() -> Result<()> {
     let accept = receiver.accept_connect(&connect, 1, Vec::new())?;
     sender.receive(&accept, 2)?;
 
-    let error = sender
+    // Send and acknowledge across u32::MAX -> 0 -> 1 cleanly using RFC 1982 wraparound.
+    let p_max = sender.send(
+        "schema",
+        b"at-max".to_vec(),
+        CultNetRudpSendOptions {
+            reliable: true,
+            ordered: true,
+            ..CultNetRudpSendOptions::default()
+        },
+    )?;
+    let p_zero = sender.send(
+        "schema",
+        b"at-zero".to_vec(),
+        CultNetRudpSendOptions {
+            reliable: true,
+            ordered: true,
+            ..CultNetRudpSendOptions::default()
+        },
+    )?;
+    let p_one = sender.send(
+        "schema",
+        b"at-one".to_vec(),
+        CultNetRudpSendOptions {
+            reliable: true,
+            ordered: true,
+            ..CultNetRudpSendOptions::default()
+        },
+    )?;
+    assert_eq!(p_max.sequence, u32::MAX);
+    assert_eq!(p_zero.sequence, 0);
+    assert_eq!(p_one.sequence, 1);
+
+    assert_eq!(receiver.receive(&p_max, 3)?.delivered[0].payload, b"at-max");
+    assert_eq!(receiver.receive(&p_zero, 4)?.delivered[0].payload, b"at-zero");
+    assert_eq!(receiver.receive(&p_one, 5)?.delivered[0].payload, b"at-one");
+    let ack = receiver.create_ack();
+    sender.receive(&ack, 6)?;
+    assert_eq!(sender.outstanding_reliable_packet_count(), 0);
+
+    // Exhausting configured queue capacity reports an error instead of panicking.
+    let mut capped = CultNetRudpSession::new(CultNetRudpSessionOptions {
+        connection_id: 406,
+        initial_sequence: Some(1),
+        max_pending_reliable_packets: Some(1),
+        ..CultNetRudpSessionOptions::default()
+    });
+    capped.assume_connected(0);
+    capped.send(
+        "schema",
+        b"fills-one".to_vec(),
+        CultNetRudpSendOptions {
+            reliable: true,
+            ..CultNetRudpSendOptions::default()
+        },
+    )?;
+    let error = capped
         .send(
             "schema",
             b"one past the end".to_vec(),
@@ -2965,7 +3019,7 @@ fn rudp_reliable_sequence_exhaustion_is_reported_not_fatal() -> Result<()> {
         )
         .unwrap_err();
     assert!(
-        error.to_string().contains("sequence space is exhausted"),
+        error.to_string().contains("reliable send queue is full"),
         "unexpected error: {error}"
     );
     Ok(())

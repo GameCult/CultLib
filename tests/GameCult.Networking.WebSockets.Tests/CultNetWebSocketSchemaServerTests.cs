@@ -315,6 +315,64 @@ public sealed class CultNetWebSocketSchemaServerTests
         }
     }
 
+    [Test]
+    public async Task DisposeAsync_IsolatesPeerDisconnectedExceptions_And_ReceiveIdleTimeoutClosesIdlePeer()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+        await using var server = new CultNetWebSocketSchemaServer(maxConnections: 4);
+        var disconnectCallbacks = 0;
+        server.PeerDisconnected += _ =>
+        {
+            Interlocked.Increment(ref disconnectCallbacks);
+            throw new InvalidOperationException("disconnect subscriber failed");
+        };
+        var app = builder.Build();
+        app.UseWebSockets();
+        app.MapCultNetWebSocket("/idle", server, new CultNetWebSocketEndpointOptions
+        {
+            AllowAnonymousDevelopment = true,
+            MaxConnections = 4,
+            ReceiveIdleTimeout = TimeSpan.FromMilliseconds(120)
+        });
+        app.MapCultNetWebSocket("/ws", server, new CultNetWebSocketEndpointOptions
+        {
+            AllowAnonymousDevelopment = true,
+            MaxConnections = 4
+        });
+        await app.StartAsync();
+        try
+        {
+            var address = app.Services.GetRequiredService<IServer>()
+                .Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+            var idleEndpoint = new Uri(address.Replace("http://", "ws://", StringComparison.Ordinal) + "/idle");
+            var activeEndpoint = new Uri(address.Replace("http://", "ws://", StringComparison.Ordinal) + "/ws");
+
+            using var idleSocket = new ClientWebSocket();
+            await idleSocket.ConnectAsync(idleEndpoint, CancellationToken.None);
+            var buf = new byte[64];
+            var closeFrame = await idleSocket.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.That(closeFrame.MessageType, Is.EqualTo(WebSocketMessageType.Close));
+
+            // Connect two active peers and dispose server while PeerDisconnected throws.
+            using var c1 = new CultNetWebSocketSchemaClient();
+            using var c2 = new CultNetWebSocketSchemaClient();
+            await c1.ConnectAsync(activeEndpoint);
+            await c2.ConnectAsync(activeEndpoint);
+            await WaitUntilAsync(() => server.PeerCount == 2);
+
+            await server.DisposeAsync();
+            Assert.That(server.PeerCount, Is.EqualTo(0));
+            Assert.That(disconnectCallbacks, Is.GreaterThanOrEqualTo(3));
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));

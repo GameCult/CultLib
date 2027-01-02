@@ -610,11 +610,13 @@ async fn quic_accepts_unidirectional_streams_and_does_not_panic_inside_tokio_run
             .build()?;
         rt.block_on(async move {
             let server_ep = CultNetQuicEndpoint::parse(&endpoint_uri)?;
+            let mut raw_cfg = cultnet_quic::QuicConfig::default();
+            raw_cfg.alpn = cultnet_rs::CULTNET_QUIC_MUX_ALPN.to_vec();
             let raw_ep = cultnet_quic::QuicEndpoint::bind_client(
                 "127.0.0.1:0".parse().unwrap(),
                 client_id,
                 TrustPolicy::pinned(server_ep.peer_id.unwrap()),
-                cultnet_quic::QuicConfig::default(),
+                raw_cfg,
             )?;
             let raw_conn = raw_ep
                 .connect(server_ep.socket_addr()?, server_ep.server_name(), server_ep.peer_id)
@@ -657,14 +659,13 @@ fn quic_saturated_events_queue_does_not_drop_disconnect_or_deadlock_send_and_rej
     let long_channel = "c".repeat(256);
     assert!(client.send(&long_channel, b"x".to_vec()).is_err());
 
-    // Saturate hub's BOUNDED_INBOUND_QUEUE (1024) without polling events_queue.
-    for i in 0..1200_u32 {
+    // Saturate this peer's per-peer inbound quota (512) without polling events_queue.
+    for i in 0..600_u32 {
         client.send("schema", i.to_be_bytes().to_vec())?;
     }
-    client.flush_reliable(Duration::from_secs(3))?;
     std::thread::sleep(Duration::from_millis(80));
 
-    // Even with events_queue full at 1024, hub.send() and hub.disconnect() must NOT deadlock!
+    // Even with peer inbound queue saturated at 512, hub.send() and hub.disconnect() must NOT deadlock!
     hub.send(&session, "schema", b"reply-while-full".to_vec())?;
     let reply = wait_for_client_frame(&mut client)?;
     assert_eq!(reply.payload, b"reply-while-full");
@@ -687,7 +688,7 @@ fn quic_saturated_events_queue_does_not_drop_disconnect_or_deadlock_send_and_rej
             _ => {}
         }
     }
-    assert!(frame_count >= 1024, "expected >= 1024 queued frames, got {frame_count}");
+    assert!(frame_count >= 512, "expected >= 512 queued frames, got {frame_count}");
     assert!(saw_disconnected, "Disconnected event must never be dropped when events_queue is full");
     Ok(())
 }
@@ -788,5 +789,118 @@ fn quic_multi_peer_concurrent_reliable_schema_under_saturated_queue_delivers_all
         let expected: Vec<u32> = (0..FRAMES_PER_PEER as u32).collect();
         assert_eq!(seqs, &expected, "peer {peer_idx} lost or reordered frames");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn quic_mux_alpn_rejects_raw_cultnet_quic_v1_handshake() -> Result<()> {
+    let client_id = Arc::new(RpkIdentity::generate()?);
+    let mut hub_opts = CultNetQuicServerHubOptions::new("alpn-isolation-hub");
+    hub_opts.client_trust = Some(TrustPolicy::pinned(client_id.peer_id()));
+    let hub = CultNetQuicServerHub::new(hub_opts)?;
+    let server_ep = CultNetQuicEndpoint::parse(hub.endpoint_uri())?;
+
+    // Raw cultnet-quic-v1 client must NOT be able to handshake with cultnet-quic-mux-v1 hub.
+    let raw_ep = cultnet_quic::QuicEndpoint::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        client_id,
+        TrustPolicy::pinned(server_ep.peer_id.unwrap()),
+        cultnet_quic::QuicConfig::default(),
+    )?;
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        raw_ep.connect(server_ep.socket_addr()?, server_ep.server_name(), server_ep.peer_id),
+    )
+    .await;
+    assert!(
+        matches!(res, Ok(Err(_))),
+        "raw cultnet-quic-v1 must fail ALPN negotiation against cultnet-quic-mux-v1 hub"
+    );
+    Ok(())
+}
+
+#[test]
+fn quic_begin_flush_reliable_preserves_fifo_order_for_subsequent_writes() -> Result<()> {
+    let client_id = Arc::new(RpkIdentity::generate()?);
+    let mut hub_opts = CultNetQuicServerHubOptions::new("fifo-flush-hub");
+    hub_opts.client_trust = Some(TrustPolicy::pinned(client_id.peer_id()));
+    let mut hub = CultNetQuicServerHub::new(hub_opts)?;
+
+    let mut client_opts = CultNetQuicClientOptions::default();
+    client_opts.socket_options.identity = Some(client_id);
+    let mut client = CultNetQuicTransportConnection::connect_endpoint_str(
+        "fifo-flush-client",
+        hub.endpoint_uri(),
+        client_opts,
+    )?;
+    let _session = wait_for_hub_connected(&mut hub)?;
+
+    for i in 0..40_u32 {
+        client.send("schema", i.to_be_bytes().to_vec())?;
+        if i % 5 == 0 {
+            let _flush = client.begin_flush_reliable(Duration::from_secs(2))?;
+        }
+    }
+    client.flush_reliable(Duration::from_secs(3))?;
+
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received.len() < 40 && Instant::now() < deadline {
+        if let Some(CultNetQuicServerEvent::Frame { frame, .. }) =
+            hub.receive_event_timeout(Duration::from_millis(25))?
+        {
+            received.push(u32::from_be_bytes(frame.payload.try_into().unwrap()));
+        }
+    }
+    assert_eq!(received, (0..40_u32).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn quic_per_peer_inbound_quota_prevents_cross_peer_starvation() -> Result<()> {
+    let mut hub_opts = CultNetQuicServerHubOptions::new("per-peer-quota-hub");
+    hub_opts.client_trust = Some(TrustPolicy::allow_any_rpk_insecure_opt_in());
+    let mut hub = CultNetQuicServerHub::new(hub_opts)?;
+
+    let mut flooder = CultNetQuicTransportConnection::connect_endpoint_str(
+        "flooder",
+        hub.endpoint_uri(),
+        CultNetQuicClientOptions::default(),
+    )?;
+    let flooder_session = wait_for_hub_connected(&mut hub)?;
+
+    // Flooder fills more than its 512 per-peer quota without the hub draining.
+    for i in 0..700_u32 {
+        flooder.send("schema", i.to_be_bytes().to_vec())?;
+    }
+    std::thread::sleep(Duration::from_millis(100));
+
+    // A second peer connects and sends a frame; global queue still has 512 slots free for it!
+    let mut healthy = CultNetQuicTransportConnection::connect_endpoint_str(
+        "healthy",
+        hub.endpoint_uri(),
+        CultNetQuicClientOptions::default(),
+    )?;
+    healthy.send("schema", b"healthy-msg".to_vec())?;
+    healthy.flush_reliable(Duration::from_secs(2))?;
+
+    let mut saw_healthy = false;
+    let mut flooder_frames = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_healthy {
+        match hub.receive_event_timeout(Duration::from_millis(25))? {
+            Some(CultNetQuicServerEvent::Frame { session, frame }) => {
+                if session.session_generation == flooder_session.session_generation {
+                    flooder_frames += 1;
+                } else if frame.payload == b"healthy-msg" {
+                    saw_healthy = true;
+                }
+            }
+            Some(CultNetQuicServerEvent::Connected { .. }) => {}
+            _ => {}
+        }
+    }
+    assert!(saw_healthy, "healthy peer must not be starved by flooder peer");
+    assert!(flooder_frames <= 700);
     Ok(())
 }

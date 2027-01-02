@@ -22,7 +22,7 @@ not yet claiming sainthood on the public internet.
 
 ### Credential and replay posture
 
-- login/register payloads are AES-GCM encrypted with per-message nonces
+- login/register payloads are AES-GCM encrypted with per-message nonces derived via `DeriveFieldNonce` (`cultnet.field-nonce.v1` HMAC-SHA256, parity across C# / `cultnet-rs` / `cultnet-ts` / `cultnet-py`)
 - session tokens are signed and versioned
 - replay resistance is still scoped to token expiry + supersession semantics,
   not a broader anti-replay protocol
@@ -44,7 +44,7 @@ Before hostile exposure:
 ### Input abuse and malformed payload handling
 
 - malformed MessagePack is rejected by the serializer path
-- TCP framed, WebSocket, and RUDP transports enforce bounded frame/payload ceilings (`16 MiB` TCP framed default, `4 MiB` WebSocket default, `MaxPendingFragmentBytes = 4 MiB` / `MaxFragmentsPerSet = 256` RUDP, and `MaxPasswordLength = 1024` before Argon2); legacy LiteNetLib still relies on its underlying peer packet boundary without an independent application envelope cap
+- TCP framed, WebSocket, and RUDP transports enforce bounded frame/payload ceilings (`16 MiB` TCP framed default, `4 MiB` WebSocket default, `MaxPendingFragmentBytes = 4 MiB` / `MaxFragmentsPerSet = 4096` (C#, `cultnet-rs`) / `256` (`cultnet-ts`, `cultnet-py`) RUDP, and `MaxPasswordLength = 1024` before Argon2); legacy LiteNetLib still relies on its underlying peer packet boundary without an independent application envelope cap
 
 Before hostile exposure:
 
