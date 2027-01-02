@@ -111,7 +111,6 @@ pub struct CultNetReconnectPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum CultNetTransportProtocol {
     TcpFramed,
-    Litenetlib,
     Websocket,
     Rudp,
     Quic,

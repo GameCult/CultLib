@@ -2,9 +2,9 @@
 // receipt servers over loopback, as child processes on ephemeral ports:
 //
 //   rust    packages/cultmesh-rs/examples/receipt_interop_server.rs, the RUDP document server, reached over RUDP.
-//   csharp  tests/GameCult.Networking.InteropPeer `receipt-serve`, CultNetDatabaseServer on Server (LiteNetLib). TypeScript has no
-//           LiteNetLib client, so a second child, `receipt-relay`, carries bytes between the test and the server (4-byte
-//           big-endian length, then the CultNet frame: CultNetPeer's own stream framing). It decodes and judges nothing.
+//   csharp  tests/GameCult.Networking.InteropPeer `receipt-serve`, CultNetDatabaseServer on RudpCultNetSchemaServer. A second
+//           child, `receipt-relay`, bridges stdio length-prefixed frames to the RUDP "schema" channel (4-byte big-endian length,
+//           then the CultNet frame: CultNetPeer's own stream framing). It decodes and judges nothing.
 //
 // Every scenario runs against both targets; its outcome is read from the WriteTracker (admitted, refused, unconfirmed), and the
 // server's own stdout facts say what was committed. Contract: contracts/cultnet/interop/write-receipt.md and its vectors.
@@ -396,7 +396,7 @@ for (const target of [rust, csharp]) {
 }
 
 // ---- the one-shot writer, which is the real cultmesh-ts client path, against the Rust RUDP server ----------------------------
-// (The C# server speaks LiteNetLib, not RUDP: no RUDP client path reaches it.)
+// (The C# receipt-serve fixture binds a single fixed ConnectionId 0x43554c54; this one-shot suite targets the Rust RUDP server.)
 
 describe("write receipt, cultmesh-ts publishRudpDocumentOnce against the real rust server", () => {
   const note = defineDocumentType({ type: "receipt.interop_note", schemaId: SCHEMA_ID, schema: z.object({ text: z.string() }), name: "text" });

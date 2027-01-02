@@ -28,7 +28,6 @@
             "type": "string",
             "enum": [
               "tcp_framed",
-              "litenetlib",
               "websocket",
               "rudp",
               "quic"

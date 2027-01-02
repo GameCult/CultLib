@@ -35,7 +35,7 @@ Implemented:
 - typed R3 watch streams
 - raw CultNet put/delete application through shard policy
 - `CultNetDatabaseServer`: schema-v0 bridge for snapshot, put, and delete
-- `Client` and `Server` schema-v0 dispatch hooks
+- `CultNetSchemaClient` and `Server` schema-v0 dispatch hooks
 - `CultNetHost.Database` and `CultNetHost.DatabaseServer`
 - subscription request/cancel/change messages
 - server-side live change fanout for schema/key-filtered subscriptions
@@ -45,9 +45,8 @@ Implemented:
 - epoch-aware raw put/delete messages
 - routing hints on shard authority errors
 - injectable non-primary write forwarding policy
-- schema-v0 write forwarder that dials advertised `rudp://host:port` primary
-  endpoints, while keeping `cultnet://host:port` as the LiteNetLib compatibility
-  lane
+- schema-v0 write forwarder that dials advertised `rudp://host:port` or
+  `cultnet+tcp://host:port` primary endpoints
 - in-memory per-shard mutation logs with sequence numbers, epochs, mutation
   kind, schema id, key, and document references
 - mutation-log catch-up by last seen sequence
@@ -57,8 +56,8 @@ Implemented:
   idempotent replay
 - shard log replicator that pulls non-primary shards from catalog-advertised
   primary endpoints
-- schema-v0 shard log fetcher for `rudp://host:port` endpoints, while keeping
-  `cultnet://host:port` as the LiteNetLib compatibility lane
+- schema-v0 shard log fetcher for `rudp://host:port` and
+  `cultnet+tcp://host:port` endpoints
 - restart-safe replica cursor store, including a local MessagePack file-backed
   implementation
 - durable authoritative shard-log storage behind

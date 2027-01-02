@@ -3,8 +3,8 @@
 CultNet payload parity is not enough. The runtimes can already trade schema-v0
 MessagePack documents through the interop lane, and the shared
 `cultnet.transport.rudp.v0` packet/session language now exists across C#,
-TypeScript, Rust, Python, and Kotlin. The remaining split is service adoption:
-C# still carries the production LiteNetLib path, and older TCP-framed or
+TypeScript, Rust, Python, and Kotlin. C# `Server` and all schema service
+bridges now run on `RudpCultNetSchemaServer`, while older TCP-framed or
 WebSocket-like bodies still exist for local services and harnesses.
 
 This document is the working map for promoting transport into CultNet itself so
@@ -21,28 +21,27 @@ CultNet owns cross-runtime transport semantics:
 - reliable ordered delivery is portable and testable across runtimes;
 - unreliable and sequenced realtime channels can exist beside reliable state
   sync without changing payload contracts;
-- LiteNetLib becomes one adapter, not the hidden specification.
+- RUDP, TCP-framed, WebSocket, and QUIC live behind explicit transport ports.
 
 ## Current Mechanism
 
 | Runtime | Current data transport | Discovery | Transport authority today |
 | --- | --- | --- | --- |
-| C# `GameCult.Networking` | LiteNetLib UDP `NetManager` / `NetPeer`; sends legacy union messages and schema-v0 messages with `DeliveryMethod.ReliableOrdered`; single-peer RUDP socket transport exists in the library | LiteNetLib connection requests and app-level peer/catalog surfaces | Production LiteNetLib adapter profile plus UDP socket binding for the shared RUDP reliability owner |
+| C# `GameCult.Networking` | `RudpCultNetSchemaServer` / `CultNetRudpSocketTransportServer` (`cultnet.transport.rudp.v0`), plus TCP-framed, WebSocket, and QUIC (`cultnet-quic`) adapters | RUDP connection handshakes and app-level peer/catalog surfaces | Shared RUDP reliability owner plus TCP-framed, WebSocket, and QUIC transport ports |
 | C# interop peer | Schema-v0 MessagePack over TCP-framed or shared RUDP transport | UDP multicast probe/announce with TCP and RUDP transport profiles | Test harness transport parity |
 | TypeScript `cultnet-ts` | `CultNetPeer` over any Node `Duplex`, TCP-framed transport, or single-peer RUDP socket transport; interop uses TCP | UDP multicast probe/announce in the interop peer | First UDP socket binding for the shared RUDP reliability owner |
 | Rust `cultnet-rs` | Interop example serves and dials schema-v0 MessagePack over TCP-framed or shared RUDP transport; single-peer RUDP socket transport exists in the library | UDP multicast probe/announce with TCP and RUDP transport profiles | UDP socket binding for the shared RUDP reliability owner |
 | Python `cultnet-py` | TCP sockets with 4-byte length-prefixed MessagePack frames for local CultMesh/CultNet server and client; single-peer RUDP socket transport exists in the library | Endpoint lists and CultMesh peer/Verse catalogs | UDP socket binding for the shared RUDP reliability owner |
 | Kotlin `cultmesh-kotlin` | Channel-aware WebSocket transport connection for reliable ordered `schema` frames; single-peer RUDP socket transport exists in the library; interop CLI serves and dials schema-v0 MessagePack over TCP-framed or shared RUDP transport | CultMesh Verse and peer catalogs, plus endpoint lists carried in schema-v0 catalog messages | WebSocket/TCP adapters plus UDP socket binding for the shared RUDP reliability owner, with build-script and TypeScript harness proof |
 
-The live split is therefore: payload language and the native RUDP packet/session
-language now converge across the targeted runtimes, while production service
-adoption still varies by runtime and older TCP/LiteNetLib/WebSocket bodies have
-not all been lowered behind the shared transport port.
+The live split is therefore: payload language, the native RUDP packet/session
+language, and C# `Server` / service bridges now run on RUDP across the targeted
+runtimes, while older TCP-framed/WebSocket bodies still vary by runtime.
 
 ## Invariants
 
 - `cultnet.schema.v0` payloads are transport-neutral. Message schemas must not
-  know whether they rode TCP, LiteNetLib, WebSocket, or CultNet reliable UDP.
+  know whether they rode TCP, WebSocket, QUIC, or CultNet reliable UDP.
 - Discovery is its own concern. A discovery packet may advertise transport
   endpoints and capabilities, but it does not own reliable delivery semantics.
 - The first portable realtime channel must provide reliable ordered delivery,
@@ -75,12 +74,10 @@ Adapters own socket mechanics:
 
 - `cultnet.transport.tcp_framed.v0`: existing 4-byte length-prefixed MessagePack
   stream, reliable ordered only;
-- `cultnet.transport.litenetlib.v0`: C# adapter preserving current
-  `GameCult.Networking` behavior while exposing CultNet channel semantics;
 - `cultnet.transport.websocket.v0`: browser/mobile-friendly stream adapter,
   reliable ordered only;
-- `cultnet.transport.rudp.v0`: native cross-runtime reliable UDP transport,
-  replacing LiteNetLib as the portable realtime specification.
+- `cultnet.transport.rudp.v0`: native cross-runtime reliable UDP transport;
+- `cultnet.transport.quic.v0`: `cultnet-quic` TLS 1.3 + Ed25519 RPK transport.
 
 Payload handlers own documents:
 
@@ -92,13 +89,11 @@ Payload handlers own documents:
 
 ## Cut Line
 
-- Do not build a Python-only LiteNetLib clone.
+- Do not build runtime-specific transport forks.
 - Do not let the TCP interop harness become the implied production transport.
 - Do not hide transport capability in loose endpoint strings.
 - Do not add message-level retry compensators for missing reliable UDP.
 - Do not put UDP packet mechanics into CultMesh database/session code.
-- Do not treat C# LiteNetLib behavior as optional folklore; mine it for the
-  required semantics, then express those semantics in CultNet-owned contracts.
 
 ## First Portable Contract
 
@@ -129,12 +124,12 @@ lets the runtimes stop guessing what kind of pipe a peer is offering.
 1. Add `cultnet.transport_profile.v0` as a shared contract in C#, TS, Rust,
    Python, and Kotlin catalogs.
 2. Make every runtime advertise its current transport honestly:
-   `tcp_framed`, `litenetlib`, or `websocket`.
+   `tcp_framed`, `websocket`, `rudp`, or `quic`.
 3. Add a cross-runtime transport-profile interop check so parody surfaces fail
    loudly.
 4. Introduce a narrow transport port in each runtime:
    `connect`, `accept`, `send(channel, payload)`, `receive`, `close`, `stats`.
-5. Put current TCP/LiteNetLib/WebSocket bodies behind that port.
+5. Put current TCP/RUDP/WebSocket bodies behind that port.
 6. Build `cultnet.transport.rudp.v0` once against the shared port and prove it
    with C#/TS/Rust/Python/Kotlin ping, loss, reordering, fragmentation,
    reconnect, and schema-message tests.
@@ -149,24 +144,13 @@ Current progress:
   peer now also advertises and serves the full schema-v0 flow over
   `interop-rudp`, and its dial path can use the shared RUDP transport while
   keeping TCP-framed as compatibility.
-- C# now has a `litenetlib` transport profile helper, and the production
-  `Client`/`Server` expose profiles for the LiteNetLib lane. The profile names
-  both the modern reliable ordered `schema` channel and the legacy reliable
-  ordered `legacy` union-message channel, so LiteNetLib is described as an
-  adapter instead of remaining the hidden default. `NetPeer` send helpers now
-  route through `LiteNetLibTransportConnection`; `Client` and `Server` now keep
-  a per-peer adapter and route their own schema/legacy sends through it as
-  well. Inbound payload classification and transfer stats also belong to that
-  channel-aware adapter before dispatching schema-v0 or legacy messages. The
-  C# database, simulation-observation, Verse-discovery, and peer-exchange
-  service wrappers now enter their built-in handlers through
-  `CultNetServerPeer`, a transport-aware server peer context. Responses send
-  through that context instead of reaching around the per-peer adapter with
-  direct `NetPeer` extension sends. The C# schema-client port now also has an
-  RUDP adapter; shard log fetch, shard snapshot fetch, and shard write
-  forwarding select it for `rudp://` primary endpoints and keep LiteNetLib for
-  `cultnet://` endpoints, so those service clients no longer need custom
-  injection to leave the LiteNetLib lane.
+- C# `Server` and its database, simulation-observation, Verse-discovery, and
+  peer-exchange service wrappers now run over `RudpCultNetSchemaServer` and the
+  shared `ICultNetSchemaServer` / `ICultNetSchemaServerPeer` ports, with
+  transport-neutral write-receipt settlement (`ICultNetReceiptAwarePeer`).
+  The C# schema-client port (`ICultNetSchemaClient`) selects the native RUDP
+  schema client for `rudp://` endpoints and `TcpFramedCultNetSchemaClient` for
+  `cultnet+tcp://` endpoints.
 - TypeScript has the first narrow transport connection port:
   `TcpFramedTransportConnection` owns length-prefixed frame delivery, exposes
   frame/close/error events, `send(channel, payload)`, `close`, and transfer
@@ -291,17 +275,14 @@ Current progress:
   successful-connection reset semantics. This is the orchestration primitive
   service loops must use; it does not yet claim every production daemon or
   socket path automatically redials through it.
-- The C# LiteNetLib `Client` reconnect loop now consumes
-  `CultNetReconnectController` directly instead of owning a private attempt
-  counter and duplicate backoff constants. It still owns LiteNetLib socket
-  mechanics and UI-facing reconnect state; the controller owns retry attempt
-  scheduling.
+- C# `Server` now delegates its transport to `RudpCultNetSchemaServer` (`rudp`),
+  and `CultNetReconnectController` remains the shared portable retry-attempt
+  scheduler across C# RUDP reconnect loops.
 - C# now has an `ICultNetSchemaClient` service-client port for schema-v0
   request/response bodies. Verse discovery, peer exchange, shard-log fetch,
   shard-snapshot fetch, and shard write forwarding clients consume the port and
-  choose the native RUDP schema client for `rudp://` endpoints while preserving
-  LiteNetLib for `cultnet://` endpoints. This moves transport choice below
-  service payload ownership without claiming every daemon uses native RUDP yet.
+  choose the native RUDP schema client for `rudp://` endpoints (and TCP-framed
+  for `cultnet+tcp://` endpoints).
 - C# now also has a poll-driven `CultNetRudpReconnectLoop` for the native RUDP
   socket transport. Caller-owned game/service loops report closure, ask
   `ReconnectIfDue(nowMs)` inside their own scheduler, and the shared controller
@@ -313,12 +294,9 @@ Current progress:
   server substrate cut: UDP/session ownership is no longer limited to the
   single-peer interop/client helper, but authentication and game-session
   authority still remain above the transport.
-- C# now also has `RudpCultNetSchemaServer`, a multi-peer schema-v0 service
-  host over that listener. Service code can register `OnCultNet<T>` handlers
-  and reply through `peer.SendCultNet(...)` without owning UDP demux or RUDP
-  session state. Database, Verse discovery, peer exchange, and simulation
-  bridges still need to adopt the shared schema-server peer port before the
-  old LiteNetLib `Server` bridge can be demoted.
+- C# `Server` and `RudpCultNetSchemaServer` now host the database, Verse
+  discovery, peer exchange, and simulation bridges over the shared
+  `ICultNetSchemaServer` / `ICultNetSchemaServerPeer` ports.
 - C# `GameCult.Mesh` now mirrors the branded RUDP facade shape used by
   TypeScript, Python, Kotlin, and Rust: it parses `rudp://host:port` endpoints,
   creates RUDP client/server transports from endpoint or peer-card contact
@@ -471,14 +449,12 @@ Current progress:
   vocabulary without claiming stream catalog or production game-session server
   ownership.
 - The remaining adoption work beyond the current role-scoped parity claim is
-  to finish production service-body migration behind the shared transport
-  ports, then wire any remaining daemon/socket reconnect loops through the
-  shared controller. C# built-in LiteNetLib service wrappers now register
-  transport-aware `CultNetServerPeer` listeners instead of requiring each bridge
-  to bounce through `NetPeer`, TypeScript exposes a transport-first TCP peer
+  to finish production daemon/service reconnect loop migration behind the shared
+  transport ports. C# service wrappers run over `ICultNetSchemaServer` /
+  `ICultNetSchemaServerPeer`, TypeScript exposes a transport-first TCP peer
   helper, C# schema-v0 service clients consume `ICultNetSchemaClient`, and the
   core schema-message RUDP matrix is live in the TypeScript interop gate;
-  broader service adoption remains the unclaimed layer.
+  broader daemon reconnect adoption remains the unclaimed layer.
 
 ## RUDP Packet Contract V0
 
@@ -525,7 +501,7 @@ payload=hello
 hex=434e523000030b2a010203040000002a0000002980000001000700010003000000050600736368656d6168656c6c6f
 ```
 
-## Reliable UDP Semantics To Lift From LiteNetLib
+## Portable Reliable UDP Semantics
 
 The portable RUDP contract must cover at least:
 

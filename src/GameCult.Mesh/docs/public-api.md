@@ -25,8 +25,6 @@ Namespace: `GameCult.Mesh`
 - `CultMesh.ConnectRudpClientForAuthorizedPeer(...)`
 - `CultMesh.CreateSimulationFactCommitter(...)`
 - `CultMesh.CreateGameSession(...)`
-- `CultMesh.CreateClient(...)`
-- `CultMesh.ConnectClient(...)`
 
 `CultMeshNode` wraps the current local runtime pieces:
 
@@ -292,7 +290,7 @@ polling watch fallback:
 
 ```csharp
 var remoteHealth = CultMesh.DocumentFromPeerSnapshot<DaemonHealthDocument>(
-    "cultnet://daemon.local:3075",
+    "rudp://daemon.local:3075",
     "daemon:aetheria.health.v1",
     verse);
 

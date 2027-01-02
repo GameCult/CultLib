@@ -2444,7 +2444,8 @@ class CultNetTests(unittest.TestCase):
         transport_profile_schema = json.loads(by_version["cultnet.transport_profile.v0"]["schemaJson"])
         self.assertEqual(transport_profile_schema["required"], ["schemaVersion", "runtimeId", "transports"])
         transport = transport_profile_schema["properties"]["transports"]["items"]
-        self.assertEqual(transport["properties"]["protocol"]["enum"], ["tcp_framed", "litenetlib", "websocket", "rudp", "quic"])
+        self.assertEqual(transport["properties"]["protocol"]["enum"], ["tcp_framed", "websocket", "rudp", "quic"])
+        self.assertNotIn("lite" + "netlib", transport["properties"]["protocol"]["enum"])
         canonical_profile_path = (
             Path(__file__).resolve().parents[3]
             / "contracts"

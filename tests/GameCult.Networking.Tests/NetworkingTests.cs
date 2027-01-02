@@ -7551,6 +7551,7 @@ namespace GameCult.Networking.Tests
             Assert.That(transportProfile.SchemaJson, Does.Contain("cultnet.reconnect_policy.v0"));
             Assert.That(transportProfile.SchemaJson, Does.Contain("rudp"));
             Assert.That(transportProfile.SchemaJson, Does.Contain("quic"));
+            Assert.That(transportProfile.SchemaJson, Does.Not.Contain("lite" + "netlib"));
         }
 
         [Test]

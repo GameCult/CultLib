@@ -299,7 +299,7 @@ node --test packages\cultnet-ts\dist-test\test\interop\cultnet-interop.test.js
   workload. It has a measured local baseline plus a shared public `CultCache`
   upsert/get comparison harness with threshold status, not a universal
   performance victory certificate.
-- Python does not implement the full LiteNetLib client/server auth flow. It now
+- Python does not implement the full C# `Server` auth/session flow. It now
   owns the shared security/session primitives for helper parity, while the live
   transport harness still speaks the schema-v0 interop lane.
 - Python does not make RUDP the only public pipe yet. The local CultMesh server,
@@ -307,7 +307,7 @@ node --test packages\cultnet-ts\dist-test\test\interop\cultnet-interop.test.js
   compatibility, while the Python interop peer can now serve and dial schema-v0
   over fragmented RUDP. `docs/cultnet-transport-parity.md` tracks the
   remaining work to put broader server-side bodies behind the shared transport
-  port instead of cloning LiteNetLib. The raw client request/subscription layer
+  port. The raw client request/subscription layer
   now routes through a schema-transport factory, so the caller-facing semantics
   are transport-port-shaped even when the default factory opens TCP-framed
   connections. Python raw clients can now use a RUDP schema transport directly

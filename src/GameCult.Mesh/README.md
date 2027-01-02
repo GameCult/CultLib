@@ -168,7 +168,7 @@ using var peers = CultMesh.CreatePeerCatalog();
 peers.Upsert(new CultMeshPeerCard(
     "gc-us-east-1",
     "aetheria-main",
-    ["cultnet://us-east.aetheria.gamecult.net:3075"],
+    ["rudp://us-east.aetheria.gamecult.net:3075"],
     roles: [CultMeshPeerRoles.Discovery, CultMeshPeerRoles.ShardPrimary],
     shardIds: ["players-us-east"],
     authorityLeaseId: "lease:players-us-east:42"));
@@ -286,7 +286,7 @@ facade and keep the rest of the code on local typed handles:
 ```csharp
 var syncedHealth = await CultMesh.SyncDocumentFromPeerSnapshotAsync<DaemonHealthUi>(
     node,
-    "cultnet://daemon.local:3075",
+    "rudp://daemon.local:3075",
     "daemon:aetheria.health.v1",
     new CultMeshSnapshotEndpointOptions { DocumentRegistry = daemonRegistry });
 
@@ -367,7 +367,7 @@ Remote publications use the same document handle shape:
 
 ```csharp
 var health = CultMesh.DocumentFromPeerSnapshot<DaemonHealthDocument>(
-    "cultnet://daemon.local:3075",
+    "rudp://daemon.local:3075",
     "daemon:aetheria.health.v1",
     verse);
 
