@@ -341,6 +341,34 @@ namespace GameCult.Valhalla
             long postWarmupDecisionStopwatchTicks = -1L,
             long postWarmupDecisionCalls = -1L)
         {
+            if (decisionStopwatchTicks < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(decisionStopwatchTicks), "DecisionStopwatchTicks cannot be negative.");
+            }
+            if (decisionCalls < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(decisionCalls), "DecisionCalls cannot be negative.");
+            }
+            if (!double.IsFinite(maxDecisionMs) || maxDecisionMs < 0.0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxDecisionMs), "MaxDecisionMs must be finite and non-negative.");
+            }
+
+            long effectivePostTicks = postWarmupDecisionStopwatchTicks < 0L ? decisionStopwatchTicks : postWarmupDecisionStopwatchTicks;
+            long effectivePostCalls = postWarmupDecisionCalls < 0L ? decisionCalls : postWarmupDecisionCalls;
+            if (effectivePostTicks > decisionStopwatchTicks)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(postWarmupDecisionStopwatchTicks),
+                    "PostWarmupDecisionStopwatchTicks cannot exceed DecisionStopwatchTicks.");
+            }
+            if (effectivePostCalls > decisionCalls)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(postWarmupDecisionCalls),
+                    "PostWarmupDecisionCalls cannot exceed DecisionCalls.");
+            }
+
             SideId = sideId;
             RoleId = roleId ?? string.Empty;
             UnitCount = unitCount;
@@ -353,8 +381,8 @@ namespace GameCult.Valhalla
             DecisionCalls = decisionCalls;
             MaxDecisionMs = maxDecisionMs;
             Metrics = metrics ?? throw new ArgumentNullException(nameof(metrics));
-            PostWarmupDecisionStopwatchTicks = postWarmupDecisionStopwatchTicks < 0L ? decisionStopwatchTicks : postWarmupDecisionStopwatchTicks;
-            PostWarmupDecisionCalls = postWarmupDecisionCalls < 0L ? decisionCalls : postWarmupDecisionCalls;
+            PostWarmupDecisionStopwatchTicks = effectivePostTicks;
+            PostWarmupDecisionCalls = effectivePostCalls;
         }
     }
 

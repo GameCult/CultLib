@@ -10,7 +10,7 @@ using GameCult.Caching.MessagePack;
 namespace GameCult.Valhalla.Caching
 {
     /// <summary>
-    /// Atomic, multi-key CultCache v4 directory store implementation of <see cref="IValhallaStore"/>.
+    /// Atomic, multi-key CultCache v5 directory store implementation of <see cref="IValhallaStore"/>.
     /// </summary>
     public sealed class CultCacheValhallaStore : IValhallaStore, IDisposable
     {
@@ -30,7 +30,7 @@ namespace GameCult.Valhalla.Caching
         private readonly object _commitLock = new object();
 
         /// <summary>
-        /// Opens or creates a Valhalla CultCache v4 directory store at <paramref name="directoryPath"/>.
+        /// Opens or creates a Valhalla CultCache v5 directory store at <paramref name="directoryPath"/>.
         /// </summary>
         public CultCacheValhallaStore(
             string directoryPath,
@@ -504,63 +504,101 @@ namespace GameCult.Valhalla.Caching
             }
             ThrowIfReadOnly();
 
-            var key = new CultRecordKey(ValhallaKeyEncoding.ChampionKey(verseId, leagueId, architectureId, strategyId));
+            var champKey = new CultRecordKey(ValhallaKeyEncoding.ChampionKey(verseId, leagueId, architectureId, strategyId));
             lock (_commitLock)
             {
-                _cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
-
-                bool matched = false;
-                CultUpdateResult<ValhallaChampionDocument> result = _cache.Update<ValhallaChampionDocument>(
-                    key,
-                    existing =>
-                    {
-                        if (existing == null || !string.Equals(existing.BotId, expectedBotId, StringComparison.Ordinal))
-                        {
-                            matched = false;
-                            return null;
-                        }
-                        if (!string.IsNullOrEmpty(existing.EvalRunId))
-                        {
-                            var runKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey(verseId, leagueId, existing.EvalRunId));
-                            ValhallaRunSummaryDocument? evalRun = _cache.Get<ValhallaRunSummaryDocument>(runKey);
-                            if (evalRun == null ||
-                                !evalRun.Leaderboard.Any(row => string.Equals(row.BotId, existing.BotId, StringComparison.Ordinal)))
-                            {
-                                throw new InvalidOperationException(
-                                    $"Incumbent '{existing.BotId}' references missing or mismatched EvalRun '{existing.EvalRunId}'; refusing RefreshIncumbentRating.");
-                            }
-                        }
-                        matched = true;
-                        return new ValhallaChampionDocument
-                        {
-                            VerseId = existing.VerseId,
-                            LeagueId = existing.LeagueId,
-                            ArchitectureId = existing.ArchitectureId,
-                            StrategyId = existing.StrategyId,
-                            BotId = existing.BotId,
-                            HostClass = existing.HostClass,
-                            VerseRev = existing.VerseRev,
-                            CodeRev = existing.CodeRev,
-                            CatalogRev = existing.CatalogRev,
-                            OntologyDigest = existing.OntologyDigest,
-                            SourceSha256 = existing.SourceSha256,
-                            PromotedUtcTicks = existing.PromotedUtcTicks,
-                            PromotedOffsetMinutes = existing.PromotedOffsetMinutes,
-                            EvalRunId = existing.EvalRunId,
-                            ConservativeScore = conservativeScore,
-                            Elo = elo,
-                            Mu = mu,
-                            Sigma = sigma,
-                            History = CloneHistoryDtos(existing.History)
-                        };
-                    },
-                    maxAttempts: MaxCommitAttempts);
-
-                if (result.Outcome == CultUpdateOutcome.LostRace)
+                for (int attempt = 1; attempt <= MaxCommitAttempts; attempt++)
                 {
-                    throw new InvalidOperationException($"RefreshIncumbentRating lost race on '{key.Value}' after {MaxCommitAttempts} attempts.");
+                    _cache.PullAllBackingStoresAsync().GetAwaiter().GetResult();
+
+                    ValhallaChampionDocument? existing = _cache.Get<ValhallaChampionDocument>(champKey);
+                    if (existing == null || !string.Equals(existing.BotId, expectedBotId, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+
+                    CultRecordKey? runKey = null;
+                    CultRecordKey? telemetryKey = null;
+                    ValhallaRunSummaryDocument? evalRun = null;
+                    ValhallaRunTelemetryDocument? evalTelemetry = null;
+
+                    if (!string.IsNullOrEmpty(existing.EvalRunId))
+                    {
+                        runKey = new CultRecordKey(ValhallaKeyEncoding.RunSummaryKey(verseId, leagueId, existing.EvalRunId));
+                        telemetryKey = new CultRecordKey(ValhallaKeyEncoding.RunTelemetryKey(verseId, leagueId, existing.EvalRunId));
+                        evalRun = _cache.Get<ValhallaRunSummaryDocument>(runKey.Value);
+                        evalTelemetry = _cache.Get<ValhallaRunTelemetryDocument>(telemetryKey.Value);
+
+                        if (evalRun == null || evalTelemetry == null)
+                        {
+                            throw new InvalidOperationException(
+                                $"Incumbent '{existing.BotId}' references missing EvalRun '{existing.EvalRunId}'; refusing RefreshIncumbentRating.");
+                        }
+
+                        ValhallaLeaderboardEntryDto? row = evalRun.Leaderboard.FirstOrDefault(r =>
+                            string.Equals(r.BotId, existing.BotId, StringComparison.Ordinal));
+                        if (row == null ||
+                            !string.Equals(row.SourceSha256, existing.SourceSha256, StringComparison.Ordinal) ||
+                            !string.Equals(row.ArchitectureId, existing.ArchitectureId, StringComparison.Ordinal) ||
+                            !string.Equals(row.StrategyId, existing.StrategyId, StringComparison.Ordinal))
+                        {
+                            throw new InvalidOperationException(
+                                $"Incumbent '{existing.BotId}' provenance does not match referenced EvalRun '{existing.EvalRunId}'; refusing RefreshIncumbentRating.");
+                        }
+                    }
+
+                    var nextDoc = new ValhallaChampionDocument
+                    {
+                        VerseId = existing.VerseId,
+                        LeagueId = existing.LeagueId,
+                        ArchitectureId = existing.ArchitectureId,
+                        StrategyId = existing.StrategyId,
+                        BotId = existing.BotId,
+                        HostClass = existing.HostClass,
+                        VerseRev = existing.VerseRev,
+                        CodeRev = existing.CodeRev,
+                        CatalogRev = existing.CatalogRev,
+                        OntologyDigest = existing.OntologyDigest,
+                        SourceSha256 = existing.SourceSha256,
+                        PromotedUtcTicks = existing.PromotedUtcTicks,
+                        PromotedOffsetMinutes = existing.PromotedOffsetMinutes,
+                        EvalRunId = existing.EvalRunId,
+                        ConservativeScore = conservativeScore,
+                        Elo = elo,
+                        Mu = mu,
+                        Sigma = sigma,
+                        History = CloneHistoryDtos(existing.History)
+                    };
+
+                    bool committed;
+                    try
+                    {
+                        committed = _cache.Commit(batch =>
+                        {
+                            batch.Expect(champKey, existing);
+                            if (runKey.HasValue)
+                            {
+                                batch.Expect(runKey.Value, evalRun);
+                            }
+                            if (telemetryKey.HasValue)
+                            {
+                                batch.Expect(telemetryKey.Value, evalTelemetry);
+                            }
+                            batch.Upsert(nextDoc, new CultRecordHandle<ValhallaChampionDocument>(champKey));
+                        });
+                    }
+                    catch (CultWriteConflictException conflict) when (conflict.InnerException == null)
+                    {
+                        committed = false;
+                    }
+
+                    if (committed)
+                    {
+                        return true;
+                    }
                 }
-                return result.Outcome == CultUpdateOutcome.Updated && matched;
+
+                throw new InvalidOperationException($"RefreshIncumbentRating lost race on '{champKey.Value}' after {MaxCommitAttempts} attempts.");
             }
         }
 
@@ -1890,6 +1928,11 @@ namespace GameCult.Valhalla.Caching
                 }
                 else
                 {
+                    if (fDto.Sides != null)
+                    {
+                        throw new InvalidDataException(
+                            $"Run '{summary.RunId}' fixture {fDto.FixtureIndex} has persisted Sides without SideBotIds; refusing partial legacy fallback.");
+                    }
                     if (fDto.SideResults.Count == 0)
                     {
                         throw new InvalidDataException($"Run '{summary.RunId}' fixture {fDto.FixtureIndex} has zero SideResults.");
@@ -2235,9 +2278,27 @@ namespace GameCult.Valhalla.Caching
                     }
                     if (sr.DecisionStopwatchTicks < 0 || sr.DecisionCalls < 0 ||
                         sr.PostWarmupDecisionStopwatchTicks < 0 || sr.PostWarmupDecisionCalls < 0 ||
+                        sr.PostWarmupDecisionCalls > sr.DecisionCalls ||
+                        sr.PostWarmupDecisionStopwatchTicks > sr.DecisionStopwatchTicks ||
+                        (sr.PostWarmupDecisionCalls == 0 && sr.PostWarmupDecisionStopwatchTicks > 0) ||
                         !double.IsFinite(sr.MaxDecisionMs) || sr.MaxDecisionMs < 0.0)
                     {
-                        throw new ArgumentException($"Fixture {fxIdx} SideResults[{s}] has invalid negative or non-finite CPU telemetry.", nameof(result));
+                        throw new ArgumentException($"Fixture {fxIdx} SideResults[{s}] has invalid negative, non-finite, or inconsistent CPU telemetry.", nameof(result));
+                    }
+                    if (m.CpuWarmupCalls == 0 &&
+                        (sr.PostWarmupDecisionCalls != sr.DecisionCalls ||
+                         sr.PostWarmupDecisionStopwatchTicks != sr.DecisionStopwatchTicks))
+                    {
+                        throw new ArgumentException(
+                            $"Fixture {fxIdx} SideResults[{s}] post-warmup telemetry ({sr.PostWarmupDecisionCalls}/{sr.PostWarmupDecisionStopwatchTicks}) does not match total telemetry ({sr.DecisionCalls}/{sr.DecisionStopwatchTicks}) when CpuWarmupCalls == 0.",
+                            nameof(result));
+                    }
+                    if (m.CpuWarmupCalls > 0 &&
+                        sr.PostWarmupDecisionCalls > Math.Max(0L, sr.DecisionCalls - m.CpuWarmupCalls))
+                    {
+                        throw new ArgumentException(
+                            $"Fixture {fxIdx} SideResults[{s}] PostWarmupDecisionCalls ({sr.PostWarmupDecisionCalls}) exceeds DecisionCalls - CpuWarmupCalls ({Math.Max(0L, sr.DecisionCalls - m.CpuWarmupCalls)}).",
+                            nameof(result));
                     }
                     if (sr.Faulted)
                     {
@@ -2338,8 +2399,18 @@ namespace GameCult.Valhalla.Caching
                     }
                     if (sr.Disqualified) d.Disqualified++;
                     if (sr.Faulted) d.Faulted++;
-                    d.DecisionStopwatchTicks += sr.DecisionStopwatchTicks;
-                    d.DecisionCalls += sr.DecisionCalls;
+                    try
+                    {
+                        checked
+                        {
+                            d.DecisionStopwatchTicks += sr.DecisionStopwatchTicks;
+                            d.DecisionCalls += sr.DecisionCalls;
+                        }
+                    }
+                    catch (OverflowException ex)
+                    {
+                        throw new ArgumentException($"Fixture {fxIdx} SideResults[{s}] CPU telemetry caused 64-bit integer overflow.", nameof(result), ex);
+                    }
                     if (sr.MaxDecisionMs > d.MaxCpuMs)
                     {
                         d.MaxCpuMs = sr.MaxDecisionMs;

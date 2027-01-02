@@ -605,6 +605,13 @@ namespace GameCult.Valhalla.Tests
             var cleanVerifyHost = new DeterministicTestHost(cfg, completeAtTick: 5);
             ValhallaReplayVerifier.Verify(noHashEnv, cleanVerifyHost, fixture, normalBrains).Status.Should().Be(ReplayVerifyStatus.MetadataMismatch);
             cleanVerifyHost.TickCount.Should().Be(0);
+
+            // R5 Polish #5: Verify<TBrain> returns ReplayUnavailable (not NullReferenceException/ArgumentNullException) when rerun.Replay is null
+            var nullReplayHost = new DeterministicTestHost(cfg, completeAtTick: 2, emitBadSideCommand: true);
+            ReplayVerifyResult unavailRes = ValhallaReplayVerifier.Verify(env, nullReplayHost, fixture, normalBrains, new[] { hashA, hashB });
+            unavailRes.IsMatch.Should().BeFalse();
+            unavailRes.Status.Should().Be(ReplayVerifyStatus.ReplayUnavailable);
+            unavailRes.MismatchReason.Should().Contain("replay");
         }
 
         private sealed class SeekableOversizeStream : Stream
@@ -650,6 +657,7 @@ namespace GameCult.Valhalla.Tests
             private readonly int _completeAtTick;
             private readonly int _divergeAtTick;
             private readonly int _throwHostFaultAtTick;
+            private readonly bool _emitBadSideCommand;
             private IReadOnlyList<Func<long, int, byte[]>> _brains = Array.Empty<Func<long, int, byte[]>>();
             private readonly List<RecordedSideCommand> _cmds = new List<RecordedSideCommand>();
             private readonly List<RecordedSystemEvent> _events = new List<RecordedSystemEvent>();
@@ -657,12 +665,13 @@ namespace GameCult.Valhalla.Tests
             private long _tick;
             private double _simTime;
 
-            public DeterministicTestHost(VerseConfig config, int completeAtTick, int divergeAtTick = -1, int throwHostFaultAtTick = -1)
+            public DeterministicTestHost(VerseConfig config, int completeAtTick, int divergeAtTick = -1, int throwHostFaultAtTick = -1, bool emitBadSideCommand = false)
             {
                 Config = config;
                 _completeAtTick = completeAtTick;
                 _divergeAtTick = divergeAtTick;
                 _throwHostFaultAtTick = throwHostFaultAtTick;
+                _emitBadSideCommand = emitBadSideCommand;
             }
 
             public VerseConfig Config { get; }
@@ -724,7 +733,10 @@ namespace GameCult.Valhalla.Tests
             public ulong ComputeStateDigest() => _digest;
             public IReadOnlyDictionary<string, double> ReadMetrics(int sideId)
                 => new Dictionary<string, double> { { "score", _tick + sideId } };
-            public IReadOnlyList<RecordedSideCommand> DrainRecordedCommands() => _cmds.ToArray();
+            public IReadOnlyList<RecordedSideCommand> DrainRecordedCommands()
+                => _emitBadSideCommand && _tick >= 1
+                    ? new[] { new RecordedSideCommand(99, new byte[] { 1 }) }
+                    : _cmds.ToArray();
             public IReadOnlyList<RecordedSystemEvent> DrainSystemEvents() => _events.ToArray();
         }
     }

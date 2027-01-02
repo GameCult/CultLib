@@ -1764,6 +1764,90 @@ namespace GameCult.Valhalla.Tests
             sameStepRes.EndReason.Should().Be(MatchEndReason.Faulted);
             sameStepRes.FaultMessage.Should().Contain("same step host boom");
             sameStepRes.SideResults.Should().OnlyContain(sr => !sr.Faulted);
+
+            // 8. R5 Soul Blocking #1: SideMatchResult & PromotionGate reject forged PostWarmupDecision* telemetry & long overflow
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 100, 3, 0.1, emptyM,
+                    postWarmupDecisionStopwatchTicks: 101, postWarmupDecisionCalls: 3));
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 100, 3, 0.1, emptyM,
+                    postWarmupDecisionStopwatchTicks: 50, postWarmupDecisionCalls: 4));
+
+            // Forged PostWarmupDecisionStopwatchTicks=0 with CpuWarmupCalls=0 & over-budget total ticks rejected by PromotionGate
+            var forgedZeroPostTicksRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("r5-zero-post-ticks", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1, cpuWarmupCalls: 0),
+                overBudgetRun.Leaderboard,
+                new[]
+                {
+                    new MatchFixtureResult(new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" }), MatchEndReason.Completed, 0.3, 3, 1UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, overBudgetTicks, 3, overAvgMs, emptyM,
+                            postWarmupDecisionStopwatchTicks: 0, postWarmupDecisionCalls: 3),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null)
+                },
+                overBudgetRun.SubmissionHashesByBotId,
+                Array.Empty<string>());
+            PromotionVerdict zeroPostTicksVerdict = PromotionGate.Evaluate(forgedZeroPostTicksRun, "cand", incumbent);
+            zeroPostTicksVerdict.Accepted.Should().BeFalse();
+            zeroPostTicksVerdict.Reasons.Should().Contain(r => r.Contains("CpuWarmupCalls == 0"));
+
+            // Forged PostWarmupDecisionCalls > DecisionCalls - CpuWarmupCalls rejected when CpuWarmupCalls > 0
+            var forgedWarmupCountRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("r5-bad-warmup-cnt", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1, cpuWarmupCalls: 1),
+                new[]
+                {
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, fx1AvgCpu, 0.1,
+                        osSideFaultedForged.GetConservativeMu("cand"), osSideFaultedForged.GetElo("cand"), osSideFaultedForged.GetRating("cand").Mu, osSideFaultedForged.GetRating("cand").Sigma,
+                        new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 1 }, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, fx1AvgCpu, 0.1,
+                        osSideFaultedForged.GetConservativeMu("inc"), osSideFaultedForged.GetElo("inc"), osSideFaultedForged.GetRating("inc").Mu, osSideFaultedForged.GetRating("inc").Sigma,
+                        new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 1 }, emptyM, Sha("ont"))
+                },
+                new[]
+                {
+                    new MatchFixtureResult(new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" }), MatchEndReason.Completed, 0.3, 3, 1UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 10, 3, 0.1, emptyM,
+                            postWarmupDecisionStopwatchTicks: 10, postWarmupDecisionCalls: 3),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 3, 0.1, emptyM,
+                            postWarmupDecisionStopwatchTicks: 5, postWarmupDecisionCalls: 2)
+                    }, null)
+                },
+                overBudgetRun.SubmissionHashesByBotId,
+                Array.Empty<string>());
+            PromotionVerdict badWarmupCntVerdict = PromotionGate.Evaluate(forgedWarmupCountRun, "cand", incumbent, maxCpuWarmupCalls: 1);
+            badWarmupCntVerdict.Accepted.Should().BeFalse();
+            badWarmupCntVerdict.Reasons.Should().Contain(r => r.Contains("DecisionCalls - CpuWarmupCalls"));
+
+            // long.MaxValue tick accumulation overflow rejected cleanly instead of wrapping negative
+            var overflowRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("r5-overflow", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 2, 2, 1),
+                new[]
+                {
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 2, 2, 0, 0, 0, 0, 6, fx1AvgCpu, 0.1,
+                        osForgedBoth.GetConservativeMu("cand"), osForgedBoth.GetElo("cand"), osForgedBoth.GetRating("cand").Mu, osForgedBoth.GetRating("cand").Sigma, roleC, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 2, 0, 2, 0, 0, 0, 6, fx1AvgCpu, 0.1,
+                        osForgedBoth.GetConservativeMu("inc"), osForgedBoth.GetElo("inc"), osForgedBoth.GetRating("inc").Mu, osForgedBoth.GetRating("inc").Sigma, roleC, emptyM, Sha("ont"))
+                },
+                new[]
+                {
+                    new MatchFixtureResult(new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" }), MatchEndReason.Completed, 0.3, 3, 1UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, long.MaxValue, 3, 0.1, emptyM),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null),
+                    new MatchFixtureResult(new MatchFixture(1, "s1", 2, "", roster.Sides.ToArray(), new[] { "cand", "inc" }), MatchEndReason.Completed, 0.3, 3, 2UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 100, 3, 0.1, emptyM),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 3, 0.1, emptyM)
+                    }, null)
+                },
+                overBudgetRun.SubmissionHashesByBotId,
+                Array.Empty<string>());
+            PromotionVerdict overflowVerdict = PromotionGate.Evaluate(overflowRun, "cand", incumbent);
+            overflowVerdict.Accepted.Should().BeFalse();
+            overflowVerdict.Reasons.Should().Contain(r => r.Contains("overflow"));
         }
 
         private enum HostFaultMode

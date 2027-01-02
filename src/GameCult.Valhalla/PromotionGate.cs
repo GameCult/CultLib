@@ -258,16 +258,40 @@ namespace GameCult.Valhalla
                     if (sr.Faulted) d.Faulted++;
                     if (sr.DecisionStopwatchTicks < 0 || sr.DecisionCalls < 0 ||
                         sr.PostWarmupDecisionStopwatchTicks < 0 || sr.PostWarmupDecisionCalls < 0 ||
+                        sr.PostWarmupDecisionCalls > sr.DecisionCalls ||
+                        sr.PostWarmupDecisionStopwatchTicks > sr.DecisionStopwatchTicks ||
+                        (sr.PostWarmupDecisionCalls == 0 && sr.PostWarmupDecisionStopwatchTicks > 0) ||
                         !double.IsFinite(sr.MaxDecisionMs) || sr.MaxDecisionMs < 0.0)
                     {
-                        reasons.Add($"Fixture {fxIdx} SideResults[{s}] has invalid negative or non-finite CPU telemetry.");
+                        reasons.Add($"Fixture {fxIdx} SideResults[{s}] has invalid negative, non-finite, or inconsistent CPU telemetry.");
+                    }
+                    else if (meta.CpuWarmupCalls == 0 &&
+                             (sr.PostWarmupDecisionCalls != sr.DecisionCalls ||
+                              sr.PostWarmupDecisionStopwatchTicks != sr.DecisionStopwatchTicks))
+                    {
+                        reasons.Add($"Fixture {fxIdx} SideResults[{s}] post-warmup telemetry ({sr.PostWarmupDecisionCalls}/{sr.PostWarmupDecisionStopwatchTicks}) does not match total telemetry ({sr.DecisionCalls}/{sr.DecisionStopwatchTicks}) when CpuWarmupCalls == 0.");
+                    }
+                    else if (meta.CpuWarmupCalls > 0 &&
+                             sr.PostWarmupDecisionCalls > Math.Max(0L, sr.DecisionCalls - meta.CpuWarmupCalls))
+                    {
+                        reasons.Add($"Fixture {fxIdx} SideResults[{s}] PostWarmupDecisionCalls ({sr.PostWarmupDecisionCalls}) exceeds DecisionCalls - CpuWarmupCalls ({Math.Max(0L, sr.DecisionCalls - meta.CpuWarmupCalls)}).");
                     }
                     else
                     {
-                        d.DecisionStopwatchTicks += sr.DecisionStopwatchTicks;
-                        d.DecisionCalls += sr.DecisionCalls;
-                        d.PostWarmupDecisionStopwatchTicks += sr.PostWarmupDecisionStopwatchTicks;
-                        d.PostWarmupDecisionCalls += sr.PostWarmupDecisionCalls;
+                        try
+                        {
+                            checked
+                            {
+                                d.DecisionStopwatchTicks += sr.DecisionStopwatchTicks;
+                                d.DecisionCalls += sr.DecisionCalls;
+                                d.PostWarmupDecisionStopwatchTicks += sr.PostWarmupDecisionStopwatchTicks;
+                                d.PostWarmupDecisionCalls += sr.PostWarmupDecisionCalls;
+                            }
+                        }
+                        catch (OverflowException)
+                        {
+                            reasons.Add($"Fixture {fxIdx} SideResults[{s}] CPU telemetry caused 64-bit integer overflow.");
+                        }
                         if (sr.MaxDecisionMs > d.MaxCpuMs)
                         {
                             d.MaxCpuMs = sr.MaxDecisionMs;
@@ -667,9 +691,9 @@ namespace GameCult.Valhalla
             else if (meta.CpuBudgetMs > 0.0)
             {
                 double postWarmupAvgCpuMs = (derived.PostWarmupDecisionStopwatchTicks * 1000.0 / Stopwatch.Frequency) / derived.PostWarmupDecisionCalls;
-                if (!double.IsFinite(postWarmupAvgCpuMs) || postWarmupAvgCpuMs > meta.CpuBudgetMs)
+                if (!double.IsFinite(postWarmupAvgCpuMs) || postWarmupAvgCpuMs < 0.0 || postWarmupAvgCpuMs > meta.CpuBudgetMs)
                 {
-                    reasons.Add($"{label} '{entry.BotId}' post-warmup AvgCpuMs ({postWarmupAvgCpuMs:F4} ms) exceeds CpuBudgetMs ({meta.CpuBudgetMs:F4} ms).");
+                    reasons.Add($"{label} '{entry.BotId}' post-warmup AvgCpuMs ({postWarmupAvgCpuMs:F4} ms) is invalid or exceeds CpuBudgetMs ({meta.CpuBudgetMs:F4} ms).");
                 }
             }
         }

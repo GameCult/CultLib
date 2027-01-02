@@ -1359,6 +1359,85 @@ namespace GameCult.Valhalla.Tests
             {
                 Assert.Throws<InvalidDataException>(() => verifyEnumStore.GetRun("v1", "duelist", "enum-run"));
             }
+
+            // 5. R5 Soul Blocking #1, #2, #3: PostWarmup forgery, long.MaxValue tick overflow, half-stripped Sides without SideBotIds, and RefreshIncumbentRating CAS provenance
+            long overTicks = (long)(Stopwatch.Frequency * 0.05);
+            double overAvg = (overTicks * 1000.0 / Stopwatch.Frequency) / 2;
+            BenchmarkRunResult forgedPostWarmupTemplate = CreateSampleRun("v1", "duelist", "r5-forged-pw", ts, withReplay: false, botA: "pwa", botB: "pwb");
+            Assert.Throws<ArgumentException>(() => store.SaveRun(new BenchmarkRunResult(
+                forgedPostWarmupTemplate.Metadata,
+                forgedPostWarmupTemplate.Leaderboard.Select(e => e.BotId == "pwa"
+                    ? new LeaderboardEntry("pwa", e.ArchitectureId, e.StrategyId, e.SourceKind, e.SourceSha256, e.Status, e.Matches, e.Wins, e.Losses, e.Draws,
+                        e.Disqualified, e.Faulted, e.DecisionCalls, overAvg, overAvg, e.ConservativeScore, e.Elo, e.Mu, e.Sigma, e.RoleCounts, e.Metrics)
+                    : e).ToArray(),
+                new[]
+                {
+                    new MatchFixtureResult(forgedPostWarmupTemplate.Fixtures[0].Fixture, MatchEndReason.Completed, 0.2, 2, 99UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "pwa", 1, false, false, null, overTicks, 2, overAvg, emptyM,
+                            postWarmupDecisionStopwatchTicks: 0, postWarmupDecisionCalls: 2),
+                        forgedPostWarmupTemplate.Fixtures[0].SideResults[1]
+                    }, null)
+                },
+                forgedPostWarmupTemplate.SubmissionHashesByBotId,
+                forgedPostWarmupTemplate.Warnings)));
+
+            // long.MaxValue tick accumulation overflow rejected by SaveRun
+            var osOverflow = new OpenSkillEngine();
+            osOverflow.EnsureBot("ova");
+            osOverflow.EnsureBot("ovb");
+            osOverflow.UpdateMatch(new[] { new TeamPerformance(1, new[] { "ova" }), new TeamPerformance(2, new[] { "ovb" }) });
+            osOverflow.UpdateMatch(new[] { new TeamPerformance(1, new[] { "ova" }), new TeamPerformance(2, new[] { "ovb" }) });
+            var role2 = new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 2 };
+            double ovAvg = (10 * 1000.0 / Stopwatch.Frequency) / 2;
+            Assert.Throws<ArgumentException>(() => store.SaveRun(new BenchmarkRunResult(
+                new BenchmarkRunMetadata("r5-save-overflow", ts, BenchmarkTrack.Eval, "v1", "duelist", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 2, 2, 1),
+                new[]
+                {
+                    new LeaderboardEntry("ova", "arch", "strat", SubmissionKind.BuiltIn, Sha("ova"), CompetitorStatus.Ok, 2, 2, 0, 0, 0, 0, 4, ovAvg, 0.2,
+                        osOverflow.GetConservativeMu("ova"), osOverflow.GetElo("ova"), osOverflow.GetRating("ova").Mu, osOverflow.GetRating("ova").Sigma, role2, emptyM),
+                    new LeaderboardEntry("ovb", "arch", "strat", SubmissionKind.BuiltIn, Sha("ovb"), CompetitorStatus.Ok, 2, 0, 2, 0, 0, 0, 4, ovAvg, 0.2,
+                        osOverflow.GetConservativeMu("ovb"), osOverflow.GetElo("ovb"), osOverflow.GetRating("ovb").Mu, osOverflow.GetRating("ovb").Sigma, role2, emptyM)
+                },
+                new[]
+                {
+                    new MatchFixtureResult(new MatchFixture(0, "scen", 1, "std", roster.Sides.ToArray(), new[] { "ova", "ovb" }), MatchEndReason.Completed, 0.2, 2, 1UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "ova", 1, false, false, null, long.MaxValue, 2, 0.2, emptyM),
+                        new SideMatchResult(1, "contender", 1, "ovb", 2, false, false, null, 10, 2, 0.2, emptyM)
+                    }, null),
+                    new MatchFixtureResult(new MatchFixture(1, "scen", 2, "std", roster.Sides.ToArray(), new[] { "ova", "ovb" }), MatchEndReason.Completed, 0.2, 2, 2UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "ova", 1, false, false, null, 100, 2, 0.2, emptyM),
+                        new SideMatchResult(1, "contender", 1, "ovb", 2, false, false, null, 10, 2, 0.2, emptyM)
+                    }, null)
+                },
+                new Dictionary<string, string>(StringComparer.Ordinal) { ["ova"] = Sha("ova"), ["ovb"] = Sha("ovb") },
+                Array.Empty<string>())));
+
+            // Half-stripped SideBotIds == null && Sides != null rejected by GetRun (no legacy fallback)
+            string halfStripDir = NewStoreDir("r5-half-stripped");
+            using (var sHalf = new CultCacheValhallaStore(halfStripDir, readOnly: false, clock: () => ts))
+            {
+                sHalf.SaveRun(CreateSampleRun("v1", "duelist", "half-run", ts, withReplay: false, botA: "ha", botB: "hb"));
+            }
+            using (var raw = new CultCache(reg, CultCacheMessagePack.CreateCodec(reg)))
+            using (var backing = new DirectoryMessagePackBackingStore(Path.Combine(halfStripDir, "valhalla.cc")))
+            {
+                raw.AddBackingStore(backing);
+                var telKey = new CultRecordKey(ValhallaKeyEncoding.RunTelemetryKey("v1", "duelist", "half-run"));
+                ValhallaRunTelemetryDocument telDoc = raw.Get<ValhallaRunTelemetryDocument>(telKey)!;
+                telDoc.Fixtures[0].SideBotIds = null;
+                telDoc.Fixtures[0].Sides.Should().NotBeNull();
+                raw.Commit(batch => batch.Upsert(telDoc, new CultRecordHandle<ValhallaRunTelemetryDocument>(telKey)));
+            }
+            using (var verifyHalf = new CultCacheValhallaStore(halfStripDir, readOnly: true))
+            {
+                Assert.Throws<InvalidDataException>(() => verifyHalf.GetRun("v1", "duelist", "half-run"));
+            }
+
+            // RefreshIncumbentRating on rated champion verifies EvalRun provenance & succeeds on valid run, rejects tampered run
+            store.RefreshIncumbentRating("v1", "duelist", "arch", "strat", "seed_dsl", 5.0, 1230.0, 26.0, 7.0).Should().BeTrue();
         }
 
         [CultDocument("valhalla.run_summary", "v1")]

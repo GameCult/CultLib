@@ -1027,7 +1027,10 @@ namespace GameCult.Valhalla
         Diverged = 2,
 
         /// <summary>Match inputs or execution metadata differed.</summary>
-        MetadataMismatch = 3
+        MetadataMismatch = 3,
+
+        /// <summary>Rerun faulted before producing a replay envelope.</summary>
+        ReplayUnavailable = 4
     }
 
     /// <summary>
@@ -1092,6 +1095,10 @@ namespace GameCult.Valhalla
         /// <summary>Creates a digest, command, or system event stream divergence result.</summary>
         public static ReplayVerifyResult Diverged(long firstDivergentTick, ulong expectedDigest, ulong actualDigest, string? reason = null)
             => new ReplayVerifyResult(ReplayVerifyStatus.Diverged, firstDivergentTick, expectedDigest, actualDigest, null, null, reason);
+
+        /// <summary>Creates a failure result when a rerun faulted and produced no replay envelope.</summary>
+        public static ReplayVerifyResult ReplayUnavailable(string reason)
+            => new ReplayVerifyResult(ReplayVerifyStatus.ReplayUnavailable, 0L, 0UL, 0UL, null, null, reason);
 
         /// <inheritdoc />
         public bool Equals(ReplayVerifyResult other)
@@ -1477,7 +1484,15 @@ namespace GameCult.Valhalla
                 submissionHashes: effectiveHashes,
                 cancellationToken: cancellationToken);
 
-            return Verify(expected, rerun.Replay!);
+            if (rerun.Replay == null)
+            {
+                return ReplayVerifyResult.ReplayUnavailable(
+                    string.IsNullOrWhiteSpace(rerun.FaultMessage)
+                        ? $"Rerun failed to produce a replay envelope (EndReason={rerun.EndReason})."
+                        : $"Rerun failed to produce a replay envelope (EndReason={rerun.EndReason}): {rerun.FaultMessage}");
+            }
+
+            return Verify(expected, rerun.Replay);
         }
 
         private static ulong FindDigestAtTick(IReadOnlyList<ReplayDigestFrame> frames, long tick)
