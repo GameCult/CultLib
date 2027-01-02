@@ -46,16 +46,66 @@ def _next_step_index(target_dir: Path) -> int:
     return highest + 1
 
 
+def _check_prior_terminal_state(state_path: Path) -> str | None:
+    m = re.fullmatch(r"state_(\d+)\.json", state_path.name)
+    if not m:
+        return None
+    target_step = int(m.group(1))
+    best_step = -1
+    best_path: Path | None = None
+    for p in state_path.parent.glob("state_*.json"):
+        pm = re.fullmatch(r"state_(\d+)\.json", p.name)
+        if pm:
+            step = int(pm.group(1))
+            if step < target_step and step > best_step:
+                best_step = step
+                best_path = p
+    if best_path is None:
+        return None
+    try:
+        prev = json.loads(best_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(prev, dict):
+        return None
+    seat_status = str(prev.get("seat_status") or "").lower()
+    if prev.get("quit") is True or seat_status in ("forfeited", "quit"):
+        return (
+            f"Session/seat already terminated at {best_path.name} "
+            f"(quit={prev.get('quit')}, seat_status={prev.get('seat_status')!r}); "
+            f"{state_path.name} will never arrive."
+        )
+    return None
+
+
 def _wait_json(path: Path, timeout_s: float) -> dict:
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    bad_since: float | None = None
+    bad_count = 0
+    last_err = ""
+    while True:
         if path.exists():
             try:
                 parsed = json.loads(path.read_text(encoding="utf-8-sig"))
                 if isinstance(parsed, dict):
                     return parsed
-            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-                pass
+                last_err = f"Expected JSON object, got {type(parsed).__name__}"
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                last_err = str(exc)
+            now = time.monotonic()
+            if bad_since is None:
+                bad_since = now
+            bad_count += 1
+            if bad_count >= 10 and (now - bad_since) >= min(0.5, max(0.0, timeout_s)):
+                raise ValueError(f"Persistent invalid JSON in {path}: {last_err}")
+        else:
+            bad_since = None
+            bad_count = 0
+            terminal_msg = _check_prior_terminal_state(path)
+            if terminal_msg is not None:
+                raise RuntimeError(terminal_msg)
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.05)
     raise TimeoutError(f"Timed out after {timeout_s:.1f}s waiting for {path}")
 
@@ -189,6 +239,9 @@ def main() -> int:
     _validate_finite("timeout", args.timeout)
     if args.timeout < 0:
         print(f"Error: --timeout must be non-negative, got {args.timeout}.", file=sys.stderr)
+        return 2
+    if args.step is not None and args.step <= 0:
+        print(f"Error: --step must be >= 1, got {args.step}.", file=sys.stderr)
         return 2
     if args.target_handle is not None and (args.target_handle < 0 or args.target_handle > 0xFFFFFFFFFFFFFFFF):
         print(f"Error: --target-handle must be a uint64 in [0, 18446744073709551615], got {args.target_handle}.", file=sys.stderr)
@@ -361,7 +414,7 @@ def main() -> int:
             raw["primary_fire"] = 1.0
         if args.boost:
             raw["boost"] = True
-            raw["action_mask"] = int(raw.get("action_mask", 0)) | 1
+            raw["action_mask"] = int(raw.get("action_mask") or 0) | 1
         cmd["raw"] = raw
 
     dev_ops = list(cmd.get("dev_ops") or [])

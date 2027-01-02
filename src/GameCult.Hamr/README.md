@@ -42,7 +42,7 @@ Playtests occasionally need to teleport to a landmark, swap vehicles/hulls, or r
 ## How the loop works
 
 ```text
-  External Agent / tools/hamr_step.py           Game Process (HamrSession + IHamrHost)
+  External Agent / src/GameCult.Hamr/tools/hamr_step.py   Game Process (HamrSession + IHamrHost)
   ───────────────────────────────────           ──────────────────────────────────────
                                          ◄───── writes ready.json + state_0000.json + frame_0000.png
                                                 (simulation paused, waiting for cmd_0001.json)
@@ -98,34 +98,50 @@ Wire `HamrSession` into your game's main loop:
 - Call `session.StepSimulationTick(simDt)` inside your fixed simulation step (only while `!session.IsSimulationPaused`).
 - Call `session.StepProcessFrame(realDt)` each render frame (polls for `cmd_NNNN.json`, captures frames at `capture_fps`, muxes `clip_NNNN.mp4`, and writes `state_NNNN.json`).
 
-### 2. Drive a running game with `tools/hamr_step.py`
+### 2. Drive a running game with `src/GameCult.Hamr/tools/hamr_step.py`
 
 ```bash
+# Inspect session schema (sensors, functions, actions, ontology) without advancing step
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_run --schema
+
 # Let the built-in GOAP brain drive for 4 simulated seconds and record clip_0001.mp4
-python tools/hamr_step.py --session-dir ./hamr_run --mode brain --brain goap --duration 4.0
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_run --mode brain --brain goap --duration 4.0
 
 # Issue an explicit tactical intent against a contact handle from state_0001.json
-python tools/hamr_step.py --session-dir ./hamr_run --mode intent \
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_run --mode intent \
   --intent engage_target --target-handle 42 --duration 3.0
 
 # Trigger a game-specific affordance by canonical snake_case name
-python tools/hamr_step.py --session-dir ./hamr_run --mode intent \
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_run --mode intent \
   --intent interact_objective --target-handle 99 --affordance dock_station --duration 4.0
 
 # Teleport + inspect a landmark with a camera override (0s = instant snapshot)
-python tools/hamr_step.py --session-dir ./hamr_run --teleport 120 15 -40 \
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_run --teleport 120 15 -40 \
   --look-yaw-deg 45 --look-pitch-deg -15 --duration 0
 
 # Low-level physics probe (explicitly flagged is_raw_probe: true)
-python tools/hamr_step.py --session-dir ./hamr_run --mode raw --throttle 1.0 --steer -0.4 --duration 2.0
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_run --mode raw --throttle 1.0 --steer -0.4 --duration 2.0
 
-# Ad-hoc reactive policy with an early-exit break_when interrupt
-python tools/hamr_step.py --session-dir ./hamr_run --policy-file ./boss_policy.json \
+# Ad-hoc reactive policy (JSON or Pythonic DSL) with an early-exit break_when interrupt
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_run --policy-file ./boss_policy.json \
   --break-when '{"name":"low_hp","when":"self.health < 0.25","on_edge":true}' --duration 10.0
 
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_run --policy-py ./boss_policy.py \
+  --no-video --duration 10.0
+
+# Visionless telemetry step (skip PNG/MP4 capture; --no-capture is equivalent to --capture none)
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_run --mode brain --brain goap --no-capture --duration 2.0
+
 # Shut the game down cleanly
-python tools/hamr_step.py --session-dir ./hamr_run --quit
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_run --quit
 ```
+
+Useful CLI flags on `hamr_step.py`:
+- `--schema`: Prints `schema.json` from `ready.json` and exits `0` without advancing a step.
+- `--policy-py <path>`: Compiles an indentation-scoped Pythonic policy file (`policy_source`) in `policy` mode (mutually exclusive with `--policy-file` / `--policy-json`).
+- `--no-capture` (alias `--headless-telemetry`): Shorthand for `--capture none` (visionless telemetry only).
+- `--no-video`: Shorthand for `--capture frame_only` (captures 1 final PNG, skips FFmpeg muxing).
+- `--auto-hold` / `--auto-hold-until <sim_time_s>`: Hold across shorter peer windows in multi-seat sessions until this seat's duration elapses or a wake interrupt/alert fires.
 
 ### 3. Policy mode & cross-mode `break_when` interrupts
 
@@ -152,16 +168,17 @@ python tools/hamr_step.py --session-dir ./hamr_run --quit
 
 ```bash
 # List seats from a multi-seat session root
-python tools/hamr_step.py --session-dir ./hamr_arena --list-seats
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_arena --list-seats
 
 # Drive a specific seat from the session root
-python tools/hamr_step.py --session-dir ./hamr_arena --seat alpha --mode brain --brain goap --duration 4.0
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_arena --seat alpha --mode brain --brain goap --duration 4.0
 
-# Hold a strategic seat until t=60s while tactical seats run shorter sub-windows underneath
-python tools/hamr_step.py --session-dir ./hamr_arena --seat strategic --mode brain --brain goap --auto-hold-until 60.0
+# Hold a strategic seat for 15s (relative) or until t=60s (absolute) while tactical seats run shorter sub-windows underneath
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_arena --seat strategic --mode brain --brain goap --duration 15.0 --auto-hold
+python src/GameCult.Hamr/tools/hamr_step.py --session-dir ./hamr_arena --seat strategic --mode brain --brain goap --auto-hold-until 60.0
 
 # Drive a bind-mounted sandboxed seat directory directly
-python tools/hamr_step.py --seat-dir /mnt/seat_alpha --mode intent --intent hold --duration 2.0
+python src/GameCult.Hamr/tools/hamr_step.py --seat-dir /mnt/seat_alpha --mode intent --intent hold --duration 2.0
 ```
 
 Every clip in the session directory (`clip_0001.mp4`, `clip_0002.mp4`, ...) can be concatenated directly with `ffmpeg -f concat` into a full playthrough video.
