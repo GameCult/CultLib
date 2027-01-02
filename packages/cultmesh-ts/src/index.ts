@@ -6478,7 +6478,7 @@ export class CultMesh {
       peer.on("close", () => tracker?.sessionEnd(Date.now()));
       onPeerError = () => {
         serverHello?.();
-        tracker?.sessionEnd(Date.now());
+        tracker?.sendFailed(messageId, Date.now());
       };
       if (options.writeReceipts && !peerError) {
         const answered = new Promise<void>((resolve) => { serverHello = resolve; });
@@ -6502,7 +6502,7 @@ export class CultMesh {
         let rejectFlush: ((error: Error) => void) | undefined;
         onPeerError = (error) => {
           rejectFlush?.(error);
-          writeTracker.sessionEnd(Date.now());
+          writeTracker.sendFailed(messageId, Date.now());
         };
         try {
           peer.send(put);
@@ -6522,7 +6522,7 @@ export class CultMesh {
           rejectFlush = undefined;
         }
       }
-      onPeerError = () => writeTracker.sessionEnd(Date.now());
+      onPeerError = () => writeTracker.sendFailed(messageId, Date.now());
       while (!settlement) {
         const remaining = writeTracker.nextDeadlineMs(Date.now()) ?? 0;
         await new Promise<void>((resolve) => {
@@ -6548,32 +6548,36 @@ export class CultMesh {
     requireNonEmpty(runtimeId, "runtimeId");
     requireNonEmpty(recordKey, "recordKey");
     const messageId = options.messageId ?? `${runtimeId}:${binding.definition.type}:${recordKey}`;
+    const put = new CultNetDocumentRegistry([binding]).createRawDocumentPutMessage(binding, messageId, recordKey, value, {
+      sourceRuntimeId: options.sourceRuntimeId ?? runtimeId, sourceAgentId: options.sourceAgentId, sourceRole: options.sourceRole, tags: options.tags,
+    });
     const peer = await CultMesh.createRudpPeer(runtimeId, connectionId, endpoint, options);
     let onReceiptError: ((error: Error) => void) | undefined;
     peer.on("error", (error) => {
       onReceiptError?.(error instanceof Error ? error : new Error(String(error)));
     });
+    let cleanup: (() => void) | undefined;
     try {
       const receipt = new Promise<CultCacheDocumentValue<TReceiptDefinition>>((resolve, reject) => {
-        const timeout = setTimeout(() => { cleanup(); reject(new Error(`Timed out waiting for RUDP application receipt for ${recordKey}.`)); }, options.receiptTimeoutMs ?? 5_000);
+        const timeout = setTimeout(() => { cleanup?.(); reject(new Error(`Timed out waiting for RUDP application receipt for ${recordKey}.`)); }, options.receiptTimeoutMs ?? 5_000);
         const onMessage = (message: CultNetMessage): void => {
-          if (message.schemaVersion === "cultnet.error.v0") { cleanup(); reject(new CultMeshRudpWriteRefusedError(message)); return; }
+          if (message.schemaVersion === "cultnet.error.v0") { cleanup?.(); reject(new CultMeshRudpWriteRefusedError(message)); return; }
           if (message.schemaVersion !== "cultnet.document_put_raw.v0" || message.messageId !== messageId || message.document.schemaId !== receiptBinding.definition.schemaId) return;
           try {
             const decoded = decodeDocumentPayload(receiptBinding.definition, message.document.payload);
-            cleanup();
+            cleanup?.();
             resolve(decoded);
-          } catch (error) { cleanup(); reject(error); }
+          } catch (error) { cleanup?.(); reject(error); }
         };
-        const cleanup = (): void => { clearTimeout(timeout); peer.off("message", onMessage); onReceiptError = undefined; };
-        onReceiptError = (error) => { cleanup(); reject(error); };
+        cleanup = (): void => { clearTimeout(timeout); peer.off("message", onMessage); onReceiptError = undefined; };
+        onReceiptError = (error) => { cleanup?.(); reject(error); };
         peer.on("message", onMessage);
       });
-      peer.send(new CultNetDocumentRegistry([binding]).createRawDocumentPutMessage(binding, messageId, recordKey, value, {
-        sourceRuntimeId: options.sourceRuntimeId ?? runtimeId, sourceAgentId: options.sourceAgentId, sourceRole: options.sourceRole, tags: options.tags,
-      }));
+      receipt.catch(() => {});
+      peer.send(put);
       return await receipt;
     } finally {
+      cleanup?.();
       onReceiptError = undefined;
       peer.close();
     }

@@ -219,22 +219,24 @@ test("operation service close() fences in-flight handlers and permanent send err
   }
 });
 
-test("operation service binds IPv6 ::1 and serves round-trip RPC via invokeCultNetOperation", async () => {
-  const server = await startCultNetOperationServer({
-    runtimeId: "ipv6-sidecar",
-    host: "::1",
-    handler: (request) => makeResponse(request),
-  });
-  try {
-    assert.match(server.endpoint, /^rudp:\/\/\[::1\]:\d+$/);
-    const response = await invokeCultNetOperation(server.endpoint, makeRequest("ipv6-rpc"), {
-      runtimeId: "ipv6-client",
-      timeoutMs: 2_000,
+test("operation service binds IPv6 ::1 and [::1] and serves round-trip RPC via invokeCultNetOperation", async () => {
+  for (const host of ["::1", "[::1]"]) {
+    const server = await startCultNetOperationServer({
+      runtimeId: "ipv6-sidecar",
+      host,
+      handler: (request) => makeResponse(request),
     });
-    assert.equal(response.messageId, "ipv6-rpc");
-    assert.equal(response.status, "ok");
-  } finally {
-    await server.close();
+    try {
+      assert.match(server.endpoint, /^rudp:\/\/\[::1\]:\d+$/);
+      const response = await invokeCultNetOperation(server.endpoint, makeRequest(`ipv6-rpc-${host}`), {
+        runtimeId: "ipv6-client",
+        timeoutMs: 2_000,
+      });
+      assert.equal(response.messageId, `ipv6-rpc-${host}`);
+      assert.equal(response.status, "ok");
+    } finally {
+      await server.close();
+    }
   }
 });
 
@@ -252,6 +254,7 @@ test("operation service acknowledges slow RPC request immediately before awaitin
   const socket = await bindUdpSocket();
   const rawSend = socket.send.bind(socket);
   let clientDataPacketsSent = 0;
+  let ackPacketsReceived = 0;
   let requestSentAtMs: number | undefined;
   let requestSequence: number | undefined;
   let ackReceivedAtMs: number | undefined;
@@ -270,6 +273,9 @@ test("operation service acknowledges slow RPC request immediately before awaitin
 
   socket.on("message", (wire) => {
     const pkt = decodeRudpPacket(wire);
+    if (pkt.packetType === "ack") {
+      ackPacketsReceived += 1;
+    }
     if (
       requestSequence !== undefined
       && ackReceivedAtMs === undefined
@@ -319,6 +325,11 @@ test("operation service acknowledges slow RPC request immediately before awaitin
     assert.ok(
       ackReceivedAtMs - requestSentAtMs < 200,
       `expected server ACK before 400ms handler finished, got ${ackReceivedAtMs - requestSentAtMs}ms`,
+    );
+    assert.equal(
+      ackPacketsReceived,
+      1,
+      `expected exactly 1 standalone ACK packet from server, got ${ackPacketsReceived}`,
     );
     assert.equal(
       clientDataPacketsSent,

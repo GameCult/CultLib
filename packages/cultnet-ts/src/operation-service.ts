@@ -253,25 +253,31 @@ async function handleServerDatagram(
     endSession(sessions, key, peer, socket);
     return false;
   }
-  if (result.reply) sendPacket(key, peer, result.reply);
-  for (const ready of result.readyToSend ?? []) sendPacket(key, peer, ready);
-  if (result.disconnected) {
-    sessions.delete(key);
-    return true;
-  }
-  let acked = false;
-  const ackReceivedPacket = (): void => {
-    if (acked) return;
-    if (packet.packetType === "data" || result.delivered.length > 0) {
-      acked = true;
-      sendPacket(key, peer, peer.session.createAckForReceived(packet.sequence));
-    }
-  };
   // A request belongs to the session generation it arrived on. If that generation ends while a
   // handler runs (a goodbye, a refusal, a timeout, a new Connect from the same endpoint), what
   // the handler returns or throws belongs to no live session, and nothing of it may reach the
   // endpoint: a client that connected again there owns it now.
   const generation = peer.session.generation;
+  const sessionAlive = (): boolean =>
+    !peer.unsendable && peer.session.connected && peer.session.generation === generation;
+  if (result.reply && !sendPacket(key, peer, result.reply)) return true;
+  for (const ready of result.readyToSend ?? []) {
+    if (!sendPacket(key, peer, ready)) return true;
+  }
+  if (result.disconnected) {
+    sessions.delete(key);
+    return true;
+  }
+  if (!sessionAlive()) return true;
+  let acked = false;
+  const ackReceivedPacket = (): boolean => {
+    if (acked) return true;
+    if (packet.packetType === "data" || result.delivered.length > 0) {
+      acked = true;
+      return sendPacket(key, peer, peer.session.createAckForReceived(packet.sequence)) && sessionAlive();
+    }
+    return sessionAlive();
+  };
   for (const frame of result.delivered) {
     if (frame.channelId !== "schema") continue;
     try {
@@ -279,7 +285,7 @@ async function handleServerDatagram(
       if (message.schemaVersion !== "cultnet.operation_request.v0") continue;
       // Acknowledge receipt of the authenticated request immediately before awaiting the
       // handler so slow RPCs (>250ms) do not trigger unnecessary client RUDP retransmits.
-      ackReceivedPacket();
+      if (!ackReceivedPacket() || !sessionAlive()) return true;
       peer.handling += 1;
       let response: CultNetOperationResponseMessage;
       try {
@@ -288,16 +294,18 @@ async function handleServerDatagram(
         peer.handling -= 1;
         peer.lastHandledAtMs = Date.now();
       }
-      if (peer.unsendable || !peer.session.connected || peer.session.generation !== generation) return true;
+      if (!sessionAlive()) return true;
       const payload = encode(encodeCultNetMessageForWire(response, "cultnet.schema.v0"));
       for (const responsePacket of peer.session.sendMany("schema", payload, {
         reliable: true,
         ordered: true,
         nowMs: Date.now(),
         maxFragmentBytes: options.maxFragmentBytes ?? 2048,
-      })) sendPacket(key, peer, responsePacket);
+      })) {
+        if (!sendPacket(key, peer, responsePacket)) break;
+      }
     } catch {
-      if (peer.unsendable || !peer.session.connected || peer.session.generation !== generation) return true;
+      if (!sessionAlive()) return true;
       // The session recorded this request's sequence, so keeping it would
       // acknowledge the retransmit of a request that was never handled.
       endSession(sessions, key, peer, socket);
