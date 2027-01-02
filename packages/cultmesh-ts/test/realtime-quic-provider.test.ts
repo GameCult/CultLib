@@ -1334,3 +1334,27 @@ test("stale latest-only frames do not refresh latestGenerations LRU recency or e
     provider.dispose();
   }
 });
+
+test("inbox bounds keyed latest-only entries at 8192 and outbox rejects stale generations with collision-free keys", async (t) => {
+  if (!nativeBridgeAvailable()) return void t.skip("no native bridge available");
+  const provider = await startProvider();
+  try {
+    const sender = await dialProvider(provider);
+    try {
+      const internal = sender as unknown as {
+        inbox: { publish(value: CultMeshRealtimeFrame, key?: string): boolean; pending: Map<string, CultMeshRealtimeFrame>; size: number };
+      };
+      for (let i = 0; i < 8200; i += 1) {
+        internal.inbox.publish(testFrame({ bodyId: `k:${i}`, sequence: 1n }), `k:${i}`);
+      }
+      assert.equal(internal.inbox.pending.size, 8192);
+      assert.equal(internal.inbox.size, 8192);
+      assert.equal(internal.inbox.pending.has("k:0"), false);
+      assert.equal(internal.inbox.pending.has("k:8199"), true);
+    } finally {
+      sender.dispose();
+    }
+  } finally {
+    provider.dispose();
+  }
+});

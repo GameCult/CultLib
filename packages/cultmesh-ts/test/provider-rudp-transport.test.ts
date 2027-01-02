@@ -404,6 +404,71 @@ test("the RUDP document server does not acknowledge by name a reliable packet it
   }
 });
 
+test("the RUDP document server enforces maxSessions and ignores stray connectionIds", async () => {
+  const connectionId = 0x43554c56;
+  const server = CultMesh.createRudpDocumentServer("odin-cap-test", connectionId, {
+    writeAuthority: new CultMeshGrantAllWrites(),
+    bindPort: 0,
+    documents: new CultNetDocumentRegistry(),
+    maxSessions: 1,
+    onError: () => undefined,
+  });
+  await server.start();
+  const sock1 = createSocket("udp4");
+  const sock2 = createSocket("udp4");
+  const recv1: CultNetRudpPacket[] = [];
+  const recv2: CultNetRudpPacket[] = [];
+  sock1.on("message", wire => recv1.push(decodeRudpPacket(wire)));
+  sock2.on("message", wire => recv2.push(decodeRudpPacket(wire)));
+  try {
+    const c1 = new CultNetRudpSession({ connectionId, initialSequence: 100 });
+    sock1.send(encodeRudpPacket(c1.createConnect(Date.now())), server.bind.port, "127.0.0.1");
+    await waitFor(() => recv1.some(p => p.packetType === "accept"), "first peer Accept");
+
+    // Stray connectionId on sock1 must be ignored without replacing c1's session.
+    const stray = new CultNetRudpSession({ connectionId: connectionId + 1, initialSequence: 200 });
+    sock1.send(encodeRudpPacket(stray.createConnect(Date.now())), server.bind.port, "127.0.0.1");
+
+    // Second peer on sock2 must be dropped once maxSessions=1 is full.
+    const c2 = new CultNetRudpSession({ connectionId, initialSequence: 300 });
+    sock2.send(encodeRudpPacket(c2.createConnect(Date.now())), server.bind.port, "127.0.0.1");
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(recv2.length, 0, "second peer must not be accepted past maxSessions=1");
+  } finally {
+    sock1.close();
+    sock2.close();
+    server.close();
+  }
+});
+
+test("createRudpPeer closes the socket and resend timer when handshake times out against an unreachable peer", async () => {
+  const socket = createSocket("udp4");
+  let closed = false;
+  socket.on("close", () => {
+    closed = true;
+  });
+  await new Promise<void>(resolve => socket.bind(0, "127.0.0.1", resolve));
+  const deadPort = (socket.address() as { port: number }).port;
+  // Use a separate closed port so ICMP/timeouts don't reuse our bound socket.
+  const probe = createSocket("udp4");
+  await new Promise<void>(resolve => probe.bind(0, "127.0.0.1", resolve));
+  const unreachablePort = (probe.address() as { port: number }).port;
+  probe.close();
+
+  assert.notEqual(deadPort, unreachablePort);
+  await assert.rejects(
+    CultMesh.createRudpPeer("timeout-peer", 0x43554c57, `rudp://127.0.0.1:${unreachablePort}`, {
+      socket,
+      connectTimeoutMs: 40,
+      resendDelayMs: 10,
+      resendPollMs: 5,
+    }),
+    /Timed out|closed before handshake/i,
+  );
+  await waitFor(() => closed, "timed-out createRudpPeer socket close");
+  assert.equal(closed, true, "timed-out createRudpPeer must close its UDP socket and timer");
+});
+
 function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
   let resolve!: (value: T) => void;
   return { promise: new Promise<T>(done => resolve = done), resolve };

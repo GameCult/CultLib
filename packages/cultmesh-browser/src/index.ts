@@ -257,7 +257,7 @@ export class CultMeshBrowserOperationError extends Error {
   }
 }
 
-export type CultMeshConnectionState = "connecting" | "connected" | "reconnecting" | "disposed";
+export type CultMeshConnectionState = "connecting" | "connected" | "reconnecting" | "closed" | "disposed";
 
 type DocumentWatcher = (record: CultNetRawDocumentRecord | undefined) => void;
 
@@ -336,6 +336,7 @@ export class CultMeshBrowserClient implements AsyncDisposable {
   #heartbeatTimer: ReturnType<typeof setInterval> | undefined;
   #lastInboundAtMs = 0;
   #connectPromise: Promise<void> | undefined;
+  #receiveTail: Promise<void> = Promise.resolve();
   #leases = new Map<string, CultMeshRawDocumentLease>();
   #openingLeases = new Map<string, CultMeshRawDocumentLease>();
   #pendingSnapshots = new Map<string, PendingSnapshot>();
@@ -448,17 +449,25 @@ export class CultMeshBrowserClient implements AsyncDisposable {
       sourceRuntimeId: this.runtimeId,
       targetRuntimeId: this.identity.authorityRuntimeId,
     };
+    let pendingEntry: PendingOperation | undefined;
     const response = new Promise<CultNetOperationResponseMessage>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!this.#pendingOperations.delete(messageId)) return;
         reject(new Error(`CultMesh operation '${messageId}' timed out.`));
       }, this.#options.requestTimeoutMs);
-      this.#pendingOperations.set(messageId, { request, resolve, reject, timer });
+      pendingEntry = { request, resolve, reject, timer };
+      this.#pendingOperations.set(messageId, pendingEntry);
     });
     try {
       this.send(request);
     } catch (error) {
-      this.scheduleReconnect();
+      if (this.#pendingOperations.delete(messageId) && pendingEntry) {
+        clearTimeout(pendingEntry.timer);
+        pendingEntry.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+      if (!this.#disposed && this.#socket?.readyState !== 1) {
+        this.scheduleReconnect();
+      }
     }
     return response;
   }
@@ -666,7 +675,12 @@ export class CultMeshBrowserClient implements AsyncDisposable {
     }
     this.#socket = socket;
     this.#lastInboundAtMs = Date.now();
-    socket.onmessage = event => { void this.receive(event, generation); };
+    socket.onmessage = event => {
+      this.#receiveTail = this.#receiveTail.then(
+        () => this.receive(event, generation),
+        () => this.receive(event, generation),
+      );
+    };
     socket.onerror = () => undefined;
     socket.onclose = () => this.handleClosed(generation);
     this.setState("connected");
@@ -881,6 +895,7 @@ export class CultMeshBrowserClient implements AsyncDisposable {
         pending.reject(error);
       }
       this.#pendingOperations.clear();
+      this.setState("closed");
       return;
     }
     this.setState("reconnecting");
