@@ -129,6 +129,8 @@ export async function replaceStoreFile(staged: string, destination: string): Pro
   await rename(staged, destination);
 }
 
+const ERROR_FILE_NOT_FOUND = 2;
+const ERROR_PATH_NOT_FOUND = 3;
 const ERROR_ACCESS_DENIED = 5;
 const ERROR_SHARING_VIOLATION = 32;
 const ERROR_LOCK_VIOLATION = 33;
@@ -256,6 +258,7 @@ const OPEN_ALWAYS = 4;
 const FILE_ATTRIBUTE_NORMAL = 0x80;
 const FILE_ATTRIBUTE_REPARSE_POINT = 0x0400;
 const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+const LOCKFILE_FAIL_IMMEDIATELY = 0x1;
 const LOCKFILE_EXCLUSIVE_FAIL_IMMEDIATELY = 0x3;
 const FILE_RENAME_INFO_EX = 22;
 const RENAME_REPLACE_POSIX = 0x3;
@@ -267,7 +270,7 @@ const EINTR = 4;
 type Kernel32 = {
   createFile(path: string, access: number, share: number, disposition: number, flags?: number): number;
   fileAttributes(handle: number): number | undefined;
-  lockFileEx(handle: number): boolean;
+  lockFileEx(handle: number, flags?: number): boolean;
   unlockFileEx(handle: number): void;
   closeHandle(handle: number): void;
   setRenameInfo(handle: number, buffer: Buffer): boolean;
@@ -317,7 +320,8 @@ function loadKernel32(): Kernel32 {
       const info = Buffer.alloc(52);
       return getFileInformationByHandle(handle, info) !== 0 ? info.readUInt32LE(0) : undefined;
     },
-    lockFileEx: (handle) => lockFileEx(handle, LOCKFILE_EXCLUSIVE_FAIL_IMMEDIATELY, 0, 0xffffffff, 0xffffffff, Buffer.alloc(32)) !== 0,
+    lockFileEx: (handle, flags = LOCKFILE_EXCLUSIVE_FAIL_IMMEDIATELY) =>
+      lockFileEx(handle, flags, 0, 0xffffffff, 0xffffffff, Buffer.alloc(32)) !== 0,
     unlockFileEx: (handle) => {
       unlockFileEx(handle, 0, 0xffffffff, 0xffffffff, Buffer.alloc(32));
     },
@@ -347,7 +351,7 @@ function loadLibc(platform: "linux" | "darwin"): Libc {
   return libcCache;
 }
 
-function windowsExtendedPath(targetPath: string): string {
+export function windowsExtendedPath(targetPath: string): string {
   const full = resolve(targetPath);
   if (full.startsWith("\\\\?\\") || full.startsWith("\\\\.\\")) {
     return full;
@@ -452,6 +456,76 @@ function tryLockWindows(lockPath: string): (() => void) | undefined {
     k.unlockFileEx(handle);
     k.closeHandle(handle);
   };
+}
+
+/**
+ * Probes whether `<storePath>.lock` is currently held by another owner without blocking or creating
+ * the lock file. Refuses a symlink/reparse point at the lock path with `StoreLinkedError`.
+ */
+export function isLockHeld(storePath: string): boolean {
+  const lockPath = `${storePath}.lock`;
+  const probePath = process.platform === "win32" ? windowsExtendedPath(lockPath) : lockPath;
+  try {
+    if (lstatSync(probePath).isSymbolicLink()) {
+      throw new StoreLinkedError(lockPath);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+
+  if (process.platform !== "win32") {
+    return false;
+  }
+
+  const k = loadKernel32();
+  const handle = k.createFile(
+    probePath,
+    GENERIC_READ_WRITE,
+    SHARE_READ_WRITE_DELETE,
+    OPEN_EXISTING,
+    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+  );
+  if (handle === INVALID_HANDLE_VALUE) {
+    const code = k.lastError();
+    if (code === ERROR_FILE_NOT_FOUND || code === ERROR_PATH_NOT_FOUND) {
+      return false;
+    }
+    if (code === ERROR_SHARING_VIOLATION) {
+      return true;
+    }
+    if (code === ERROR_ACCESS_DENIED) {
+      refuseLinkedSync(lockPath);
+      return false;
+    }
+    throw new Error(`CultCache could not probe the store lock ${lockPath}: Win32 error ${code}.`);
+  }
+
+  const attributes = k.fileAttributes(handle);
+  if (attributes === undefined) {
+    const code = k.lastError();
+    k.closeHandle(handle);
+    throw new Error(`CultCache could not inspect the store lock ${lockPath}: Win32 error ${code}.`);
+  }
+  if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) !== 0) {
+    k.closeHandle(handle);
+    throw new StoreLinkedError(lockPath);
+  }
+
+  if (k.lockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY)) {
+    k.unlockFileEx(handle);
+    k.closeHandle(handle);
+    return false;
+  }
+
+  const code = k.lastError();
+  k.closeHandle(handle);
+  if (code === ERROR_LOCK_VIOLATION) {
+    return true;
+  }
+  throw new Error(`CultCache could not probe the store lock ${lockPath}: Win32 error ${code}.`);
 }
 
 function tryLockUnix(lockPath: string, platform: "linux" | "darwin"): (() => void) | undefined {

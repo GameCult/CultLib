@@ -2857,7 +2857,18 @@ impl RedbMessagePackBackingStore {
     }
 
     fn open_database(&self) -> Result<Database> {
-        Database::create(&self.path)
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).truncate(false).write(true);
+        apply_no_follow(&mut opts);
+        let database_file = opts
+            .open(&self.path)
+            .map_err(|error| map_lock_open_error(error, &self.path))
+            .with_context(|| format!("failed to open redb CultCache {}", self.path.display()))?;
+        #[cfg(windows)]
+        let database_file = verify_not_reparse_point(database_file, &self.path)
+            .with_context(|| format!("failed to open redb CultCache {}", self.path.display()))?;
+        Database::builder()
+            .create_file(database_file)
             .with_context(|| format!("failed to open redb CultCache {}", self.path.display()))
     }
 
@@ -2875,11 +2886,17 @@ impl RedbMessagePackBackingStore {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
+        refuse_linked(&self.path)?;
         refuse_linked(&lock_path)?;
         let lock = open_lock_once(&lock_path)
             .with_context(|| format!("failed to open {}", lock_path.display()))?;
         lock_with_timeout(&lock, &lock_path, false, LOCK_TIMEOUT)?;
-        release_lock(lock, self.open_database().and_then(|database| action(&database)))
+        release_lock(
+            lock,
+            refuse_linked(&self.path)
+                .and_then(|()| self.open_database())
+                .and_then(|database| action(&database)),
+        )
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -3215,12 +3232,9 @@ impl OwnedRedbMessagePackBackingStore {
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let lock_path = redb_lock_path(&path);
-        let owner_lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
+        refuse_linked(&lock_path)?;
+        refuse_linked(&path)?;
+        let owner_lock = open_lock_once(&lock_path)
             .with_context(|| format!("failed to open {}", lock_path.display()))?;
         fs2::FileExt::try_lock_exclusive(&owner_lock).with_context(|| {
             format!(
@@ -3228,22 +3242,31 @@ impl OwnedRedbMessagePackBackingStore {
                 path.display()
             )
         })?;
+        refuse_linked(&path)?;
 
         // Give redb ownership of the already pinned file, structurally closing
         // path substitution during database creation. The post-open identity
         // comparison separately verifies that the pathname still names it.
-        let database_file = OpenOptions::new()
+        let mut database_opts = OpenOptions::new();
+        database_opts
             .create(true)
             .read(true)
             .truncate(false)
-            .write(true)
+            .write(true);
+        apply_no_follow(&mut database_opts);
+        let database_file = database_opts
             .open(&path)
+            .map_err(|error| map_lock_open_error(error, &path))
+            .with_context(|| format!("failed to pin redb CultCache {}", path.display()))?;
+        #[cfg(windows)]
+        let database_file = verify_not_reparse_point(database_file, &path)
             .with_context(|| format!("failed to pin redb CultCache {}", path.display()))?;
         let held_identity = file_identity_from_file(&database_file)?;
         let database = Database::builder()
             .create_file(database_file)
             .with_context(|| format!("failed to open redb CultCache {}", path.display()))?;
-        let path_identity_file = File::open(&path)?;
+        let path_identity_file = open_lock_read_only_once(&path)
+            .with_context(|| format!("failed to open redb CultCache {}", path.display()))?;
         let path_identity = file_identity_from_file(&path_identity_file)?;
         if held_identity != path_identity {
             bail!(
@@ -3285,7 +3308,7 @@ impl OwnedRedbMessagePackBackingStore {
     }
 
     pub fn validate_path_identity(&self) -> Result<()> {
-        let current_file = File::open(&self.path)
+        let current_file = open_lock_read_only_once(&self.path)
             .with_context(|| format!("owned redb path {} is missing", self.path.display()))?;
         let current = file_identity_from_file(&current_file)?;
         self.require_file_identity(&current).with_context(|| {
@@ -11389,6 +11412,77 @@ mod tests {
                     .is_err(),
                 "put_raw_envelope accepted invalid payload {bad:02x?}"
             );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_redb_stores_refuse_links_on_db_and_lock_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let target_dir = temp.path().join("target_dir");
+        fs::create_dir(&target_dir)?;
+
+        for (label, use_owned) in [("transient", false), ("owned", true)] {
+            let db_junction = temp.path().join(format!("{label}-db-junction.cc"));
+            let out = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    db_junction.to_string_lossy().as_ref(),
+                    target_dir.to_string_lossy().as_ref(),
+                ])
+                .output()?;
+            if out.status.success() {
+                let err = if use_owned {
+                    OwnedRedbMessagePackBackingStore::new(&db_junction).unwrap_err()
+                } else {
+                    RedbMessagePackBackingStore::new(&db_junction).unwrap_err()
+                };
+                assert!(
+                    err.downcast_ref::<StoreLinkedError>().is_some(),
+                    "{label} db junction must return StoreLinkedError, got: {err:#}"
+                );
+            }
+
+            let db_for_lock_junction = temp.path().join(format!("{label}-for-lock.cc"));
+            let lock_junction = redb_lock_path(&db_for_lock_junction);
+            let out_lock = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    lock_junction.to_string_lossy().as_ref(),
+                    target_dir.to_string_lossy().as_ref(),
+                ])
+                .output()?;
+            if out_lock.status.success() {
+                let err = if use_owned {
+                    OwnedRedbMessagePackBackingStore::new(&db_for_lock_junction).unwrap_err()
+                } else {
+                    RedbMessagePackBackingStore::new(&db_for_lock_junction).unwrap_err()
+                };
+                assert!(
+                    err.downcast_ref::<StoreLinkedError>().is_some(),
+                    "{label} lock junction must return StoreLinkedError, got: {err:#}"
+                );
+            }
+
+            let target_file = temp.path().join(format!("{label}-target.cc"));
+            fs::write(&target_file, b"")?;
+            let db_symlink = temp.path().join(format!("{label}-db-symlink.cc"));
+            if std::os::windows::fs::symlink_file(&target_file, &db_symlink).is_ok() {
+                let err = if use_owned {
+                    OwnedRedbMessagePackBackingStore::new(&db_symlink).unwrap_err()
+                } else {
+                    RedbMessagePackBackingStore::new(&db_symlink).unwrap_err()
+                };
+                assert!(
+                    err.downcast_ref::<StoreLinkedError>().is_some(),
+                    "{label} db symlink must return StoreLinkedError, got: {err:#}"
+                );
+            }
         }
         Ok(())
     }

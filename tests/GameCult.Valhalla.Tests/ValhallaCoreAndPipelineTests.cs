@@ -785,13 +785,28 @@ namespace GameCult.Valhalla.Tests
             var ndOpenSkill = new OpenSkillEngine();
             ndOpenSkill.EnsureBot("cand");
             ndOpenSkill.EnsureBot("inc");
+            ndOpenSkill.EnsureBot("unrelated1");
+            ndOpenSkill.EnsureBot("unrelated2");
             ndOpenSkill.UpdateMatch(new[]
             {
                 new TeamPerformance(1, new[] { "cand" }),
                 new TeamPerformance(2, new[] { "inc" })
             });
+            ndOpenSkill.UpdateMatch(new[]
+            {
+                new TeamPerformance(1, new[] { "unrelated1" }),
+                new TeamPerformance(2, new[] { "unrelated2" })
+            });
+            ndOpenSkill.UpdateMatch(new[]
+            {
+                new TeamPerformance(1, new[] { "unrelated1" }),
+                new TeamPerformance(2, new[] { "unrelated2" })
+            });
             SkillRating candNdRating = ndOpenSkill.GetRating("cand");
             SkillRating incNdRating = ndOpenSkill.GetRating("inc");
+            SkillRating u1NdRating = ndOpenSkill.GetRating("unrelated1");
+            SkillRating u2NdRating = ndOpenSkill.GetRating("unrelated2");
+            var roleC2 = new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 2 };
             var fxCandInc = new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" });
             var fxUnrel1 = new MatchFixture(1, "s1", 2, "", roster.Sides.ToArray(), new[] { "unrelated1", "unrelated2" });
             var fxUnrel2 = new MatchFixture(2, "s1", 3, "", roster.Sides.ToArray(), new[] { "unrelated1", "unrelated2" });
@@ -801,7 +816,9 @@ namespace GameCult.Valhalla.Tests
                 new[]
                 {
                     new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, ndAvgCpuMs, 0.1, ndOpenSkill.GetConservativeMu("cand"), ndOpenSkill.GetElo("cand"), candNdRating.Mu, candNdRating.Sigma, roleC, emptyM, Sha("ont")),
-                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, ndAvgCpuMs, 0.1, ndOpenSkill.GetConservativeMu("inc"), ndOpenSkill.GetElo("inc"), incNdRating.Mu, incNdRating.Sigma, roleC, emptyM, Sha("ont"))
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, ndAvgCpuMs, 0.1, ndOpenSkill.GetConservativeMu("inc"), ndOpenSkill.GetElo("inc"), incNdRating.Mu, incNdRating.Sigma, roleC, emptyM, Sha("ont")),
+                    new LeaderboardEntry("unrelated1", "dsl", "s", SubmissionKind.PolicyDsl, Sha("unrelated1"), CompetitorStatus.Ok, 2, 2, 0, 0, 0, 0, 6, ndAvgCpuMs, 0.1, ndOpenSkill.GetConservativeMu("unrelated1"), ndOpenSkill.GetElo("unrelated1"), u1NdRating.Mu, u1NdRating.Sigma, roleC2, emptyM, Sha("ont")),
+                    new LeaderboardEntry("unrelated2", "dsl", "s", SubmissionKind.PolicyDsl, Sha("unrelated2"), CompetitorStatus.Ok, 2, 0, 2, 0, 0, 0, 6, ndAvgCpuMs, 0.1, ndOpenSkill.GetConservativeMu("unrelated2"), ndOpenSkill.GetElo("unrelated2"), u2NdRating.Mu, u2NdRating.Sigma, roleC2, emptyM, Sha("ont"))
                 },
                 new[]
                 {
@@ -821,7 +838,13 @@ namespace GameCult.Valhalla.Tests
                         new SideMatchResult(1, "contender", 1, "unrelated2", 2, false, false, null, 10, 3, 0.1, emptyM)
                     }, null)
                 },
-                new Dictionary<string, string>(StringComparer.Ordinal) { ["cand"] = Sha("cand"), ["inc"] = Sha("inc") },
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["cand"] = Sha("cand"),
+                    ["inc"] = Sha("inc"),
+                    ["unrelated1"] = Sha("unrelated1"),
+                    ["unrelated2"] = Sha("unrelated2")
+                },
                 Array.Empty<string>());
             PromotionGate.Evaluate(nonDilutedRun, "cand", incumbentSlot, minCompletionRate: 0.9).Accepted.Should().BeTrue();
 
@@ -1848,6 +1871,117 @@ namespace GameCult.Valhalla.Tests
             PromotionVerdict overflowVerdict = PromotionGate.Evaluate(overflowRun, "cand", incumbent);
             overflowVerdict.Accepted.Should().BeFalse();
             overflowVerdict.Reasons.Should().Contain(r => r.Contains("overflow"));
+        }
+
+        [Test]
+        public void R6_PromotionGate_RejectsSingleCpuSpike_GhostParticipant_AndUnderReportedPostWarmupCalls()
+        {
+            var ts = new DateTimeOffset(2027, 1, 2, 10, 0, 0, TimeSpan.Zero);
+            var hc = HostDeterminismClass.Parse("net10-win-x64");
+            var roster = VerseRosterSpec.Symmetric(2);
+            var emptyM = new Dictionary<string, double>(StringComparer.Ordinal);
+            var role1 = new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 1 };
+
+            var os = new OpenSkillEngine();
+            os.EnsureBot("cand");
+            os.EnsureBot("inc");
+            os.UpdateMatch(new[] { new TeamPerformance(1, new[] { "cand" }), new TeamPerformance(2, new[] { "inc" }) });
+
+            double avgMs = (10 * 1000.0 / Stopwatch.Frequency) / 3;
+            var hashes = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["cand"] = Sha("cand"),
+                ["inc"] = Sha("inc")
+            };
+            var incumbent = new ChampionSlot(
+                "v1", "l1", "dsl", "s", "inc", hc, 1, "c1", "k1", Sha("ont"), Sha("inc"),
+                ts, "prev", os.GetConservativeMu("inc"), os.GetElo("inc"), os.GetRating("inc").Mu, os.GetRating("inc").Sigma);
+
+            // 1. Single CPU spike (MaxDecisionMs > CpuBudgetMs + 1e-6) with CpuWarmupCalls==0 && CpuConsecutiveViolationsToForfeit==1
+            var spikeRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("r6-spike", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1, cpuWarmupCalls: 0, cpuConsecutiveViolationsToForfeit: 1),
+                new[]
+                {
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, avgMs, 25.0,
+                        os.GetConservativeMu("cand"), os.GetElo("cand"), os.GetRating("cand").Mu, os.GetRating("cand").Sigma, role1, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, avgMs, 0.2,
+                        os.GetConservativeMu("inc"), os.GetElo("inc"), os.GetRating("inc").Mu, os.GetRating("inc").Sigma, role1, emptyM, Sha("ont"))
+                },
+                new[]
+                {
+                    new MatchFixtureResult(new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" }), MatchEndReason.Completed, 0.3, 3, 1UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 10, 3, 25.0, emptyM),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 3, 0.2, emptyM)
+                    }, null)
+                },
+                hashes,
+                Array.Empty<string>());
+            PromotionVerdict spikeVerdict = PromotionGate.Evaluate(spikeRun, "cand", incumbent);
+            spikeVerdict.Accepted.Should().BeFalse();
+            spikeVerdict.Reasons.Should().Contain(r => r.Contains("MaxDecisionMs"));
+
+            // 2. Ghost third participant in Fixtures missing from Leaderboard and SubmissionHashesByBotId
+            var osGhost = new OpenSkillEngine();
+            osGhost.EnsureBot("cand");
+            osGhost.EnsureBot("inc");
+            osGhost.UpdateMatch(new[] { new TeamPerformance(1, new[] { "cand" }), new TeamPerformance(2, new[] { "inc" }) });
+            osGhost.UpdateMatch(new[] { new TeamPerformance(1, new[] { "cand" }), new TeamPerformance(2, new[] { "ghost" }) });
+            var role2 = new Dictionary<string, int>(StringComparer.Ordinal) { ["contender"] = 2 };
+            var ghostRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("r6-ghost", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 2, 2, 1),
+                new[]
+                {
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 2, 2, 0, 0, 0, 0, 6, avgMs, 0.2,
+                        osGhost.GetConservativeMu("cand"), osGhost.GetElo("cand"), osGhost.GetRating("cand").Mu, osGhost.GetRating("cand").Sigma, role2, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, avgMs, 0.2,
+                        osGhost.GetConservativeMu("inc"), osGhost.GetElo("inc"), osGhost.GetRating("inc").Mu, osGhost.GetRating("inc").Sigma, role1, emptyM, Sha("ont"))
+                },
+                new[]
+                {
+                    new MatchFixtureResult(new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" }), MatchEndReason.Completed, 0.3, 3, 1UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 10, 3, 0.2, emptyM),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 3, 0.2, emptyM)
+                    }, null),
+                    new MatchFixtureResult(new MatchFixture(1, "s1", 2, "", roster.Sides.ToArray(), new[] { "cand", "ghost" }), MatchEndReason.Completed, 0.3, 3, 2UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 10, 3, 0.2, emptyM),
+                        new SideMatchResult(1, "contender", 1, "ghost", 2, false, false, null, 10, 3, 0.2, emptyM)
+                    }, null)
+                },
+                hashes,
+                Array.Empty<string>());
+            PromotionVerdict ghostVerdict = PromotionGate.Evaluate(ghostRun, "cand", incumbent, minMatches: 1, minMatchesPerRole: 1);
+            ghostVerdict.Accepted.Should().BeFalse();
+            ghostVerdict.Reasons.Should().Contain(r => r.Contains("ghost") && r.Contains("Leaderboard"));
+            ghostVerdict.Reasons.Should().Contain(r => r.Contains("ghost") && r.Contains("SubmissionHashesByBotId"));
+
+            // 3. Under-reported PostWarmupDecisionCalls < DecisionCalls - CpuWarmupCalls when CpuWarmupCalls > 0
+            var underWarmupRun = new BenchmarkRunResult(
+                new BenchmarkRunMetadata("r6-under-pw", ts, BenchmarkTrack.Eval, "v1", "l1", 1, "c1", "k1", Sha("ont"), hc, 10.0, CpuBudgetPolicy.ForfeitSide, roster, null, 1, 1, 1, cpuWarmupCalls: 1),
+                new[]
+                {
+                    new LeaderboardEntry("cand", "dsl", "s", SubmissionKind.PolicyDsl, Sha("cand"), CompetitorStatus.Ok, 1, 1, 0, 0, 0, 0, 3, avgMs, 0.2,
+                        os.GetConservativeMu("cand"), os.GetElo("cand"), os.GetRating("cand").Mu, os.GetRating("cand").Sigma, role1, emptyM, Sha("ont")),
+                    new LeaderboardEntry("inc", "dsl", "s", SubmissionKind.PolicyDsl, Sha("inc"), CompetitorStatus.Ok, 1, 0, 1, 0, 0, 0, 3, avgMs, 0.2,
+                        os.GetConservativeMu("inc"), os.GetElo("inc"), os.GetRating("inc").Mu, os.GetRating("inc").Sigma, role1, emptyM, Sha("ont"))
+                },
+                new[]
+                {
+                    new MatchFixtureResult(new MatchFixture(0, "s1", 1, "", roster.Sides.ToArray(), new[] { "cand", "inc" }), MatchEndReason.Completed, 0.3, 3, 1UL, null, new[]
+                    {
+                        new SideMatchResult(0, "contender", 1, "cand", 1, false, false, null, 10, 3, 0.2, emptyM,
+                            postWarmupDecisionStopwatchTicks: 5, postWarmupDecisionCalls: 1),
+                        new SideMatchResult(1, "contender", 1, "inc", 2, false, false, null, 10, 3, 0.2, emptyM,
+                            postWarmupDecisionStopwatchTicks: 5, postWarmupDecisionCalls: 2)
+                    }, null)
+                },
+                hashes,
+                Array.Empty<string>());
+            PromotionVerdict underPwVerdict = PromotionGate.Evaluate(underWarmupRun, "cand", incumbent, maxCpuWarmupCalls: 1);
+            underPwVerdict.Accepted.Should().BeFalse();
+            underPwVerdict.Reasons.Should().Contain(r => r.Contains("DecisionCalls - CpuWarmupCalls"));
         }
 
         private enum HostFaultMode

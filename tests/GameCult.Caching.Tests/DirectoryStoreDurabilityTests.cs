@@ -341,14 +341,20 @@ namespace GameCult.Caching.Tests
 
             Assert.That(File.Exists(foreignPage), Is.False, "owner deletes its own unreferenced page");
             File.WriteAllBytes(foreignPage, new byte[] { 0x91, 0xA1, 0x79 });
+            var filesBeforeSecondFlush = Directory.GetFiles(sharedRecords, "*.msgpack").OrderBy(p => p, StringComparer.Ordinal).ToArray();
 
             using var secondCache = new CultCache(Registry);
             var secondStore = new DirectoryMessagePackBackingStore(_manifest, sharedRecords);
             secondCache.AddBackingStore(secondStore);
             secondCache.UpsertAsync(typeof(Page), new Page { Name = "s", Text = "second" }).GetAwaiter().GetResult();
-            secondCache.FlushAllBackingStores();
+            Assert.Throws<InvalidOperationException>(() => secondCache.FlushAllBackingStores());
 
-            Assert.That(File.Exists(foreignPage), Is.True, "second manifest must not delete pages in a directory owned by foreign.cc");
+            Assert.That(File.Exists(foreignPage), Is.True, "second manifest must not write to or delete pages in a directory owned by foreign.cc");
+            Assert.That(File.Exists(_manifest), Is.False, "refused manifest must not be written");
+            Assert.That(
+                Directory.GetFiles(sharedRecords, "*.msgpack").OrderBy(p => p, StringComparer.Ordinal).ToArray(),
+                Is.EqualTo(filesBeforeSecondFlush),
+                "second manifest must not write or delete any pages in foreign-owned directory");
         }
 
         [Test]

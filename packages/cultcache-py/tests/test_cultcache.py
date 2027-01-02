@@ -1833,6 +1833,78 @@ class CultCacheTests(unittest.TestCase):
                 SingleFileMessagePackBackingStore(path).pull_all()
             self.assertEqual(path.read_bytes(), content)
 
+    def test_json_lines_preserves_schema_id_enforces_one_record_per_key_and_rejects_malformed_lines(self) -> None:
+        from cultcache_py import convert, define_document_type
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "store.jsonl"
+            store = JsonLinesBackingStore(path)
+            e1 = CultCacheEnvelope(
+                key="shared",
+                type="type.a",
+                payload=b'{"a": 1}',
+                stored_at="2026-01-01T00:00:00Z",
+                schema_id="schema.a",
+            )
+            store.push(e1)
+            pulled = store.pull_all()
+            self.assertEqual(len(pulled), 1)
+            self.assertEqual(pulled[0].schema_id, "schema.a")
+
+            # Pushing another type under the same key replaces the record (one-record-per-key)
+            e2 = CultCacheEnvelope(
+                key="shared",
+                type="type.b",
+                payload=b'{"b": 2}',
+                stored_at="2026-01-01T00:00:00Z",
+                schema_id="schema.b",
+            )
+            store.push(e2)
+            pulled2 = store.pull_all()
+            self.assertEqual(len(pulled2), 1)
+            self.assertEqual(pulled2[0].type, "type.b")
+            self.assertEqual(pulled2[0].schema_id, "schema.b")
+
+            # convert() round-trips schema_id through JSONL rewrite
+            dest = Path(tmp) / "converted.jsonl"
+            doc_b = define_document_type("type.b", schema_id="schema.b")
+            convert(store, dest, [doc_b])
+            converted = JsonLinesBackingStore(dest).pull_all()
+            self.assertEqual(len(converted), 1)
+            self.assertEqual(converted[0].schema_id, "schema.b")
+
+            # Empty bytes payload (b"") round-trips cleanly through base64 ""
+            empty_path = Path(tmp) / "empty-payload.jsonl"
+            empty_store = JsonLinesBackingStore(empty_path)
+            empty_store.push(
+                CultCacheEnvelope(
+                    key="empty",
+                    type="type.empty",
+                    payload=b"",
+                    stored_at="2026-01-01T00:00:00Z",
+                )
+            )
+            empty_pulled = empty_store.pull_all()
+            self.assertEqual(len(empty_pulled), 1)
+            self.assertEqual(empty_pulled[0].payload, b"")
+
+            # Reject invalid base64, NaN/Infinity, non-dict, and empty/non-str fields
+            bad_lines = [
+                '{"key":"k","type":"t","payload":"!!!not-base64!!!","stored_at":"2026-01-01T00:00:00Z"}\n',
+                '{"key":"k","type":"t","payload":"eA==","stored_at":"2026-01-01T00:00:00Z","x":NaN}\n',
+                '{"key":"k","type":"t","payload":"eA==","stored_at":"2026-01-01T00:00:00Z","x":Infinity}\n',
+                '[1, 2, 3]\n',
+                '{"key":"","type":"t","payload":"eA==","stored_at":"2026-01-01T00:00:00Z"}\n',
+                '{"key":"k","type":123,"payload":"eA==","stored_at":"2026-01-01T00:00:00Z"}\n',
+                '{"key":"k","type":"t","payload":"eA==","stored_at":""}\n',
+                '{"key":"k","type":"t","payload":123,"stored_at":"2026-01-01T00:00:00Z"}\n',
+            ]
+            for idx, bad_line in enumerate(bad_lines):
+                bad_path = Path(tmp) / f"bad-{idx}.jsonl"
+                bad_path.write_text(bad_line, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_line!r}"):
+                    JsonLinesBackingStore(bad_path).pull_all()
+
 
 if __name__ == "__main__":
     unittest.main()

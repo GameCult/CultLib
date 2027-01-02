@@ -528,6 +528,13 @@ namespace GameCult.Valhalla
         {
             if (writer == null) throw new ArgumentNullException(nameof(writer));
 
+            long serializedBytes = ComputeSerializedByteCount();
+            if (serializedBytes > MaxEnvelopeBytes)
+            {
+                throw new InvalidOperationException(
+                    $"ValhallaReplayEnvelope serialized byte length ({serializedBytes}) exceeds MaxEnvelopeBytes ({MaxEnvelopeBytes} bytes).");
+            }
+
             writer.Write(BinaryMagic);
             writer.Write(FormatVersion);
             writer.Write(VerseId);
@@ -615,7 +622,74 @@ namespace GameCult.Valhalla
         {
             using var ms = new MemoryStream();
             Write(ms);
+            if (ms.Length > MaxEnvelopeBytes)
+            {
+                throw new InvalidOperationException(
+                    $"ValhallaReplayEnvelope serialized byte length ({ms.Length}) exceeds MaxEnvelopeBytes ({MaxEnvelopeBytes} bytes).");
+            }
             return ms.ToArray();
+        }
+
+        private static int EncodedStringByteCount(string value)
+        {
+            int utf8Bytes = Encoding.UTF8.GetByteCount(value);
+            int prefixBytes = 1;
+            int remaining = utf8Bytes;
+            while (remaining >= 0x80)
+            {
+                remaining >>= 7;
+                prefixBytes++;
+            }
+            return prefixBytes + utf8Bytes;
+        }
+
+        private long ComputeSerializedByteCount()
+        {
+            long total = 4L + 4L
+                + EncodedStringByteCount(VerseId)
+                + 4L
+                + EncodedStringByteCount(LeagueId)
+                + EncodedStringByteCount(CodeRev)
+                + EncodedStringByteCount(CatalogRev)
+                + EncodedStringByteCount(OntologyDigest)
+                + EncodedStringByteCount(ScenarioId)
+                + 4L
+                + EncodedStringByteCount(VariantTag)
+                + EncodedStringByteCount(HostClass.ToString())
+                + 4L
+                + 8L
+                + 8L
+                + 8L
+                + 8L
+                + 8L
+                + 4L
+                + 4L;
+
+            for (int i = 0; i < Roster.SideCount; i++)
+            {
+                total = checked(total + EncodedStringByteCount(Roster.Sides[i].RoleId) + 4L);
+            }
+            for (int i = 0; i < SideBotIds.Count; i++)
+            {
+                total = checked(total + EncodedStringByteCount(SideBotIds[i]));
+            }
+            total = checked(total + 4L);
+            for (int i = 0; i < SubmissionHashes.Count; i++)
+            {
+                total = checked(total + EncodedStringByteCount(SubmissionHashes[i]));
+            }
+            total = checked(total + 4L);
+            for (int i = 0; i < CommandFrames.Count; i++)
+            {
+                total = checked(total + 8L + 4L + 4L + CommandFrames[i].UnsafePayload.Length);
+            }
+            total = checked(total + 4L + (long)DigestFrames.Count * 16L);
+            total = checked(total + 4L);
+            for (int i = 0; i < SystemEvents.Count; i++)
+            {
+                total = checked(total + 8L + 4L + 4L + SystemEvents[i].UnsafePayload.Length);
+            }
+            return checked(total + 8L + 4L + 4L);
         }
 
         /// <summary>
@@ -721,6 +795,7 @@ namespace GameCult.Valhalla
             }
             ValidateCollectionCount(reader, sideCount, VerseRosterSpec.MaxSides, minBytesPerElement: 5L, "roster side");
             var sides = new SideSpec[sideCount];
+            long totalUnits = 0L;
             for (int i = 0; i < sideCount; i++)
             {
                 string roleId = ReadBoundedString(reader, MaxStringBytes, ref nonSeekableDecodedBytes);
@@ -732,6 +807,11 @@ namespace GameCult.Valhalla
                 if (unitCount < 1)
                 {
                     throw new InvalidDataException($"Replay Sides[{i}] UnitCount must be >= 1.");
+                }
+                totalUnits += unitCount;
+                if (totalUnits > int.MaxValue)
+                {
+                    throw new InvalidDataException($"Replay total unit count exceeds {int.MaxValue}.");
                 }
                 sides[i] = new SideSpec(roleId, unitCount);
             }

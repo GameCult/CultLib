@@ -742,7 +742,18 @@ public sealed class DirectoryMessagePackBackingStore : CacheBackingStore
     {
         var ownerPath = Path.Combine(_recordDirectory.FullName, OwnerMarkerFileName);
         CultStoreLinks.Refuse(ownerPath);
-        if (_hasCustomRecordDirectory && !File.Exists(ownerPath))
+        if (File.Exists(ownerPath))
+        {
+            var owner = File.ReadAllText(ownerPath, Encoding.UTF8).Trim();
+            if (!string.Equals(owner, _manifestFile.FullName, ManifestPathComparison))
+            {
+                throw new InvalidOperationException(
+                    $"Directory store '{_manifestFile.FullName}' cannot use record directory '{_recordDirectory.FullName}' because it is owned by '{owner}'.");
+            }
+            return;
+        }
+
+        if (_hasCustomRecordDirectory)
         {
             WriteFileAtomically(ownerPath, Encoding.UTF8.GetBytes(_manifestFile.FullName));
         }

@@ -612,6 +612,69 @@ namespace GameCult.Valhalla.Tests
             unavailRes.IsMatch.Should().BeFalse();
             unavailRes.Status.Should().Be(ReplayVerifyStatus.ReplayUnavailable);
             unavailRes.MismatchReason.Should().Contain("replay");
+
+            // R6: Write/ToBytes enforces MaxEnvelopeBytes symmetry & Read rejects UnitCount sum overflow with InvalidDataException
+            var hugePayload = new byte[ValhallaReplayEnvelope.MaxPayloadBytes];
+            var hugeCmds = new[]
+            {
+                new ReplayCommandFrame(1, 0, hugePayload),
+                new ReplayCommandFrame(2, 0, hugePayload),
+                new ReplayCommandFrame(3, 0, hugePayload),
+                new ReplayCommandFrame(4, 0, hugePayload),
+                new ReplayCommandFrame(5, 0, hugePayload)
+            };
+            var oversizeEnv = new ValhallaReplayEnvelope(
+                "v", 1, "duelist", "c", "k", Sha("ont"), "s", 1, "", roster, new[] { "a", "b" },
+                MatchEndReason.Completed, 1.0, 0.5, 5, 0.1, 0.0, CpuBudgetPolicy.Advisory,
+                hc, new[] { hashA, hashB }, hugeCmds, Array.Empty<ReplayDigestFrame>(), Array.Empty<ReplaySystemEvent>(), 0UL);
+            Assert.Throws<InvalidOperationException>(() => oversizeEnv.ToBytes());
+            using (var sink = new MemoryStream())
+            {
+                Assert.Throws<InvalidOperationException>(() => oversizeEnv.Write(sink));
+                sink.Length.Should().Be(0);
+            }
+
+            byte[] unitOverflowBytes;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, System.Text.Encoding.UTF8, leaveOpen: true))
+            {
+                bw.Write(ValhallaReplayEnvelope.BinaryMagic);
+                bw.Write(ValhallaReplayEnvelope.FormatVersion);
+                bw.Write("v");
+                bw.Write(1);
+                bw.Write("duelist");
+                bw.Write("c");
+                bw.Write("k");
+                bw.Write(Sha("ont"));
+                bw.Write("s");
+                bw.Write(42);
+                bw.Write("std");
+                bw.Write("net10-win-x64");
+                bw.Write((int)MatchEndReason.Completed);
+                bw.Write(1.0);
+                bw.Write(0.5);
+                bw.Write(0L);
+                bw.Write(0.1);
+                bw.Write(0.0);
+                bw.Write((int)CpuBudgetPolicy.Advisory);
+                bw.Write(2);
+                bw.Write("side_a");
+                bw.Write(int.MaxValue);
+                bw.Write("side_b");
+                bw.Write(1);
+                bw.Write("b0");
+                bw.Write("b1");
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0UL);
+                bw.Write(0);
+                bw.Write(1);
+                bw.Flush();
+                unitOverflowBytes = ms.ToArray();
+            }
+            Assert.Throws<InvalidDataException>(() => ValhallaReplayEnvelope.Read(unitOverflowBytes));
         }
 
         private sealed class SeekableOversizeStream : Stream

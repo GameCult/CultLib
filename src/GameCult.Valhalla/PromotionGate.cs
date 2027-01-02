@@ -272,12 +272,21 @@ namespace GameCult.Valhalla
                         reasons.Add($"Fixture {fxIdx} SideResults[{s}] post-warmup telemetry ({sr.PostWarmupDecisionCalls}/{sr.PostWarmupDecisionStopwatchTicks}) does not match total telemetry ({sr.DecisionCalls}/{sr.DecisionStopwatchTicks}) when CpuWarmupCalls == 0.");
                     }
                     else if (meta.CpuWarmupCalls > 0 &&
-                             sr.PostWarmupDecisionCalls > Math.Max(0L, sr.DecisionCalls - meta.CpuWarmupCalls))
+                             sr.PostWarmupDecisionCalls != Math.Max(0L, sr.DecisionCalls - meta.CpuWarmupCalls))
                     {
-                        reasons.Add($"Fixture {fxIdx} SideResults[{s}] PostWarmupDecisionCalls ({sr.PostWarmupDecisionCalls}) exceeds DecisionCalls - CpuWarmupCalls ({Math.Max(0L, sr.DecisionCalls - meta.CpuWarmupCalls)}).");
+                        reasons.Add($"Fixture {fxIdx} SideResults[{s}] PostWarmupDecisionCalls ({sr.PostWarmupDecisionCalls}) does not match DecisionCalls - CpuWarmupCalls ({Math.Max(0L, sr.DecisionCalls - meta.CpuWarmupCalls)}).");
                     }
                     else
                     {
+                        if (meta.CpuBudgetMs > 0.0 &&
+                            meta.CpuWarmupCalls == 0 &&
+                            meta.CpuConsecutiveViolationsToForfeit == 1 &&
+                            (isRated || isCompleted) &&
+                            !sr.Disqualified &&
+                            sr.MaxDecisionMs > meta.CpuBudgetMs + 1e-6)
+                        {
+                            reasons.Add($"Fixture {fxIdx} SideResults[{s}] MaxDecisionMs ({sr.MaxDecisionMs:F4} ms) exceeds CpuBudgetMs ({meta.CpuBudgetMs:F4} ms) with CpuWarmupCalls == 0 and CpuConsecutiveViolationsToForfeit == 1.");
+                        }
                         try
                         {
                             checked
@@ -335,6 +344,19 @@ namespace GameCult.Valhalla
             if (hostFaultedFixtures > 0)
             {
                 reasons.Add($"Run contains {hostFaultedFixtures} host/non-decision faulted fixture(s); cannot promote from a faulted run.");
+            }
+
+            foreach (string participantId in derived.Keys)
+            {
+                if (!seenBots.Contains(participantId))
+                {
+                    reasons.Add($"Fixture participant '{participantId}' is missing from Leaderboard.");
+                }
+                if (!runResult.SubmissionHashesByBotId.TryGetValue(participantId, out string? participantHash) ||
+                    !ValhallaReplayEnvelope.IsValidSha256Hex(participantHash))
+                {
+                    reasons.Add($"Fixture participant '{participantId}' is missing a valid SHA-256 entry in SubmissionHashesByBotId.");
+                }
             }
 
             // Re-run OpenSkillEngine in canonical FixtureIndex order to verify Leaderboard ratings & W-L-D counts

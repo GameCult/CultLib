@@ -98,20 +98,54 @@ class JsonLinesBackingStore:
             for line_number, line in enumerate(text.splitlines(), start=1):
                 if not line.strip():
                     continue
-                raw = json.loads(line)
-                try:
-                    payload = base64.b64decode(raw["payload"])
-                    envelopes.append(
-                        CultCacheEnvelope(
-                            key=raw["key"],
-                            type=raw["type"],
-                            payload=payload,
-                            stored_at=raw.get("stored_at", raw.get("storedAt")),
-                            schema_id=raw.get("schema_id", raw.get("schemaId")),
-                        )
+                raw = json.loads(
+                    line,
+                    parse_constant=lambda _: (_ for _ in ()).throw(ValueError("non-finite JSON constant")),
+                )
+                if not isinstance(raw, dict):
+                    raise ValueError(
+                        f"Malformed CultCache JSONL envelope at {self.path}:{line_number}: expected JSON object"
                     )
+                try:
+                    key = raw["key"]
+                    record_type = raw["type"]
+                    payload_text = raw["payload"]
+                    stored_at = raw["stored_at"] if "stored_at" in raw else raw["storedAt"]
                 except KeyError as exc:
                     raise ValueError(f"Malformed CultCache JSONL envelope at {self.path}:{line_number}: missing {exc}") from exc
+                for field_name, field_value in (
+                    ("key", key),
+                    ("type", record_type),
+                    ("stored_at", stored_at),
+                ):
+                    if not isinstance(field_value, str) or not field_value:
+                        raise ValueError(
+                            f"Malformed CultCache JSONL envelope at {self.path}:{line_number}: {field_name!r} must be a non-empty str"
+                        )
+                if not isinstance(payload_text, str):
+                    raise ValueError(
+                        f"Malformed CultCache JSONL envelope at {self.path}:{line_number}: 'payload' must be a str"
+                    )
+                schema_id = raw.get("schema_id", raw.get("schemaId"))
+                if schema_id is not None and not isinstance(schema_id, str):
+                    raise ValueError(
+                        f"Malformed CultCache JSONL envelope at {self.path}:{line_number}: 'schema_id' must be a str"
+                    )
+                try:
+                    payload = base64.b64decode(payload_text, validate=True)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Malformed CultCache JSONL envelope at {self.path}:{line_number}: invalid base64 payload: {exc}"
+                    ) from exc
+                envelopes.append(
+                    CultCacheEnvelope(
+                        key=key,
+                        type=record_type,
+                        payload=payload,
+                        stored_at=stored_at,
+                        schema_id=schema_id or None,
+                    )
+                )
             return envelopes
 
     def push(self, envelope: CultCacheEnvelope) -> str | None:
@@ -122,20 +156,25 @@ class JsonLinesBackingStore:
         ({} when a soft push skipped)."""
         stamps: dict[str, str] = {}
 
-        def merge(existing: dict[tuple[str, str], CultCacheEnvelope]) -> None:
+        def merge(existing: dict[str, CultCacheEnvelope]) -> None:
             for envelope in envelopes:
-                replaced = existing.get((envelope.type, envelope.key))
+                replaced = existing.get(envelope.key)
                 if replaced is not None:
                     envelope = replace(envelope, stored_at=stored_at_over(envelope.stored_at, replaced.stored_at))
-                existing[(envelope.type, envelope.key)] = envelope
+                existing[envelope.key] = envelope
                 stamps[envelope.key] = envelope.stored_at
         self._rewrite(merge, soft)
         return stamps
 
     def delete(self, type: str, key: str) -> None:
-        self._rewrite(lambda existing: existing.pop((type, key), None))
+        def remove(existing: dict[str, CultCacheEnvelope]) -> None:
+            current = existing.get(key)
+            if current is not None and current.type == type:
+                existing.pop(key, None)
 
-    def _rewrite(self, change: Callable[[dict[tuple[str, str], CultCacheEnvelope]], object], soft: bool = False) -> None:
+        self._rewrite(remove)
+
+    def _rewrite(self, change: Callable[[dict[str, CultCacheEnvelope]], object], soft: bool = False) -> None:
         """The one entry of every write: refuses a link at the path, takes the cross-process lock on `<path>.lock`,
         then reads the file (a soft write stops here when the reader read it), applies the change and replaces it."""
         with self._lock:
@@ -145,7 +184,7 @@ class JsonLinesBackingStore:
                 arrived = self._pull()
                 if soft and arrived is not None:
                     return
-                existing = {(item.type, item.key): item for item in arrived or []}
+                existing = {item.key: item for item in arrived or []}
                 change(existing)
                 self._replace_all(list(existing.values()))
 
@@ -153,12 +192,15 @@ class JsonLinesBackingStore:
     def _file_bytes(envelopes: list[CultCacheEnvelope]) -> bytes:
         lines = []
         for envelope in sorted(envelopes, key=lambda item: (item.type, item.key)):
-            lines.append(json.dumps({
+            record: dict[str, str] = {
                 "key": envelope.key,
                 "type": envelope.type,
                 "payload": base64.b64encode(envelope.payload).decode("ascii"),
                 "stored_at": envelope.stored_at,
-            }, ensure_ascii=False, sort_keys=True))
+            }
+            if envelope.schema_id:
+                record["schema_id"] = envelope.schema_id
+            lines.append(json.dumps(record, ensure_ascii=False, sort_keys=True))
         return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
 
     def _replace_all(self, envelopes: list[CultCacheEnvelope]) -> None:

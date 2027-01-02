@@ -8,7 +8,7 @@ import { z } from "zod";
 
 import { documentPayloadBytes, documentPayloadFromBytes } from "./document";
 import { checkPayloadIsOneValue, safeMsgpackDecodeOptions } from "./payload-depth";
-import { StoreLinkedError, commitStoreFile, withStoreWriteLock } from "./store-file";
+import { StoreLinkedError, commitStoreFile, isLockHeld, windowsExtendedPath, withStoreWriteLock } from "./store-file";
 import { STORE_FORMAT_VERSION, SchemaConflictError, type StoreFormat, StoreUnreadableError, isStoreSnapshot, refuseUnreadStoreBytes, requireStoreSlots, requireUniqueKeys, requireV1RecordSlots, schemaIdForEnvelope, writtenOwns } from "./store-format";
 import type {
   CacheBackingStore,
@@ -347,26 +347,15 @@ const TRANSIENT_ABSENT_POLL_MS = 10;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 function lockFileExistsForRead(storePath: string): boolean {
-  const lockPath = `${storePath}.lock`;
-  try {
-    const stat = lstatSync(lockPath);
-    if (stat.isSymbolicLink()) {
-      throw new StoreLinkedError(lockPath);
-    }
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return false;
-    }
-    throw error;
-  }
+  return isLockHeld(storePath);
 }
 
 export function readStoreBytes(path: string, lstat: (path: string) => { isSymbolicLink(): boolean } = lstatSync): Uint8Array | undefined {
+  const probePath = process.platform === "win32" ? windowsExtendedPath(path) : path;
   let deadline: number | undefined;
   for (;;) {
     try {
-      return readFileSync(path);
+      return readFileSync(probePath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         throw error;
@@ -375,7 +364,7 @@ export function readStoreBytes(path: string, lstat: (path: string) => { isSymbol
 
     let entry: { isSymbolicLink(): boolean };
     try {
-      entry = lstat(path);
+      entry = lstat(lstat === lstatSync ? probePath : path);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         if (process.platform === "win32" && lockFileExistsForRead(path)) {
