@@ -44,12 +44,14 @@ namespace GameCult.Networking
         private const float SessionRefreshThresholdSeconds = 300; // 5 minutes
         private const int MaxConnectionAttemptsPerMinute = 30;
         private const int MaxLoginAttemptsPerMinute = 5;
+        private const int MaxPendingDispatchPerPeer = 64;
         private const int PasswordHashMemoryCost = 16384;
         private static readonly TimeSpan RegexMatchTimeout = TimeSpan.FromMilliseconds(100);
         private static readonly TimeSpan UnverifiedPeerTimeout = TimeSpan.FromSeconds(60);
         private static readonly Stopwatch MonotonicClock = Stopwatch.StartNew();
         private static readonly string DummyArgon2Hash = Argon2.Hash("cultnet-dummy-timing-guard-password", memoryCost: PasswordHashMemoryCost);
 
+        private readonly object _lifecycleGate = new();
         private readonly ConcurrentDictionary<Type, Delegate> _messageDelegates = new();
         private readonly ConcurrentDictionary<Type, Delegate> _legacyServerPeerMessageDelegates = new();
         private readonly ConcurrentDictionary<Type, Delegate> _cultNetServerPeerMessageDelegates = new();
@@ -452,23 +454,28 @@ namespace GameCult.Networking
 
         private User GetOrCreateUser(CultNetRudpSocketServerPeer peer)
         {
+            var transport = _transport;
             var user = _users.GetOrAdd(peer.PeerId, _ => new User
             {
                 Peer = peer,
-                ReceiptChannel = CreateReceiptChannel(peer)
+                Transport = transport,
+                ReceiptChannel = CreateReceiptChannel(peer, transport)
             });
-            user.ReceiptChannel ??= CreateReceiptChannel(peer);
+            user.ReceiptChannel ??= CreateReceiptChannel(peer, user.Transport ?? transport);
             return user;
         }
 
-        private CultNetWriteReceiptChannel CreateReceiptChannel(CultNetRudpSocketServerPeer peer) =>
+        private CultNetWriteReceiptChannel CreateReceiptChannel(
+            CultNetRudpSocketServerPeer peer,
+            CultNetRudpSocketTransportServer? owningTransport) =>
             new(
-                message => SendSchema(peer, message),
-                () => EndPeerSession(peer, RudpCultNetSchemaServer.WriteAnswerFailedReason));
+                message => SendSchema(peer, message, owningTransport),
+                () => EndPeerSession(peer, RudpCultNetSchemaServer.WriteAnswerFailedReason, owningTransport));
 
         private CultNetServerPeer CreateServerPeer(CultNetRudpSocketServerPeer peer, User? user)
         {
-            var receiptChannel = user?.ReceiptChannel ?? CreateReceiptChannel(peer);
+            var owningTransport = user?.Transport ?? _transport;
+            var receiptChannel = user?.ReceiptChannel ?? CreateReceiptChannel(peer, owningTransport);
             var authenticatedUsername = user != null ? SessionData(user)?.Username : null;
             var authenticatedPlayerId = user == null || string.IsNullOrWhiteSpace(authenticatedUsername)
                 ? Guid.Empty
@@ -477,9 +484,9 @@ namespace GameCult.Networking
                 peer,
                 receiptChannel,
                 () => _transport?.Stats ?? new CultNetTransportStats(),
-                message => SendLegacy(peer, message),
-                message => SendSchema(peer, message),
-                () => EndPeerSession(peer, RudpCultNetSchemaServer.WriteAnswerFailedReason),
+                message => SendLegacy(peer, message, owningTransport),
+                message => SendSchema(peer, message, owningTransport),
+                () => EndPeerSession(peer, RudpCultNetSchemaServer.WriteAnswerFailedReason, owningTransport),
                 authenticatedPlayerId,
                 authenticatedUsername);
         }
@@ -542,6 +549,14 @@ namespace GameCult.Networking
         /// </summary>
         public void Stop()
         {
+            lock (_lifecycleGate)
+            {
+                StopLocked();
+            }
+        }
+
+        private void StopLocked()
+        {
             var cts = _pumpCts;
             var pumpThread = _pumpThread;
             var transport = _transport;
@@ -557,12 +572,16 @@ namespace GameCult.Networking
 
             if (pumpThread != null && pumpThread != Thread.CurrentThread)
             {
-                pumpThread.Join(TimeSpan.FromMilliseconds(500));
+                pumpThread.Join(TimeSpan.FromSeconds(2));
             }
 
             if (transport != null)
             {
                 transport.PeerDisconnected -= OnTransportPeerDisconnected;
+                foreach (var peer in transport.Peers)
+                {
+                    transport.EndPeerSession(peer, ServerStoppedReason);
+                }
                 transport.Dispose();
             }
 
@@ -580,46 +599,76 @@ namespace GameCult.Networking
         /// </summary>
         public void Start()
         {
-            if (_disposed)
+            lock (_lifecycleGate)
             {
-                throw new ObjectDisposedException(nameof(Server));
+                if (_disposed)
+                {
+                    throw new ObjectDisposedException(nameof(Server));
+                }
+
+                StopLocked();
+                _timer = Stopwatch.StartNew();
+
+                Socket? socket = null;
+                CultNetRudpSocketTransportServer? transport = null;
+                CancellationTokenSource? cts = null;
+                try
+                {
+                    socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                    socket.Bind(new IPEndPoint(IPAddress.Any, Port));
+                    Port = ((IPEndPoint)socket.LocalEndPoint!).Port;
+
+                    transport = new CultNetRudpSocketTransportServer(new CultNetRudpSocketTransportServerOptions
+                    {
+                        RuntimeId = "csharp-server",
+                        Socket = socket,
+                        ConnectionId = ConnectionId,
+                        ResendDelayMs = DefaultResendDelayMs,
+                        TransportId = "rudp-server",
+                        MaxFragmentBytes = DefaultMaxFragmentBytes,
+                        MaxPendingReliablePackets = DefaultMaxPendingReliablePackets,
+                        MaxFragmentsPerSet = DefaultMaxFragmentsPerSet,
+                        MaxPeers = DefaultMaxPeers,
+                        PeerTimeoutMs = DefaultPeerTimeoutMs,
+                        ShouldAcceptPeer = remote => remote is not IPEndPoint ip || CheckConnectionRateLimit(ip.Address.ToString())
+                    });
+                    transport.PeerDisconnected += OnTransportPeerDisconnected;
+
+                    cts = new CancellationTokenSource();
+                    var token = cts.Token;
+                    var pumpThread = new Thread(() => Pump(transport, token))
+                    {
+                        IsBackground = true,
+                        Name = "CultNet RUDP server pump"
+                    };
+
+                    _socket = socket;
+                    _transport = transport;
+                    _pumpCts = cts;
+                    _pumpThread = pumpThread;
+                    pumpThread.Start();
+
+                    Logger.LogInfo($"Server started on port {Port}.");
+                }
+                catch
+                {
+                    _pumpThread = null;
+                    _pumpCts = null;
+                    _transport = null;
+                    _socket = null;
+                    if (transport != null)
+                    {
+                        transport.PeerDisconnected -= OnTransportPeerDisconnected;
+                        transport.Dispose();
+                    }
+                    else
+                    {
+                        socket?.Dispose();
+                    }
+                    cts?.Dispose();
+                    throw;
+                }
             }
-
-            Stop();
-            _timer = Stopwatch.StartNew();
-
-            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-            socket.Bind(new IPEndPoint(IPAddress.Any, Port));
-            Port = ((IPEndPoint)socket.LocalEndPoint!).Port;
-
-            var transport = new CultNetRudpSocketTransportServer(new CultNetRudpSocketTransportServerOptions
-            {
-                RuntimeId = "csharp-server",
-                Socket = socket,
-                ConnectionId = ConnectionId,
-                ResendDelayMs = DefaultResendDelayMs,
-                TransportId = "rudp-server",
-                MaxFragmentBytes = DefaultMaxFragmentBytes,
-                MaxPendingReliablePackets = DefaultMaxPendingReliablePackets,
-                MaxFragmentsPerSet = DefaultMaxFragmentsPerSet,
-                MaxPeers = DefaultMaxPeers,
-                PeerTimeoutMs = DefaultPeerTimeoutMs,
-                ShouldAcceptPeer = remote => remote is not IPEndPoint ip || CheckConnectionRateLimit(ip.Address.ToString())
-            });
-            transport.PeerDisconnected += OnTransportPeerDisconnected;
-
-            _socket = socket;
-            _transport = transport;
-            _pumpCts = new CancellationTokenSource();
-            var token = _pumpCts.Token;
-            _pumpThread = new Thread(() => Pump(transport, token))
-            {
-                IsBackground = true,
-                Name = "CultNet RUDP server pump"
-            };
-            _pumpThread.Start();
-
-            Logger.LogInfo($"Server started on port {Port}.");
         }
 
         private void Pump(CultNetRudpSocketTransportServer transport, CancellationToken token)
@@ -669,6 +718,13 @@ namespace GameCult.Networking
                 return;
             }
 
+            if (Interlocked.Increment(ref user.PendingDispatchCount) > MaxPendingDispatchPerPeer)
+            {
+                Interlocked.Decrement(ref user.PendingDispatchCount);
+                Logger.LogWarning($"Dropping frame from {peer.RemoteEndPoint}: pending dispatch limit ({MaxPendingDispatchPerPeer}) exceeded.");
+                return;
+            }
+
             lock (user.DispatchGate)
             {
                 var previous = user.DispatchTail;
@@ -676,17 +732,24 @@ namespace GameCult.Networking
                 {
                     try
                     {
-                        await previous.ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                    }
+                        try
+                        {
+                            await previous.ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                        }
 
-                    if (!token.IsCancellationRequested &&
-                        ReferenceEquals(_transport, transport) &&
-                        IsActiveUser(peer, user))
+                        if (!token.IsCancellationRequested &&
+                            ReferenceEquals(_transport, transport) &&
+                            IsActiveUser(peer, user))
+                        {
+                            await DispatchFrameAsync(peer, user, delivered.Frame).ConfigureAwait(false);
+                        }
+                    }
+                    finally
                     {
-                        await DispatchFrameAsync(peer, user, delivered.Frame).ConfigureAwait(false);
+                        Interlocked.Decrement(ref user.PendingDispatchCount);
                     }
                 }, CancellationToken.None);
             }
@@ -719,6 +782,11 @@ namespace GameCult.Networking
             try
             {
                 if (!IsActiveUser(peer, user) || !peer.Connected)
+                {
+                    return;
+                }
+
+                if (!string.Equals(frame.ChannelId, "schema", StringComparison.Ordinal))
                 {
                     return;
                 }
@@ -814,6 +882,11 @@ namespace GameCult.Networking
                         var serverPeer = CreateServerPeer(peer, user);
                         foreach (var listener in serverPeerDel.GetInvocationList())
                         {
+                            if (!IsActiveUser(peer, user) || !peer.Connected)
+                            {
+                                return;
+                            }
+
                             var result = listener.DynamicInvoke(message, serverPeer);
                             if (result is Task task)
                             {
@@ -865,6 +938,11 @@ namespace GameCult.Networking
                 var serverPeer = CreateServerPeer(peer, user);
                 foreach (var listener in serverPeerDel.GetInvocationList())
                 {
+                    if (!IsActiveUser(peer, user) || !peer.Connected)
+                    {
+                        return;
+                    }
+
                     var result = listener.DynamicInvoke(message, serverPeer);
                     if (result is Task task)
                     {
@@ -918,14 +996,17 @@ namespace GameCult.Networking
         /// <inheritdoc />
         public void Dispose()
         {
-            if (_disposed)
+            lock (_lifecycleGate)
             {
-                return;
-            }
+                if (_disposed)
+                {
+                    return;
+                }
 
-            _disposed = true;
-            _cleanupSubscription.Dispose();
-            Stop();
+                _disposed = true;
+                _cleanupSubscription.Dispose();
+                StopLocked();
+            }
         }
 
         private async Task HandleRegisterAsync(CultNetRudpSocketServerPeer peer, User user, RegisterMessage register)
@@ -1275,7 +1356,10 @@ namespace GameCult.Networking
             await SendSessionTokenAsync(peer, user, user.PlayerId, expectedSessionVersion: user.SessionVersion, onlyIfRefreshNeeded: true).ConfigureAwait(false);
         }
 
-        private void SendLegacy(CultNetRudpSocketServerPeer? peer, Message message)
+        private void SendLegacy(
+            CultNetRudpSocketServerPeer? peer,
+            Message message,
+            CultNetRudpSocketTransportServer? expectedTransport = null)
         {
             if (peer == null || message == null)
             {
@@ -1283,14 +1367,16 @@ namespace GameCult.Networking
             }
 
             var transport = _transport;
-            if (transport == null)
+            if (transport == null || (expectedTransport != null && !ReferenceEquals(transport, expectedTransport)))
             {
                 return;
             }
 
             if (_users.TryGetValue(peer.PeerId, out var user))
             {
-                if (user.Disconnected || !ReferenceEquals(user.Peer, peer))
+                if (user.Disconnected ||
+                    !ReferenceEquals(user.Peer, peer) ||
+                    (user.Transport != null && !ReferenceEquals(user.Transport, transport)))
                 {
                     return;
                 }
@@ -1299,13 +1385,16 @@ namespace GameCult.Networking
                 return;
             }
 
-            if (peer.Connected)
+            if (peer.Connected && expectedTransport == null)
             {
                 transport.SendSchema(peer, MessageSerialization.Serialize(message));
             }
         }
 
-        private void SendSchema(CultNetRudpSocketServerPeer? peer, ICultNetSchemaMessage message)
+        private void SendSchema(
+            CultNetRudpSocketServerPeer? peer,
+            ICultNetSchemaMessage message,
+            CultNetRudpSocketTransportServer? expectedTransport = null)
         {
             if (peer == null || message == null)
             {
@@ -1313,41 +1402,55 @@ namespace GameCult.Networking
             }
 
             var transport = _transport;
-            if (transport == null)
+            if (transport == null || (expectedTransport != null && !ReferenceEquals(transport, expectedTransport)))
             {
                 return;
             }
 
-            var payload = MessagePackSerializer.Serialize(
-                message.GetType(),
-                message,
-                CultNetSchemaMessageSerialization.Options);
-
             if (_users.TryGetValue(peer.PeerId, out var user))
             {
-                if (user.Disconnected || !ReferenceEquals(user.Peer, peer))
+                if (user.Disconnected ||
+                    !ReferenceEquals(user.Peer, peer) ||
+                    (user.Transport != null && !ReferenceEquals(user.Transport, transport)))
                 {
                     return;
                 }
 
-                transport.SendSchema(peer, payload);
+                var userPayload = MessagePackSerializer.Serialize(
+                    message.GetType(),
+                    message,
+                    CultNetSchemaMessageSerialization.Options);
+                transport.SendSchema(peer, userPayload);
                 return;
             }
 
-            if (peer.Connected)
+            if (peer.Connected && expectedTransport == null)
             {
+                var payload = MessagePackSerializer.Serialize(
+                    message.GetType(),
+                    message,
+                    CultNetSchemaMessageSerialization.Options);
                 transport.SendSchema(peer, payload);
             }
         }
 
-        private void EndPeerSession(CultNetRudpSocketServerPeer? peer, byte[] reason)
+        private void EndPeerSession(
+            CultNetRudpSocketServerPeer? peer,
+            byte[] reason,
+            CultNetRudpSocketTransportServer? expectedTransport = null)
         {
             if (peer == null)
             {
                 return;
             }
 
-            _transport?.RequestEndPeerSession(peer, reason);
+            var transport = _transport;
+            if (transport == null || (expectedTransport != null && !ReferenceEquals(transport, expectedTransport)))
+            {
+                return;
+            }
+
+            transport.RequestEndPeerSession(peer, reason);
         }
 
         private sealed class RateLimiterTable
@@ -1678,11 +1781,15 @@ namespace GameCult.Networking
         /// </summary>
         public CultNetRudpSocketServerPeer Peer = null!;
 
+        internal CultNetRudpSocketTransportServer? Transport;
+
         internal CultNetWriteReceiptChannel? ReceiptChannel;
 
         internal readonly object DispatchGate = new();
 
         internal Task DispatchTail = Task.CompletedTask;
+
+        internal int PendingDispatchCount;
 
         /// <summary>
         /// The last reported latency for the peer.

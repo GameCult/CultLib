@@ -1677,6 +1677,207 @@ namespace GameCult.Networking.Tests
             public void Dispose() => _raw.Dispose();
         }
 
+        [Test]
+        public void RudpTransportServer_RateLimitedConnectFromAdmittedPeer_DoesNotResetLiveSession_AndRequestEndRetiresEndedPeer()
+        {
+            using var serverSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            serverSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            var serverEndPoint = (IPEndPoint)serverSocket.LocalEndPoint!;
+
+            var acceptGate = true;
+            using var transportServer = new CultNetRudpSocketTransportServer(new CultNetRudpSocketTransportServerOptions
+            {
+                RuntimeId = "rate-limit-regression-server",
+                Socket = serverSocket,
+                ConnectionId = 0x43554c54,
+                ResendDelayMs = 25,
+                ShouldAcceptPeer = _ => acceptGate
+            });
+            var disconnectedPeers = new ConcurrentQueue<CultNetRudpSocketServerPeer>();
+            transportServer.PeerDisconnected += disconnectedPeers.Enqueue;
+
+            using var clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            clientSocket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            clientSocket.ReceiveTimeout = 20;
+            using var client = new CultNetRudpSocketTransportConnection(new CultNetRudpSocketTransportOptions
+            {
+                RuntimeId = "rate-limit-regression-client",
+                Mode = CultNetRudpSocketMode.Client,
+                Socket = clientSocket,
+                RemoteEndPoint = serverEndPoint,
+                ConnectionId = 0x43554c54,
+                ResendDelayMs = 25
+            });
+
+            client.Connect();
+            var deadline = DateTime.UtcNow + WaitCap;
+            while (!client.Connected && DateTime.UtcNow < deadline)
+            {
+                while (transportServer.TryReceiveOnce(out _)) { }
+                _ = client.TryReceiveOnce(out _);
+                Thread.Sleep(2);
+            }
+            Assert.That(client.Connected, Is.True);
+            Assert.That(transportServer.Peers, Has.Count.EqualTo(1));
+            var livePeer = transportServer.Peers.Single();
+
+            // Rate-limit subsequent new Connects, then send a fresh-generation Connect from the SAME client endpoint.
+            acceptGate = false;
+            var spoofSession = new CultNetRudpSession(new CultNetRudpSessionOptions
+            {
+                ConnectionId = 0x43554c54,
+                InitialSequence = 99_999
+            });
+            var spoofConnectBytes = CultNetRudpPacketCodec.Encode(spoofSession.CreateConnect(0));
+            clientSocket.SendTo(spoofConnectBytes, serverEndPoint);
+
+            deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(250);
+            while (transportServer.Stats.PacketsDropped == 0 && DateTime.UtcNow < deadline)
+            {
+                while (transportServer.TryReceiveOnce(out _)) { }
+                Thread.Sleep(2);
+            }
+            Assert.That(transportServer.Stats.PacketsDropped, Is.GreaterThanOrEqualTo(1));
+            Assert.That(livePeer.Connected, Is.True, "rate-limited Connect must not reset an admitted live peer");
+            Assert.That(transportServer.Peers, Has.Count.EqualTo(1));
+
+            // Original client must still deliver schema frames cleanly over the untouched session.
+            client.SendSchemaMessage(new CultNetHelloMessage { RuntimeId = "still-alive", RuntimeKind = "test" });
+            CultNetRudpSocketServerFrame? delivered = null;
+            deadline = DateTime.UtcNow + WaitCap;
+            while (delivered == null && DateTime.UtcNow < deadline)
+            {
+                while (transportServer.TryReceiveOnce(out var frame))
+                {
+                    if (frame != null) { delivered = frame; break; }
+                }
+                Thread.Sleep(2);
+            }
+            Assert.That(delivered, Is.Not.Null);
+            Assert.That(
+                ((CultNetHelloMessage)CultNetFrameClassifier.DecodeSchema(CultNetFrameClassifier.Decode(delivered!.Frame.Payload))).RuntimeId,
+                Is.EqualTo("still-alive"));
+
+            // RequestEndPeerSession must retire even an already-Ended peer without leaking _peers.
+            lock (livePeer.SessionGate)
+            {
+                livePeer.Session.ResetPeerState();
+                Assert.That(livePeer.Session.Ended, Is.True);
+            }
+            var reason = System.Text.Encoding.UTF8.GetBytes("ended-before-request");
+            transportServer.RequestEndPeerSession(livePeer, reason);
+            while (transportServer.TryReceiveOnce(out _)) { }
+            Assert.That(transportServer.Peers, Is.Empty);
+            Assert.That(disconnectedPeers.TryDequeue(out var retired), Is.True);
+            Assert.That(retired, Is.SameAs(livePeer));
+        }
+
+        [Test]
+        public async Task Server_StopRestart_DisconnectsLivePeerWithReason_AndPreventsStaleServerPeerSend()
+        {
+            var cache = new CultCache();
+            var security = ServerSecurityOptions.Development();
+            using var server = new Server(cache, security)
+            {
+                Port = 0,
+                AllowUnauthenticatedDatabaseMessages = true
+            };
+            var capturedTcs = new TaskCompletionSource<CultNetServerPeer>(TaskCreationOptions.RunContinuationsAsynchronously);
+            server.OnCultNet<CultNetHelloMessage>((hello, peer) =>
+            {
+                if (hello.RuntimeId == "capture-me")
+                {
+                    capturedTcs.TrySetResult(peer);
+                }
+                return Task.CompletedTask;
+            });
+            server.Start();
+
+            using var client1Socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            client1Socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            client1Socket.ReceiveTimeout = 20;
+            using var client1 = new CultNetRudpSocketTransportConnection(new CultNetRudpSocketTransportOptions
+            {
+                RuntimeId = "stop-test-client-1",
+                Mode = CultNetRudpSocketMode.Client,
+                Socket = client1Socket,
+                RemoteEndPoint = new IPEndPoint(IPAddress.Loopback, server.Port),
+                ConnectionId = server.ConnectionId,
+                ResendDelayMs = 25
+            });
+            Assert.That(client1.ConnectAndWait("stop-test-client-1", WaitCap), Is.True);
+            client1.SendSchemaMessage(new CultNetHelloMessage { RuntimeId = "capture-me", RuntimeKind = "test" });
+
+            var capturedPeer = await capturedTcs.Task.WaitAsync(WaitCap);
+            Assert.That(capturedPeer.IsConnected, Is.True);
+
+            server.Stop();
+            Assert.That(capturedPeer.IsConnected, Is.False);
+
+            await WaitUntilAsync(() =>
+            {
+                while (client1.TryReceiveOnce(out _)) { }
+                return client1.DisconnectReason != null;
+            });
+            Assert.That(System.Text.Encoding.UTF8.GetString(client1.DisconnectReason!), Is.EqualTo("server stopped"));
+
+            // Restart server and attach a new client; stale peer from prior instance must not transmit on the new socket.
+            server.Port = 0;
+            server.Start();
+            using var client2 = StartRawClient(server.Port, server.ConnectionId, out var received2);
+            client2.SendSchema(CultNetSchemaMessageSerialization.Serialize(new CultNetHelloMessage { RuntimeId = "new-session" }));
+            await WaitUntilAsync(() => server.Transport!.Peers.Count == 1);
+
+            capturedPeer.SendCultNet(new CultNetErrorMessage { Error = "stale-schema-send" });
+            capturedPeer.Send(new ErrorMessage { Error = "stale-legacy-send" });
+            await Task.Delay(50);
+
+            Assert.That(received2, Is.Empty);
+            Assert.That(server.Transport!.Stats.FramesSent, Is.EqualTo(0));
+        }
+
+        [Test]
+        public async Task Server_DispatchFrameAsync_IgnoresNonSchemaChannelFrames()
+        {
+            var cache = new CultCache();
+            var security = ServerSecurityOptions.Development();
+            using var server = new Server(cache, security)
+            {
+                Port = 0,
+                AllowUnauthenticatedDatabaseMessages = true
+            };
+            var observedIds = new ConcurrentQueue<string>();
+            server.OnCultNet<CultNetHelloMessage>((hello, _) =>
+            {
+                observedIds.Enqueue(hello.RuntimeId);
+                return Task.CompletedTask;
+            });
+            server.Start();
+
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            socket.ReceiveTimeout = 20;
+            using var client = new CultNetRudpSocketTransportConnection(new CultNetRudpSocketTransportOptions
+            {
+                RuntimeId = "channel-filter-client",
+                Mode = CultNetRudpSocketMode.Client,
+                Socket = socket,
+                RemoteEndPoint = new IPEndPoint(IPAddress.Loopback, server.Port),
+                ConnectionId = server.ConnectionId,
+                ResendDelayMs = 25
+            });
+            Assert.That(client.ConnectAndWait("channel-filter-client", WaitCap), Is.True);
+
+            client.Send(
+                "realtime",
+                CultNetSchemaMessageSerialization.Serialize(new CultNetHelloMessage { RuntimeId = "drop-realtime", RuntimeKind = "test" }),
+                new CultNetRudpSendOptions { Reliable = false, Ordered = false, NowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
+            client.SendSchemaMessage(new CultNetHelloMessage { RuntimeId = "keep-schema", RuntimeKind = "test" });
+
+            await WaitUntilAsync(() => observedIds.Contains("keep-schema"));
+            Assert.That(observedIds.ToArray(), Is.EqualTo(new[] { "keep-schema" }));
+        }
+
         private static RawRudpClient StartRawClient(
             int port,
             uint connectionId,

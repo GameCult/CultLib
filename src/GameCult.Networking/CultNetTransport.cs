@@ -2977,6 +2977,8 @@ namespace GameCult.Networking
         /// </summary>
         public byte[]? DisconnectReason { get; internal set; }
 
+        internal bool RetirementQueued { get; set; }
+
         // The goodbye's reason once the session ended over a packet it could never send. Written
         // under SessionGate by whichever thread's send found the failure; the polling thread reads
         // it when it retires the peer.
@@ -3254,11 +3256,7 @@ namespace GameCult.Networking
                     lock (admitted.SessionGate)
                     {
                         admittedGeneration = admitted.Session.Generation;
-                        if (!admitted.Session.ConnectRepeats(packet))
-                        {
-                            admitted.Session.ResetPeerState();
-                        }
-                        else
+                        if (admitted.Session.ConnectRepeats(packet))
                         {
                             repeats = true;
                             CultNetRudpPacket reply;
@@ -3291,6 +3289,14 @@ namespace GameCult.Networking
                 {
                     _stats.PacketsDropped++;
                     return true;
+                }
+
+                if (admitted != null)
+                {
+                    lock (admitted.SessionGate)
+                    {
+                        admitted.Session.ResetPeerState();
+                    }
                 }
 
                 var peer = new CultNetRudpSocketServerPeer(
@@ -3496,6 +3502,7 @@ namespace GameCult.Networking
         // goodbye is built and sent under the gate, so no Connect is admitted between the two.
         private void EndUnsendableSession(CultNetRudpSocketServerPeer peer, SocketException error, long generation)
         {
+            var shouldEnqueue = false;
             lock (peer.SessionGate)
             {
                 if (peer.Session.Generation != generation || peer.Session.Ended)
@@ -3503,8 +3510,14 @@ namespace GameCult.Networking
                 var goodbye = peer.Session.EndUnsendable(error);
                 peer.UnsendableReason = goodbye.Payload;
                 SendPacket(peer.RemoteEndPoint, goodbye);
+                if (!peer.RetirementQueued)
+                {
+                    peer.RetirementQueued = true;
+                    shouldEnqueue = true;
+                }
             }
-            _unsendablePeers.Enqueue(peer);
+            if (shouldEnqueue)
+                _unsendablePeers.Enqueue(peer);
         }
 
         // Thread-safe session termination when a service layer cannot deliver a required answer.
@@ -3513,14 +3526,27 @@ namespace GameCult.Networking
         {
             if (peer == null) throw new ArgumentNullException(nameof(peer));
             if (reason == null) throw new ArgumentNullException(nameof(reason));
+            var shouldEnqueue = false;
             lock (peer.SessionGate)
             {
-                if (peer.Session.Ended)
-                    return;
-                peer.UnsendableReason = reason;
-                SendPacket(peer.RemoteEndPoint, peer.Session.EndWith(reason));
+                if (!peer.Session.Ended)
+                {
+                    peer.UnsendableReason = reason;
+                    SendPacket(peer.RemoteEndPoint, peer.Session.EndWith(reason));
+                }
+                else if (peer.UnsendableReason == null)
+                {
+                    peer.UnsendableReason = reason;
+                }
+
+                if (!peer.RetirementQueued)
+                {
+                    peer.RetirementQueued = true;
+                    shouldEnqueue = true;
+                }
             }
-            _unsendablePeers.Enqueue(peer);
+            if (shouldEnqueue)
+                _unsendablePeers.Enqueue(peer);
         }
 
         // Polling thread only. Ends the session of a peer whose delivered frame the application could not

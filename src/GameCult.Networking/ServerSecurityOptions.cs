@@ -23,7 +23,9 @@ namespace GameCult.Networking
         private readonly byte[] _sessionSigningKey;
 
         /// <summary>
-        /// Shared connection key and credential encryption seed.
+        /// Shared connection key used to derive the AES-GCM credential and session-token encryption key
+        /// (<see cref="Secret"/>). Over RUDP it encrypts <c>Login</c>, <c>Register</c>, <c>Verify</c>,
+        /// and <c>LoginSuccess</c> payloads rather than gating UDP connection handshakes.
         /// </summary>
         public string ConnectionKey { get; }
 
