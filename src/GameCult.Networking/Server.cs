@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -19,7 +20,7 @@ namespace GameCult.Networking
     /// <summary>
     /// Hosts the server-side authentication, session, and message dispatch pipeline.
     /// </summary>
-    public class Server : ICultNetSchemaServer, ICultNetSchemaServerPeerLifecycle, IDisposable
+    public class Server : ICultNetSchemaServer, ICultNetSchemaServerPeerLifecycle, ICultNetSchemaServerLogger, IDisposable
     {
         private const string UsernamePattern = @"^[A-Za-z0-9]+(?:[ _-][A-Za-z0-9]+)*$";
         private const int DefaultPort = 3075;
@@ -1425,7 +1426,12 @@ namespace GameCult.Networking
     /// <summary>
     /// Transport-aware server peer context for built-in CultNet service bodies.
     /// </summary>
-    public sealed class CultNetServerPeer : ICultNetSchemaServerPeer, ICultNetSchemaServerPeerLocation
+    public sealed class CultNetServerPeer :
+        ICultNetSchemaServerPeer,
+        ICultNetSchemaServerPeerLocation,
+        ICultNetSchemaServerPeerIdentity,
+        ICultNetAuthenticatedSchemaPeer,
+        ICultNetReceiptAwarePeer
     {
         internal CultNetServerPeer(
             NetPeer peer,
@@ -1446,6 +1452,19 @@ namespace GameCult.Networking
 
         /// <inheritdoc />
         public EndPoint RemoteEndPoint => new IPEndPoint(Peer.Address, Peer.Port);
+
+        /// <inheritdoc />
+        public string PeerKey => Peer != null
+            ? $"litenetlib:{Peer.Id}"
+            : $"litenetlib-uninitialized:{RuntimeHelpers.GetHashCode(this)}";
+
+        /// <inheritdoc />
+        public bool IsConnected => Peer?.ConnectionState == ConnectionState.Connected;
+
+        /// <inheritdoc />
+        public void End() => Transport?.End();
+
+        CultNetWriteReceiptChannel? ICultNetReceiptAwarePeer.WriteReceiptChannel => Transport?.ReceiptChannel;
 
         /// <summary>
         /// Gets the channel-aware LiteNetLib transport adapter for this peer.

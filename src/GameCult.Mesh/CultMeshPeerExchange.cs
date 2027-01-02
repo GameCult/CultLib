@@ -322,15 +322,15 @@ namespace GameCult.Mesh
     public sealed class CultMeshPeerExchangeServer : IDisposable
     {
         private const int MaxPeerExchangeLimit = 256;
-        private readonly Server _server;
+        private readonly ICultNetSchemaServer _server;
         private readonly CultMeshPeerCatalog _catalog;
-        private readonly Func<CultMeshPeerExchangeRequestMessage, CultNetServerPeer, Task> _requestHandler;
+        private readonly Func<CultMeshPeerExchangeRequestMessage, ICultNetSchemaServerPeer, Task> _requestHandler;
         private bool _disposed;
 
         /// <summary>
         /// Creates and attaches a peer exchange bridge.
         /// </summary>
-        public CultMeshPeerExchangeServer(Server server, CultMeshPeerCatalog catalog)
+        public CultMeshPeerExchangeServer(ICultNetSchemaServer server, CultMeshPeerCatalog catalog)
         {
             _server = server ?? throw new ArgumentNullException(nameof(server));
             _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
@@ -384,7 +384,7 @@ namespace GameCult.Mesh
             _server.RemoveCultNetMessageListener<CultMeshPeerExchangeRequestMessage>(_requestHandler);
         }
 
-        private Task HandleRequestAsync(CultMeshPeerExchangeRequestMessage request, CultNetServerPeer peer)
+        private Task HandleRequestAsync(CultMeshPeerExchangeRequestMessage request, ICultNetSchemaServerPeer peer)
         {
             try
             {
@@ -404,7 +404,7 @@ namespace GameCult.Mesh
             return Task.CompletedTask;
         }
 
-        private static void SendError(CultNetServerPeer peer, CultNetErrorMessage error, string? messageId)
+        private static void SendError(ICultNetSchemaServerPeer peer, CultNetErrorMessage error, string? messageId)
         {
             if (!string.IsNullOrWhiteSpace(messageId))
             {

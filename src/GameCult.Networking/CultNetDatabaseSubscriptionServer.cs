@@ -922,19 +922,15 @@ namespace GameCult.Networking
             internal static bool SamePeer(ICultNetSchemaServerPeer left, ICultNetSchemaServerPeer right)
             {
                 if (ReferenceEquals(left, right)) return true;
-                if (left is RudpCultNetSchemaServerPeer leftRudp && right is RudpCultNetSchemaServerPeer rightRudp)
-                    return ReferenceEquals(leftRudp.TransportPeer, rightRudp.TransportPeer);
-                if (left is CultNetServerPeer leftLite && right is CultNetServerPeer rightLite)
-                    return ReferenceEquals(leftLite.Peer, rightLite.Peer);
+                if (left is ICultNetSchemaServerPeerIdentity leftIdentity && right is ICultNetSchemaServerPeerIdentity rightIdentity)
+                    return string.Equals(leftIdentity.PeerKey, rightIdentity.PeerKey, StringComparison.Ordinal);
                 return false;
             }
 
             private static int PeerHash(ICultNetSchemaServerPeer peer)
             {
-                if (peer is RudpCultNetSchemaServerPeer rudp)
-                    return RuntimeHelpers.GetHashCode(rudp.TransportPeer);
-                if (peer is CultNetServerPeer lite)
-                    return RuntimeHelpers.GetHashCode(lite.Peer);
+                if (peer is ICultNetSchemaServerPeerIdentity identity)
+                    return StringComparer.Ordinal.GetHashCode(identity.PeerKey);
                 return RuntimeHelpers.GetHashCode(peer);
             }
         }

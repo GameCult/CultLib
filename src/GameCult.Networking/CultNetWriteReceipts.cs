@@ -393,4 +393,97 @@ namespace GameCult.Networking
                     ? CultNetErrorMessage.ForMessageInvalid("messageId", "messageId exceeds 256 bytes")
                     : null;
     }
+
+    /// <summary>
+    /// Transport-neutral write-receipt framing state and protocol guards for one peer session.
+    /// </summary>
+    internal sealed class CultNetWriteReceiptChannel
+    {
+        private readonly Action<CultNetErrorV1Message> _sendErrorV1;
+        private readonly Action? _end;
+        private readonly object _writeFramingGate = new();
+        private bool _writeFramingSettled;
+
+        public CultNetWriteReceiptChannel(Action<CultNetErrorV1Message> sendErrorV1, Action? end = null)
+        {
+            _sendErrorV1 = sendErrorV1 ?? throw new ArgumentNullException(nameof(sendErrorV1));
+            _end = end;
+        }
+
+        /// <summary>
+        /// The write-receipt state of a connection that opted in (write-receipt.md); null for every other connection, which is
+        /// answered exactly as before.
+        /// </summary>
+        public CultNetWriteReceiptSession? WriteReceipts { get; private set; }
+
+        /// <summary>
+        /// Ends the connection. A write that can be neither answered nor refused is answered by this goodbye: the peer sees
+        /// its session end and settles the write as unconfirmed (<c>session_ended</c>), never as silence.
+        /// </summary>
+        public void End() => _end?.Invoke();
+
+        /// <summary>
+        /// Decides this connection's write framing once: by its first hello, or by its first write if no hello came first. A
+        /// later hello changes nothing. The capability changes framing only; it never authorizes. Returns true when this call
+        /// opted the connection in.
+        /// </summary>
+        public bool SettleWriteFraming(CultNetHelloMessage? hello)
+        {
+            lock (_writeFramingGate)
+            {
+                if (_writeFramingSettled) return false;
+                _writeFramingSettled = true;
+                if (hello == null || !CultNetWriteReceiptCapability.Declares(hello)) return false;
+                WriteReceipts = new CultNetWriteReceiptSession();
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Answers a schema frame that did not decode with a <c>message_invalid</c> error.v1 naming its id when it holds one;
+        /// when that answer cannot be sent the connection ends instead.
+        /// </summary>
+        public void AnswerUnreadableSchemaFrame(byte[] payload)
+        {
+            try
+            {
+                _sendErrorV1(CultNetErrorV1Message.From(
+                    CultNetErrorMessage.ForUnreadableMessage(),
+                    CultNetReadableMessageId.From(payload)));
+            }
+            catch (Exception)
+            {
+                End();
+            }
+        }
+
+        /// <summary>
+        /// A put or delete that arrived on an unreliable or sequenced channel of a receipt session (write-receipt.md, Reliable channel only):
+        /// answered <c>message_invalid</c>, details <c>channel</c>, fixed text, carrying the write's id, and not applied. True when
+        /// the frame was such a write and has been answered here.
+        /// </summary>
+        public bool RefuseUnreliableWrite(ICultNetSchemaMessage message, bool isReliable)
+        {
+            if (WriteReceipts == null) return false;
+            if (isReliable) return false;
+            var messageId = message switch
+            {
+                CultNetDocumentPutRawMessage put => put.MessageId,
+                CultNetDocumentDeleteMessage delete => delete.MessageId,
+                _ => null
+            };
+            if (messageId == null && message is not (CultNetDocumentPutRawMessage or CultNetDocumentDeleteMessage)) return false;
+            try
+            {
+                _sendErrorV1(CultNetErrorV1Message.From(
+                    CultNetErrorMessage.ForMessageInvalid("channel", "receipt sessions require the reliable channel"), messageId));
+            }
+            catch (Exception)
+            {
+                End();
+            }
+
+            return true;
+        }
+    }
 }

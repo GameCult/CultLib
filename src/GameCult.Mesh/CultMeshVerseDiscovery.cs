@@ -133,15 +133,15 @@ namespace GameCult.Mesh
     /// </summary>
     public sealed class CultMeshVerseDiscoveryServer : IDisposable
     {
-        private readonly Server _server;
+        private readonly ICultNetSchemaServer _server;
         private readonly CultMeshVerseCatalog _catalog;
-        private readonly Func<CultMeshVerseCatalogRequestMessage, CultNetServerPeer, Task> _requestHandler;
+        private readonly Func<CultMeshVerseCatalogRequestMessage, ICultNetSchemaServerPeer, Task> _requestHandler;
         private bool _disposed;
 
         /// <summary>
         /// Creates and attaches a Verse discovery bridge.
         /// </summary>
-        public CultMeshVerseDiscoveryServer(Server server, CultMeshVerseCatalog catalog)
+        public CultMeshVerseDiscoveryServer(ICultNetSchemaServer server, CultMeshVerseCatalog catalog)
         {
             _server = server ?? throw new ArgumentNullException(nameof(server));
             _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
@@ -169,7 +169,7 @@ namespace GameCult.Mesh
             _server.RemoveCultNetMessageListener<CultMeshVerseCatalogRequestMessage>(_requestHandler);
         }
 
-        private Task HandleRequestAsync(CultMeshVerseCatalogRequestMessage request, CultNetServerPeer peer)
+        private Task HandleRequestAsync(CultMeshVerseCatalogRequestMessage request, ICultNetSchemaServerPeer peer)
         {
             peer.SendCultNet(CreateResponse(request));
             return Task.CompletedTask;

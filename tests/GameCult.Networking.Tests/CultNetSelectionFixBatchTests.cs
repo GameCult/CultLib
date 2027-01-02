@@ -736,7 +736,7 @@ namespace GameCult.Networking.Tests
 
             var handlerField = typeof(CultNetDatabaseServer)
                 .GetField("_snapshotHandlerV1", BindingFlags.NonPublic | BindingFlags.Instance)!;
-            var handler = (Func<CultNetSnapshotRequestV1Message, CultNetServerPeer, Task>)handlerField.GetValue(databaseServer)!;
+            var handler = (Func<CultNetSnapshotRequestV1Message, ICultNetSchemaServerPeer, Task>)handlerField.GetValue(databaseServer)!;
             var peer = (CultNetServerPeer)RuntimeHelpers.GetUninitializedObject(typeof(CultNetServerPeer));
 
             var thrown = Assert.Catch(() => handler(new CultNetSnapshotRequestV1Message { Selection = null! }, peer));

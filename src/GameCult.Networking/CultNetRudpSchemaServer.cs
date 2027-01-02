@@ -86,7 +86,11 @@ namespace GameCult.Networking
     /// <summary>
     /// Peer context for a schema-v0 RUDP server.
     /// </summary>
-    public sealed class RudpCultNetSchemaServerPeer : ICultNetSchemaServerPeer, ICultNetSchemaServerPeerLocation
+    public sealed class RudpCultNetSchemaServerPeer :
+        ICultNetSchemaServerPeer,
+        ICultNetSchemaServerPeerLocation,
+        ICultNetSchemaServerPeerIdentity,
+        ICultNetReceiptAwarePeer
     {
         private readonly RudpCultNetSchemaServer _server;
 
@@ -107,6 +111,18 @@ namespace GameCult.Networking
         /// </summary>
         public EndPoint RemoteEndPoint => TransportPeer.RemoteEndPoint;
 
+        /// <inheritdoc />
+        public string PeerKey => $"rudp:{RuntimeHelpers.GetHashCode(TransportPeer)}";
+
+        /// <inheritdoc />
+        public bool IsConnected => TransportPeer.Connected;
+
+        /// <inheritdoc />
+        public void End() => _server.EndPeerSession(TransportPeer);
+
+        CultNetWriteReceiptChannel? ICultNetReceiptAwarePeer.WriteReceiptChannel =>
+            _server.GetReceiptChannel(TransportPeer);
+
         /// <summary>
         /// Sends a schema-v0 response to this peer.
         /// </summary>
@@ -120,13 +136,18 @@ namespace GameCult.Networking
     /// <summary>
     /// Multi-peer schema-v0 host over the native CultNet RUDP transport.
     /// </summary>
-    public sealed class RudpCultNetSchemaServer : ICultNetSchemaServer, ICultNetSchemaServerPeerLifecycle, IDisposable
+    public sealed class RudpCultNetSchemaServer :
+        ICultNetSchemaServer,
+        ICultNetSchemaServerPeerLifecycle,
+        ICultNetSchemaServerLogger,
+        IDisposable
     {
         private readonly Socket _socket;
         private readonly CultNetRudpSocketTransportServer _transport;
         private readonly ConcurrentDictionary<Type, Delegate> _handlers = new();
         private readonly ConcurrentDictionary<Delegate, Delegate> _schemaPeerAdapters = new();
         private readonly ConditionalWeakTable<CultNetRudpSocketServerPeer, StrongBox<int>> _undecodableFramesInARow = new();
+        private readonly ConditionalWeakTable<CultNetRudpSocketServerPeer, CultNetWriteReceiptChannel> _receiptChannels = new();
         private bool _disposed;
         private ILogger _logger = new NullLogger();
 
@@ -318,6 +339,18 @@ namespace GameCult.Networking
             return new RudpCultNetSchemaPollResult(consumed, dispatched);
         }
 
+        internal static readonly byte[] WriteAnswerFailedReason = Encoding.UTF8.GetBytes("write answer could not be sent");
+
+        internal CultNetWriteReceiptChannel GetReceiptChannel(CultNetRudpSocketServerPeer peer) =>
+            _receiptChannels.GetValue(
+                peer,
+                p => new CultNetWriteReceiptChannel(
+                    message => SendCultNet(p, message),
+                    () => EndPeerSession(p)));
+
+        internal void EndPeerSession(CultNetRudpSocketServerPeer peer) =>
+            _transport.RequestEndPeerSession(peer, WriteAnswerFailedReason);
+
         /// <summary>
         /// The goodbye's reason when a handler fails on a peer's message: the server could not handle
         /// it, which says nothing about whether the peer's packet was well formed.
@@ -353,9 +386,18 @@ namespace GameCult.Networking
             {
                 // The peer sent something no runtime can read: the refusal is the peer's. It is answered
                 // message_invalid and the session kept, until MaxConsecutiveRefusedFrames in a row end it.
+                // A receipt-capable peer is answered once with error.v1 naming its id when it holds one.
                 var run = _undecodableFramesInARow.GetOrCreateValue(delivered.Peer);
                 run.Value++;
-                _transport.SendSchemaMessage(delivered.Peer, CultNetErrorMessage.ForMessageInvalid("message", "CultNet RUDP schema server could not read the message."));
+                var receiptChannel = GetReceiptChannel(delivered.Peer);
+                if (receiptChannel.WriteReceipts != null)
+                {
+                    receiptChannel.AnswerUnreadableSchemaFrame(delivered.Frame.Payload);
+                }
+                else
+                {
+                    _transport.SendSchemaMessage(delivered.Peer, CultNetErrorMessage.ForMessageInvalid("message", "CultNet RUDP schema server could not read the message."));
+                }
                 if (run.Value < MaxConsecutiveRefusedFrames)
                 {
                     Logger.LogError($"CultNet RUDP schema server could not decode a peer's message ({ex.GetType().Name}); it was refused and that peer's session kept.");
@@ -368,6 +410,11 @@ namespace GameCult.Networking
                 return false;
             }
             _undecodableFramesInARow.GetOrCreateValue(delivered.Peer).Value = 0;
+
+            if (GetReceiptChannel(delivered.Peer).RefuseUnreliableWrite(message, delivered.Frame.Reliable))
+            {
+                return false;
+            }
 
             if (!_handlers.TryGetValue(message.GetType(), out var handler) || handler == null)
             {

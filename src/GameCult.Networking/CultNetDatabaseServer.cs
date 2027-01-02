@@ -3,9 +3,10 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 using GameCult.Caching;
-using LiteNetLib;
+using GameCult.Logging;
 using R3;
 
 namespace GameCult.Networking
@@ -15,19 +16,22 @@ namespace GameCult.Networking
     /// </summary>
     public sealed class CultNetDatabaseServer : IDisposable
     {
-        private readonly Server _server;
+        private static readonly ILogger DefaultLogger = new NullLogger();
+        private readonly ICultNetSchemaServer _server;
+        private readonly ICultNetSchemaServerPeerLifecycle? _lifecycle;
         private readonly CultNetDatabase _database;
         private readonly CultNetDatabaseServerOptions _options;
-        private readonly Func<CultNetSnapshotRequestMessage, CultNetServerPeer, Task> _snapshotHandler;
-        private readonly Func<CultNetSnapshotRequestV1Message, CultNetServerPeer, Task> _snapshotHandlerV1;
-        private readonly Func<CultNetDocumentPutRawMessage, CultNetServerPeer, Task> _putHandler;
-        private readonly Func<CultNetDocumentDeleteMessage, CultNetServerPeer, Task> _deleteHandler;
-        private readonly Func<CultNetHelloMessage, CultNetServerPeer, Task> _helloHandler;
-        private readonly Func<CultNetShardCatalogRequestMessage, CultNetServerPeer, Task> _shardCatalogHandler;
-        private readonly Func<CultNetShardLogRequestMessage, CultNetServerPeer, Task> _shardLogHandler;
-        private readonly Func<CultNetDatabaseSubscribeMessage, CultNetServerPeer, Task> _subscribeHandler;
-        private readonly Func<CultNetDatabaseSubscribeV1Message, CultNetServerPeer, Task> _subscribeHandlerV1;
-        private readonly Func<CultNetDatabaseUnsubscribeMessage, CultNetServerPeer, Task> _unsubscribeHandler;
+        private readonly ILogger? _loggerOverride;
+        private readonly Func<CultNetSnapshotRequestMessage, ICultNetSchemaServerPeer, Task> _snapshotHandler;
+        private readonly Func<CultNetSnapshotRequestV1Message, ICultNetSchemaServerPeer, Task> _snapshotHandlerV1;
+        private readonly Func<CultNetDocumentPutRawMessage, ICultNetSchemaServerPeer, Task> _putHandler;
+        private readonly Func<CultNetDocumentDeleteMessage, ICultNetSchemaServerPeer, Task> _deleteHandler;
+        private readonly Func<CultNetHelloMessage, ICultNetSchemaServerPeer, Task> _helloHandler;
+        private readonly Func<CultNetShardCatalogRequestMessage, ICultNetSchemaServerPeer, Task> _shardCatalogHandler;
+        private readonly Func<CultNetShardLogRequestMessage, ICultNetSchemaServerPeer, Task> _shardLogHandler;
+        private readonly Func<CultNetDatabaseSubscribeMessage, ICultNetSchemaServerPeer, Task> _subscribeHandler;
+        private readonly Func<CultNetDatabaseSubscribeV1Message, ICultNetSchemaServerPeer, Task> _subscribeHandlerV1;
+        private readonly Func<CultNetDatabaseUnsubscribeMessage, ICultNetSchemaServerPeer, Task> _unsubscribeHandler;
         private readonly ConcurrentDictionary<string, IDisposable> _subscriptions = new(StringComparer.Ordinal);
         private readonly object _subscriptionGate = new();
         private bool _disposed;
@@ -36,13 +40,16 @@ namespace GameCult.Networking
         /// Creates and attaches a database message bridge to a server.
         /// </summary>
         public CultNetDatabaseServer(
-            Server server,
+            ICultNetSchemaServer server,
             CultNetDatabase database,
-            CultNetDatabaseServerOptions? options = null)
+            CultNetDatabaseServerOptions? options = null,
+            ILogger? logger = null)
         {
             _server = server ?? throw new ArgumentNullException(nameof(server));
+            _lifecycle = server as ICultNetSchemaServerPeerLifecycle;
             _database = database ?? throw new ArgumentNullException(nameof(database));
             _options = options ?? new CultNetDatabaseServerOptions();
+            _loggerOverride = logger;
             if (_options.MaxSubscriptionsPerPeer <= 0)
             {
                 throw new ArgumentOutOfRangeException(
@@ -76,8 +83,16 @@ namespace GameCult.Networking
             _server.OnCultNet(_subscribeHandler);
             _server.OnCultNet(_subscribeHandlerV1);
             _server.OnCultNet(_unsubscribeHandler);
-            _server.PeerDisconnected += OnPeerDisconnected;
+            if (_lifecycle != null)
+            {
+                _lifecycle.PeerDisconnected += OnPeerDisconnected;
+            }
         }
+
+        private ILogger Logger => _loggerOverride
+            ?? _options.Logger
+            ?? (_server as ICultNetSchemaServerLogger)?.Logger
+            ?? DefaultLogger;
 
         /// <summary>
         /// Gets the database used by this bridge.
@@ -92,7 +107,7 @@ namespace GameCult.Networking
 
         private CultNetSnapshotResponseRawMessage CreateSnapshotResponse(
             CultNetSnapshotRequestMessage request,
-            CultNetServerPeer? peer)
+            ICultNetSchemaServerPeer? peer)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (!string.IsNullOrWhiteSpace(request.ShardId))
@@ -152,7 +167,7 @@ namespace GameCult.Networking
 
         private CultNetSnapshotResponseRawV1Message CreateSelectionResponse(
             CultNetSnapshotRequestV1Message request,
-            CultNetServerPeer? peer)
+            ICultNetSchemaServerPeer? peer)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             return _database.Documents.CreateSelectionResponse(
@@ -190,7 +205,7 @@ namespace GameCult.Networking
 
         private CultNetShardCatalogResponseMessage CreateShardCatalogResponse(
             CultNetShardCatalogRequestMessage request,
-            CultNetServerPeer? peer)
+            ICultNetSchemaServerPeer? peer)
         {
             var response = _database.CreateShardCatalogResponse(request);
             if (response.Shards.Length == 0)
@@ -248,7 +263,7 @@ namespace GameCult.Networking
 
         private CultNetShardLogResponseMessage CreateShardLogResponse(
             CultNetShardLogRequestMessage request,
-            CultNetServerPeer? peer)
+            ICultNetSchemaServerPeer? peer)
         {
             if (request == null) throw new ArgumentNullException(nameof(request));
             if (string.IsNullOrWhiteSpace(request.ShardId))
@@ -390,7 +405,10 @@ namespace GameCult.Networking
             }
 
             _disposed = true;
-            _server.PeerDisconnected -= OnPeerDisconnected;
+            if (_lifecycle != null)
+            {
+                _lifecycle.PeerDisconnected -= OnPeerDisconnected;
+            }
             _server.RemoveCultNetMessageListener<CultNetSnapshotRequestMessage>(_snapshotHandler);
             _server.RemoveCultNetMessageListener<CultNetSnapshotRequestV1Message>(_snapshotHandlerV1);
             _server.RemoveCultNetMessageListener<CultNetDocumentPutRawMessage>(_putHandler);
@@ -414,12 +432,7 @@ namespace GameCult.Networking
 
         private void OnPeerDisconnected(ICultNetSchemaServerPeer disconnectedPeer)
         {
-            if (disconnectedPeer is not CultNetServerPeer serverPeer)
-            {
-                return;
-            }
-
-            var prefix = $"{serverPeer.Peer.Id}:";
+            var prefix = $"{PeerKey(disconnectedPeer)}:";
             List<IDisposable> removed;
             lock (_subscriptionGate)
             {
@@ -447,13 +460,13 @@ namespace GameCult.Networking
             }
         }
 
-        private Task HandleSnapshotRequestAsync(CultNetSnapshotRequestMessage request, CultNetServerPeer peer)
+        private Task HandleSnapshotRequestAsync(CultNetSnapshotRequestMessage request, ICultNetSchemaServerPeer peer)
         {
             peer.SendCultNet(CreateSnapshotResponse(request, peer));
             return Task.CompletedTask;
         }
 
-        private Task HandleSnapshotRequestV1Async(CultNetSnapshotRequestV1Message request, CultNetServerPeer peer)
+        private Task HandleSnapshotRequestV1Async(CultNetSnapshotRequestV1Message request, ICultNetSchemaServerPeer peer)
         {
             try
             {
@@ -478,20 +491,20 @@ namespace GameCult.Networking
             // hid SM-6's ArgumentNullException regression for a whole batch.
             catch (Exception ex)
             {
-                _server.Logger.LogError($"CultNet snapshot v1 request failed: {ex.Message}");
+                Logger.LogError($"CultNet snapshot v1 request failed: {ex.Message}");
                 peer.SendCultNet(new CultNetErrorMessage { Error = "the snapshot request could not be answered" });
             }
 
             return Task.CompletedTask;
         }
 
-        private Task HandleShardCatalogRequestAsync(CultNetShardCatalogRequestMessage request, CultNetServerPeer peer)
+        private Task HandleShardCatalogRequestAsync(CultNetShardCatalogRequestMessage request, ICultNetSchemaServerPeer peer)
         {
             peer.SendCultNet(CreateShardCatalogResponse(request, peer));
             return Task.CompletedTask;
         }
 
-        private Task HandleShardLogRequestAsync(CultNetShardLogRequestMessage request, CultNetServerPeer peer)
+        private Task HandleShardLogRequestAsync(CultNetShardLogRequestMessage request, ICultNetSchemaServerPeer peer)
         {
             try
             {
@@ -499,7 +512,7 @@ namespace GameCult.Networking
             }
             catch (Exception ex)
             {
-                _server.Logger.LogError($"CultNet shard log request failed: {ex.Message}");
+                Logger.LogError($"CultNet shard log request failed: {ex.Message}");
                 peer.SendCultNet(new CultNetErrorMessage { Error = "the shard log request could not be answered" });
             }
 
@@ -509,7 +522,7 @@ namespace GameCult.Networking
         // The one question asked of the write authority per received write. None configured refuses; an authority that throws
         // refuses too (fail closed) and the fault is logged as an error.
         private Action<string, CultRecordKey> Authorize(
-            CultNetServerPeer peer,
+            ICultNetSchemaServerPeer peer,
             CultNetRemoteWriteOperation operation,
             string? shardId,
             long? shardEpoch)
@@ -530,7 +543,7 @@ namespace GameCult.Networking
                 }
                 catch (Exception ex)
                 {
-                    _server.Logger.LogError($"CultNet remote write authority failed: {ex.Message}");
+                    Logger.LogError($"CultNet remote write authority failed: {ex.Message}");
                     throw new CultNetRemoteWriteRefusedException(request, "the write authority failed");
                 }
 
@@ -543,9 +556,10 @@ namespace GameCult.Networking
 
         // A hello decides the connection's write framing if it is the first thing to (write-receipt.md, "Capability"). The
         // server answers a receipt-capable hello with its own, so the client can tell a receipt server from a legacy one.
-        private Task HandleHelloAsync(CultNetHelloMessage hello, CultNetServerPeer peer)
+        private Task HandleHelloAsync(CultNetHelloMessage hello, ICultNetSchemaServerPeer peer)
         {
-            if (peer.Transport != null && peer.Transport.SettleWriteFraming(hello))
+            var receiptChannel = (peer as ICultNetReceiptAwarePeer)?.WriteReceiptChannel;
+            if (receiptChannel != null && receiptChannel.SettleWriteFraming(hello))
             {
                 Answer(peer, new CultNetHelloMessage
                 {
@@ -560,17 +574,17 @@ namespace GameCult.Networking
 
         // The write's receipt state, or null when its connection did not opt in (it is then answered exactly as before).
         private CultNetReceiptedWrite? BeginReceipted(
-            CultNetServerPeer peer,
+            ICultNetSchemaServerPeer peer,
             string operation,
             string? messageId,
             string? schemaId,
             string? recordKey,
             byte[]? payload)
         {
-            var transport = peer.Transport;
-            if (transport == null) return null;
-            transport.SettleWriteFraming(null);
-            var session = transport.WriteReceipts;
+            var receiptChannel = (peer as ICultNetReceiptAwarePeer)?.WriteReceiptChannel;
+            if (receiptChannel == null) return null;
+            receiptChannel.SettleWriteFraming(null);
+            var session = receiptChannel.WriteReceipts;
             return session == null
                 ? null
                 : new CultNetReceiptedWrite(session, message => Answer(peer, message), operation, messageId, schemaId, recordKey, payload);
@@ -578,7 +592,7 @@ namespace GameCult.Networking
 
         // Every frame a write can be answered with. Mock point for tests: the answer leaves through the peer's transport. An
         // answer that cannot be queued ends the connection: the peer settles its write as session_ended, never as silence.
-        private void Answer(CultNetServerPeer peer, ICultNetSchemaMessage message)
+        private void Answer(ICultNetSchemaServerPeer peer, ICultNetSchemaMessage message)
         {
             try
             {
@@ -586,12 +600,12 @@ namespace GameCult.Networking
             }
             catch (Exception ex)
             {
-                _server.Logger.LogWarning($"CultNet write answer could not be sent; ending the connection: {ex.Message}");
-                peer.Transport?.End();
+                Logger.LogWarning($"CultNet write answer could not be sent; ending the connection: {ex.Message}");
+                EndPeer(peer);
             }
         }
 
-        private static void Send(CultNetServerPeer peer, ICultNetSchemaMessage message)
+        private static void Send(ICultNetSchemaServerPeer peer, ICultNetSchemaMessage message)
         {
             switch (message)
             {
@@ -629,7 +643,7 @@ namespace GameCult.Networking
                 or (>= '\u2000' and <= '\u200A') or '\u2028' or '\u2029' or '\u202F' or '\u205F' or '\u3000';
 
         // A refusal: error.v1 carrying the write's id for a receipt-capable connection, the v0 error for any other.
-        private static void Refuse(CultNetServerPeer peer, CultNetReceiptedWrite? write, CultNetErrorMessage error)
+        private static void Refuse(ICultNetSchemaServerPeer peer, CultNetReceiptedWrite? write, CultNetErrorMessage error)
         {
             if (write != null) write.Refused(error);
             else peer.SendCultNet(error);
@@ -645,14 +659,14 @@ namespace GameCult.Networking
                 return;
             }
 
-            _server.Logger.LogWarning($"CultNet forwarded write was not answered by its primary: {failure.Message}");
+            Logger.LogWarning($"CultNet forwarded write was not answered by its primary: {failure.Message}");
             // Only a forward that provably never left (not sent) may be forwarded again. Every other failure, silence or not, is
             // unconfirmed: the primary may have applied it, so the id is never forwarded again on this session.
             if (failure is CultNetWriteNotSentException) write.NotSent();
             else write.LeftSilent();
         }
 
-        private async Task HandlePutAsync(CultNetDocumentPutRawMessage message, CultNetServerPeer peer)
+        private async Task HandlePutAsync(CultNetDocumentPutRawMessage message, ICultNetSchemaServerPeer peer)
         {
             var write = BeginReceipted(peer, "put", message.MessageId, message.Document?.SchemaId, message.Document?.RecordKey, message.Document?.Payload);
             var idRefusal = write?.IdRefusal;
@@ -685,12 +699,12 @@ namespace GameCult.Networking
             }
             catch (CultNetRemoteWriteRefusedException ex)
             {
-                _server.Logger.LogWarning($"CultNet raw put refused: {ex.Message}");
+                Logger.LogWarning($"CultNet raw put refused: {ex.Message}");
                 Refuse(peer, write, CultNetErrorMessage.ForRemoteWriteRefused(ex.Request, ex.Reason));
             }
             catch (CultNetStoredAtStampException ex)
             {
-                _server.Logger.LogWarning($"CultNet raw put refused: {ex.Message}");
+                Logger.LogWarning($"CultNet raw put refused: {ex.Message}");
                 Refuse(peer, write, CultNetErrorMessage.ForMessageInvalid("document", "document.storedAt is not a stamp"));
             }
             catch (CultNetShardAuthorityException ex)
@@ -717,29 +731,29 @@ namespace GameCult.Networking
                 }
                 else
                 {
-                    _server.Logger.LogError($"CultNet raw put authority failed: {ex.Message}");
+                    Logger.LogError($"CultNet raw put authority failed: {ex.Message}");
                     Refuse(peer, write, CreateRoutingError(ex));
                 }
             }
             catch (CultNetUnownedSchemaException ex)
             {
-                _server.Logger.LogWarning($"CultNet raw put refused: {ex.Message}");
+                Logger.LogWarning($"CultNet raw put refused: {ex.Message}");
                 Refuse(peer, write, CultNetErrorMessage.ForUnownedSchema(ex));
             }
             catch (Exception ex) when (CommittedWithLogFailure(ex))
             {
                 // The write committed and was published; only its shard log failed, so the peer is not told it was refused.
-                _server.Logger.LogWarning($"CultNet raw put committed but its shard log failed: {ex.Message}");
+                Logger.LogWarning($"CultNet raw put committed but its shard log failed: {ex.Message}");
                 write?.Admitted();
             }
             catch (Exception ex)
             {
-                _server.Logger.LogError($"CultNet raw put failed: {ex.Message}");
+                Logger.LogError($"CultNet raw put failed: {ex.Message}");
                 Refuse(peer, write, new CultNetErrorMessage { Error = CultNetWriteReceiptSession.WriteFailedText });
             }
         }
 
-        private async Task HandleDeleteAsync(CultNetDocumentDeleteMessage message, CultNetServerPeer peer)
+        private async Task HandleDeleteAsync(CultNetDocumentDeleteMessage message, ICultNetSchemaServerPeer peer)
         {
             var write = BeginReceipted(peer, "delete", message.MessageId, message.SchemaId, message.RecordKey, null);
             var idRefusal = write?.IdRefusal;
@@ -771,7 +785,7 @@ namespace GameCult.Networking
             }
             catch (CultNetRemoteWriteRefusedException ex)
             {
-                _server.Logger.LogWarning($"CultNet raw delete refused: {ex.Message}");
+                Logger.LogWarning($"CultNet raw delete refused: {ex.Message}");
                 Refuse(peer, write, CultNetErrorMessage.ForRemoteWriteRefused(ex.Request, ex.Reason));
             }
             catch (CultNetShardAuthorityException ex)
@@ -802,12 +816,12 @@ namespace GameCult.Networking
             }
             catch (CultNetUnownedSchemaException ex)
             {
-                _server.Logger.LogWarning($"CultNet raw delete refused: {ex.Message}");
+                Logger.LogWarning($"CultNet raw delete refused: {ex.Message}");
                 Refuse(peer, write, CultNetErrorMessage.ForUnownedSchema(ex));
             }
             catch (Exception ex) when (CommittedWithLogFailure(ex))
             {
-                _server.Logger.LogWarning($"CultNet raw delete committed but its shard log failed: {ex.Message}");
+                Logger.LogWarning($"CultNet raw delete committed but its shard log failed: {ex.Message}");
                 write?.Admitted();
             }
             catch (Exception)
@@ -816,7 +830,7 @@ namespace GameCult.Networking
             }
         }
 
-        private Task HandleSubscribeAsync(CultNetDatabaseSubscribeMessage message, CultNetServerPeer peer)
+        private Task HandleSubscribeAsync(CultNetDatabaseSubscribeMessage message, ICultNetSchemaServerPeer peer)
         {
             var subscriptionId = string.IsNullOrWhiteSpace(message.SubscriptionId)
                 ? message.MessageId
@@ -827,8 +841,8 @@ namespace GameCult.Networking
                 return Task.CompletedTask;
             }
 
-            var key = SubscriptionKey(peer.Peer, subscriptionId);
-            if (!TryRegisterSubscription(peer.Peer, key, () => CreateSubscription(message, subscriptionId, peer)))
+            var key = SubscriptionKey(peer, subscriptionId);
+            if (!TryRegisterSubscription(peer, key, () => CreateSubscription(message, subscriptionId, peer)))
             {
                 peer.SendCultNet(new CultNetErrorMessage
                 {
@@ -866,7 +880,7 @@ namespace GameCult.Networking
             return Task.CompletedTask;
         }
 
-        private Task HandleSubscribeV1Async(CultNetDatabaseSubscribeV1Message message, CultNetServerPeer peer)
+        private Task HandleSubscribeV1Async(CultNetDatabaseSubscribeV1Message message, ICultNetSchemaServerPeer peer)
         {
             var subscriptionId = string.IsNullOrWhiteSpace(message.SubscriptionId)
                 ? message.MessageId
@@ -909,8 +923,8 @@ namespace GameCult.Networking
                 return Task.CompletedTask;
             }
 
-            var key = SubscriptionKey(peer.Peer, subscriptionId);
-            if (!TryRegisterSubscription(peer.Peer, key, () => CreateSubscription(message.Selection, subscriptionId, peer)))
+            var key = SubscriptionKey(peer, subscriptionId);
+            if (!TryRegisterSubscription(peer, key, () => CreateSubscription(message.Selection, subscriptionId, peer)))
             {
                 peer.SendCultNet(new CultNetErrorMessage
                 {
@@ -962,14 +976,14 @@ namespace GameCult.Networking
             return Task.CompletedTask;
         }
 
-        private Task HandleUnsubscribeAsync(CultNetDatabaseUnsubscribeMessage message, CultNetServerPeer peer)
+        private Task HandleUnsubscribeAsync(CultNetDatabaseUnsubscribeMessage message, ICultNetSchemaServerPeer peer)
         {
             var subscriptionId = string.IsNullOrWhiteSpace(message.SubscriptionId)
                 ? message.MessageId
                 : message.SubscriptionId;
             if (!string.IsNullOrWhiteSpace(subscriptionId))
             {
-                RemoveSubscription(SubscriptionKey(peer.Peer, subscriptionId));
+                RemoveSubscription(SubscriptionKey(peer, subscriptionId));
             }
 
             return Task.CompletedTask;
@@ -986,7 +1000,7 @@ namespace GameCult.Networking
             removed?.Dispose();
         }
 
-        private bool TryRegisterSubscription(NetPeer peer, string key, Func<IDisposable> createSubscription)
+        private bool TryRegisterSubscription(ICultNetSchemaServerPeer peer, string key, Func<IDisposable> createSubscription)
         {
             IDisposable? replaced = null;
             lock (_subscriptionGate)
@@ -998,7 +1012,7 @@ namespace GameCult.Networking
 
                 if (!_subscriptions.ContainsKey(key))
                 {
-                    var prefix = $"{peer.Id}:";
+                    var prefix = $"{PeerKey(peer)}:";
                     var currentCount = _subscriptions.Keys.Count(existingKey => existingKey.StartsWith(prefix, StringComparison.Ordinal));
                     if (currentCount >= _options.MaxSubscriptionsPerPeer)
                     {
@@ -1020,7 +1034,7 @@ namespace GameCult.Networking
         private IDisposable CreateSubscription(
             CultNetDatabaseSubscribeMessage request,
             string subscriptionId,
-            CultNetServerPeer peer)
+            ICultNetSchemaServerPeer peer)
         {
             // v0 has no engine of its own (docs/cultnet-selection-cut.md, D3/D4): it lowers into a
             // Selection and is matched by the one evaluator, same as a v1 subscribe.
@@ -1036,13 +1050,13 @@ namespace GameCult.Networking
         private IDisposable CreateSubscription(
             CultNetSelection selection,
             string subscriptionId,
-            CultNetServerPeer peer)
+            ICultNetSchemaServerPeer peer)
         {
             // Keys this subscriber only ever received as a refusal: it was never given them as records.
             var refused = new HashSet<string>(StringComparer.Ordinal);
             return _database.WatchCommits().Subscribe(commit =>
             {
-                if (peer.Peer.ConnectionState != LiteNetLib.ConnectionState.Connected)
+                if (!IsPeerConnected(peer))
                 {
                     return;
                 }
@@ -1051,7 +1065,7 @@ namespace GameCult.Networking
                 {
                     foreach (var message in DeliverCommitCore(commit, subscriptionId, selection, refused, error => peer.SendCultNet(error), peer))
                     {
-                        if (peer.Peer.ConnectionState != LiteNetLib.ConnectionState.Connected)
+                        if (!IsPeerConnected(peer))
                         {
                             return;
                         }
@@ -1061,7 +1075,7 @@ namespace GameCult.Networking
                 }
                 catch (Exception ex)
                 {
-                    _server.Logger.LogWarning($"CultNet commit delivery failed for subscription '{subscriptionId}': {ex.Message}");
+                    Logger.LogWarning($"CultNet commit delivery failed for subscription '{subscriptionId}': {ex.Message}");
                 }
             });
         }
@@ -1081,7 +1095,7 @@ namespace GameCult.Networking
             CultNetSelection selection,
             HashSet<string> refused,
             Action<CultNetErrorMessage> sendError,
-            CultNetServerPeer? peer)
+            ICultNetSchemaServerPeer? peer)
         {
             var outbound = new List<CultNetDatabaseChangeRawMessage>();
             foreach (var change in commit.Changes)
@@ -1119,7 +1133,7 @@ namespace GameCult.Networking
             CultNetSelection selection,
             HashSet<string> refused,
             Action<CultNetErrorMessage> sendError,
-            CultNetServerPeer? peer)
+            ICultNetSchemaServerPeer? peer)
         {
             CultNetDatabaseChangeRawMessage? outbound;
             try
@@ -1154,7 +1168,7 @@ namespace GameCult.Networking
             object change,
             string subscriptionId,
             CultNetSelection selection,
-            CultNetServerPeer? peer)
+            ICultNetSchemaServerPeer? peer)
         {
             var changeType = change.GetType();
             var key = (CultRecordKey)(changeType.GetProperty("Key")?.GetValue(change) ?? new CultRecordKey(string.Empty));
@@ -1203,9 +1217,29 @@ namespace GameCult.Networking
             };
         }
 
-        private static string SubscriptionKey(NetPeer peer, string subscriptionId)
+        private static string PeerKey(ICultNetSchemaServerPeer peer) =>
+            peer is ICultNetSchemaServerPeerIdentity identity
+                ? identity.PeerKey
+                : $"peer:{RuntimeHelpers.GetHashCode(peer)}";
+
+        private static bool IsPeerConnected(ICultNetSchemaServerPeer peer) =>
+            peer is not ICultNetSchemaServerPeerIdentity identity || identity.IsConnected;
+
+        private static void EndPeer(ICultNetSchemaServerPeer peer)
         {
-            return $"{peer.Id}:{subscriptionId}";
+            if (peer is ICultNetSchemaServerPeerIdentity identity)
+            {
+                identity.End();
+            }
+            else if (peer is ICultNetReceiptAwarePeer receiptAware)
+            {
+                receiptAware.WriteReceiptChannel?.End();
+            }
+        }
+
+        private static string SubscriptionKey(ICultNetSchemaServerPeer peer, string subscriptionId)
+        {
+            return $"{PeerKey(peer)}:{subscriptionId}";
         }
 
         private static string RequestMessageId(string messageId)
@@ -1215,7 +1249,7 @@ namespace GameCult.Networking
                 : messageId;
         }
 
-        private bool CanReadLogEntry(CultNetServerPeer? peer, CultNetShardDescriptor shard, CultNetShardLogEntryMessage entry)
+        private bool CanReadLogEntry(ICultNetSchemaServerPeer? peer, CultNetShardDescriptor shard, CultNetShardLogEntryMessage entry)
         {
             if (entry.Put?.Document != null)
             {
@@ -1243,7 +1277,7 @@ namespace GameCult.Networking
         }
 
         private bool CanReadDescriptor(
-            CultNetServerPeer? peer,
+            ICultNetSchemaServerPeer? peer,
             CultNetDatabaseReadOperation operation,
             CultDocumentDescriptor descriptor,
             CultRecordKey recordKey,
@@ -1260,7 +1294,7 @@ namespace GameCult.Networking
         }
 
         private bool CanRead(
-            CultNetServerPeer? peer,
+            ICultNetSchemaServerPeer? peer,
             CultNetDatabaseReadOperation operation,
             string schemaId,
             CultRecordKey recordKey,
@@ -1285,7 +1319,7 @@ namespace GameCult.Networking
             }
             catch (Exception ex)
             {
-                _server.Logger.LogError($"CultNet remote read authority failed: {ex.Message}");
+                Logger.LogError($"CultNet remote read authority failed: {ex.Message}");
                 return false;
             }
         }

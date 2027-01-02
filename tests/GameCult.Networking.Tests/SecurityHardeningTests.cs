@@ -1189,7 +1189,7 @@ namespace GameCult.Networking.Tests
                     "CreateShardLogResponse",
                     BindingFlags.Instance | BindingFlags.NonPublic,
                     null,
-                    new[] { typeof(CultNetShardLogRequestMessage), typeof(CultNetServerPeer) },
+                    new[] { typeof(CultNetShardLogRequestMessage), typeof(ICultNetSchemaServerPeer) },
                     null)!;
 
                 var shardId = database.Shards[0].ShardId;
@@ -1544,7 +1544,7 @@ namespace GameCult.Networking.Tests
                 crossShardPut.ShardEpoch = 1;
 
                 var flags = BindingFlags.NonPublic | BindingFlags.Instance;
-                var putHandler = (Func<CultNetDocumentPutRawMessage, CultNetServerPeer, Task>)typeof(CultNetDatabaseServer).GetField("_putHandler", flags)!.GetValue(dbServer)!;
+                var putHandler = (Func<CultNetDocumentPutRawMessage, ICultNetSchemaServerPeer, Task>)typeof(CultNetDatabaseServer).GetField("_putHandler", flags)!.GetValue(dbServer)!;
                 var fakePeer = (CultNetServerPeer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(CultNetServerPeer));
                 var failure = Assert.CatchAsync(async () => await putHandler(crossShardPut, fakePeer))!;
                 Assert.That(failure.ToString(), Does.Contain("CultNetServerPeer.SendCultNet"));

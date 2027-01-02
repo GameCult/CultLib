@@ -4,6 +4,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using GameCult.Caching;
@@ -392,6 +396,129 @@ public sealed class CultMeshGameSessionTests
 
         Action compute = () => CultMeshSimulationFact.ComputeFactId(candidate);
         compute.Should().Throw<ArgumentException>().WithMessage("*U+001F*");
+    }
+
+    [Test]
+    public async Task AuthorizeNetworkObservation_FailsClosed_ForUnauthenticatedRudpPeer()
+    {
+        var rootPath = Path.Combine(TestContext.CurrentContext.WorkDirectory, "game-session-rudp-auth", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(rootPath);
+        var cachePath = Path.Combine(rootPath, "world.ccmp");
+
+        using var node = await CultMesh.CreateNodeAsync(cachePath, new CultMeshNodeOptions
+        {
+            StartServer = true,
+            Security = ServerSecurityOptions.Development(),
+            ConfigureServer = server => server.Port = 0,
+            DatabaseOptions = new CultNetDatabaseOptions
+            {
+                RuntimeId = "runtime-a",
+                Shards = new[]
+                {
+                    new CultNetShardDescriptor("arena", "runtime-a", epoch: 4, isPrimary: true)
+                }
+            }
+        });
+
+        var now = DateTimeOffset.UtcNow;
+        var leases = new CultMeshAuthorityLeaseCatalog();
+        var lease = new CultMeshAuthorityLease(
+            "lease-witness-1",
+            "default",
+            "authorized-witness",
+            new[] { CultMeshPeerRoles.SimulationObserver },
+            new[] { "arena" },
+            "odin",
+            now.AddMinutes(-1),
+            now.AddMinutes(10),
+            signature: "sig-witness",
+            authorityEpoch: 4);
+        leases.Upsert(lease);
+
+        var peers = new CultMeshPeerCatalog();
+        peers.Upsert(new CultMeshPeerCard(
+            "authorized-witness",
+            "default",
+            Array.Empty<string>(),
+            new[] { CultMeshPeerRoles.SimulationObserver },
+            new[] { "arena" },
+            authorityLeaseId: lease.LeaseId));
+
+        using var session = CultMesh.CreateGameSession(node, new CultMeshGameSessionOptions
+        {
+            VerseId = "default",
+            ServeSimulationObservations = true,
+            ServeVerseDiscovery = false,
+            ServePeerExchange = false,
+            AuthorityLeases = leases,
+            PeerCatalog = peers,
+            AuthorityResolver = new CultMeshAuthorityResolver(
+                leases,
+                new AllowValidSignatureVerifier(),
+                new NoRevocations(),
+                CultMeshSystemClock.Instance)
+        });
+
+        var authMethod = typeof(CultMeshGameSession).GetMethod("AuthorizeNetworkObservation", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var authDelegate = (Action<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?>)
+            Delegate.CreateDelegate(typeof(Action<CultNetSimulationObservationMessage, ICultNetSchemaServerPeer?>), session, authMethod);
+
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        using var rudpServer = new RudpCultNetSchemaServer(new RudpCultNetSchemaServerOptions
+        {
+            RuntimeId = "rudp-obs-server",
+            Socket = socket
+        });
+        using var obsServer = new CultNetSimulationObservationServer(rudpServer, session.ObservationHub, authDelegate, peerAware: true);
+
+        using var cts = new CancellationTokenSource();
+        var pollThread = new Thread(() =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                _ = rudpServer.PollOnceAsync().GetAwaiter().GetResult();
+                Thread.Sleep(1);
+            }
+        }) { IsBackground = true };
+        pollThread.Start();
+        try
+        {
+            using var rudpClient = CultNetSchemaClients.CreateRudp("rudp-obs-client");
+            var errTcs = new TaskCompletionSource<CultNetErrorMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+            rudpClient.OnCultNet<CultNetErrorMessage>(err => errTcs.TrySetResult(err));
+            rudpClient.Connect("127.0.0.1", rudpServer.LocalEndPoint.Port);
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (!rudpClient.Connected && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+            rudpClient.Connected.Should().BeTrue();
+
+            rudpClient.SendCultNet(new CultNetSimulationObservationMessage
+            {
+                MessageId = "obs-rudp-unauth",
+                Observation = new CultNetSimulationObservation
+                {
+                    WitnessRuntimeId = "authorized-witness",
+                    ShardId = "arena",
+                    ShardEpoch = 4,
+                    Frame = 1,
+                    SubjectId = "bob",
+                    ClaimKind = "hit",
+                    ClaimHash = CultNetSimulationObservation.ComputeClaimHash("hit", "1")
+                }
+            });
+
+            var err = await errTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            err.Error.Should().Contain("denied").And.Contain("not authenticated");
+            session.ObservationHub.Observations.Should().BeEmpty();
+        }
+        finally
+        {
+            cts.Cancel();
+            pollThread.Join();
+        }
     }
 
     private sealed class AllowValidSignatureVerifier : ICultMeshAuthoritySignatureVerifier
