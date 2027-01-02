@@ -1,5 +1,5 @@
 using System;
-using System.Buffers;
+using System.Buffers.Text;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -437,12 +437,24 @@ namespace GameCult.Geometry
         [IgnoreMember]
         public int TriangleCount => (Indices?.Length ?? 0) / 3;
 
-        public string StableFingerprint() => StableHash(
-            StableVector(Positions),
-            StableVector(Normals),
-            StableVector(Uvs),
-            StableUIntVector(Indices),
-            StableUIntVector(TriangleMaterials));
+        public string StableFingerprint()
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            Span<byte> buffer = stackalloc byte[4096];
+            ReadOnlySpan<byte> separator = stackalloc byte[] { 0x1f };
+
+            AppendStableVector(hash, Positions, buffer);
+            hash.AppendData(separator);
+            AppendStableVector(hash, Normals, buffer);
+            hash.AppendData(separator);
+            AppendStableVector(hash, Uvs, buffer);
+            hash.AppendData(separator);
+            AppendStableUIntVector(hash, Indices, buffer);
+            hash.AppendData(separator);
+            AppendStableUIntVector(hash, TriangleMaterials, buffer);
+
+            return FormatSha256Hex(hash);
+        }
     }
 
     internal static class CultGeometryDocuments
@@ -463,6 +475,11 @@ namespace GameCult.Geometry
                 AppendUtf8(hash, parts[i] ?? string.Empty);
             }
 
+            return FormatSha256Hex(hash);
+        }
+
+        public static string FormatSha256Hex(IncrementalHash hash)
+        {
             Span<byte> digest = stackalloc byte[32];
             hash.TryGetHashAndReset(digest, out _);
             Span<char> hex = stackalloc char[64];
@@ -528,35 +545,93 @@ namespace GameCult.Geometry
             return builder.ToString();
         }
 
-        public static string StableUIntVector(uint[]? values)
+        public static void AppendStableVector(IncrementalHash hash, float[]? values, Span<byte> buffer)
         {
             if (values == null || values.Length == 0)
             {
-                return string.Empty;
+                return;
             }
 
-            var builder = new StringBuilder();
+            var pos = 0;
             for (var i = 0; i < values.Length; i++)
             {
-                if (i > 0)
+                if (pos + 9 > buffer.Length)
                 {
-                    builder.Append(',');
+                    hash.AppendData(buffer.Slice(0, pos));
+                    pos = 0;
                 }
 
-                builder.Append(values[i].ToString(CultureInfo.InvariantCulture));
+                if (i > 0)
+                {
+                    buffer[pos++] = (byte)',';
+                }
+
+                WriteStableFloatBytes(buffer.Slice(pos, 8), values[i]);
+                pos += 8;
             }
 
-            return builder.ToString();
+            if (pos > 0)
+            {
+                hash.AppendData(buffer.Slice(0, pos));
+            }
         }
+
+        public static void AppendStableUIntVector(IncrementalHash hash, uint[]? values, Span<byte> buffer)
+        {
+            if (values == null || values.Length == 0)
+            {
+                return;
+            }
+
+            var pos = 0;
+            for (var i = 0; i < values.Length; i++)
+            {
+                if (pos + 11 > buffer.Length)
+                {
+                    hash.AppendData(buffer.Slice(0, pos));
+                    pos = 0;
+                }
+
+                if (i > 0)
+                {
+                    buffer[pos++] = (byte)',';
+                }
+
+                if (!Utf8Formatter.TryFormat(values[i], buffer.Slice(pos), out var written))
+                {
+                    throw new InvalidOperationException("Failed to format uint into UTF-8 buffer.");
+                }
+
+                pos += written;
+            }
+
+            if (pos > 0)
+            {
+                hash.AppendData(buffer.Slice(0, pos));
+            }
+        }
+
+        private static uint StableFloatBits(float value) =>
+            float.IsNaN(value)
+                ? 0x7fc00000u
+                : unchecked((uint)BitConverter.SingleToInt32Bits(value == 0f ? 0f : value));
 
         private static void WriteStableFloat(Span<char> destination, float value)
         {
-            var bits = float.IsNaN(value)
-                ? 0x7fc00000u
-                : unchecked((uint)BitConverter.SingleToInt32Bits(value == 0f ? 0f : value));
+            var bits = StableFloatBits(value);
             for (var i = 7; i >= 0; i--)
             {
                 destination[i] = HexDigits[(int)(bits & 0xfu)];
+                bits >>= 4;
+            }
+        }
+
+        private static void WriteStableFloatBytes(Span<byte> destination, float value)
+        {
+            var bits = StableFloatBits(value);
+            for (var i = 7; i >= 0; i--)
+            {
+                destination[i] = (byte)HexDigits[(int)(bits & 0xfu)];
                 bits >>= 4;
             }
         }
@@ -568,24 +643,24 @@ namespace GameCult.Geometry
                 return;
             }
 
-            var maxBytes = Encoding.UTF8.GetMaxByteCount(value.Length);
-            if (maxBytes <= 512)
+            Span<byte> buffer = stackalloc byte[4096];
+            var encoder = Encoding.UTF8.GetEncoder();
+            var chars = value.AsSpan();
+            while (!chars.IsEmpty)
             {
-                Span<byte> stackBuffer = stackalloc byte[512];
-                var written = Encoding.UTF8.GetBytes(value.AsSpan(), stackBuffer);
-                hash.AppendData(stackBuffer.Slice(0, written));
-                return;
+                encoder.Convert(chars, buffer, flush: false, out var charsUsed, out var bytesUsed, out _);
+                if (bytesUsed > 0)
+                {
+                    hash.AppendData(buffer.Slice(0, bytesUsed));
+                }
+
+                chars = chars.Slice(charsUsed);
             }
 
-            var rented = ArrayPool<byte>.Shared.Rent(maxBytes);
-            try
+            encoder.Convert(ReadOnlySpan<char>.Empty, buffer, flush: true, out _, out var finalBytes, out _);
+            if (finalBytes > 0)
             {
-                var written = Encoding.UTF8.GetBytes(value.AsSpan(), rented);
-                hash.AppendData(rented.AsSpan(0, written));
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(rented);
+                hash.AppendData(buffer.Slice(0, finalBytes));
             }
         }
     }

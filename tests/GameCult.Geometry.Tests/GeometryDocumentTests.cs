@@ -201,6 +201,85 @@ namespace GameCult.Geometry.Tests
         }
 
         [Test]
+        public void TriangleMesh_StableFingerprint_MatchesLegacyStringEncodingAcrossChunkBoundaries()
+        {
+            static string LegacyFloatVector(float[] values) => string.Join(',', values.Select(v =>
+            {
+                var bits = float.IsNaN(v)
+                    ? 0x7fc00000u
+                    : unchecked((uint)BitConverter.SingleToInt32Bits(v == 0f ? 0f : v));
+                return bits.ToString("x8", System.Globalization.CultureInfo.InvariantCulture);
+            }));
+
+            static string LegacyMeshFingerprint(CultGeometryTriangleMesh m)
+            {
+                var joined = string.Join('\u001f',
+                    LegacyFloatVector(m.Positions),
+                    LegacyFloatVector(m.Normals),
+                    LegacyFloatVector(m.Uvs),
+                    string.Join(',', m.Indices.Select(u => u.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+                    string.Join(',', m.TriangleMaterials.Select(u => u.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+                var digest = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(joined));
+                return Convert.ToHexString(digest).ToLowerInvariant();
+            }
+
+            var empty = new CultGeometryTriangleMesh();
+            empty.StableFingerprint().Should().Be(LegacyMeshFingerprint(empty));
+
+            var single = new CultGeometryTriangleMesh
+            {
+                Positions = [-0.0f],
+                Normals = [float.NaN],
+                Uvs = [float.PositiveInfinity],
+                Indices = [0u],
+                TriangleMaterials = [uint.MaxValue],
+            };
+            single.StableFingerprint().Should().Be(LegacyMeshFingerprint(single));
+
+            var payloadNaN = BitConverter.Int32BitsToSingle(unchecked((int)0xffc01234));
+            var positions = new float[1200];
+            var normals = new float[1200];
+            var uvs = new float[800];
+            var indices = new uint[1200];
+            var materials = new uint[400];
+            for (var i = 0; i < positions.Length; i++)
+            {
+                positions[i] = i switch
+                {
+                    0 => -0.0f,
+                    1 => 0.0f,
+                    2 => float.NaN,
+                    3 => payloadNaN,
+                    4 => float.PositiveInfinity,
+                    5 => float.NegativeInfinity,
+                    _ => (i - 500) * 0.125f,
+                };
+                normals[i] = (i % 3 == 0) ? -0.0f : (i * 0.001f - 0.5f);
+                indices[i] = i % 7 == 0 ? uint.MaxValue - (uint)i : (uint)(i * 17);
+            }
+
+            for (var i = 0; i < uvs.Length; i++)
+            {
+                uvs[i] = i * 0.0005f;
+            }
+
+            for (var i = 0; i < materials.Length; i++)
+            {
+                materials[i] = (uint)(i * 100_003);
+            }
+
+            var multi = new CultGeometryTriangleMesh
+            {
+                Positions = positions,
+                Normals = normals,
+                Uvs = uvs,
+                Indices = indices,
+                TriangleMaterials = materials,
+            };
+            multi.StableFingerprint().Should().Be(LegacyMeshFingerprint(multi));
+        }
+
+        [Test]
         public void GeometryPrimitives_PreserveWholeVectorsForSoaAndPhysicsQueries()
         {
             var sphere = new CultSphere(new float3(1f, 2f, 3f), 5f);
